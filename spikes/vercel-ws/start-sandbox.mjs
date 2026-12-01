@@ -1,0 +1,14 @@
+import { Sandbox } from '@vercel/sandbox';
+import fs from 'node:fs'; import crypto from 'node:crypto';
+const cred = { teamId: process.env.VERCEL_TEAM_ID, projectId: process.env.VERCEL_PROJECT_ID, token: process.env.VERCEL_TOKEN };
+const t = () => performance.now(); const T0 = t(); const mark = (l) => console.log(l, Math.round(t() - T0));
+const sb = await Sandbox.create({ ...cred, ports: [8080], timeout: 20 * 60 * 1000, persistent: false, tags: { purpose: 'sandcrab-spike' } });
+mark('created_ms'); fs.writeFileSync('sandbox-name.txt', sb.name);
+const tok = crypto.randomBytes(32).toString('hex');
+await sb.writeFiles([{ path: 'crabd', content: fs.readFileSync('crabd') }, { path: 'bridge.cjs', content: fs.readFileSync('bridge.cjs') }, { path: 'tok', content: Buffer.from(tok + '\n') }]);
+mark('uploaded_ms');
+const r = await sb.runCommand('sh', ['-c', 'chmod +x crabd && chmod 600 tok && mkdir -p /tmp/ws && (nohup ./crabd serve --tcp 127.0.0.1:7000 --auth-token-file tok --default-cwd /tmp/ws > crabd.log 2>&1 &) && (nohup node bridge.cjs > bridge.log 2>&1 &) && sleep 0.3 && cat crabd.log bridge.log']);
+console.log((await r.stdout()).replace(/\x1b\[[0-9;]*m/g, ''), await r.stderr()); mark('started_ms');
+const url = sb.domain(8080).replace(/^http/, 'ws') + '/crabd';
+fs.writeFileSync('conn.txt', url + ' ' + tok, { mode: 0o600 });
+console.log('READY');
