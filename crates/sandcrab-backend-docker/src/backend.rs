@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bollard::Docker;
 use bollard::errors::Error as DockerError;
-use bollard::models::PortMap;
+use bollard::models::{ContainerStateStatusEnum, PortMap};
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, RemoveContainerOptionsBuilder, RemoveVolumeOptions,
     StopContainerOptionsBuilder,
@@ -29,8 +29,9 @@ use sandcrab_protocol::AuthToken;
 
 use crate::spec::{
     RELAY_NETWORK, RELAY_PORT, SOCKET_NAME, SpecContext, TOKEN_NAME, build_container_spec,
-    build_relay_spec, check_relay_network, container_name, effective_user, network_mode,
-    relay_name, relay_network_spec, sock_volume_name, sock_volume_spec,
+    build_netguard_spec, build_relay_spec, check_relay_network, container_name, effective_user,
+    needs_netguard, netguard_name, network_mode, relay_name, relay_network_spec, sock_volume_name,
+    sock_volume_spec,
 };
 use crate::{DockerConfig, DockerTransport, check_static_crabd};
 
@@ -39,6 +40,8 @@ const BACKEND: &str = "docker";
 const MAX_SOCKET_PATH: usize = 100;
 /// How long `destroy` waits for Docker to report the container gone.
 const GONE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the netguard may take to install its routes and exit.
+const NETGUARD_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(crate) fn backend_err(context: &str, err: impl std::fmt::Display) -> SandboxError {
     SandboxError::Backend {
@@ -312,6 +315,12 @@ impl DockerBackend {
         relay_res?;
         let started = timings.mark_custom("container_started");
         timings.mark_at(LifecyclePhase::BackendStarted, started);
+        // Before anyone can connect to `crabd`, so before any user code runs.
+        if needs_netguard(&spec.network) {
+            self.run_netguard(build_netguard_spec(spec, &ctx, name)?, name)
+                .await?;
+            timings.mark_custom("netguard_done");
+        }
 
         let endpoint = match &objects.relay {
             None => Endpoint::Unix(socket_dir.join(SOCKET_NAME)),
@@ -333,6 +342,57 @@ impl DockerBackend {
         let ports = self.read_ports(spec, name).await?;
         timings.mark_custom("ports_published");
         Ok((ports, endpoint))
+    }
+
+    /// Run the netguard of the sandbox container `container` to its end and remove it. Any
+    /// outcome but exit code 0 is an error: an `unrestricted` sandbox that can reach
+    /// link-local addresses is never handed out.
+    async fn run_netguard(
+        &self,
+        body: bollard::models::ContainerCreateBody,
+        container: &str,
+    ) -> Result<()> {
+        let guard = netguard_name(container);
+        let run = async {
+            self.create(&guard, body).await?;
+            self.start(&guard).await?;
+            let deadline = Instant::now() + NETGUARD_TIMEOUT;
+            loop {
+                let state = self
+                    .docker
+                    .inspect_container(&guard, None)
+                    .await
+                    .map_err(|e| backend_err(&format!("inspect container `{guard}`"), e))?
+                    .state
+                    .unwrap_or_default();
+                if matches!(
+                    state.status,
+                    Some(ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::DEAD)
+                ) {
+                    return match state.exit_code {
+                        Some(0) => Ok(()),
+                        code => Err(backend_err(
+                            &format!("netguard `{guard}`"),
+                            format!(
+                                "could not block link-local addresses (exit code {}); the \
+                                 `unrestricted` sandbox is not started without it",
+                                code.map_or("unknown".to_owned(), |c| c.to_string())
+                            ),
+                        )),
+                    };
+                }
+                if Instant::now() >= deadline {
+                    return Err(SandboxError::Timeout {
+                        what: format!("netguard `{guard}`"),
+                        after: NETGUARD_TIMEOUT,
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let result = run.await;
+        let removed = remove_container(&self.docker, &guard).await;
+        result.and(removed)
     }
 
     /// Create [`RELAY_NETWORK`] if missing, and refuse one that exists without inter-container
@@ -670,13 +730,20 @@ pub(crate) async fn teardown(
         }
         mark("container_stopped");
     }
-    let (main, relay) = tokio::join!(remove_container(docker, container), async {
-        match &objects.relay {
-            Some(r) => remove_container(docker, r).await,
-            None => Ok(()),
-        }
-    });
+    // The netguard too: a spawn that died half way may have left one.
+    let guard = netguard_name(container);
+    let (main, relay, guard_res) = tokio::join!(
+        remove_container(docker, container),
+        async {
+            match &objects.relay {
+                Some(r) => remove_container(docker, r).await,
+                None => Ok(()),
+            }
+        },
+        remove_container(docker, &guard)
+    );
     main?;
+    guard_res?;
     mark("container_removed");
     let (main, relay_gone) = tokio::join!(wait_gone(docker, container), async {
         match (&objects.relay, relay) {
