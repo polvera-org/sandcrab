@@ -273,6 +273,22 @@ async fn unrestricted_network_never_reaches_host_loopback() {
             "guest reached the host:\n{}",
             r.stdout
         );
+        // Docker has no egress filter, so the netguard's route is what keeps link-local
+        // (cloud metadata) out. Prove the route is there on hosts where nothing answers at
+        // that address anyway: the connect is refused by the kernel, at once.
+        if h.backend == E2eBackend::Docker {
+            let r = bash_t(
+                &sb,
+                "exec 3<>/dev/tcp/169.254.169.254/80; echo rc=$?",
+                10_000,
+            )
+            .await;
+            let out = format!("{}{}", r.stdout, r.stderr);
+            assert!(
+                out.contains("No route to host"),
+                "no unreachable route for link-local: {out}"
+            );
+        }
         let checked = if h.backend == E2eBackend::Libkrun {
             vec![&lo, &any]
         } else {
