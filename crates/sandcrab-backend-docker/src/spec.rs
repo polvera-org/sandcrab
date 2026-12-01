@@ -26,6 +26,12 @@
 //! - network `none` unless the policy is `unrestricted`; published ports bind to
 //!   `127.0.0.1` only. Forwards need no network: `crabd serve --forward-port` listens on the
 //!   container's own loopback and every connection is opened by the host;
+//! - an `unrestricted` sandbox never reaches link-local addresses, where cloud hosts serve
+//!   instance metadata and credentials (169.254.169.254): right after the sandbox starts, a
+//!   one-shot **netguard** container ([`build_netguard_spec`]) joins its network namespace as
+//!   root with `CAP_NET_ADMIN` only, runs `crabd net-deny` (an `unreachable` route for
+//!   169.254.0.0/16) and exits. The sandbox has no capability, so it cannot remove the
+//!   route. A netguard that fails fails the spawn. IPv4 only: the default bridge has no IPv6;
 //! - ad-hoc host mounts are bind mounts at the same absolute path as on the host, like
 //!   directory workspaces;
 //! - `crabd` requires a per-sandbox auth token on every connection
@@ -117,6 +123,7 @@ pub const LABEL_STATE_DIR: &str = "sandcrab.state_dir";
 pub const LABEL_ROLE: &str = "sandcrab.role";
 pub const ROLE_SANDBOX: &str = "sandbox";
 pub const ROLE_RELAY: &str = "relay";
+pub const ROLE_NETGUARD: &str = "netguard";
 
 /// Host-side facts the container definition depends on.
 #[derive(Debug, Clone, Copy)]
@@ -134,6 +141,18 @@ pub struct SpecContext<'a> {
     pub owner: &'a Owner,
     /// Host ↔ `crabd` transport.
     pub transport: DockerTransport,
+}
+
+/// Whether the sandbox gets a netguard container (see the module docs).
+#[must_use]
+pub fn needs_netguard(network: &NetworkConfig) -> bool {
+    network.policy == NetworkPolicy::Unrestricted
+}
+
+/// Name of the one-shot netguard container of the sandbox container `container`.
+#[must_use]
+pub fn netguard_name(container: &str) -> String {
+    format!("{container}-netguard")
 }
 
 /// Docker `network_mode` for a policy. `egress_restricted` cannot be enforced by plain
@@ -464,6 +483,48 @@ pub fn relay_network_spec() -> bollard::models::NetworkCreateRequest {
     }
 }
 
+/// The one-shot netguard of an `unrestricted` sandbox: `crabd net-deny` as root in the network
+/// namespace of the sandbox container `container`, with `CAP_NET_ADMIN` and nothing else. It
+/// runs no user code, mounts only `crabd`, has a read-only root filesystem and exits at once.
+pub fn build_netguard_spec(
+    spec: &ResolvedSpec,
+    ctx: &SpecContext<'_>,
+    container: &str,
+) -> Result<ContainerCreateBody> {
+    Ok(ContainerCreateBody {
+        user: Some("0:0".into()),
+        env: Some(Vec::new()),
+        entrypoint: Some(vec![GUEST_CRABD.to_owned()]),
+        cmd: Some(vec!["net-deny".into()]),
+        image: Some(ctx.image.to_owned()),
+        working_dir: Some("/".into()),
+        labels: Some(base_labels(spec, ctx.owner, ROLE_NETGUARD)),
+        attach_stdin: Some(false),
+        open_stdin: Some(false),
+        tty: Some(false),
+        host_config: Some(HostConfig {
+            network_mode: Some(format!("container:{container}")),
+            mounts: Some(vec![bind(ctx.crabd_path, GUEST_CRABD, true)?]),
+            cap_drop: Some(vec!["ALL".into()]),
+            cap_add: Some(vec!["NET_ADMIN".into()]),
+            security_opt: Some(vec!["no-new-privileges:true".into()]),
+            privileged: Some(false),
+            // docker-init as PID 1: `crabd` as PID 1 would take itself for a microVM's init.
+            init: Some(true),
+            ipc_mode: Some("private".into()),
+            readonly_rootfs: Some(true),
+            pids_limit: Some(RELAY_PIDS_LIMIT),
+            memory: Some(RELAY_MEMORY),
+            memory_swap: Some(RELAY_MEMORY),
+            nano_cpus: Some(RELAY_NANO_CPUS),
+            auto_remove: Some(false),
+            publish_all_ports: Some(false),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
 /// Check that an existing [`RELAY_NETWORK`] is fit for the relays: a bridge carrying
 /// [`RELAY_NETWORK_OPTIONS`]. A network of that name with inter-container traffic on would
 /// silently expose every relay to its neighbours, so it is refused, never used.
@@ -612,6 +673,57 @@ image = "sandcrab/base:0.1.0"
 
     fn build(spec: &ResolvedSpec) -> Result<ContainerCreateBody> {
         build_with(spec, DockerTransport::Unix, false)
+    }
+
+    #[test]
+    fn netguard_only_for_unrestricted_and_minimal() {
+        assert!(!needs_netguard(&NetworkConfig::disabled()));
+        assert!(needs_netguard(&NetworkConfig::unrestricted()));
+
+        let s = spec();
+        let limits = DockerLimits::default();
+        let body = build_netguard_spec(
+            &s,
+            &SpecContext {
+                crabd_path: Path::new("/host/crabd"),
+                socket_dir: Path::new("/state/run/abc"),
+                image: "sha256:feed",
+                host_user: UserSpec::new(1234, 5678),
+                limits: &limits,
+                owner: &Owner {
+                    uid: 1234,
+                    pid: 42,
+                    boot_id: "boot-a".into(),
+                    state_dir: "0123456789abcdef".into(),
+                },
+                transport: DockerTransport::Unix,
+            },
+            "sandcrab-abc",
+        )
+        .unwrap();
+        assert_eq!(netguard_name("sandcrab-abc"), "sandcrab-abc-netguard");
+        assert_eq!(body.user.as_deref(), Some("0:0"));
+        assert_eq!(body.entrypoint, Some(vec![GUEST_CRABD.to_owned()]));
+        assert_eq!(body.cmd, Some(vec!["net-deny".to_owned()]));
+        assert_eq!(body.env, Some(Vec::new()));
+        let labels = body.labels.unwrap();
+        assert_eq!(labels[LABEL_ROLE], ROLE_NETGUARD);
+        assert_eq!(labels[LABEL_SANDBOX_ID], s.id.to_string());
+        let hc = body.host_config.unwrap();
+        assert_eq!(hc.network_mode.as_deref(), Some("container:sandcrab-abc"));
+        assert_eq!(hc.cap_drop, Some(vec!["ALL".to_owned()]));
+        assert_eq!(hc.cap_add, Some(vec!["NET_ADMIN".to_owned()]));
+        assert_eq!(hc.init, Some(true), "crabd must not be PID 1");
+        assert_eq!(
+            hc.security_opt,
+            Some(vec!["no-new-privileges:true".to_owned()])
+        );
+        assert_eq!(hc.privileged, Some(false));
+        assert_eq!(hc.readonly_rootfs, Some(true));
+        let mounts = hc.mounts.unwrap();
+        assert_eq!(mounts.len(), 1, "crabd only: {mounts:?}");
+        assert_eq!(mounts[0].target.as_deref(), Some(GUEST_CRABD));
+        assert_eq!(mounts[0].read_only, Some(true));
     }
 
     fn build_with(
