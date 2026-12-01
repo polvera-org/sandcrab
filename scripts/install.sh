@@ -11,8 +11,8 @@
 #   SANDCRAB_INSTALL_FROM  a local directory holding the archive and SHA256SUMS, instead of
 #                          downloading (offline hosts, testing a draft release)
 #
-# Nothing here needs root. Supported: Linux x86_64 / arm64 (glibc 2.39+), macOS arm64 (preview:
-# ad-hoc signed, not notarized).
+# Nothing here needs root. Supported: Linux x86_64 / arm64 (glibc 2.39+), macOS arm64 (ad-hoc
+# signed, not notarized: fine for this script, blocked by Gatekeeper after a browser download).
 set -eu
 
 repo="polvera-org/sandcrab"
@@ -167,5 +167,6 @@ Then:
 Other backends and host setup: $dist/current/INSTALL.md"
 if [ "$os" = macos ]; then
   say "
-macOS is an unsigned preview: binaries are ad-hoc signed and not notarized."
+The macOS binaries are ad-hoc signed and not notarized. They run as installed here; an
+archive downloaded with a browser needs: xattr -dr com.apple.quarantine <dir>"
 fi
