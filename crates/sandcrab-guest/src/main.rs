@@ -7,6 +7,7 @@
 //! crabd init        # PID 1 of a microVM (also selected automatically when PID == 1)
 //! crabd supervise   # started by `serve` for each `process.open`; not for humans
 //! crabd probe       # the self-test's in-sandbox half
+//! crabd net-deny    # Docker backend helper: unreachable routes for link-local, then exit
 //! ```
 //!
 //! Subcommands:
@@ -147,6 +148,7 @@ fn main() -> ExitCode {
     match args.get(1).and_then(|a| a.to_str()) {
         Some("supervise") => return sandcrab_guest::supervise::main(),
         Some("probe") => return sandcrab_guest::probe::main(&args[2..]),
+        Some("net-deny") => return net_deny(),
         _ => {}
     }
     // Before the runtime starts any thread: `no_new_privs` is per thread, inherited by every
@@ -156,6 +158,23 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     runtime().block_on(cli_main())
+}
+
+/// `crabd net-deny`: make the ranges no sandbox may reach unreachable in this network
+/// namespace, then exit. The Docker backend runs it once, as root with `CAP_NET_ADMIN`, in a
+/// helper container that shares an `unrestricted` sandbox's network namespace.
+fn net_deny() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    let result = sandcrab_guest::init::netlink::deny_routes();
+    #[cfg(not(target_os = "linux"))]
+    let result: std::io::Result<()> = Err(std::io::Error::other("Linux only"));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("crabd net-deny: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn runtime() -> tokio::runtime::Runtime {
