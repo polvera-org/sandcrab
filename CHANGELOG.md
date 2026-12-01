@@ -4,7 +4,15 @@ All notable changes to Sandcrab. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
-Phase 1 (V1) and the libkrun backend flow (Phase 2, partial). Nothing has been released yet.
+### Added
+- `scripts/install.sh`: installs a release on Linux (x86_64, arm64) and macOS arm64 (preview). Verifies the archive
+  against the release's `SHA256SUMS` and `crabd` against `crabd.sha256`, unpacks under `~/.sandcrab/dist`, links the
+  binaries into `~/.local/bin`. No root. `SANDCRAB_INSTALL_FROM` installs from a local directory.
+
+## [0.1.0] - 2026-12-01
+
+First release: Phase 1 (V1), the libkrun backend flow (Phase 2, partial) and the server and SDK milestone. Linux is
+the supported platform; the macOS archive is an unsigned preview.
 
 ### Breaking changes (upgrade notes)
 
