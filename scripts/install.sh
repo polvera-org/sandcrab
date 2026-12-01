@@ -75,7 +75,12 @@ if [ -z "$from" ]; then
       die "cannot find the latest release (network?)"
     case "$url" in
       */releases/tag/v*) version="${url##*/v}" ;;
-      *) die "no published release found; set SANDCRAB_VERSION" ;;
+      *)
+        # "latest" skips pre-releases. Fall back to the newest published release of any kind.
+        version="$(curl -fsSL "https://api.github.com/repos/$repo/releases?per_page=1" 2>/dev/null |
+          sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p' | head -n 1)" || version=""
+        [ -n "$version" ] || die "no published release found; set SANDCRAB_VERSION"
+        ;;
     esac
   fi
 elif [ -z "$version" ]; then
