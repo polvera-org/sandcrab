@@ -75,8 +75,13 @@ pub(crate) fn prepare_dir(
             rustix::fs::fchown(&fd, None, Some(rustix::process::Gid::from_raw(gid)))
                 .map_err(|e| err("chown", e.into()))?;
         }
-        rustix::fs::fchmod(&fd, rustix::fs::Mode::from_raw_mode(mode))
-            .map_err(|e| err("chmod", e.into()))?;
+        // Not `from_raw_mode(mode)`: the raw mode type is `u16` on macOS.
+        let bits = if gid.is_some() {
+            rustix::fs::Mode::RWXU | rustix::fs::Mode::XGRP
+        } else {
+            rustix::fs::Mode::RWXU
+        };
+        rustix::fs::fchmod(&fd, bits).map_err(|e| err("chmod", e.into()))?;
     }
     sandcrab_sdk::core::private_dir::check_foreign_dir(
         &dir,
@@ -351,7 +356,10 @@ mod tests {
         let err = clear_stale(&path, uid()).await.unwrap_err();
         assert!(err.to_string().contains("another server"), "{err}");
 
-        // A dead one is.
+        // A dead one is. A hard link keeps its inode allocated: some filesystems (ext4) hand
+        // a freed inode number to the next file, and then the identity check below could not
+        // tell the two sockets apart.
+        std::fs::hard_link(&path, tmp.path().join("keep")).unwrap();
         drop(live);
         clear_stale(&path, uid()).await.unwrap();
         assert!(!path.exists());
