@@ -26,6 +26,19 @@ sandbox. Every backend runs the same static guest daemon, `crabd`, and speaks th
 length-prefixed JSON-RPC protocol, so a tool call behaves identically on a laptop
 (Docker or libkrun) and on a KVM server (Firecracker or libkrun).
 
+## Install
+
+Linux (x86_64 or arm64, glibc 2.39+):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/polvera-org/sandcrab/main/scripts/install.sh | sh
+```
+
+[`scripts/install.sh`](scripts/install.sh) downloads the latest release for your architecture, verifies it against
+the release's `SHA256SUMS`, unpacks it under `~/.sandcrab/dist` and links the binaries into `~/.local/bin`. It needs
+no root. `SANDCRAB_VERSION=0.1.0` pins a version. The macOS (Apple Silicon) archive is an unsigned preview: ad-hoc
+signed, not notarized. Host setup for each backend: [docs/hosting.md](docs/hosting.md).
+
 ## Status
 
 V1 (Phase 1), the libkrun backend flow and the server and SDK milestone, on branch
