@@ -8,6 +8,8 @@
 //! tests run in both places.
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -676,6 +678,29 @@ async fn tcp_and_relay_connections_hand_over_too() {
         let connect = || async move { tokio::net::TcpStream::connect(addr).await.unwrap() };
         handover_checks(&unix, connect, label).await;
     }
+}
+
+/// And for WebSocket connections (`crabd serve --ws`): the supervisor gets the inner end of
+/// a socket pair and the pump in `crabd serve` carries its records.
+#[tokio::test]
+async fn ws_connections_hand_over_too() {
+    use sandcrab_protocol::{AUTH_TOKEN_BYTES, AuthToken};
+    if std::env::var_os(SOCKET_ENV).is_some() {
+        return;
+    }
+    let unix = target().await;
+    let token = AuthToken::from_bytes(&[0x42; AUTH_TOKEN_BYTES]);
+    let mut config = ServerConfig::new(ListenAddr::Ws("127.0.0.1:0".into()));
+    config.auth = Some(sandcrab_guest::AuthConfig::new(token.clone()));
+    config.supervisor.exe = env!("CARGO_BIN_EXE_crabd").into();
+    let server = Server::bind(config, Arc::new(ToolContext::new("/tmp")))
+        .await
+        .unwrap();
+    let addr = server.tcp_addr().unwrap();
+    tokio::spawn(server.run(std::future::pending()));
+    let token = &token;
+    let connect = || async move { common::connect(addr, token).await };
+    handover_checks(&unix, connect, "ws").await;
 }
 
 /// The same on vsock. Needs the `vsock_loopback` transport (CID 1):

@@ -1,7 +1,8 @@
 //! `crabd` — Sandcrab guest daemon.
 //!
 //! ```text
-//! crabd serve (--unix <path> | --tcp <addr> | --vsock <port>) [--default-cwd /workspace]
+//! crabd serve (--unix <path> | --tcp <addr> | --vsock <port> | --ws <addr>)
+//!             [--default-cwd /workspace]
 //!             [--auth-token-file <path>] [--forward-port <port>]... [--max-forward-conns N]
 //! crabd relay --tcp <addr> --unix <path>   # TCP -> Unix socket pump (Docker TCP transport)
 //! crabd init        # PID 1 of a microVM (also selected automatically when PID == 1)
@@ -39,7 +40,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Serve tool calls over a Unix socket, TCP or vsock.
+    /// Serve tool calls over a Unix socket, TCP, vsock or WebSocket.
     Serve(ServeArgs),
     /// Relay TCP connections to a `crabd serve --unix` socket (no auth of its own).
     Relay(RelayArgs),
@@ -123,15 +124,21 @@ struct ListenArgs {
     /// Listen on a virtio-vsock port, any CID (Firecracker; Linux only).
     #[arg(long, value_name = "PORT")]
     vsock: Option<u32>,
+
+    /// Listen for WebSocket connections on a TCP address, path /crabd, e.g. 0.0.0.0:7070
+    /// (cloud sandboxes). No TLS: a proxy in front ends it. Needs --auth-token-file.
+    #[arg(long, value_name = "ADDR")]
+    ws: Option<String>,
 }
 
 impl ListenArgs {
     fn addr(self) -> ListenAddr {
-        match (self.unix, self.tcp, self.vsock) {
-            (Some(p), _, _) => ListenAddr::Unix(p),
-            (_, Some(a), _) => ListenAddr::Tcp(a),
-            (_, _, Some(port)) => ListenAddr::Vsock(port),
-            (None, None, None) => unreachable!("clap requires exactly one transport"),
+        match (self.unix, self.tcp, self.vsock, self.ws) {
+            (Some(p), _, _, _) => ListenAddr::Unix(p),
+            (_, Some(a), _, _) => ListenAddr::Tcp(a),
+            (_, _, Some(port), _) => ListenAddr::Vsock(port),
+            (_, _, _, Some(a)) => ListenAddr::Ws(a),
+            (None, None, None, None) => unreachable!("clap requires exactly one transport"),
         }
     }
 }
@@ -213,7 +220,15 @@ async fn serve(args: ServeArgs) -> std::io::Result<()> {
     if !ctx.default_cwd.is_dir() {
         warn!(default_cwd = %ctx.default_cwd.display(), "default cwd is not an existing directory");
     }
-    let mut config = ServerConfig::new(args.listen.addr());
+    let listen = args.listen.addr();
+    // Before the token file is read (and deleted): a public port without a token never starts.
+    if matches!(listen, ListenAddr::Ws(_)) && args.auth_token_file.is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--ws needs --auth-token-file: the WebSocket port is reachable from the internet",
+        ));
+    }
+    let mut config = ServerConfig::new(listen);
     config.max_connections = args.max_connections as usize;
     config.max_inflight_per_connection = args.max_inflight as usize;
     config.tunnels.max_tunnels = args.max_tunnels as usize;
