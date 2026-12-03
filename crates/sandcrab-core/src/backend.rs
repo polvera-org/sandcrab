@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Connector, ForwardSpec, LifecycleTimings, NetworkConfig, PortSpec, PublishedPort,
-    ResolvedMount, ResourceLimits, Result, SandboxError, SandboxId, SecretSpec, Template, UserSpec,
+    ReconnectPolicy, ResolvedMount, ResourceLimits, Result, SandboxError, SandboxId, SecretSpec,
+    Template, UserSpec,
 };
 
 /// Explicit isolation backend identifier.
@@ -234,10 +235,46 @@ pub trait SandboxHandle: Send + Sync {
     /// The timing recorder from the spec this sandbox was spawned with.
     fn timings(&self) -> LifecycleTimings;
 
+    /// Opt in to a control connection that is opened again after it drops (a backend whose
+    /// `crabd` is reached over a network). `None`, the default: the connection made at spawn
+    /// is the only one, and once it is gone every call fails with
+    /// [`SandboxError::Transport`]. Asked once, right after the sandbox is ready.
+    fn reconnect(&self) -> Option<Reconnect> {
+        None
+    }
+
     /// Tear down and release every resource (container/VM, sockets, run dir, taps, ...),
     /// syncing rw workspaces back first where the backend copies them. The manager marks
     /// `TeardownFinished` after this returns.
     async fn destroy(self: Box<Self>) -> Result<()>;
+}
+
+/// Whether the thing a sandbox runs in (provider session, VM, container) still exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendStatus {
+    /// It runs; `crabd` may still be unreachable.
+    Running,
+    /// It is gone (stopped by the provider, session limit, crash) and will not come back.
+    Exited,
+    /// The backend could not tell.
+    Unknown,
+}
+
+/// Asks a backend for a sandbox's [`BackendStatus`]. The manager calls it only when the
+/// control connection could not be opened again, never on a timer.
+#[async_trait]
+pub trait StatusProbe: Send + Sync + fmt::Debug {
+    async fn status(&self) -> Result<BackendStatus>;
+}
+
+/// What a handle returns from [`SandboxHandle::reconnect`] to opt in.
+#[derive(Debug, Clone)]
+pub struct Reconnect {
+    pub policy: ReconnectPolicy,
+    /// Asked when the reconnect budget is spent: [`BackendStatus::Exited`] ends the sandbox
+    /// (`backend_exit`); anything else leaves it, and the next call tries to connect again.
+    pub probe: Arc<dyn StatusProbe>,
 }
 
 #[cfg(test)]
