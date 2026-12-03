@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use sandcrab_protocol::{
-    FileIdentity, ForwardPortStats, HelloResult, ProcessCancelResult, ProcessOpenParams,
-    ProtocolError, ToolCall, ToolResult, features,
+    FileIdentity, ForwardPortStats, HelloResult, ProcessCancelParams, ProcessCancelResult,
+    ProcessOpenParams, ProtocolError, ToolCall, ToolResult, features,
 };
 use serde::Serialize;
 use tokio::sync::watch;
@@ -22,12 +22,17 @@ use crate::pins::{PinStore, effective_pin};
 use crate::process::{DEFAULT_PROCESS_OPEN_TIMEOUT, ProcessStream, ProcessTable};
 use crate::template::ImageArch;
 use crate::{
-    BackendCapabilities, BackendKind, CrabdClient, ForwardSpec, HostMount, LifecyclePhase,
-    LifecycleTimings, MountPolicy, NetworkPolicy, PublishedPort, RequestedOptions, ResolvedSpec,
-    Result, RuntimeBackend, SandboxConfig, SandboxError, SandboxHandle, SandboxId,
-    TemplateRegistry, TimingMarks, WorkspaceLease, WorkspaceRegistry, resolve_mounts,
-    validate_labels, wait_ready,
+    BackendCapabilities, BackendKind, BackendStatus, ControlClient, ControlHealth, CrabdClient,
+    ForwardSpec, HostMount, LifecyclePhase, LifecycleTimings, MountPolicy, NetworkPolicy,
+    PublishedPort, RequestedOptions, ResolvedSpec, Result, RuntimeBackend, SandboxConfig,
+    SandboxError, SandboxHandle, SandboxId, StatusProbe, TemplateRegistry, TimingMarks,
+    WorkspaceLease, WorkspaceRegistry, resolve_mounts, validate_labels, wait_ready,
 };
+
+/// How long a backend's status probe may take before its answer counts as unknown.
+const STATUS_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Backend exits kept for [`SandboxManager::take_backend_exits`] when nobody takes them.
+const MAX_BACKEND_EXITS: usize = 1024;
 
 /// Manager-wide policy and timeouts.
 #[derive(Debug, Clone)]
@@ -72,6 +77,8 @@ struct ManagerInner {
     config: ManagerConfig,
     active: Mutex<HashMap<SandboxId, Sandbox>>,
     reaper: Mutex<Option<JoinHandle<()>>>,
+    /// Sandboxes torn down because their backend was gone, until taken.
+    backend_exits: Mutex<Vec<SandboxId>>,
 }
 
 impl Drop for ManagerInner {
@@ -120,6 +127,7 @@ impl SandboxManager {
                 config,
                 active: Mutex::new(HashMap::new()),
                 reaper: Mutex::new(None),
+                backend_exits: Mutex::new(Vec::new()),
             }),
         })
     }
@@ -328,6 +336,15 @@ impl SandboxManager {
         }
         let handle = guard.0.take().expect("handle present until readiness");
         let ports = handle.published_ports();
+        // Only a handle that opts in gets a control connection that is opened again.
+        let client = ready.client.with_default_timeout(inner.config.call_timeout);
+        let (client, probe) = match handle.reconnect() {
+            Some(r) => (
+                ControlClient::reconnecting(client, &ready.hello, Arc::clone(&connector), r.policy),
+                Some(r.probe),
+            ),
+            None => (ControlClient::fixed(client), None),
+        };
 
         let expires_at = config.ttl_duration().map(|ttl| Instant::now() + ttl);
         let sandbox = Sandbox {
@@ -335,7 +352,9 @@ impl SandboxManager {
                 id,
                 template: config.template,
                 backend: backend.kind(),
-                client: Arc::new(ready.client.with_default_timeout(inner.config.call_timeout)),
+                client,
+                probe,
+                backend_exited: AtomicBool::new(false),
                 connector,
                 processes: ProcessTable::new(),
                 acceptor: Mutex::new(None),
@@ -495,6 +514,15 @@ impl SandboxManager {
     /// Destroy sandboxes whose TTL has passed; returns how many were reaped.
     pub async fn reap_expired(&self) -> usize {
         reap(&self.inner).await
+    }
+
+    /// The sandboxes that were torn down since the last call because their backend was gone
+    /// ([`Sandbox::backend_exited`]), oldest first. For a caller that announces them
+    /// (`sandbox.destroyed` with reason `backend_exit`); an id is listed here before the
+    /// sandbox leaves [`Self::list_active`].
+    #[must_use]
+    pub fn take_backend_exits(&self) -> Vec<SandboxId> {
+        std::mem::take(&mut *lock(&self.inner.backend_exits))
     }
 
     fn ensure_reaper(&self) {
@@ -657,7 +685,11 @@ struct SandboxShared {
     id: SandboxId,
     template: String,
     backend: BackendKind,
-    client: Arc<CrabdClient>,
+    client: ControlClient,
+    /// Set when the handle opted in to the control reconnect ([`SandboxHandle::reconnect`]).
+    probe: Option<Arc<dyn StatusProbe>>,
+    /// The sandbox was torn down because its backend was gone, not on request or by TTL.
+    backend_exited: AtomicBool,
     /// Opens the sandbox's dedicated connections (process, forwards); `auth` included.
     connector: Arc<dyn Connector>,
     processes: ProcessTable,
@@ -733,6 +765,52 @@ impl SandboxShared {
             backend: self.backend.to_string(),
             message: format!("sandbox {}: {message}", self.id),
         }
+    }
+
+    /// After a failed control call on a sandbox whose handle opted in to the reconnect: end
+    /// the sandbox when its backend is gone. That is the case when a reconnect reached a
+    /// restarted `crabd`, or when the reconnect budget was spent and the status probe says
+    /// the backend exited. A backend that runs but cannot be reached stays: the next call
+    /// tries to connect again.
+    async fn check_backend(self: &Arc<Self>) {
+        let Some(probe) = &self.probe else { return };
+        let why = match self.client.health() {
+            ControlHealth::Restarted => "crabd restarted",
+            ControlHealth::Unreachable => {
+                match tokio::time::timeout(STATUS_PROBE_TIMEOUT, probe.status()).await {
+                    Ok(Ok(BackendStatus::Exited)) => "the backend reports that it exited",
+                    Ok(Ok(BackendStatus::Running | BackendStatus::Unknown)) => return,
+                    Ok(Err(e)) => {
+                        tracing::warn!(id = %self.id, error = %e, "backend status probe failed");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::warn!(id = %self.id, "backend status probe timed out");
+                        return;
+                    }
+                }
+            }
+            ControlHealth::Connected | ControlHealth::Disconnected => return,
+        };
+        self.backend_exit(why);
+    }
+
+    /// Record the exit and start the teardown (not awaited: the failed call returns now).
+    fn backend_exit(self: &Arc<Self>, why: &str) {
+        // A teardown that already runs (request, TTL) keeps its own reason.
+        if self.destroyed.load(Ordering::SeqCst) || self.backend_exited.swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        tracing::warn!(id = %self.id, why, "backend exit; destroying the sandbox");
+        if let Some(manager) = self.manager.upgrade() {
+            let mut exits = lock(&manager.backend_exits);
+            if exits.len() == MAX_BACKEND_EXITS {
+                exits.remove(0);
+            }
+            exits.push(self.id);
+        }
+        self.start_teardown();
     }
 }
 
@@ -926,6 +1004,28 @@ impl Sandbox {
         self.shared.destroyed.load(Ordering::SeqCst)
     }
 
+    /// Whether the sandbox was torn down because its backend was gone: the reconnect budget
+    /// was spent and the backend's status probe said it exited, or a reconnect reached a
+    /// restarted `crabd`. Only on a backend whose handle opts in to the control reconnect.
+    #[must_use]
+    pub fn backend_exited(&self) -> bool {
+        self.shared.backend_exited.load(Ordering::SeqCst)
+    }
+
+    /// State of the control connection.
+    #[must_use]
+    pub fn control_health(&self) -> ControlHealth {
+        self.shared.client.health()
+    }
+
+    /// Pass `result` on; after an error, look whether the backend is gone.
+    async fn settle<T>(&self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.shared.check_backend().await;
+        }
+        result
+    }
+
     #[must_use]
     pub fn info(&self) -> SandboxInfo {
         let s = &self.shared;
@@ -946,6 +1046,11 @@ impl Sandbox {
     }
 
     /// Invoke a tool. The first response (success or tool error) marks `first_call`.
+    ///
+    /// On a backend whose handle opts in to the control reconnect:
+    /// [`SandboxError::ConnectionLost`] when the connection dropped while the call was in
+    /// flight (it may have run; it is not sent again), and [`SandboxError::Unavailable`]
+    /// when no connection could be opened (nothing ran).
     pub async fn call_tool(&self, call: ToolCall) -> Result<ToolResult> {
         if self.is_destroyed() {
             return Err(SandboxError::not_found("sandbox", self.id()));
@@ -954,7 +1059,7 @@ impl Sandbox {
         if matches!(result, Ok(_) | Err(SandboxError::Protocol(_))) {
             self.shared.timings.mark(LifecyclePhase::FirstCall);
         }
-        result
+        self.settle(result).await
     }
 
     /// Invoke a tool and extract its typed result, e.g.
@@ -1024,22 +1129,32 @@ impl Sandbox {
         grace_ms: Option<u64>,
     ) -> Result<ProcessCancelResult> {
         self.require_live()?;
-        self.shared
-            .processes
-            .cancel(&self.shared.client, process_id, grace_ms)
-            .await
+        if let Some(done) = self.shared.processes.note_cancel(process_id, grace_ms) {
+            return Ok(done);
+        }
+        let result = self
+            .shared
+            .client
+            .process_cancel(ProcessCancelParams {
+                process_id: process_id.to_owned(),
+                grace_ms,
+            })
+            .await;
+        self.settle(result).await
     }
 
     /// `fs.identity`: `(dev, ino)` of each absolute guest path, in order.
     pub async fn fs_identity(&self, paths: Vec<String>) -> Result<Vec<FileIdentity>> {
         self.require_live()?;
-        self.shared.client.fs_identity(paths).await
+        let result = self.shared.client.fs_identity(paths).await;
+        self.settle(result).await
     }
 
     /// `forward.stats`: per forward port, connections accepted and refused since start.
     pub async fn forward_stats(&self) -> Result<Vec<ForwardPortStats>> {
         self.require_live()?;
-        self.shared.client.forward_stats().await
+        let result = self.shared.client.forward_stats().await;
+        self.settle(result).await
     }
 
     /// Start serving this sandbox's forwards: each connection a program makes to a forward
@@ -2208,5 +2323,195 @@ mod tests {
                 if crabd == "0.2" && host == sandcrab_protocol::PROTOCOL_VERSION),
             "{err:?}"
         );
+    }
+
+    /// A backend whose handles opt in to the control reconnect, with short pauses.
+    fn reconnecting_backend(budget: Duration) -> FakeBackend {
+        let mut backend = FakeBackend::new();
+        backend.reconnect = Some(crate::testing::mock_reconnect_policy(
+            Duration::from_millis(10),
+            Duration::from_millis(40),
+            budget,
+        ));
+        backend
+    }
+
+    async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Cut the control connection of `sb` and wait until its client has seen the drop.
+    async fn cut(backend: &FakeBackend, sb: &Sandbox) {
+        backend.proxy_of(sb.id()).unwrap().cut();
+        wait_until("the drop to be seen", || {
+            sb.control_health() == ControlHealth::Disconnected
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_is_off_unless_the_handle_opts_in() {
+        // What Docker, Firecracker and libkrun handles do: no opt-in, so a dropped control
+        // connection is a transport error for good, and nobody is asked for a status.
+        let env = env();
+        let backend = FakeBackend::new();
+        let mgr = manager(&env, &backend, quick());
+        let sb = mgr
+            .spawn(SandboxConfig::from_template("base"))
+            .await
+            .unwrap();
+        assert!(backend.proxy_of(sb.id()).is_none());
+        for command in ["hangup", "later"] {
+            let err = sb.call_tool(bash(command)).await.unwrap_err();
+            assert!(matches!(err, SandboxError::Transport(_)), "{err:?}");
+        }
+        assert_eq!(sb.control_health(), ControlHealth::Disconnected);
+        assert!(!sb.is_destroyed() && !sb.backend_exited());
+        assert_eq!(mgr.list_active().len(), 1);
+        assert!(mgr.take_backend_exits().is_empty());
+        assert_eq!(backend.status_probes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn reconnect_through_the_manager_loses_only_the_call_in_flight() {
+        let env = env();
+        let backend = reconnecting_backend(Duration::from_secs(5));
+        let mgr = manager(&env, &backend, quick());
+        let sb = mgr
+            .spawn(SandboxConfig::from_template("base"))
+            .await
+            .unwrap();
+        let proxy = backend.proxy_of(sb.id()).unwrap();
+
+        let in_flight = {
+            let sb = sb.clone();
+            tokio::spawn(async move { sb.call_tool(bash("sleep:60000:x")).await })
+        };
+        wait_until("the call to reach the mock", || {
+            backend.mock.tool_calls.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        proxy.cut();
+        let err = in_flight.await.unwrap().unwrap_err();
+        assert!(matches!(err, SandboxError::ConnectionLost(_)), "{err:?}");
+        assert!(!sb.is_destroyed());
+
+        let r: BashResult = sb
+            .call_tool(bash("next"))
+            .await
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(r.stdout, "next");
+        assert_eq!(sb.control_health(), ControlHealth::Connected);
+        // The lost call and the next one, each sent once.
+        assert_eq!(backend.mock.tool_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.status_probes.load(Ordering::SeqCst), 0);
+        assert!(mgr.take_backend_exits().is_empty());
+        mgr.destroy(sb.id()).await.unwrap();
+        assert!(!sb.backend_exited(), "destroyed on request");
+    }
+
+    #[tokio::test]
+    async fn reconnect_budget_spent_on_an_exited_backend_is_a_backend_exit() {
+        let env = env();
+        let backend = reconnecting_backend(Duration::from_millis(150));
+        let mgr = manager(&env, &backend, quick());
+        let sb = mgr
+            .spawn(SandboxConfig::from_template("base").mount("proj", "/w", MountMode::ReadWrite))
+            .await
+            .unwrap();
+        let proxy = backend.proxy_of(sb.id()).unwrap();
+
+        // The provider stopped the session: nothing answers, and the probe says so.
+        backend.set_status(BackendStatus::Exited);
+        proxy.refuse(true);
+        cut(&backend, &sb).await;
+        let err = sb.call_tool(bash("x")).await.unwrap_err();
+        assert!(matches!(err, SandboxError::Unavailable(_)), "{err:?}");
+        assert_eq!(backend.status_probes.load(Ordering::SeqCst), 1);
+        assert!(sb.is_destroyed() && sb.backend_exited());
+        // Listed as an exit before the sandbox leaves the active list.
+        assert_eq!(mgr.take_backend_exits(), vec![sb.id()]);
+        assert!(mgr.take_backend_exits().is_empty(), "taken once");
+
+        // The teardown that the exit started is the one every caller awaits.
+        sb.destroy().await.unwrap();
+        assert!(mgr.list_active().is_empty());
+        assert_eq!(destroyed_count(&backend), 1);
+        assert_eq!(backend.mock.tool_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            env.workspaces.get(&"proj".into()).unwrap().state,
+            WorkspaceState::Idle
+        );
+        let err = sb.call_tool(bash("y")).await.unwrap_err();
+        assert!(matches!(err, SandboxError::NotFound { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn reconnect_budget_spent_on_a_running_backend_keeps_the_sandbox() {
+        let env = env();
+        let backend = reconnecting_backend(Duration::from_millis(150));
+        let mgr = manager(&env, &backend, quick());
+        let sb = mgr
+            .spawn(SandboxConfig::from_template("base"))
+            .await
+            .unwrap();
+        let proxy = backend.proxy_of(sb.id()).unwrap();
+
+        for status in [BackendStatus::Running, BackendStatus::Unknown] {
+            backend.set_status(status);
+            proxy.refuse(true);
+            cut(&backend, &sb).await;
+            let err = sb.call_tool(bash("x")).await.unwrap_err();
+            assert!(matches!(err, SandboxError::Unavailable(_)), "{err:?}");
+            assert_eq!(sb.control_health(), ControlHealth::Unreachable);
+            assert!(!sb.is_destroyed() && !sb.backend_exited());
+
+            // Reachable again: the next call connects and runs.
+            proxy.refuse(false);
+            let r: BashResult = sb
+                .call_tool(bash("back"))
+                .await
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_eq!(r.stdout, "back");
+        }
+        assert_eq!(backend.status_probes.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.mock.tool_calls.load(Ordering::SeqCst), 2);
+        assert!(mgr.take_backend_exits().is_empty());
+        assert_eq!(mgr.list_active().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reconnect_to_a_restarted_crabd_is_a_backend_exit() {
+        let env = env();
+        let backend = reconnecting_backend(Duration::from_secs(5));
+        backend.mock.set_start_id("first");
+        let mgr = manager(&env, &backend, quick());
+        let sb = mgr
+            .spawn(SandboxConfig::from_template("base"))
+            .await
+            .unwrap();
+
+        backend.mock.set_start_id("second");
+        cut(&backend, &sb).await;
+        let err = sb.call_tool(bash("x")).await.unwrap_err();
+        assert!(
+            matches!(&err, SandboxError::Unavailable(m) if m.contains("restarted")),
+            "{err:?}"
+        );
+        assert!(sb.is_destroyed() && sb.backend_exited());
+        assert_eq!(mgr.take_backend_exits(), vec![sb.id()]);
+        // The start id settles it: the backend is not asked.
+        assert_eq!(backend.status_probes.load(Ordering::SeqCst), 0);
+        sb.destroy().await.unwrap();
+        assert_eq!(destroyed_count(&backend), 1);
+        assert_eq!(backend.mock.tool_calls.load(Ordering::SeqCst), 0);
     }
 }
