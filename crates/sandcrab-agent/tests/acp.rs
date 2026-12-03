@@ -1348,15 +1348,124 @@ fn eof_in_the_middle_of_a_turn_ends_the_process() {
 ///
 /// Env: `SANDCRAB_CRABD` (default: the build path), `CRABAGENT_E2E_TEMPLATE` (default `base`).
 #[cfg(feature = "docker")]
+mod docker {
+    use super::*;
+
+    /// `crabagent acp` on the Docker backend, in `dirs`' work directory.
+    ///
+    /// With `state`, that is the state root, and only the template pins come from the
+    /// default one. Orphans are looked for per state root, so a
+    /// test that leaves one, and the process that removes it, touch nobody else's sandboxes.
+    pub fn agent(dirs: &Dirs, model_url: &str, state: Option<&std::path::Path>) -> Agent {
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let crabd = std::env::var_os("SANDCRAB_CRABD")
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| sandcrab_core::crabd_build_path(&repo), PathBuf::from);
+        assert!(crabd.is_file(), "crabd not found at {}", crabd.display());
+        let template = std::env::var("CRABAGENT_E2E_TEMPLATE").unwrap_or_else(|_| "base".into());
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_crabagent"));
+        cmd.env_clear()
+            .env("ANTHROPIC_API_KEY", "k")
+            .env("ANTHROPIC_BASE_URL", model_url)
+            .env("CRABAGENT_SESSIONS_DIR", dirs.root.join("state/sessions"))
+            .env("SANDCRAB_BACKEND", "docker")
+            .env("RUST_LOG", "info")
+            .current_dir(dirs.root.join("work"))
+            .arg("--template")
+            .arg(&template)
+            .arg("--templates-dir")
+            .arg(repo.join("templates"))
+            .arg("--crabd")
+            .arg(&crabd)
+            .args(["acp", "--mode", "auto"]);
+        // The default state root (the template pins live there) and the Docker socket.
+        for k in [
+            "HOME",
+            "PATH",
+            "DOCKER_HOST",
+            "SANDCRAB_HOME",
+            "SANDCRAB_TEMPLATE_PINS",
+        ] {
+            if let Some(v) = std::env::var_os(k) {
+                cmd.env(k, v);
+            }
+        }
+        if let Some(state) = state {
+            let pins = std::env::var_os("SANDCRAB_TEMPLATE_PINS").map_or_else(
+                || {
+                    sandcrab_core::default_state_root()
+                        .expect("a state root")
+                        .join("template-pins")
+                },
+                PathBuf::from,
+            );
+            cmd.env("SANDCRAB_TEMPLATE_PINS", pins)
+                .env("SANDCRAB_HOME", state);
+        }
+        let mut a = Agent::run(cmd);
+        // A sandbox takes its time to start and to stop.
+        a.wait = Duration::from_secs(120);
+        a
+    }
+
+    /// Ids of the Sandcrab containers, running or not, that mount `dir`.
+    pub fn containers_mounting(dir: &str) -> Vec<String> {
+        let ps = Command::new("docker")
+            .args(["ps", "-a", "--no-trunc"])
+            .args(["--filter", "label=sandcrab.managed=true"])
+            .args(["--format", "{{.ID}}\t{{.Mounts}}"])
+            .output()
+            .unwrap();
+        assert!(ps.status.success(), "docker ps failed");
+        String::from_utf8_lossy(&ps.stdout)
+            .lines()
+            .filter(|l| l.contains(dir))
+            .filter_map(|l| l.split('\t').next().map(str::to_owned))
+            .collect()
+    }
+
+    /// Removes what a failed test left: only the containers that mount this test's directory.
+    pub struct Cleanup(pub String);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for id in containers_mounting(&self.0) {
+                let _ = Command::new("docker").args(["rm", "-f", &id]).output();
+            }
+        }
+    }
+
+    /// A session whose sandbox is up (a command ran in it) and whose turn is still running.
+    pub fn session_in_a_turn(a: &mut Agent, dirs: &Dirs) -> String {
+        a.initialize();
+        let sid = a.new_session(dirs);
+        a.request(
+            "session/prompt",
+            json!({"sessionId": sid, "prompt": [{"type": "text", "text": "go"}]}),
+        );
+        a.until("end of the command", |m| {
+            let u = &m["params"]["update"];
+            u["toolCallId"] == "t1" && u["status"] == "completed"
+        });
+        sid
+    }
+
+    /// A command, then a request that never ends.
+    pub fn busy_model() -> Model {
+        Model::start(vec![
+            Step::Reply(
+                vec![tool_use("t1", "bash", json!({"command": "echo up"}))],
+                "tool_use",
+            ),
+            Step::Stall,
+        ])
+    }
+}
+
+#[cfg(feature = "docker")]
 #[test]
 #[ignore = "needs Docker, template images and a musl crabd"]
 fn a_session_runs_in_a_docker_sandbox_on_its_own_directories() {
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let crabd = std::env::var_os("SANDCRAB_CRABD")
-        .filter(|v| !v.is_empty())
-        .map_or_else(|| sandcrab_core::crabd_build_path(&repo), PathBuf::from);
-    assert!(crabd.is_file(), "crabd not found at {}", crabd.display());
-    let template = std::env::var("CRABAGENT_E2E_TEMPLATE").unwrap_or_else(|_| "base".into());
     let dirs = Dirs::new();
     std::fs::write(dirs.root.join("skills/skill.md"), "use the force\n").unwrap();
     let (work, skills) = (dirs.path("work"), dirs.path("skills"));
@@ -1379,30 +1488,8 @@ fn a_session_runs_in_a_docker_sandbox_on_its_own_directories() {
         ),
         Step::Reply(vec![text("done")], "end_turn"),
     ]);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crabagent"));
-    cmd.env_clear()
-        .env("ANTHROPIC_API_KEY", "k")
-        .env("ANTHROPIC_BASE_URL", &model.url)
-        .env("CRABAGENT_SESSIONS_DIR", dirs.root.join("state/sessions"))
-        .env("SANDCRAB_BACKEND", "docker")
-        .env("RUST_LOG", "info")
-        .current_dir(&work)
-        .arg("--template")
-        .arg(&template)
-        .arg("--templates-dir")
-        .arg(repo.join("templates"))
-        .arg("--crabd")
-        .arg(&crabd)
-        .args(["acp", "--mode", "auto"]);
-    // The default state root (the template pins live there) and the Docker socket.
-    for k in ["HOME", "PATH", "DOCKER_HOST", "SANDCRAB_HOME"] {
-        if let Some(v) = std::env::var_os(k) {
-            cmd.env(k, v);
-        }
-    }
-    let mut a = Agent::run(cmd);
-    // A sandbox takes its time to start and to stop.
-    a.wait = Duration::from_secs(120);
+    let _cleanup = docker::Cleanup(work.clone());
+    let mut a = docker::agent(&dirs, &model.url, None);
     a.initialize();
     let new = a.ok(
         "session/new",
@@ -1445,19 +1532,153 @@ fn a_session_runs_in_a_docker_sandbox_on_its_own_directories() {
         "edited\n"
     );
     assert!(!dirs.root.join("skills/nope").exists());
+    // The check below can see a sandbox: this one is there now.
+    assert_eq!(docker::containers_mounting(&work).len(), 1);
 
     let (code, stderr, _) = a.finish();
     assert_eq!(code, 0, "{stderr}");
     // Its sandbox went with it.
-    let ps = Command::new("docker")
-        .args(["ps", "-a", "--format", "{{.Mounts}}"])
-        .output()
+    let left = docker::containers_mounting(&work);
+    assert!(left.is_empty(), "a container still mounts {work}: {left:?}");
+}
+
+/// What a host does to stop the agent: SIGTERM, in the middle of a turn. The sandbox is
+/// destroyed before the process ends, and the process ends soon.
+#[cfg(feature = "docker")]
+#[test]
+#[ignore = "needs Docker, template images and a musl crabd"]
+fn a_termination_signal_destroys_the_docker_sandbox() {
+    let dirs = Dirs::new();
+    let work = dirs.path("work");
+    let _cleanup = docker::Cleanup(work.clone());
+    let model = docker::busy_model();
+    let mut a = docker::agent(&dirs, &model.url, Some(&dirs.root.join("state")));
+    docker::session_in_a_turn(&mut a, &dirs);
+    assert_eq!(docker::containers_mounting(&work).len(), 1);
+
+    let t = Instant::now();
+    let killed = Command::new("kill")
+        .args(["-TERM", &a.child.id().to_string()])
+        .status()
         .unwrap();
-    let mounts = String::from_utf8_lossy(&ps.stdout).into_owned();
+    assert!(killed.success());
+    let status = a.child.wait().unwrap();
+    let took = t.elapsed();
+    eprintln!("SIGTERM to exit, sandbox destroyed: {took:?}");
+    assert_eq!(status.code(), Some(143), "{}", a.stderr.lock().unwrap());
+    let left = docker::containers_mounting(&work);
+    assert!(left.is_empty(), "a container still mounts {work}: {left:?}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+}
+
+/// What the host really does: SIGTERM, and SIGKILL a moment later, sooner than a container
+/// takes to go. The destroy was asked of Docker when the first signal arrived, and Docker
+/// finishes it without the process. (Not a guarantee: a process killed before it could ask
+/// leaves its container to the next start, see the next test.)
+#[cfg(feature = "docker")]
+#[test]
+#[ignore = "needs Docker, template images and a musl crabd"]
+fn sigterm_then_sigkill_soon_after_still_removes_the_container() {
+    let dirs = Dirs::new();
+    let work = dirs.path("work");
+    let _cleanup = docker::Cleanup(work.clone());
+    let model = docker::busy_model();
+    let mut a = docker::agent(&dirs, &model.url, Some(&dirs.root.join("state")));
+    docker::session_in_a_turn(&mut a, &dirs);
+    assert_eq!(docker::containers_mounting(&work).len(), 1);
+
+    let t = Instant::now();
+    let pid = a.child.id().to_string();
     assert!(
-        !mounts.contains(&work),
-        "a container still mounts {work}: {mounts}"
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
     );
+    std::thread::sleep(Duration::from_millis(400));
+    let still_running = a.child.try_wait().unwrap().is_none();
+    let _ = a.child.kill();
+    a.child.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !docker::containers_mounting(&work).is_empty() {
+        assert!(Instant::now() < deadline, "the container is still there");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!(
+        "SIGTERM, SIGKILL after 400 ms (process still running then: {still_running}); \
+         container gone after {:?}",
+        t.elapsed()
+    );
+}
+
+/// SIGKILL: the process can destroy nothing, and its container stays. The next
+/// `crabagent acp` on the same state root removes it as it starts, before any session, and
+/// leaves the sandboxes of processes that are alive.
+#[cfg(feature = "docker")]
+#[test]
+#[ignore = "needs Docker, template images and a musl crabd"]
+fn a_killed_process_leaves_a_sandbox_that_the_next_one_removes() {
+    let dirs = Dirs::new();
+    let work = dirs.path("work");
+    let _cleanup = docker::Cleanup(work.clone());
+    let model = docker::busy_model();
+    let state = dirs.root.join("state");
+    let mut killed = docker::agent(&dirs, &model.url, Some(&state));
+    docker::session_in_a_turn(&mut killed, &dirs);
+    let orphan = docker::containers_mounting(&work);
+    assert_eq!(orphan.len(), 1, "{orphan:?}");
+
+    // A second process on the same state root, alive: its sandbox must survive the sweep.
+    let other = Dirs::new();
+    let other_work = other.path("work");
+    let _other_cleanup = docker::Cleanup(other_work.clone());
+    let other_model = docker::busy_model();
+    let mut alive = docker::agent(&other, &other_model.url, Some(&state));
+    docker::session_in_a_turn(&mut alive, &other);
+    let survivor = docker::containers_mounting(&other_work);
+    assert_eq!(survivor.len(), 1, "{survivor:?}");
+
+    killed.child.kill().unwrap(); // SIGKILL
+    killed.child.wait().unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        docker::containers_mounting(&work),
+        orphan,
+        "the container outlives a killed process: that is what the sweep is for"
+    );
+
+    // The next process: no session is opened, starting is enough.
+    let idle = Model::start(vec![]);
+    let t = Instant::now();
+    let mut next = docker::agent(&dirs, &idle.url, Some(&state));
+    next.initialize();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !docker::containers_mounting(&work).is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the orphan is still there\n{}",
+            next.stderr.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    eprintln!(
+        "start of the next process to orphan removed: {:?}",
+        t.elapsed()
+    );
+    assert_eq!(docker::containers_mounting(&other_work), survivor);
+    let (code, stderr, _) = next.finish();
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("removed 1 sandbox container(s)"),
+        "{stderr}"
+    );
+
+    // The live one was not touched, and goes when its own process ends.
+    assert_eq!(docker::containers_mounting(&other_work), survivor);
+    let (code, stderr, _) = alive.finish();
+    assert_eq!(code, 0, "{stderr}");
+    assert!(docker::containers_mounting(&other_work).is_empty());
 }
 
 // ---------------------------------------------------------------- other providers

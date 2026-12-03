@@ -1314,11 +1314,15 @@ fn require_crabd(backend: crate::cli::BackendArg, crabd: &Path) -> anyhow::Resul
 /// Build a [`Sandcrab`] on the explicitly selected backend. Never falls back: a backend
 /// whose prerequisites are missing is an error naming them.
 pub fn build_sandcrab(cli: &Cli) -> anyhow::Result<Sandcrab> {
-    build_sandcrab_with(cli, None)
+    build_sandcrab_with(cli, None, None)
 }
 
 /// [`build_sandcrab`], with the policy that allows ad-hoc host mounts
 /// (`SandboxConfig::host_mount`); without one every such mount is refused.
+///
+/// `docker_stop_grace`: how long a Docker sandbox gets between SIGTERM and SIGKILL when it
+/// is destroyed, instead of the backend's default. Zero removes it at once.
+#[cfg_attr(not(feature = "docker"), allow(unused_variables))]
 #[cfg_attr(
     not(any(
         feature = "docker",
@@ -1333,6 +1337,7 @@ pub fn build_sandcrab(cli: &Cli) -> anyhow::Result<Sandcrab> {
 pub fn build_sandcrab_with(
     cli: &Cli,
     mount_policy: Option<sandcrab_sdk::MountPolicy>,
+    docker_stop_grace: Option<std::time::Duration>,
 ) -> anyhow::Result<Sandcrab> {
     use crate::cli::BackendArg;
 
@@ -1369,10 +1374,14 @@ pub fn build_sandcrab_with(
     match backend {
         #[cfg(feature = "docker")]
         BackendArg::Docker => {
-            builder = builder.docker(sandcrab_sdk::DockerConfig {
+            let mut config = sandcrab_sdk::DockerConfig {
                 crabd_path: crabd_path(cli),
                 ..sandcrab_sdk::DockerConfig::default()
-            });
+            };
+            if let Some(grace) = docker_stop_grace {
+                config.limits.stop_grace = grace;
+            }
+            builder = builder.docker(config);
         }
         #[cfg(all(feature = "firecracker", target_os = "linux"))]
         BackendArg::Firecracker => {

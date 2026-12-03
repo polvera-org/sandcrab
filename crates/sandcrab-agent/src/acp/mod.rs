@@ -27,8 +27,8 @@ pub mod permission;
 pub mod rpc;
 pub mod server;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use self::host::SandboxHost;
@@ -70,6 +70,9 @@ async fn terminated(got: Arc<AtomicI32>) {
 
 /// The `crabagent acp` command: serve one client on stdin / stdout until it closes its side
 /// or a signal arrives; every sandbox is destroyed before the process ends.
+///
+/// A process that is killed outright (SIGKILL) destroys nothing. What it leaves is removed
+/// by the next `crabagent acp` on the same state root, as it starts ([`SandboxHost::sweep`]).
 pub async fn main(cli: Cli, args: AcpArgs, started: Instant) -> anyhow::Result<u8> {
     let opts = ServerOptions {
         default_mode: Mode::parse(&args.mode).unwrap_or(Mode::Ask),
@@ -79,15 +82,34 @@ pub async fn main(cli: Cli, args: AcpArgs, started: Instant) -> anyhow::Result<u
         ..ServerOptions::default()
     };
     let host = Arc::new(SandboxHost::new(cli, &args)?);
+    // In the background: `initialize` does not wait for Docker. A session does.
+    let sweeper = host.clone();
+    tokio::spawn(async move { sweeper.sweep().await });
     let signal = Arc::new(AtomicI32::new(0));
+    // A signal: the sandboxes are destroyed at once, next to the orderly end of the
+    // sessions and not after it. Whoever sent the signal may kill this process a moment
+    // later, and a destroy that has reached the backend by then still completes.
+    let destroying: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::default();
+    let on_signal = {
+        let (host, signal, destroying) = (host.clone(), signal.clone(), destroying.clone());
+        async move {
+            terminated(signal).await;
+            let all = tokio::spawn(async move { host.shutdown().await });
+            *destroying.lock().expect("lock") = Some(all);
+        }
+    };
     let end = server::serve(
         tokio::io::BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
         host.clone() as Arc<dyn Host>,
         opts,
-        terminated(signal.clone()),
+        on_signal,
     )
     .await;
+    let destroying = destroying.lock().expect("lock").take();
+    if let Some(all) = destroying {
+        let _ = all.await;
+    }
     host.shutdown().await;
     match end {
         ServeEnd::Eof => Ok(0),

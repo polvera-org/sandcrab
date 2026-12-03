@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use sandcrab_sdk::{HostMount, MountMode, MountPolicy, MountRoot, SandboxConfig, Sandcrab};
@@ -44,7 +45,20 @@ pub struct SandboxHost {
     /// One `Sandcrab` per open session: its mount policy allows that session's directories
     /// and nothing else.
     live: Mutex<HashMap<String, Arc<Sandcrab>>>,
+    /// Set once [`SandboxHost::sweep`] has run.
+    swept: tokio::sync::OnceCell<()>,
 }
+
+/// No grace between SIGTERM and SIGKILL for a Docker sandbox that is destroyed: a host
+/// that stops this process gives it a fraction of a second before it kills it, and a
+/// sandbox that is still stopping then is a sandbox left behind. Nothing is lost: the
+/// session's directories are host directories, and what ran in the sandbox ends with the
+/// session anyway.
+const DOCKER_STOP_GRACE: Duration = Duration::ZERO;
+
+/// How long the sweep of a predecessor's sandboxes may take before sessions go on without
+/// it.
+const SWEEP_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl std::fmt::Debug for SandboxHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -106,8 +120,67 @@ impl SandboxHost {
             state_root,
             sessions_dir,
             live: Mutex::default(),
+            swept: tokio::sync::OnceCell::new(),
         })
     }
+
+    /// Remove the sandboxes that an earlier `crabagent acp` (or any other Sandcrab process
+    /// of this user on this state root) left behind when it was killed before it could
+    /// destroy them. Runs once per process; a second call waits for the first.
+    ///
+    /// Only Docker needs it: a container outlives the process that started it. The backend
+    /// labels every container with its owner (uid, pid, boot id, state directory) and
+    /// removes only those whose owner is gone ([`sandcrab_sdk::ReapScope::Owned`]). The
+    /// microVM backends do the same for their run directories when they are built, and a
+    /// libkrun VM ends with its owner anyway.
+    ///
+    /// Must be over before this process starts a sandbox: the sweep does not know this
+    /// process's own sessions, so [`Host::open`] waits for it.
+    pub async fn sweep(&self) {
+        self.swept
+            .get_or_init(|| async {
+                if self.fake_executor {
+                    return;
+                }
+                if tokio::time::timeout(SWEEP_TIMEOUT, self.sweep_docker())
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        "looking for sandboxes of an earlier process took more than \
+                         {SWEEP_TIMEOUT:?}; going on without"
+                    );
+                }
+            })
+            .await;
+    }
+
+    #[cfg(feature = "docker")]
+    async fn sweep_docker(&self) {
+        if self.cli.backend != Some(crate::cli::BackendArg::Docker) {
+            return;
+        }
+        // Never fatal: a backend that cannot be built says so when a session opens.
+        let Ok(sc) = build_sandcrab_with(&self.cli, None, Some(DOCKER_STOP_GRACE)) else {
+            return;
+        };
+        match sc.reap_orphans(sandcrab_sdk::ReapScope::Owned).await {
+            Ok(report) if report.containers.is_empty() => {}
+            Ok(report) => {
+                // Not an error of this run, but the operator should know it happened.
+                eprintln!(
+                    "crabagent: removed {} sandbox container(s) that an earlier process left \
+                     behind",
+                    report.containers.len()
+                );
+            }
+            Err(e) => tracing::warn!("removing the sandboxes of an earlier process: {e}"),
+        }
+    }
+
+    #[cfg(not(feature = "docker"))]
+    #[allow(clippy::unused_async)]
+    async fn sweep_docker(&self) {}
 
     /// Destroy whatever is still up. The safety net behind the sessions' own teardown.
     pub async fn shutdown(&self) {
@@ -216,6 +289,7 @@ impl Host for SandboxHost {
         if self.fake_executor {
             return Ok(self.open_fake());
         }
+        self.sweep().await;
         let template = self
             .cli
             .template
@@ -244,7 +318,8 @@ impl Host for SandboxHost {
             .collect();
         policy.resolve(&mounts, &[]).map_err(|e| refused(&e))?;
 
-        let sc = build_sandcrab_with(&self.cli, Some(policy)).map_err(|e| {
+        let built = build_sandcrab_with(&self.cli, Some(policy), Some(DOCKER_STOP_GRACE));
+        let sc = built.map_err(|e| {
             RpcError::internal(format!("{e:#}")).with_data(json!({"kind": "backend_unavailable"}))
         })?;
         let backend = sc.backend_kind().to_string();
