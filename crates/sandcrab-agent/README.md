@@ -31,18 +31,21 @@ echo 'CRABAGENT_SSH_HOST=user@your-dev-host' >> .env
 ### Model providers
 
 ```sh
-# One OpenCode Console key instead of an Anthropic key
-echo 'OPENCODE_API_KEY=...' >> .env
-crabagent --provider opencode --model kimi-k3 -w demo --backend docker
-
-# OpenRouter, or any OpenAI-compatible Chat Completions server
+# One OpenRouter key instead of an Anthropic key (both models checked live with the gateway probe)
+echo 'OPENROUTER_API_KEY=...' >> .env
+crabagent --provider openrouter --model openai/gpt-5.4-nano -w demo --backend docker
 crabagent --provider openrouter --model anthropic/claude-haiku-5.5 -w demo --backend docker
+
+# The OpenAI API over Responses (not verified live)
+OPENAI_API_KEY=... crabagent --provider openai --model gpt-5.4-mini -w demo --backend docker
+
+# Any OpenAI-compatible Chat Completions server
 crabagent --provider openai-compatible --base-url http://127.0.0.1:11434/v1 --model <id> -w demo --backend docker
 ```
 
 | Variable | |
 | --- | --- |
-| `CRABAGENT_PROVIDER` | `anthropic`, `openai-compatible`, `opencode`, `openrouter`, `openai`, `codex` (flag: `--provider`) |
+| `CRABAGENT_PROVIDER` | `anthropic`, `openai-compatible`, `opencode` (built from docs, not verified), `openrouter`, `openai`, `codex` (flag: `--provider`) |
 | `CRABAGENT_WIRE_API` | `chat` or `responses`, for `openai-compatible` (flag: `--wire-api`) |
 | `CRABAGENT_REASONING_SUMMARY` | `0`: do not ask for reasoning summaries on the Responses API |
 | `CRABAGENT_BASE_URL` | API base URL (flag: `--base-url`); needs a provider |

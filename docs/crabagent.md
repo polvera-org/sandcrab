@@ -65,26 +65,24 @@ on all of them.
 | --- | --- | --- | --- | --- |
 | `anthropic` | Anthropic Messages | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` | `claude-sonnet-5-5` |
 | `openai-compatible` | OpenAI Chat Completions, or Responses with `--wire-api responses` | none: `--base-url` is required | `OPENAI_API_KEY`, optional (a local server may need none) | none: `--model` is required |
-| `opencode` | OpenAI Chat Completions (preset) | `https://opencode.ai/inference/openai/v1` | `OPENCODE_API_KEY` | none: `--model` is required |
+| `opencode` | OpenAI Chat Completions (preset; built from OpenCode Console's docs, not verified) | `https://opencode.ai/inference/openai/v1` | `OPENCODE_API_KEY` | none: `--model` is required |
 | `openrouter` | OpenAI Chat Completions (preset) | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | none: `--model` is required |
 | `openai` | OpenAI Responses | `https://api.openai.com/v1` | `OPENAI_API_KEY` | none: `--model` is required |
 | `codex` | OpenAI Responses | `https://chatgpt.com/backend-api/codex` | none: the ChatGPT sign-in stored by `codex login`. Refused without `--allow-codex-token-reuse`, see [below](#the-codex-provider-not-allowed-by-openais-terms) | none: `--model` is required |
 
 ```sh
-# One OpenCode Console key (pay-as-you-go); every text model of the Console answers here
-OPENCODE_API_KEY=... crabagent --provider opencode --model kimi-k3 -w demo --backend docker
+# OpenRouter: one key, many vendors' models (both models checked live with the gateway probe)
+OPENROUTER_API_KEY=... crabagent --provider openrouter --model openai/gpt-5.4-nano -w demo --backend docker
+OPENROUTER_API_KEY=... crabagent --provider openrouter --model anthropic/claude-haiku-5.5 -w demo --backend docker
 
-# OpenRouter
-crabagent --provider openrouter --model anthropic/claude-haiku-5.5 -w demo --backend docker
+# The OpenAI API (Responses; not verified live)
+OPENAI_API_KEY=... crabagent --provider openai --model gpt-5.4-mini -w demo --backend docker
 
 # Any OpenAI-compatible server
 crabagent --provider openai-compatible --base-url http://127.0.0.1:11434/v1 --model <id> \
   -w demo --backend docker
 crabagent --provider openai-compatible --base-url https://llm.example/v1 --api-key-env MY_LLM_KEY \
   --model <id> -w demo --backend docker
-
-# The OpenAI API (Responses)
-OPENAI_API_KEY=... crabagent --provider openai --model <id> -w demo --backend docker
 
 # Any server that speaks the Responses API
 crabagent --provider openai-compatible --wire-api responses --base-url https://llm.example/v1 \
@@ -93,8 +91,7 @@ crabagent --provider openai-compatible --wire-api responses --base-url https://l
 
 For OpenAI-compatible providers the base URL ends with the version segment (`.../v1`);
 crabagent appends `/chat/completions`, or `/responses` on the Responses API. `openai` used
-to be accepted as another spelling of `openai-compatible`; it is now the OpenAI API itself. The OpenCode Go plan is served from
-`https://opencode.ai/inference/go/openai/v1`: pass it with `--base-url`.
+to be accepted as another spelling of `openai-compatible`; it is now the OpenAI API itself.
 
 ### Precedence
 
@@ -115,7 +112,7 @@ plain Anthropic, the behaviour before providers existed) or is not `anthropic`, 
 starts with a line on stderr such as
 
 ```text
-crabagent: provider opencode (chosen because only $OPENCODE_API_KEY is set): https://opencode.ai/inference/openai/v1, model kimi-k3, key from $OPENCODE_API_KEY
+crabagent: provider openrouter (chosen because only $OPENROUTER_API_KEY is set): https://openrouter.ai/api/v1, model openai/gpt-5.4-nano, key from $OPENROUTER_API_KEY
 ```
 
 The key itself is never printed: it is held in a type whose `Debug` output is
@@ -324,7 +321,7 @@ the same request shapes, prints a summary and writes sanitized responses:
 
 ```sh
 OPENROUTER_API_KEY=... crates/sandcrab-agent/scripts/gateway-probe.sh openrouter <cheap model>
-OPENCODE_API_KEY=...   crates/sandcrab-agent/scripts/gateway-probe.sh opencode   <cheap model>
+PROBE_API_KEY=...      crates/sandcrab-agent/scripts/gateway-probe.sh https://llm.example/v1 <cheap model>
 ```
 
 ## Usage
