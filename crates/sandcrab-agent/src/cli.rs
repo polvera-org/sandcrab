@@ -316,6 +316,14 @@ pub struct AcpArgs {
     #[arg(long, env = "CRABAGENT_PERMISSION_TIMEOUT_SECS", default_value_t = 600)]
     pub permission_timeout_secs: u64,
 
+    /// Seconds `session/new` waits for the session's MCP servers before it fails.
+    #[arg(long, env = "CRABAGENT_MCP_CONNECT_TIMEOUT_SECS", default_value_t = 20)]
+    pub mcp_connect_timeout_secs: u64,
+
+    /// Seconds one call of an MCP tool may take before the model is told it timed out.
+    #[arg(long, env = "CRABAGENT_MCP_CALL_TIMEOUT_SECS", default_value_t = 120)]
+    pub mcp_call_timeout_secs: u64,
+
     /// Where session journals are written. Default: `<state root>/agent/sessions`.
     #[arg(long, env = "CRABAGENT_SESSIONS_DIR")]
     pub sessions_dir: Option<PathBuf>,
