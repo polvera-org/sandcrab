@@ -9,8 +9,11 @@ development work in a sandbox.
 
 - One ephemeral sandbox per session, destroyed on exit, on Ctrl-C and on panic.
 - Persistent workspaces outlive sessions, so a second session sees the first one's work.
-- Every request, response and tool call goes to a JSONL transcript, and the session ends
-  with a token and cost summary.
+- Every session is saved to an append-only journal of the exact API messages, so it can be
+  resumed in a new sandbox (`--continue`, `--resume <id>`); it ends with a token and cost
+  summary.
+- `AGENTS.md` / `CLAUDE.md` at the root of mounted host directories are given to the model
+  with the first prompt. A mounted repository can therefore steer the agent.
 
 ## Quickstart
 
@@ -72,6 +75,21 @@ unless `--cwd` says otherwise. A missing directory, or two directories that woul
 same guest path, is an error before anything starts. Both flags are short for `--mount-host`,
 which stays.
 
+### Sessions: `--continue`, `--resume`
+
+```sh
+crabagent sessions                                   # stored sessions, newest first
+crabagent --backend libkrun --continue               # the last session started from this directory
+crabagent --backend libkrun --resume 20261202-101500-ab12cd
+```
+
+A resume replays the stored conversation into a new sandbox with the mounts the session was
+started with (the model is told the sandbox is new). Mounts given on the command line that
+differ from the stored ones are refused unless `--override-mounts` is passed; a stored host
+directory that no longer exists is an error. Journals live in
+`<state root>/agent/sessions/<id>.jsonl`, owner-only. Format, crash behaviour and the rules
+for instruction files: [docs/crabagent.md](../../docs/crabagent.md#sessions-and-resume).
+
 ### One-shot
 
 ```sh
@@ -97,7 +115,7 @@ error or lost sandbox) and `130` on Ctrl-C.
 | Flag | Default | |
 | --- | --- | --- |
 | `-w, --workspace <name>` | none | Persistent workspace, created if missing, mounted read-write at `--cwd`. |
-| `-t, --template <name>` | `ts-dev` | Sandbox template. |
+| `-t, --template <name>` | `ts-dev`; on a resume, the session's | Sandbox template. |
 | `-m, --mount ws:/path[:rw\|ro]` | none | Mount an existing workspace. Repeatable. |
 | `--mount-host dir:/path[:ro\|rw]` | `ro` | Register a host directory as a workspace and mount it. Repeatable. |
 | `--rw dir[:/path]` | `/work/<dir name>` | Mount a host directory read-write. Repeatable. |
@@ -112,7 +130,9 @@ error or lost sandbox) and `130` on Ctrl-C.
 | `--effort low\|medium\|high\|xhigh\|max` | model's | `output_config.effort`. Also `CRABAGENT_EFFORT`. |
 | `--max-turns <n>` | `100` | Model calls per user turn. |
 | `--max-tokens <n>` | `64000` | Per response. |
-| `--transcript <path>` | `~/.sandcrab/transcripts/<session>.jsonl` | JSONL transcript. |
+| `--resume <id>` | none | Continue a stored session in a new sandbox with its mounts. |
+| `--continue` | off | Continue the most recent session with the mounts given, else the one started from the current directory. |
+| `--override-mounts` | off | With `--resume` / `--continue`: accept mounts that differ from the stored ones. |
 | `--no-fallback` | off | Disable the server-side refusal fallback. |
 | `-p, --prompt <task>` | REPL | Run a single task (`-` reads it from stdin). |
 | `--keep-alive <secs>` | `0` | With `-p`: keep the sandbox and its ports up this long after the task (Ctrl-C ends it early). |
@@ -148,7 +168,17 @@ error or lost sandbox) and `130` on Ctrl-C.
 - **Timing marks** are always recorded: process start to prompt ready, sandbox spawn, time
   to first token (harness and model shares), each tool round trip, and per step the harness
   overhead (wall time minus model time, tool time and the wait for the sandbox). They come
-  with every `TurnFinished` event, go into the transcript, and `--timings` prints them.
+  with every `TurnFinished` event, go into the session's journal, and `--timings` prints them.
+- **Session store** (`sandcrab_agent::store`). The engine is the only writer of the journal.
+  It commits the history once per turn, right before `TurnFinished`: one `turn` record with
+  `base` (how many earlier messages stay) and the exact API messages after them, which also
+  covers the turns that rewrite earlier messages (image elision, a rejected image, a
+  rollback). `EngineConfig` takes the stored history, usage totals, turn counter and session
+  id to continue from. The record types are `Serialize` / `Deserialize` and carry wall-clock
+  timestamps; the in-process `Event` keeps its `Instant`s and is not serialised.
+- **Project instructions** (`sandcrab_agent::instructions`). Read on the host at start,
+  capped (32 KiB a file, 96 KiB a session, with a note where a file was cut), and placed in
+  front of the first user message. The system prompt holds nothing that changes.
 - **Tools.** Each `ToolDefinition` maps to `{name, description, input_schema}` with
   `eager_input_streaming: true`. A `tool_use` goes to `tool_dispatch(name, input)`, and the
   JSON reply goes back as a `tool_result` with string content. Images from `download` (or a
@@ -166,16 +196,13 @@ error or lost sandbox) and `130` on Ctrl-C.
 - **Display.** Each call prints one line, for example `▸ bash  npm run build  (1.2s, exit 0)`,
   followed by at most 8 lines of output. The model still receives the full output, which
   crabd has already bounded.
-- **Transcript.** The JSONL file records `session_start` (system prompt, tools, mounts),
-  `user`, `request` (new messages only), `response` (content, usage, timing), `tool` (input,
-  output, timing), `turn` (outcome, usage, timing marks), `interrupted`, `error` and
-  `session_end` (usage and cost).
 
 ## Tests
 
 ```sh
 cargo test -p sandcrab-agent                     # unit tests, the engine on a fake model + fake executor, the session on core's fake backend
 cargo test -p sandcrab-agent --test engine harness_overhead -- --nocapture   # harness overhead numbers
+cargo test -p sandcrab-agent --test sessions     # session store: round trip, crash-cut journal, resume, mounts, instruction files
 cargo test -p sandcrab-agent --test docker_e2e -- --ignored   # fake LLM against a real Docker sandbox
 cargo test -p sandcrab-agent --test libkrun_e2e -- --ignored  # fake LLM in a libkrun microVM, host dir over virtio-fs
 ```
