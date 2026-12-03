@@ -12,6 +12,8 @@ use serde_json::{Map, Value, json};
 
 use super::rpc::{AUTH_REQUIRED, INTERNAL_ERROR, RpcError};
 use crate::cost::UsageTotals;
+#[cfg(test)]
+use crate::engine::ContextUsage;
 use crate::engine::{EventKind, TurnOutcome};
 use crate::llm::{ErrorClass, Usage};
 use crate::tools::{ToolOutcome, summarize_call, summarize_result};
@@ -383,16 +385,6 @@ fn chunk(kind: &str, text: &str, message_id: &str) -> Value {
     })
 }
 
-/// The context window of `model` in tokens; 0 when it is not known.
-#[must_use]
-pub fn context_window(model: &str) -> u64 {
-    if model.starts_with("claude-") {
-        200_000
-    } else {
-        0
-    }
-}
-
 /// Token usage as ACP spells it. `inputTokens` are the uncached prompt tokens; cache reads
 /// and writes are counted apart, and `totalTokens` is everything.
 #[must_use]
@@ -415,9 +407,31 @@ pub fn prompt_result(
     usage: &Usage,
     failure: Option<ErrorClass>,
 ) -> Result<Value, RpcError> {
+    // A turn the harness stopped at one of its own limits: ACP has one stop reason for
+    // that, `max_turn_requests`; which limit it was is in `_meta.sandcrab.stop`.
+    let mut meta = None;
     let stop = match outcome {
         TurnOutcome::Done => "end_turn",
         TurnOutcome::MaxTurns => "max_turn_requests",
+        TurnOutcome::BudgetExceeded(m) => {
+            meta = Some(json!({
+                "kind": "budget_exceeded",
+                "limit": crate::engine::budget::limit_of(m),
+                "message": m,
+            }));
+            "max_turn_requests"
+        }
+        TurnOutcome::LoopDetected(m) => {
+            meta = Some(json!({"kind": "loop_detected", "message": m}));
+            "max_turn_requests"
+        }
+        // The conversation is kept and the session goes on, but this prompt was not
+        // answered: an error the client shows, with a kind it can act on (offer a new
+        // session, or a smaller request).
+        TurnOutcome::ContextFull(m) => {
+            return Err(RpcError::new(INTERNAL_ERROR, m.clone())
+                .with_data(json!({"kind": "context_limit"})));
+        }
         TurnOutcome::Refused => "refusal",
         TurnOutcome::Interrupted => "cancelled",
         TurnOutcome::SandboxLost(m) => {
@@ -436,7 +450,11 @@ pub fn prompt_result(
             return Err(RpcError::new(code, m.clone()).with_data(data));
         }
     };
-    Ok(json!({"stopReason": stop, "usage": usage_json(usage)}))
+    let mut result = json!({"stopReason": stop, "usage": usage_json(usage)});
+    if let Some(stop) = meta {
+        result["_meta"] = json!({"sandcrab": {"stop": stop}});
+    }
+    Ok(result)
 }
 
 /// The text of a `session/prompt`: text blocks, embedded text resources and resource links.
@@ -628,13 +646,44 @@ impl Mapper {
                 f.extend(finish);
                 vec![update("tool_call", f)]
             }
-            EventKind::Usage { model, usage, .. } => {
+            // The context meter moves down: the same update as for usage, with what
+            // happened in `_meta` for a client that wants to say so.
+            EventKind::Compacted {
+                reason,
+                messages_before,
+                messages_after,
+                tokens_before,
+                tokens_after,
+                window,
+            } => {
+                vec![json!({
+                    "sessionUpdate": "usage_update",
+                    "used": tokens_after,
+                    "size": window,
+                    "_meta": {"sandcrab": {"compaction": {
+                        "reason": reason.as_str(),
+                        "messagesBefore": messages_before,
+                        "messagesAfter": messages_after,
+                        "tokensBefore": tokens_before,
+                        "tokensAfter": tokens_after,
+                    }}},
+                })]
+            }
+            EventKind::Usage {
+                model,
+                usage,
+                context,
+                ..
+            } => {
                 self.session.add(model, usage);
                 self.run.add(model, usage);
+                // `used` is what the conversation takes of the window now (the provider's
+                // count for this request and its answer), `size` the window the engine
+                // works with: never 0, so a client's context meter always has a scale.
                 let mut u = json!({
                     "sessionUpdate": "usage_update",
-                    "used": usage.prompt_tokens() + usage.output_tokens,
-                    "size": context_window(model),
+                    "used": context.used,
+                    "size": context.window,
                 });
                 let (session_usd, priced) = self.session.cost();
                 let mut meta = json!({"model": model, "costKnown": priced});
@@ -1096,6 +1145,10 @@ mod tests {
                     cache_read_input_tokens: 90,
                     ..Usage::default()
                 },
+                context: ContextUsage {
+                    used: 1_000_100,
+                    window: 200_000,
+                },
             },
             &never,
         );
@@ -1113,11 +1166,19 @@ mod tests {
                 step: 2,
                 model: "other-model".into(),
                 usage: one,
+                context: ContextUsage {
+                    used: 1_000_000,
+                    window: 128_000,
+                },
             },
             &never,
         );
         assert!(u[0].get("cost").is_none());
-        assert_eq!(u[0]["size"], 0);
+        // H1: an unknown model has a window too (the default), never 0.
+        assert_eq!(
+            (&u[0]["used"], &u[0]["size"]),
+            (&json!(1_000_000), &json!(128_000))
+        );
         assert_eq!(u[0]["_meta"]["sandcrab"]["costKnown"], false);
         // A model no price table knows, whose server says what it charged (OpenRouter's
         // `usage.cost`): that is the cost.
@@ -1132,8 +1193,31 @@ mod tests {
                     cost_nanousd: Some(41_600),
                     ..Usage::default()
                 },
+                context: ContextUsage::default(),
             },
             &never,
+        );
+        // A compaction moves the meter down and says what happened.
+        let c = m.updates(
+            &EventKind::Compacted {
+                reason: crate::engine::CompactReason::Auto,
+                messages_before: 80,
+                messages_after: 7,
+                tokens_before: 150_000,
+                tokens_after: 21_000,
+                window: 200_000,
+            },
+            &never,
+        );
+        assert_eq!(c[0]["sessionUpdate"], "usage_update");
+        assert_eq!(
+            (&c[0]["used"], &c[0]["size"]),
+            (&json!(21_000), &json!(200_000))
+        );
+        assert_eq!(
+            c[0]["_meta"]["sandcrab"]["compaction"],
+            json!({"reason": "auto", "messagesBefore": 80, "messagesAfter": 7,
+                   "tokensBefore": 150_000, "tokensAfter": 21_000})
         );
         let said = u[0]["cost"]["amount"].as_f64().unwrap();
         assert!((said - 0.000_041_6).abs() < 1e-12, "{said}");
@@ -1154,6 +1238,38 @@ mod tests {
         assert_eq!(stop(TurnOutcome::MaxTurns), "max_turn_requests");
         assert_eq!(stop(TurnOutcome::Refused), "refusal");
         assert_eq!(stop(TurnOutcome::Interrupted), "cancelled");
+        // M7: a turn stopped at a cap or as a loop ends like one stopped at the step
+        // limit, and says which it was.
+        let r = prompt_result(
+            &TurnOutcome::BudgetExceeded("tokens: this prompt has used 9 tokens".into()),
+            &u,
+            None,
+        )
+        .unwrap();
+        assert_eq!(r["stopReason"], "max_turn_requests");
+        assert_eq!(r["_meta"]["sandcrab"]["stop"]["kind"], "budget_exceeded");
+        assert_eq!(r["_meta"]["sandcrab"]["stop"]["limit"], "tokens");
+        let r = prompt_result(&TurnOutcome::LoopDetected("the same".into()), &u, None).unwrap();
+        assert_eq!(r["stopReason"], "max_turn_requests");
+        assert_eq!(
+            r["_meta"]["sandcrab"]["stop"],
+            json!({"kind": "loop_detected", "message": "the same"})
+        );
+        assert!(
+            prompt_result(&TurnOutcome::MaxTurns, &u, None)
+                .unwrap()
+                .get("_meta")
+                .is_none()
+        );
+        // H1: a conversation that cannot be made to fit is an error with its own kind.
+        let e = prompt_result(
+            &TurnOutcome::ContextFull("too long".into()),
+            &u,
+            Some(ErrorClass::ContextTooLong),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, INTERNAL_ERROR);
+        assert_eq!(e.data, Some(json!({"kind": "context_limit"})));
         assert_eq!(
             prompt_result(&TurnOutcome::Done, &u, None).unwrap()["usage"],
             json!({

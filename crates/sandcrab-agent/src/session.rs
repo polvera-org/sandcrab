@@ -157,6 +157,8 @@ pub struct SessionOptions {
     pub ports: Vec<u16>,
     pub env: Vec<(String, String)>,
     pub max_turns: u32,
+    /// The context window and what one prompt may spend.
+    pub limits: crate::engine::Limits,
     /// Continue a stored session instead of starting a new one.
     pub resume: Option<ResumeTarget>,
     /// On a resume: accept mounts that differ from the stored ones.
@@ -199,6 +201,7 @@ impl SessionOptions {
             ports: cli.ports.clone(),
             env: cli.env.clone(),
             max_turns: cli.max_turns,
+            limits: cli.limits(),
             resume,
             override_mounts: cli.override_mounts,
             dir: std::env::current_dir()
@@ -767,6 +770,7 @@ pub async fn run_session(
         },
         session: String::new(),
         journal: None,
+        context: None,
         usage: resumed
             .as_ref()
             .map(|(r, _)| r.totals.clone())
@@ -824,6 +828,8 @@ struct Front {
     /// The journal of the session, when it is being saved.
     journal: Option<PathBuf>,
     usage: UsageTotals,
+    /// How full the context window was at the last model response or compaction.
+    context: Option<crate::engine::ContextUsage>,
     sandbox: Option<ExecutorInfo>,
     spawn_error: Option<String>,
     /// The sandbox the engine destroyed at close.
@@ -878,7 +884,25 @@ impl Front {
                 self.sandbox = Some(info.clone());
             }
             EventKind::SandboxFailed { message } => self.spawn_error = Some(message.clone()),
-            EventKind::Usage { model, usage, .. } => self.usage.add(model, usage),
+            EventKind::Usage {
+                model,
+                usage,
+                context,
+                ..
+            } => {
+                self.usage.add(model, usage);
+                self.context = Some(*context);
+            }
+            EventKind::Compacted {
+                tokens_after,
+                window,
+                ..
+            } => {
+                self.context = Some(crate::engine::ContextUsage {
+                    used: *tokens_after,
+                    window: *window,
+                });
+            }
             EventKind::Closed {
                 sandbox,
                 destroy_error,
@@ -1061,9 +1085,24 @@ impl Front {
                     self.until(events, |k| matches!(k, EventKind::HistoryReset))
                         .await;
                 }
+                "/compact" => {
+                    engine.compact()?;
+                    self.until(events, |k| {
+                        matches!(k, EventKind::Compacted { .. } | EventKind::Error { .. })
+                    })
+                    .await;
+                }
                 "/cost" => {
                     let s = self.usage.summary();
                     self.ui.info(&s);
+                    if let Some(c) = self.context {
+                        self.ui.info(&format!(
+                            "context: {} of {} tokens ({}%)",
+                            crate::cost::human(c.used),
+                            crate::cost::human(c.window),
+                            c.percent()
+                        ));
+                    }
                 }
                 "/ports" => match &self.sandbox {
                     None => self.ui.info("the sandbox is still starting"),
@@ -1186,6 +1225,8 @@ async fn drive(
     let mut cfg = EngineConfig::new(llm, exec, system, anthropic_tools(&defs));
     cfg.session_id = session;
     cfg.max_turns = opts.max_turns.max(1);
+    cfg.context = opts.limits.context.clone();
+    cfg.budget = opts.limits.budget.clone();
     cfg.store = Some(writer);
     cfg.preamble = preamble;
     cfg.process_start = opts.process_start;
@@ -1296,8 +1337,9 @@ pub fn cache_env(dir: &str) -> [(String, String); 2] {
 
 const HELP: &str = "/exit  quit (destroys the sandbox; the workspace persists)\n\
                     /reset  forget the conversation (same sandbox)\n\
+                    /compact  replace the older part of the conversation by a summary\n\
                     /ports  published ports\n\
-                    /cost   token usage and cost so far\n\
+                    /cost   token usage, cost and context window so far\n\
                     Ctrl-C during a turn interrupts it; Ctrl-D quits.";
 
 /// `--crabd`, else `$SANDCRAB_CRABD`, else `<target dir>/<arch>-unknown-linux-musl/release/crabd`

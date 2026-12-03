@@ -19,6 +19,9 @@
 //! turn is closed in it right before [`EventKind::TurnFinished`].
 
 mod bash;
+pub mod budget;
+pub mod compact;
+pub mod context;
 pub mod exec;
 pub mod history;
 pub mod timing;
@@ -32,6 +35,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
+pub use self::budget::Budget;
+pub use self::context::{ContextConfig, ContextUsage};
 pub use self::exec::{
     CancelSource, CancelToken, DEFAULT_CANCEL_GRACE, DEFAULT_CLOSE_WAIT, ExecutorInfo,
     SandboxExecutor, SandboxSlot, ToolCallRef, ToolExecutor,
@@ -64,8 +69,11 @@ pub enum Op {
     /// Reserved: input for the running turn, delivered with the next tool results.
     /// Not implemented: answered with an [`EventKind::Error`].
     Steer { content: String },
-    /// Reserved: compact the history. Not implemented: answered with an
-    /// [`EventKind::Error`].
+    /// Compact the conversation now: the older messages are replaced by a summary the
+    /// model writes ([`compact`]). Answered with [`EventKind::Compacted`], or with an
+    /// [`EventKind::Error`] when there is nothing to compact or the summary could not be
+    /// made (the conversation is then unchanged). Rejected while a turn is running;
+    /// [`Op::Cancel`] stops it.
     Compact,
 }
 
@@ -98,6 +106,37 @@ pub enum TurnOutcome {
     SandboxLost(String),
     /// The API failed after retries.
     Failed(String),
+    /// The conversation does not fit the model's context window and compacting it did not
+    /// help. What the turn did up to there is kept; the session stays usable.
+    ContextFull(String),
+    /// A cap on what one prompt may spend was reached ([`Budget`]). The message starts
+    /// with the cap's name ([`budget::limit_of`]): `retries`, `wall_time`, `tokens`, `cost`.
+    BudgetExceeded(String),
+    /// The model repeated the same tool calls with the same results
+    /// ([`Budget::loop_limit`]).
+    LoopDetected(String),
+}
+
+/// Why a conversation was compacted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactReason {
+    /// It reached the threshold ([`ContextConfig::compact_at_pct`]).
+    Auto,
+    /// [`Op::Compact`].
+    Manual,
+    /// The provider refused a request as too long for the model.
+    Overflow,
+}
+
+impl CompactReason {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+            Self::Overflow => "overflow",
+        }
+    }
 }
 
 /// What a cancelled turn was doing.
@@ -188,11 +227,22 @@ pub enum EventKind {
         wait: Duration,
         reason: String,
     },
-    /// Token usage of one model response.
+    /// Token usage of one model response, and how full the context window is with it.
     Usage {
         step: u32,
         model: String,
         usage: Usage,
+        context: ContextUsage,
+    },
+    /// The older part of the conversation was replaced by a summary. `tokens_*` is what
+    /// the conversation takes of the `window` before and after (partly estimated).
+    Compacted {
+        reason: CompactReason,
+        messages_before: usize,
+        messages_after: usize,
+        tokens_before: u64,
+        tokens_after: u64,
+        window: u64,
     },
     ToolCallStarted {
         id: String,
@@ -289,6 +339,17 @@ pub struct EngineConfig {
     pub process_start: Option<Instant>,
     /// After [`Op::Cancel`]: how long running tool calls get to stop and return.
     pub cancel_wait: Duration,
+    /// The context window: its size, when to compact, how large a tool result may be.
+    pub context: ContextConfig,
+    /// What one prompt may spend besides `max_turns` model calls.
+    pub budget: Budget,
+}
+
+/// The limits a front end is configured with and hands to every session it starts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Limits {
+    pub context: ContextConfig,
+    pub budget: Budget,
 }
 
 /// Default for [`EngineConfig::cancel_wait`].
@@ -317,6 +378,8 @@ impl EngineConfig {
             prompt_note: None,
             process_start: None,
             cancel_wait: DEFAULT_CANCEL_WAIT,
+            context: ContextConfig::default(),
+            budget: Budget::default(),
         }
     }
 }
@@ -355,6 +418,10 @@ impl EngineHandle {
 
     pub fn reset(&self) -> Result<(), EngineStopped> {
         self.send(Op::Reset)
+    }
+
+    pub fn compact(&self) -> Result<(), EngineStopped> {
+        self.send(Op::Compact)
     }
 
     pub fn close(&self) -> Result<(), EngineStopped> {
@@ -420,18 +487,25 @@ async fn run(cfg: EngineConfig, mut ops: mpsc::UnboundedReceiver<Op>, out: Arc<E
             },
         };
         match op {
-            Op::Prompt { content } => {
+            // The two operations that take time (model requests): they run while the
+            // others keep being read, so that they can be cancelled.
+            op @ (Op::Prompt { .. } | Op::Compact) => {
                 let (cancel, force) = (CancelSource::new(), CancelSource::new());
                 let stop = TurnStop {
                     cancel: cancel.token(),
                     force: force.token(),
                 };
-                let turn = s.run_turn(content, &stop);
-                tokio::pin!(turn);
+                let work = async {
+                    match op {
+                        Op::Prompt { content } => s.run_turn(content, &stop).await,
+                        _ => s.run_compact(&stop).await,
+                    }
+                };
+                tokio::pin!(work);
                 let mut open = true;
                 loop {
                     tokio::select! {
-                        () = &mut turn => break,
+                        () = &mut work => break,
                         op = ops.recv(), if open => match op {
                             // The second cancel stops waiting for the first.
                             Some(Op::Cancel) if cancel.is_cancelled() => force.cancel(),
@@ -449,8 +523,8 @@ async fn run(cfg: EngineConfig, mut ops: mpsc::UnboundedReceiver<Op>, out: Arc<E
                                 open = false;
                             }
                             Some(op @ Op::History(_)) => deferred.push_back(op),
-                            Some(op @ (Op::Steer { .. } | Op::Compact)) => unsupported(&out, &op),
-                            Some(op @ (Op::Prompt { .. } | Op::Reset)) => {
+                            Some(op @ Op::Steer { .. }) => unsupported(&out, &op),
+                            Some(op @ (Op::Prompt { .. } | Op::Reset | Op::Compact)) => {
                                 out.emit(EventKind::Error {
                                     message: format!(
                                         "`{}` rejected: a turn is running (cancel it first)",
@@ -470,7 +544,7 @@ async fn run(cfg: EngineConfig, mut ops: mpsc::UnboundedReceiver<Op>, out: Arc<E
             Op::History(reply) => {
                 let _ = reply.send(s.messages().to_vec());
             }
-            op @ (Op::Steer { .. } | Op::Compact) => unsupported(&out, &op),
+            op @ Op::Steer { .. } => unsupported(&out, &op),
             Op::Close => closing = true,
         }
     }
@@ -510,6 +584,9 @@ mod tests {
             include_str!("bash.rs"),
             include_str!("history.rs"),
             include_str!("timing.rs"),
+            include_str!("context.rs"),
+            include_str!("compact.rs"),
+            include_str!("budget.rs"),
         ];
         for needle in [
             "crate::ui",

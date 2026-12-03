@@ -58,6 +58,19 @@ impl History {
         first
     }
 
+    /// Replace the conversation (a compaction). The leading messages that are the same
+    /// stay stored; the rest is written with the next record.
+    pub(crate) fn replace(&mut self, messages: Vec<Value>) {
+        let same = self
+            .messages
+            .iter()
+            .zip(&messages)
+            .take_while(|(a, b)| a == b)
+            .count();
+        self.stored = self.stored.min(same);
+        self.messages = messages;
+    }
+
     /// What the store lacks: how many leading messages it has, and the ones after them.
     pub(crate) fn pending(&self) -> (usize, &[Value]) {
         (self.stored, &self.messages[self.stored..])

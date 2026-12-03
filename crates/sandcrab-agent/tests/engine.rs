@@ -136,6 +136,7 @@ fn name(k: &EventKind) -> String {
         EventKind::Error { .. } => "error".into(),
         EventKind::TurnFinished { turn, .. } => format!("turn_finished:{turn}"),
         EventKind::HistoryReset => "history_reset".into(),
+        EventKind::Compacted { reason, .. } => format!("compacted:{}", reason.as_str()),
         EventKind::Closed { .. } => "closed".into(),
     }
 }
@@ -613,7 +614,7 @@ async fn operations_that_cannot_run_are_answered_with_an_error() {
         other => panic!("{other:?}"),
     };
 
-    // Reserved operations exist in the type but are not implemented.
+    // A reserved operation exists in the type but is not implemented.
     r.engine
         .send(Op::Steer {
             content: "x".into(),
@@ -621,9 +622,10 @@ async fn operations_that_cannot_run_are_answered_with_an_error() {
         .unwrap();
     let e = error(r.until(|k| matches!(k, EventKind::Error { .. })).await);
     assert_eq!(e, "`steer` is not implemented yet");
+    // Compacting an empty conversation changes nothing and says so.
     r.engine.send(Op::Compact).unwrap();
     let e = error(r.until(|k| matches!(k, EventKind::Error { .. })).await);
-    assert_eq!(e, "`compact` is not implemented yet");
+    assert!(e.starts_with("nothing to compact"), "{e}");
 
     // One turn at a time.
     r.engine.prompt("first").unwrap();
@@ -634,6 +636,9 @@ async fn operations_that_cannot_run_are_answered_with_an_error() {
     r.engine.reset().unwrap();
     let e = error(r.until(|k| matches!(k, EventKind::Error { .. })).await);
     assert!(e.contains("`reset` rejected"), "{e}");
+    r.engine.compact().unwrap();
+    let e = error(r.until(|k| matches!(k, EventKind::Error { .. })).await);
+    assert!(e.contains("`compact` rejected"), "{e}");
 
     // A history request made during a turn is answered when the turn is over.
     let engine = r.engine.clone();
@@ -835,7 +840,7 @@ async fn measure_overhead(store: Option<SessionWriter>) -> Overhead {
             script.push(reply(
                 vec![
                     text("working"),
-                    tool_use(&id(1), "bash", json!({"command": "echo hi"})),
+                    tool_use(&id(1), "bash", json!({"command": format!("echo {step}")})),
                     tool_use(&id(2), "bash", json!({"command": "ls -la"})),
                 ],
                 "tool_use",
@@ -935,6 +940,7 @@ async fn step_journaling_stays_inside_the_per_step_budget() {
             base: n as usize,
             messages: std::borrow::Cow::Borrowed(std::slice::from_ref(&message)),
             totals: UsageTotals::default(),
+            compaction: None,
         });
         let at = Instant::now();
         w.append_unsynced(&record).unwrap();

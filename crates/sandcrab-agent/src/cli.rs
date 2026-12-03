@@ -340,7 +340,7 @@ pub struct AcpArgs {
     about = "Minimal coding agent: Claude working inside a Sandcrab sandbox",
     long_about = "Minimal coding agent: Claude working inside a Sandcrab sandbox.\n\n\
         One ephemeral sandbox per session; persistent workspaces survive across sessions. \
-        Without -p: interactive REPL (/exit, /reset, /ports, /cost, /help). \
+        Without -p: interactive REPL (/exit, /reset, /compact, /ports, /cost, /help). \
         With -p: run one task to completion (exit 0 = done, 1 = not done, 130 = Ctrl-C). \
         Every session is saved: --continue or --resume <id> picks one up again in a new \
         sandbox with the same mounts; `crabagent sessions` lists them.",
@@ -505,8 +505,47 @@ pub struct Cli {
     pub max_tokens: Option<u32>,
 
     /// Model calls per user turn before giving up.
-    #[arg(long, default_value_t = 100)]
+    #[arg(long, env = "CRABAGENT_MAX_TURNS", default_value_t = 100)]
     pub max_turns: u32,
+
+    /// Retries of model requests per user turn, summed over its requests (0: no cap).
+    #[arg(long, env = "CRABAGENT_MAX_RETRIES", default_value_t = 20)]
+    pub max_retries: u32,
+
+    /// Seconds one user turn may run, checked before each model request. Default: no cap.
+    #[arg(long, env = "CRABAGENT_MAX_WALL_SECS")]
+    pub max_wall_secs: Option<u64>,
+
+    /// Tokens one user turn may use (prompt tokens of every request plus output).
+    /// Default: no cap.
+    #[arg(long, env = "CRABAGENT_MAX_TURN_TOKENS")]
+    pub max_turn_tokens: Option<u64>,
+
+    /// US dollars one user turn may cost, where the cost is known. Default: no cap.
+    #[arg(long, env = "CRABAGENT_MAX_TURN_COST")]
+    pub max_turn_cost: Option<f64>,
+
+    /// Stop a turn when the same tool calls returned the same results this many rounds in
+    /// a row (0: never).
+    #[arg(long, env = "CRABAGENT_LOOP_LIMIT", default_value_t = 8)]
+    pub loop_limit: u32,
+
+    /// The model's context window in tokens. Default: known per model family, else 128000.
+    #[arg(long, env = "CRABAGENT_CONTEXT_WINDOW")]
+    pub context_window: Option<u64>,
+
+    /// Compact the conversation when it takes this percentage of the context window
+    /// (after the reserve for the answer). 0: never automatically.
+    #[arg(long, env = "CRABAGENT_COMPACT_AT", default_value_t = 80)]
+    pub compact_at: u8,
+
+    /// Tokens of the context window kept free for the model's answer.
+    #[arg(long, env = "CRABAGENT_CONTEXT_RESERVE", default_value_t = 20_000)]
+    pub context_reserve: u64,
+
+    /// The most bytes one tool result may put into the conversation.
+    #[arg(long, env = "CRABAGENT_MAX_RESULT_BYTES", default_value_t = 98_304)]
+    pub max_result_bytes: usize,
 
     /// Do not send the server-side refusal fallback (`fallbacks: "default"`).
     #[arg(long)]
@@ -553,6 +592,28 @@ pub struct Cli {
 }
 
 impl Cli {
+    /// The context and per-prompt limits the flags (or their environment variables) give.
+    #[must_use]
+    pub fn limits(&self) -> crate::engine::Limits {
+        use crate::engine::{Budget, ContextConfig, Limits};
+        Limits {
+            context: ContextConfig {
+                window: self.context_window.filter(|w| *w > 0),
+                reserve_output: self.context_reserve,
+                compact_at_pct: self.compact_at.min(100),
+                max_result_bytes: self.max_result_bytes,
+                ..ContextConfig::default()
+            },
+            budget: Budget {
+                max_retries: self.max_retries,
+                max_wall: self.max_wall_secs.map(std::time::Duration::from_secs),
+                max_tokens: self.max_turn_tokens,
+                max_cost_usd: self.max_turn_cost.filter(|c| *c > 0.0),
+                loop_limit: self.loop_limit,
+            },
+        }
+    }
+
     /// Every host directory to mount: `--mount-host`, then `--rw`, then `--ro`. Fails on a
     /// missing `--rw` / `--ro` directory and on two host mounts with one guest path.
     pub fn host_mounts(&self) -> Result<Vec<HostMount>, String> {
@@ -902,6 +963,7 @@ mod tests {
         assert_eq!(cli.backend, Some(BackendArg::Docker));
         assert!(cli.prompt.is_none());
         assert_eq!(cli.max_turns, 100);
+        assert_eq!(cli.limits(), crate::engine::Limits::default());
     }
 
     #[test]
@@ -928,6 +990,34 @@ mod tests {
         assert_eq!(cli.mounts[0].workspace, WorkspaceRef::parse("lib"));
         assert_eq!(cli.mounts[0].mode, MountMode::ReadOnly);
         assert_eq!(cli.max_turns, 7);
+        let limited = Cli::try_parse_from([
+            "crabagent",
+            "--context-window",
+            "32000",
+            "--compact-at",
+            "70",
+            "--max-retries",
+            "3",
+            "--max-wall-secs",
+            "60",
+            "--max-turn-tokens",
+            "500000",
+            "--max-turn-cost",
+            "1.5",
+            "--loop-limit",
+            "0",
+        ])
+        .unwrap();
+        let l = limited.limits();
+        assert_eq!(
+            (l.context.window, l.context.compact_at_pct),
+            (Some(32_000), 70)
+        );
+        assert_eq!(l.context.compact_at(32_000), Some(11_200));
+        assert_eq!((l.budget.max_retries, l.budget.loop_limit), (3, 0));
+        assert_eq!(l.budget.max_wall, Some(std::time::Duration::from_secs(60)));
+        assert_eq!(l.budget.max_tokens, Some(500_000));
+        assert_eq!(l.budget.max_cost_usd, Some(1.5));
         assert_eq!(cli.model.as_deref(), Some("claude-opus-5-5"));
         assert_eq!(cli.provider, None);
         assert_eq!(cli.max_tokens, None);

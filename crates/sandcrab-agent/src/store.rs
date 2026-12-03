@@ -253,6 +253,23 @@ pub struct StepRecord<'a> {
     pub messages: Cow<'a, [Value]>,
     /// Usage of the whole session so far, per served model.
     pub totals: UsageTotals,
+    /// Set when this record is a compaction: `messages` then is the conversation after it
+    /// (the summary and the messages that were kept), so replaying the journal gives the
+    /// compacted conversation without asking a model again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<Compaction>,
+}
+
+/// What a compaction did, for the record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compaction {
+    /// `auto`, `manual` or `overflow`.
+    pub reason: String,
+    pub messages_before: usize,
+    pub messages_after: usize,
+    /// Tokens the conversation took before and after (partly estimated).
+    pub tokens_before: u64,
+    pub tokens_after: u64,
 }
 
 /// One line of a journal. Every record carries a wall-clock `ts`.
@@ -601,7 +618,10 @@ pub fn load(path: &Path) -> Result<LoadedSession, StoreError> {
                 totals = t.totals;
                 model = t.model;
                 last_ts = t.ts;
-                cut_turn = Some(t.turn);
+                // Step 0 is written between turns (a compaction on request).
+                if t.step > 0 {
+                    cut_turn = Some(t.turn);
+                }
             }
             Record::Turn(t) => {
                 if t.base > messages.len() {
@@ -977,6 +997,7 @@ mod tests {
             base,
             messages: Cow::Owned(messages),
             totals,
+            compaction: None,
         })
     }
 
