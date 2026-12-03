@@ -598,7 +598,7 @@ project instructions: /work/kit/CLAUDE.md (truncated: first 32.0 KiB of 51.4 KiB
 newline-delimited JSON-RPC 2.0 on its stdin and stdout. Stdout carries protocol messages
 only; logs go to stderr. One process serves one client and any number of sessions; each
 session has its own sandbox, created when the session is opened and destroyed when it is
-closed, when stdin ends, or on SIGTERM / SIGINT / SIGHUP (exit code 128 + signal). What a
+closed, when stdin ends, or on SIGTERM / SIGINT / SIGHUP / SIGQUIT (exit code 128 + signal). What a
 SIGKILL leaves is removed by the next start: [Stopping the process](#stopping-the-process-and-what-a-kill-leaves).
 
 ### Launching it
@@ -813,7 +813,8 @@ A sandbox is destroyed by the process that started it.
 | :--- | :--- |
 | `session/close` | That session's sandbox is destroyed |
 | Closes stdin | Running turns are cancelled, every sandbox is destroyed, exit code 0 |
-| SIGTERM, SIGINT or SIGHUP | The same, exit code 128 + signal |
+| SIGTERM, SIGINT, SIGHUP or SIGQUIT | The same, exit code 128 + signal, at the latest 8 s after the signal (the same bounds as the CLI: see [How it works](#how-it-works)) |
+| `session/cancel` | The turn ends with `cancelled`. A running `bash` is stopped in the sandbox (SIGTERM, 500 ms, SIGKILL to its process tree), a pending permission request is no longer waited for (its call is not run), an MCP call is no longer waited for. The sandbox and the session stay |
 | SIGKILL (or the machine loses power) | Nothing can be destroyed. A libkrun microVM ends with the process (stdin lifeline of its helper). A Docker container stays, idle |
 
 On a signal the sandboxes are destroyed at once, all at the same time, and without a grace
