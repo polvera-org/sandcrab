@@ -399,6 +399,72 @@ async fn a_process_runs_through_crabd() {
 // Sync
 // ---------------------------------------------------------------------------------------
 
+/// With a guest root the sandbox has its own tree: a mount at the host's own path is two
+/// directories, a process's `cwd` lands in the sandbox's, and only a sync moves anything.
+#[tokio::test]
+async fn a_guest_root_keeps_the_sandbox_tree_apart_from_the_host() {
+    let root = tempfile::tempdir().unwrap();
+    let env = Env::start_with(|s| {
+        s.guest = s
+            .guest
+            .clone()
+            .with_crabd_exe(crabd_exe())
+            .with_guest_root(root.path());
+    })
+    .await;
+    fs::write(env.project.join("a.txt"), "from the host\n").unwrap();
+    // The same absolute path on both sides, as the server's ad-hoc mounts have.
+    let config = env
+        .config()
+        .mount("proj", &env.project, MountMode::ReadWrite);
+    let sb = env.mgr.spawn(config).await.unwrap();
+    let name = env.name(&sb);
+
+    // The prepare config names guest paths; the copy is in the sandbox's tree.
+    let prepared = env.guest.prepared(&name).unwrap();
+    assert_eq!(prepared.sync_roots, std::slice::from_ref(&env.project));
+    let inside = env.guest.host_path(&name, &env.project);
+    assert_ne!(inside, env.project);
+    assert!(inside.starts_with(fs::canonicalize(root.path()).unwrap()));
+    assert_eq!(
+        fs::read_to_string(inside.join("a.txt")).unwrap(),
+        "from the host\n"
+    );
+
+    // A process with the mount as its cwd writes into the sandbox's copy, not the host's.
+    let mut params = ProcessOpenParams::new(
+        "6f1c2a0e-3b4d-4c5e-8f90-123456789abd",
+        vec![
+            "sh".into(),
+            "-c".into(),
+            "echo from the sandbox > b.txt".into(),
+        ],
+    );
+    params.cwd = Some(env.project.display().to_string());
+    params.env.insert("PATH".into(), "/usr/bin:/bin".into());
+    let mut process = sb.open_process(params).await.unwrap();
+    let exit = loop {
+        match process.output().next().await.unwrap() {
+            Some(sandcrab_core::ProcessEvent::Exit(exit)) => break exit,
+            Some(_) => {}
+            None => panic!("the stream ended without an EXIT record"),
+        }
+    };
+    assert_eq!(exit.code, Some(0), "{exit:?}");
+    assert!(inside.join("b.txt").is_file());
+    assert!(!env.project.join("b.txt").exists(), "not before a sync");
+
+    let report = sb.sync_out(SyncOutOptions::default()).await.unwrap();
+    assert!(report.all_synced(), "{report:?}");
+    assert_eq!(
+        fs::read_to_string(env.project.join("b.txt")).unwrap(),
+        "from the sandbox\n"
+    );
+
+    sb.destroy().await.unwrap();
+    assert!(!inside.exists(), "the sandbox's tree goes with it");
+}
+
 #[tokio::test]
 async fn mounts_sync_in_and_out_and_read_only_ones_are_sealed() {
     let env = Env::start().await;
