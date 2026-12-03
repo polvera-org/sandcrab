@@ -196,11 +196,32 @@ impl Ui {
                     TurnOutcome::SandboxLost(msg) => {
                         self.line(&format!("error: sandbox unusable: {msg}"));
                     }
-                    TurnOutcome::MaxTurns | TurnOutcome::Refused | TurnOutcome::Failed(_) => {}
+                    // Said already, by the error or the notice that came with it.
+                    TurnOutcome::MaxTurns
+                    | TurnOutcome::Refused
+                    | TurnOutcome::Failed(_)
+                    | TurnOutcome::ContextFull(_)
+                    | TurnOutcome::BudgetExceeded(_)
+                    | TurnOutcome::LoopDetected(_) => {}
                 }
                 self.turn_timings(timings);
             }
             EventKind::HistoryReset => self.info("conversation cleared"),
+            EventKind::Compacted {
+                reason,
+                messages_before,
+                messages_after,
+                tokens_before,
+                tokens_after,
+                window,
+            } => self.info(&format!(
+                "[context compacted ({}): {} → {} of {} tokens, {messages_before} → \
+                 {messages_after} messages; older messages are now a summary]",
+                reason.as_str(),
+                crate::cost::human(*tokens_before),
+                crate::cost::human(*tokens_after),
+                crate::cost::human(*window),
+            )),
             EventKind::Ready { .. }
             | EventKind::SandboxReady { .. }
             | EventKind::SandboxFailed { .. }

@@ -61,9 +61,9 @@ pub fn stream_failure(code: Option<&str>, kind: Option<&str>, message: &str) -> 
         | "usage_not_included"
         | "subscription_sharing_usage_limit_exceeded"
         | "subscription_sharing_usage_unavailable" => KIND_NO_CREDITS,
-        "context_length_exceeded" | "invalid_prompt" | "invalid_request_error" => {
-            "invalid_request_error"
-        }
+        // Kept apart from the other rejections: the history is fine, only too long.
+        "context_length_exceeded" => crate::llm::KIND_CONTEXT,
+        "invalid_prompt" | "invalid_request_error" => "invalid_request_error",
         other => other,
     };
     let message: String = if normal == named || message.contains(named) {
@@ -200,7 +200,7 @@ impl ResponsesAccumulator {
                 let id = [&item["call_id"], &item["id"]]
                     .into_iter()
                     .find_map(|v| v.as_str().filter(|s| !s.is_empty()))
-                    .map_or_else(|| format!("call_{index}"), str::to_owned);
+                    .map_or_else(|| crate::llm::synthetic_call_id(index), str::to_owned);
                 (
                     json!({
                         "type": "tool_use",
@@ -795,6 +795,19 @@ mod tests {
             {"type": "function_call", "call_id": "c2", "name": "list_dir", "arguments": ""}]))])
         .unwrap();
         assert_eq!(r.content[0], tool_use("c2", "list_dir", json!({})));
+        // A call without any id gets one that no other response of the session has.
+        let anonymous = || {
+            feed(&[completed(json!([
+                {"type": "function_call", "name": "list_dir", "arguments": ""}]))])
+            .unwrap()
+            .content[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let (a, b) = (anonymous(), anonymous());
+        assert!(a.starts_with("call_"), "{a}");
+        assert_ne!(a, b, "synthetic ids repeat across responses");
     }
 
     #[test]
@@ -819,9 +832,13 @@ mod tests {
         let e = feed(&[json!({"type": "error", "error":
             {"type": "invalid_request_error", "code": "context_length_exceeded", "message": "Too long."}})])
         .unwrap_err();
-        assert_eq!(kind(&e), "invalid_request_error");
+        // The code is kept as the kind: the engine compacts on it instead of rolling back.
+        assert_eq!(kind(&e), crate::llm::KIND_CONTEXT);
+        assert_eq!(e.class(), crate::llm::ErrorClass::ContextTooLong);
         assert!(e.is_request_rejection() && !e.is_retryable());
         assert!(e.to_string().contains("context_length_exceeded"), "{e}");
+        let e = stream_failure(Some("invalid_prompt"), None, "bad");
+        assert_eq!(e.class(), crate::llm::ErrorClass::InvalidRequest);
         // An exhausted allowance is not retried.
         for code in ["insufficient_quota", "usage_limit_reached"] {
             let e = stream_failure(Some(code), None, "no more");

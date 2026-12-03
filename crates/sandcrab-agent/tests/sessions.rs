@@ -178,7 +178,7 @@ async fn the_journal_holds_the_exact_messages_and_replays_to_them() {
     let dir = tempfile::tempdir().unwrap();
     let path = store::journal_path(&store::sessions_dir(dir.path()), "s1");
     let (mut r, llm) = new_session(&path, "s1", two_turns());
-    assert!(!path.exists(), "nothing is written before a turn ends");
+    assert!(!path.exists(), "nothing is written before the first answer");
 
     assert_eq!(r.turn("what is in shot.png?").await, (1, TurnOutcome::Done));
     // The turn is on disk by the time `TurnFinished` is delivered.
@@ -220,22 +220,48 @@ async fn the_journal_holds_the_exact_messages_and_replays_to_them() {
         h
     });
 
-    // On disk: a header, one record per turn, the end. Each turn adds to what is there.
+    // On disk: a header; per turn a record for every assistant message and every round of
+    // tool results as they completed, then the turn's own record; the end. Each record
+    // adds to what is there.
     let recs = records(&path);
-    assert_eq!(types(&recs), ["session", "turn", "turn", "end"]);
-    assert_eq!(recs[0]["v"], 1);
-    assert_eq!((&recs[1]["turn"], &recs[1]["base"]), (&json!(1), &json!(0)));
-    assert_eq!(recs[1]["messages"].as_array().unwrap().len(), 4);
-    assert_eq!((&recs[2]["turn"], &recs[2]["base"]), (&json!(2), &json!(4)));
-    assert_eq!(recs[2]["messages"].as_array().unwrap().len(), 2);
-    assert_eq!(recs[2]["outcome"], json!({"type": "done"}));
-    assert_eq!(recs[2]["usage"]["input_tokens"], 100);
     assert_eq!(
-        recs[2]["totals"]["by_model"]["fake-model"]["input_tokens"],
-        300
+        types(&recs),
+        [
+            "session", "step", "step", "step", "turn", "step", "turn", "end"
+        ]
     );
-    assert_eq!(recs[1]["timings"]["steps"].as_array().unwrap().len(), 2);
-    assert_eq!(recs[3]["turns"], 2);
+    assert_eq!(recs[0]["v"], 2);
+    let shape = |i: usize| {
+        (
+            recs[i]["turn"].as_u64().unwrap(),
+            recs[i]["base"].as_u64().unwrap(),
+            recs[i]["messages"].as_array().unwrap().len(),
+        )
+    };
+    // Turn 1: the prompt with the first answer, the tool results, the second answer.
+    assert_eq!(
+        [shape(1), shape(2), shape(3)],
+        [(1, 0, 2), (1, 2, 1), (1, 3, 1)]
+    );
+    assert_eq!(
+        (&recs[1]["step"], &recs[2]["step"], &recs[3]["step"]),
+        (&json!(1), &json!(1), &json!(2))
+    );
+    assert_eq!(recs[2]["messages"][0]["content"][0]["type"], "tool_result");
+    // The steps wrote everything: the turn record closes the turn and adds no message.
+    assert_eq!(shape(4), (1, 4, 0));
+    assert_eq!(shape(5), (2, 4, 2));
+    assert_eq!(shape(6), (2, 6, 0));
+    assert_eq!(recs[6]["outcome"], json!({"type": "done"}));
+    assert_eq!(recs[6]["usage"]["input_tokens"], 100);
+    for i in [5, 6] {
+        assert_eq!(
+            recs[i]["totals"]["by_model"]["fake-model"]["input_tokens"],
+            300
+        );
+    }
+    assert_eq!(recs[4]["timings"]["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(recs[7]["turns"], 2);
     for r in &recs {
         let ts = r["ts"].as_str().unwrap();
         assert!(ts.ends_with('Z') && ts.len() == 24, "{ts}");
@@ -258,22 +284,38 @@ async fn a_journal_cut_by_a_crash_loads_and_the_session_goes_on() {
     let after_one = r.history().await;
     let good = std::fs::metadata(&path).unwrap().len() as usize;
     r.turn("sure?").await;
+    let after_two = r.history().await;
     // The process dies here: no close, no `end` record, and the last write is cut short.
     let whole = std::fs::read(&path).unwrap();
     drop(r);
     assert!(whole.len() > good + 100);
+    // Turn 2 is two records: the step with the prompt and the answer, then the turn.
+    let step_end = good + whole[good..].iter().position(|b| *b == b'\n').unwrap() + 1;
+    assert!(step_end < whole.len() - 1);
 
     let crashed = store::journal_path(dir.path(), "crashed");
-    for cut in [good + 1, good + (whole.len() - good) / 2, whole.len() - 1] {
+    // Cut inside the step: the state before the turn.
+    for cut in [good + 1, (good + step_end) / 2, step_end - 1] {
         std::fs::write(&crashed, &whole[..cut]).unwrap();
         let s = store::load(&crashed).unwrap();
         assert!(s.truncated, "cut at {cut}");
         assert_eq!(s.valid_len, good as u64);
         assert_eq!(s.messages, after_one, "cut at {cut}");
-        assert_eq!((s.turns, s.totals.requests), (1, 2));
+        assert_eq!((s.turns, s.totals.requests, s.cut_turn), (1, 2, None));
+    }
+    // Cut inside the turn record: the step is whole, so the turn's messages are there.
+    for cut in [step_end + 1, whole.len() - 1] {
+        std::fs::write(&crashed, &whole[..cut]).unwrap();
+        let s = store::load(&crashed).unwrap();
+        assert!(s.truncated, "cut at {cut}");
+        assert_eq!(s.valid_len, step_end as u64);
+        assert_eq!(s.messages, after_two, "cut at {cut}");
+        assert_eq!((s.turns, s.totals.requests, s.cut_turn), (2, 3, Some(2)));
     }
 
-    // Resume from the cut journal: the torn record is removed, the next turn is turn 2.
+    // Resume from the journal cut inside the step: the torn record is removed, the next
+    // turn is turn 2.
+    std::fs::write(&crashed, &whole[..good + 1]).unwrap();
     let s = store::load(&crashed).unwrap();
     let (mut r, llm) = resumed_session(&s, vec![Ok(reply(vec![text("Back.")], "end_turn"))]);
     assert_eq!(r.turn("again").await, (2, TurnOutcome::Done));
@@ -286,8 +328,87 @@ async fn a_journal_cut_by_a_crash_loads_and_the_session_goes_on() {
     assert_eq!((s.turns, s.totals.requests), (2, 3));
     assert_eq!(
         types(&records(&crashed)),
-        ["session", "turn", "turn", "end"]
+        [
+            "session", "step", "step", "step", "turn", "step", "turn", "end"
+        ]
     );
+}
+
+/// M2: a process that dies in the middle of a turn loses none of the steps that finished.
+/// The journal as a kill leaves it holds every assistant message and every completed round
+/// of tool results; the round that was running is answered as interrupted on resume.
+#[tokio::test]
+async fn a_process_killed_mid_turn_resumes_with_the_steps_that_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store::journal_path(dir.path(), "s1");
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(
+            vec![
+                text("Building first."),
+                tool_use("t1", "bash", json!({"command": "make"})),
+            ],
+            "tool_use",
+        ),
+        reply(
+            vec![tool_use("t2", "deploy", json!({"target": "staging"}))],
+            "tool_use",
+        ),
+    ]));
+    // The second round's call never returns: the process is "killed" while it runs.
+    let exec = Arc::new(FakeExecutor::new().slow("deploy", Duration::from_secs(3600)));
+    let mut cfg = EngineConfig::new(llm, exec, "sys", Vec::new());
+    cfg.session_id = "s1".into();
+    cfg.cancel_wait = Duration::from_millis(50);
+    cfg.store = Some(SessionWriter::create(&path, header("s1")));
+    let mut r = Rig::start(cfg);
+    r.engine.prompt("build and deploy").unwrap();
+    r.until(|k| matches!(k, EventKind::ToolCallStarted { id, .. } if id == "t2"))
+        .await;
+
+    // What SIGKILL leaves is the file as it is at this moment: no turn record, no end.
+    let killed = store::journal_path(dir.path(), "killed");
+    std::fs::copy(&path, &killed).unwrap();
+    assert_eq!(
+        types(&records(&killed)),
+        ["session", "step", "step", "step"]
+    );
+    let s = store::load(&killed).unwrap();
+    assert!(!s.truncated);
+    assert_eq!((s.turns, s.cut_turn, s.totals.requests), (1, Some(1), 2));
+    // The prompt, the first answer, its tool results, the second answer.
+    assert_eq!(s.messages.len(), 4);
+    assert_eq!(s.messages[0]["content"], "build and deploy");
+    assert_eq!(s.messages[2]["content"][0]["tool_use_id"], "t1");
+    assert_eq!(s.messages[3]["content"][0]["id"], "t2");
+
+    // A new process resumes: the open call is answered as interrupted, nothing is run
+    // again, and the conversation can be sent.
+    let (mut r2, llm2) = resumed_session(&s, vec![Ok(reply(vec![text("Checking.")], "end_turn"))]);
+    let h = r2.history().await;
+    assert_eq!(h.len(), 5);
+    assert_eq!(h[..4], s.messages[..]);
+    let answer = &h[4]["content"][0];
+    assert_eq!(answer["tool_use_id"], "t2");
+    assert_eq!(answer["is_error"], true);
+    let body: Value = serde_json::from_str(answer["content"].as_str().unwrap()).unwrap();
+    assert_eq!(body["error"]["code"], "interrupted");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("the agent process stopped"),
+        "{body}"
+    );
+    assert_eq!(r2.turn("go on").await, (2, TurnOutcome::Done));
+    assert_eq!(llm2.requests()[0][..5], h[..]);
+    let history = r2.history().await;
+    r2.close().await;
+    let s = store::load(&killed).unwrap();
+    assert_eq!(s.messages, history);
+    assert_eq!((s.turns, s.cut_turn, s.totals.requests), (2, None, 3));
+
+    r.engine.cancel().unwrap();
+    r.close().await;
 }
 
 /// The `messages` of the request body the Anthropic client would send, as bytes.
@@ -353,10 +474,12 @@ async fn a_resumed_session_sends_the_prior_messages_byte_for_byte() {
     let recs = records(&path);
     assert_eq!(
         types(&recs),
-        ["session", "turn", "turn", "end", "turn", "end"]
+        [
+            "session", "step", "step", "step", "turn", "step", "turn", "end", "step", "turn", "end"
+        ]
     );
-    assert_eq!(recs[4]["base"], before.len());
-    assert_eq!(recs[4]["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(recs[8]["base"], before.len());
+    assert_eq!(recs[8]["messages"].as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -424,26 +547,29 @@ async fn rewrites_of_earlier_messages_rollbacks_and_resets_replay() {
     assert_eq!(
         types(&recs),
         [
-            "session", "turn", "turn", "turn", "reset", "turn", "turn", "end"
+            "session", "step", "step", "step", "turn", "step", "turn", "turn", "reset", "step",
+            "turn", "step", "turn", "end"
         ]
     );
-    // Turn 2 rewrote from message 2 on; turn 3 changed nothing.
+    // Turn 2 rewrote from message 2 on: its step carries them again, with what it added.
+    // Turn 3 was rolled back before it had an answer: no step, and a turn record that
+    // changes nothing.
     assert_eq!(
         (
-            &recs[2]["base"],
-            recs[2]["messages"].as_array().unwrap().len()
+            &recs[5]["base"],
+            recs[5]["messages"].as_array().unwrap().len()
         ),
         (&json!(2), 4)
     );
     assert_eq!(
         (
-            &recs[3]["base"],
-            recs[3]["messages"].as_array().unwrap().len()
+            &recs[7]["base"],
+            recs[7]["messages"].as_array().unwrap().len()
         ),
         (&json!(6), 0)
     );
-    assert_eq!(recs[3]["outcome"]["type"], "failed");
-    assert_eq!(recs[5]["base"], 0);
+    assert_eq!(recs[7]["outcome"]["type"], "failed");
+    assert_eq!(recs[9]["base"], 0);
 
     // The preamble opens a conversation (also after a reset) and nothing else; the system
     // prompt is the same bytes in every request.

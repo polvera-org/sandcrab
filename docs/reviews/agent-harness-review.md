@@ -455,3 +455,19 @@ place is named; "old code" says whether that test was run against the code this 
 | N2 | Closed | `CRABAGENT_ALLOWED_ROOTS` | `n2_*` (2 tests; failed) |
 | N3 | Open | Not touched | |
 | N4 | Closed | `AGENTS.md` crate-map row rewritten; the MCP exception to invariant 2 is stated there | |
+
+## Closed by feat/agent-fixes-loop
+
+| Finding | Commit | What changed |
+| :--- | :--- | :--- |
+| H1 | `17847d8` | Context window per model (table, `CRABAGENT_CONTEXT_WINDOW`, 128k default), a meter from the provider's prompt-token counts, automatic compaction at 80% of the window less the answer reserve, `/compact` (`Op::Compact`), a 96 KiB cap on every tool result, and a "context too long" answer that compacts and retries once; if that fails the turn ends as `context_full` with nothing rolled back. Compactions are journalled, so a resume does not summarise again |
+| M2 | `a31bed9` | The journal is written after every assistant message and every round of tool results (format 2). A resume after a kill mid-turn has every finished round; open tool calls are answered `interrupted`. Measured: 0.3 ms per record |
+| M7 | `17847d8` | Per-prompt caps on retries (20), wall time, tokens and cost (off unless set), and a loop detector (8 identical rounds), each with its own outcome; ACP reports them in `_meta.sandcrab.stop` |
+| L5 | `53ae5cd` | Synthetic tool-call ids carry a per-response random part |
+| L6 | `44ec050` | Model failures are classified from status and error type (`ErrorClass`); the phrase match for "context too long" is a narrow fallback; only invalid requests roll a turn back |
+| N3 (part) | `17847d8` | `usage_update.size` is the window the engine works with, never 0; `used` is the conversation's size |
+| N5 (part) | `786c29e` | A model served with and without a server-reported cost is no longer under-counted. Failed and retried attempts stay uncounted (no provider reports them) |
+
+Still open from these findings: a request rejected as invalid for another reason still rolls
+the whole turn back; there is no ACP method to compact on request or to set the limits per
+session; the windows of non-Claude model families are not checked against their providers.

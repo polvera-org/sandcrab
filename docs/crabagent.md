@@ -362,11 +362,13 @@ crabagent --backend libkrun --rw ~/code/app --rw ~/code/lib --ro ~/code/design-s
 | --- | --- | --- |
 | Sandbox | Lives until `/exit` or Ctrl-D | Destroyed when the task ends, unless `--keep-alive` |
 | Published ports | Reachable for the whole session | Reachable only while the task runs (the banner says so, and the model is told not to present the URL as live) |
-| Exit code | 0 | 0 done, 1 not done (turn limit, refusal, API error, lost sandbox), 130 Ctrl-C |
+| Exit code | 0 | 0 done, 1 not done (a limit of the prompt, a loop, refusal, API error, full context, lost sandbox), 130 Ctrl-C |
 
 REPL commands: `/exit` (or Ctrl-D) quits, destroys the sandbox and keeps the workspace;
-`/reset` forgets the conversation and keeps the sandbox; `/ports` lists published ports;
-`/cost` shows token usage and estimated cost; `/help`. Ctrl-C interrupts the current turn
+`/reset` forgets the conversation and keeps the sandbox; `/compact` replaces the older part
+of the conversation by a summary (see [Context window and compaction](#context-window-and-compaction));
+`/ports` lists published ports; `/cost` shows token usage, estimated cost and how full the
+context window is; `/help`. Ctrl-C interrupts the current turn
 (model call or running tools). REPL history is saved at `<state root>/crabagent_history`.
 Quitting does not lose the conversation: `--continue` or `--resume <id>` picks it up again.
 
@@ -411,7 +413,16 @@ crabagent -w landing --port 5173 --network unrestricted --backend docker \
 | `--max-tokens <n>` | `64000` on `anthropic`; not sent otherwise | Per model response. Never sent on `codex` |
 | `--echo-reasoning[=true\|false]` | on for `openrouter` and on the Responses API, off otherwise | OpenAI paths: send reasoning back. Also `CRABAGENT_ECHO_REASONING` |
 | `--cache-control[=true\|false]` | on for `openrouter` with an `anthropic/` model, off otherwise | OpenAI-compatible providers: send `cache_control` breakpoints. Also `CRABAGENT_CACHE_CONTROL` |
-| `--max-turns <n>` | `100` | Model calls per user turn |
+| `--max-turns <n>` | `100` | Model calls per user turn. Also `CRABAGENT_MAX_TURNS` |
+| `--max-retries <n>` | `20` | Retries of model requests per user turn, summed over its requests; `0`: no cap. Also `CRABAGENT_MAX_RETRIES` |
+| `--max-wall-secs <s>` | no cap | Seconds one user turn may run. Also `CRABAGENT_MAX_WALL_SECS` |
+| `--max-turn-tokens <n>` | no cap | Tokens one user turn may use (prompt tokens of every request plus output). Also `CRABAGENT_MAX_TURN_TOKENS` |
+| `--max-turn-cost <usd>` | no cap | US dollars one user turn may cost, where the cost is known. Also `CRABAGENT_MAX_TURN_COST` |
+| `--loop-limit <n>` | `8` | Stop a turn when the same tool calls returned the same results this many rounds in a row; `0`: never. Also `CRABAGENT_LOOP_LIMIT` |
+| `--context-window <tokens>` | per model family, else `128000` | The model's context window. Also `CRABAGENT_CONTEXT_WINDOW` |
+| `--compact-at <percent>` | `80` | Compact when the conversation takes this share of the window after the reserve; `0`: never automatically. Also `CRABAGENT_COMPACT_AT` |
+| `--context-reserve <tokens>` | `20000` | Part of the window kept free for the answer. Also `CRABAGENT_CONTEXT_RESERVE` |
+| `--max-result-bytes <n>` | `98304` | The most bytes one tool result may put into the conversation. Also `CRABAGENT_MAX_RESULT_BYTES` |
 | `--no-fallback` | off | Do not send the server-side refusal fallback (`anthropic` only) |
 | `--resume <id>` | none | Continue the stored session `<id>` in a new sandbox with its mounts |
 | `--continue` | off | Continue the most recent session with the mounts given, or, with none given, the one started from the current directory |
@@ -557,8 +568,9 @@ One JSON object per line, each with a wall-clock `ts` (RFC 3339, UTC):
 
 | Record | Written | Contents |
 | --- | --- | --- |
-| `session` | first line | `v` (format version, 1), `id`, `model`, `system` (the system prompt), `spec`: `dir` (where the command was run), `template`, `backend`, `network`, `cwd`, `ports`, `mounts` (`kind` `primary` / `workspace` / `host`, `workspace` or `host`, `guest`, `read_only`) |
-| `turn` | once per user turn, when it ends | `turn`, `started`, `model`, `base`, `messages`, `outcome`, `in_flight` (a cancelled turn), `usage` (this turn), `totals` (the session, per model), `timings` (the marks of `--timings`, in microseconds) |
+| `session` | first line | `v` (format version, 2; version 1 journals are still read), `id`, `model`, `system` (the system prompt), `spec`: `dir` (where the command was run), `template`, `backend`, `network`, `cwd`, `ports`, `mounts` (`kind` `primary` / `workspace` / `host`, `workspace` or `host`, `guest`, `read_only`) |
+| `step` | during a turn: after every assistant message and after every round of tool results; after a compaction | `turn`, `step` (the model request it follows; `0` between turns), `model`, `base`, `messages`, `totals`, and for a compaction `compaction` (`reason` `auto` / `manual` / `overflow`, messages and tokens before and after) |
+| `turn` | once per user turn, when it ends | `turn`, `started`, `model`, `base`, `messages` (what the steps have not written, usually none), `outcome`, `in_flight` (a cancelled turn), `usage` (this turn), `totals` (the session, per model), `timings` (the marks of `--timings`, in microseconds) |
 | `reset` | `/reset` | |
 | `spec` | a resume with another spec (`--override-mounts`, another template or directory) | the new `spec` |
 | `end` | the session closes | `turns`, `totals` |
@@ -569,15 +581,113 @@ earlier messages (old images replaced by placeholders, an image the API rejected
 turn rolled back) has a smaller `base` and carries everything after it again. Replaying is
 "keep `base` messages, then append `messages`", record by record.
 
-The journal is written at the end of each turn, in one write followed by `fdatasync`. A
-crash in the middle of a turn loses that turn and nothing before it. A record cut short by a
-crash is dropped when the journal is loaded, and removed on the next resume. The file of a
-new session appears with its first finished turn.
+The journal is written **step by step**. Every assistant message and every round of tool
+results is appended as it completes, in one `write` of what changed; the file of a new
+session appears with its first answer. A process that is killed or crashes in the middle of
+a turn therefore loses nothing that finished: a resume has the prompt, every completed
+round, and the model's last message. Tool calls of that message that have no result (the
+process died while they ran) are answered on resume with an `interrupted` error that says
+their effect is unknown, so the model checks before it repeats them. Nothing is run again.
+
+Durability: a `step` record is in the file at once (which is what survives the death of the
+process) and its `fdatasync` runs on another thread, at most every 250 ms, so the turn loop
+never waits for a disk. The `turn` record that closes a turn is followed by `fdatasync`
+before the turn is reported as finished. A power cut can therefore cost the last steps of a
+running turn, never a finished turn. A record cut short by a crash is dropped when the
+journal is loaded, and removed on the next resume. Measured cost of a step record on the
+build host (debug build, 4 KiB tool result, spinning disks): 0.3 ms at the median and at
+p95, so at most 0.6 ms for a step with a tool round (budget: 1 ms).
+
+A compaction is a `step` record with `base: 0` whose `messages` are the compacted
+conversation. Replaying the journal gives that conversation: a resume never asks a model
+for a summary again.
+
+Journals of format 2 are refused by older builds; this build reads format 1.
 
 Journals contain everything the model saw and wrote, image bytes and file contents included:
 treat them as sensitive and scan before sharing. The older `--transcript` log is gone: the
 journal replaces it (per-request records and response ids are no longer written; the
 messages, usage and timing marks are).
+
+## Context window and compaction
+
+A session never runs into the end of the model's context window by surprise.
+
+**The window.** `--context-window` (or `CRABAGENT_CONTEXT_WINDOW`) says how large it is.
+Without it a table by model family is used: `claude-*` 200k tokens, `gpt-5*` 272k,
+`gpt-4.1*` / `o3*` / `o4*` 200k, `gpt-4*` / `deepseek*` / `kimi*` 128k (a vendor prefix such
+as `anthropic/` is ignored); any other model is taken to have 128k. Only the Claude figure
+is checked against a provider's documentation; set the variable where another one is wrong.
+If a provider answers "context too long" below the assumed window, the session uses the
+size of that request as the window from then on.
+
+**The meter.** After every model request the provider's own count (all prompt tokens,
+cached ones included, plus the answer) is the size of the conversation; what is added
+afterwards (tool results, the next prompt) is estimated at 3 bytes per token until the next
+count. `/cost` prints it; ACP reports it in `usage_update`.
+
+**Result caps.** One tool result may put at most 96 KiB (`--max-result-bytes`) into the
+conversation, and the results of one round together at most a quarter of the window. This
+is applied to every tool, MCP tools included (`crabd` already bounds `bash` at 32 KiB per
+stream, `file_read` at 2000 lines and `grep` at 100 matches per file; an MCP result was
+bounded only at 64 KiB of text per call, and a `file_read` of very long lines not at all).
+A larger result keeps its start and its end around a line that says how many bytes were
+left out and to ask for a smaller piece.
+
+**Automatic compaction.** Before a model request, when the conversation takes 80%
+(`--compact-at`) of the window minus the reserve for the answer (`--context-reserve`, 20k
+tokens), the older part is replaced by a summary. With the defaults and a 200k window that
+is at 144k tokens. `--compact-at 0` turns it off.
+
+- The model writes the summary, in one extra request: the conversation up to the cut, then
+  a fixed instruction to summarise the task, the decisions, the files touched, the commands
+  and their outcomes, the open todos and the instructions in force. It is sent with the
+  same system prompt and tools, so it is read from the prompt cache. Its text is not shown
+  as an answer; its tokens are counted.
+- **Kept as they are**: the most recent messages, up to a quarter of the threshold (36k
+  tokens with the defaults). The cut never separates a tool call from its result. A single
+  recent round larger than that is summarised with the rest.
+- **Kept word for word by the harness, not by the model**: everything the user wrote, in
+  order (6 KiB per message, 24 KiB in all; beyond that the first message and the most
+  recent ones), carried again through later compactions.
+- **Not touched**: the system prompt, the tool definitions and the project instruction
+  block, which stays the first block of the first message byte for byte. The cached prefix
+  up to there survives; everything after it is new, so the first request after a compaction
+  writes the cache again (once, for a much smaller conversation).
+- The thinking blocks of the kept messages are removed (their preceding history changed).
+- The CLI prints one line; ACP sends a `usage_update` with `_meta.sandcrab.compaction`.
+
+`/compact` does the same on request, between turns (there is no ACP method for it yet).
+
+**When the provider says the conversation is too long anyway** (the window was assumed too
+large, or the estimate was off): the conversation is compacted and the request is sent
+again, once. That answer is recognised from the provider's error type or code where it has
+one (`context_length_exceeded`), and otherwise from a short list of exact phrases. If
+compacting does not help either, the turn ends with its own outcome (CLI: an error line,
+exit 1; ACP: error `-32603` with `data.kind: "context_limit"`). Nothing is rolled back:
+what the turn did stays in the conversation and in the journal, and the session can be
+used (`/compact`, `/reset`, a smaller request).
+
+## Limits of one prompt
+
+| Limit | Default | When it is reached |
+| --- | --- | --- |
+| Model requests (`--max-turns`) | 100 | outcome `max_turns` |
+| Retries of model requests, summed (`--max-retries`) | 20 | outcome `budget_exceeded`, `retries: ...` |
+| Wall time (`--max-wall-secs`) | none | outcome `budget_exceeded`, `wall_time: ...` |
+| Tokens (`--max-turn-tokens`) | none | outcome `budget_exceeded`, `tokens: ...` |
+| Cost (`--max-turn-cost`) | none | outcome `budget_exceeded`, `cost: ...` |
+| The same tool calls with the same input and the same results, in a row (`--loop-limit`) | 8 rounds | outcome `loop_detected` |
+
+The defaults stop only turns that are not getting anywhere: a provider that keeps failing
+(each request is retried up to five times by its client; the cap bounds the sum) and a
+model that repeats itself. A call that is repeated with a result that changes (a log that
+grows, a poll) is not a loop. Wall time, tokens and cost are checked before each model
+request: a request or a tool call that is running is not cut short. A cost cap needs a
+known cost (reported by the server, or a list price); for a model without one the session
+says once that the cap cannot be enforced. A turn that is stopped keeps what it did, and
+the next prompt has its own budget. For `crabagent acp` the flags and variables apply to
+every session of the process; a client cannot set them per session.
 
 ## Project instruction files
 
@@ -665,7 +775,9 @@ secret on the command line needs only `crabagent acp`:
 | `SANDCRAB_CRABD` | Host path of the static `crabd` |
 | `RUST_LOG` | Log filter for stderr |
 
-`--template`, `--templates-dir`, `--network`, `--env`, `--max-turns`, `--max-tokens` and
+`--template`, `--templates-dir`, `--network`, `--env`, `--max-turns`, `--max-tokens`, the
+context and limit flags (`--context-window`, `--compact-at`, `--max-retries`,
+`--max-wall-secs`, `--max-turn-tokens`, `--max-turn-cost`, `--loop-limit`, ...) and
 `--crabd` go before `acp` and mean what they mean for the CLI. The workspace, mount, port,
 prompt and resume flags are not used: sessions say what they need.
 
@@ -782,7 +894,7 @@ conversation id (`x-opencode-session`), so the prompt cache starts again.
 | `agent_message_chunk`, `agent_thought_chunk` | Text and thinking as they stream, with a `messageId` per block |
 | `tool_call` | A call starts: `toolCallId`, `title`, `kind`, `status`, `locations`, `rawInput`, for edits a `diff` in `content`, the tool's name in `_meta.sandcrab.toolName` (for an MCP tool also `mcpServer` and `mcpTool`) |
 | `tool_call_update` | `in_progress` after an approval; `completed` or `failed` with the output as text `content` and as `rawOutput` |
-| `usage_update` | After every model request: `used` (tokens in context), `size` (the window), `cost` |
+| `usage_update` | After every model request: `used` (tokens the conversation takes of the context window), `size` (the window), `cost`. Also after a compaction, then with `_meta.sandcrab.compaction` (`reason` `auto` / `manual` / `overflow`, `messagesBefore`, `messagesAfter`, `tokensBefore`, `tokensAfter`) and the smaller `used` |
 | `current_mode_update` | After `session/set_mode` |
 
 Kinds: `execute` (`bash`, `process_*`), `read` (`file_read`, `list_dir`, `download`), `edit`
@@ -795,10 +907,14 @@ exactly once, also when its turn is cancelled (`failed`).
 included; `_meta.sandcrab.runCostUsd` is the cost since this process started. A cost is what
 the server says it charged when it says so (`usage.cost`, as OpenRouter sends it), else the
 list price of a known Claude model. When neither exists for a model the session used,
-`cost` is left out and `_meta.sandcrab.costKnown` is `false`: no number is made up. `used`
-and the `usage` of the prompt answer are reported on every provider (Chat Completions
-`prompt_tokens`, `completion_tokens` and cached tokens are mapped); `size` is `0` for a model
-whose context window is not known.
+`cost` is left out and `_meta.sandcrab.costKnown` is `false`: no number is made up. When a
+model was served both with and without a reported cost, the unreported part is added at its
+list price. Attempts that failed and were retried are in no total: no provider reports
+them. `used` and the `usage` of the prompt answer are reported on every provider (Chat
+Completions `prompt_tokens`, `completion_tokens` and cached tokens are mapped). `used` is
+the provider's count for the last request plus its answer, `size` the window the session
+works with (see [Context window and compaction](#context-window-and-compaction)); `size` is
+never `0`.
 
 The `session/prompt` answer carries `stopReason` and the turn's token `usage`:
 
@@ -806,10 +922,13 @@ The `session/prompt` answer carries `stopReason` and the turn's token `usage`:
 | :--- | :--- |
 | The model finished | `end_turn` |
 | `--max-turns` model requests used up | `max_turn_requests` |
+| Another limit of the prompt (retries, wall time, tokens, cost) | `max_turn_requests`, with `_meta.sandcrab.stop`: `{"kind": "budget_exceeded", "limit": "retries" \| "wall_time" \| "tokens" \| "cost", "message"}` |
+| The model repeats the same calls with the same results | `max_turn_requests`, with `_meta.sandcrab.stop`: `{"kind": "loop_detected", "message"}` |
+| The conversation does not fit the context window and compacting did not help | JSON-RPC error `-32603`, `data.kind` = `context_limit`. The session stays usable |
 | The model refused | `refusal` |
 | `session/cancel` | `cancelled` |
 | The API rejects the key | JSON-RPC error `-32000` (authentication required) |
-| Another model failure, or the sandbox is lost | JSON-RPC error `-32603`, `data.kind` = `model_error` / `sandbox_lost` |
+| Another model failure, or the sandbox is lost | JSON-RPC error `-32603`, `data.kind` = `model_error` (with `data.class`: `credits`, `model_unavailable`, `rate_limited`, `invalid_request`, `transient`, ...) / `sandbox_lost` |
 
 A prompt is text, embedded text resources and resource links. One prompt runs per session
 at a time; a second one is refused with `-32600`.
@@ -1082,16 +1201,17 @@ Limits of the sweep:
 
 - **Engine and front end.** The conversation lives in a session engine
   (`sandcrab_agent::engine`): one task per session owns the history and the sandbox. A
-  front end sends it operations (`Prompt`, `Cancel`, `Reset`, `Close`) and reads an ordered
+  front end sends it operations (`Prompt`, `Cancel`, `Reset`, `Compact`, `Close`) and reads an ordered
   stream of events (turn started, text and thinking deltas, tool call started and
   finished, usage, turn finished with its timing marks, errors). The REPL and `-p` are one
   consumer of that stream; the tests are another, with a fake model and a fake tool
   executor. The engine has no terminal code.
 - **Session store.** The engine is the only writer of the session's journal. It tracks
-  which messages the journal already holds and, when a turn ends, writes the difference as
-  one record before it reports the turn as finished. Nothing is written during a turn: the
-  history is then not a state a session could resume from (a tool call waits for its
-  result, a rejected request may still be rolled back).
+  which messages the journal already holds and appends the difference as one record after
+  every assistant message and every round of tool results, then closes the turn with a
+  record before it reports the turn as finished. A request the API rejects as invalid
+  (other than as too long) still rolls the turn back; the journal records that as a
+  smaller `base`.
 - **Start-up.** Mounts are checked first, so their errors are immediate. The sandbox is
   then spawned while the session starts: the prompt is ready and the first model request
   leaves without waiting for it, and only the first tool call waits. The banner is printed

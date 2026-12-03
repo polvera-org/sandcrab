@@ -126,7 +126,8 @@ async fn one_shot_session_runs_tools_and_cleans_up() {
     let ev = backend.events();
     assert!(matches!(ev.last(), Some(FakeEvent::Destroyed(_))), "{ev:?}");
 
-    // The session's journal: a header, the turn, the end; it replays to the conversation.
+    // The session's journal: a header, the steps of the turn as they completed (three
+    // answers, two rounds of tool results), the turn, the end; it replays to the conversation.
     let journal = report.journal.expect("the session was saved");
     assert!(
         journal.ends_with(format!("state/agent/sessions/{}.jsonl", report.session_id)),
@@ -139,15 +140,20 @@ async fn one_shot_session_runs_tools_and_cleans_up() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     let types: Vec<&str> = lines.iter().map(|l| l["type"].as_str().unwrap()).collect();
-    assert_eq!(types, ["session", "turn", "end"]);
+    assert_eq!(
+        types,
+        [
+            "session", "step", "step", "step", "step", "step", "turn", "end"
+        ]
+    );
     assert!(lines[0]["system"].as_str().unwrap().contains("/workspace"));
     assert_eq!(
         lines[0]["spec"]["mounts"],
         json!([{"kind": "primary", "workspace": "site", "guest": "/workspace", "read_only": false}])
     );
-    assert_eq!(lines[1]["outcome"], json!({"type": "done"}));
-    assert_eq!(lines[1]["timings"]["steps"].as_array().unwrap().len(), 3);
-    assert_eq!(lines[2]["totals"]["requests"], 3);
+    assert_eq!(lines[6]["outcome"], json!({"type": "done"}));
+    assert_eq!(lines[6]["timings"]["steps"].as_array().unwrap().len(), 3);
+    assert_eq!(lines[7]["totals"]["requests"], 3);
     let stored = sandcrab_agent::store::load(&journal).unwrap();
     assert_eq!(stored.messages[..reqs[2].len()], reqs[2][..]);
     assert_eq!(stored.messages.len(), reqs[2].len() + 1);

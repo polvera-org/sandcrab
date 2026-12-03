@@ -2,9 +2,12 @@
 //! → tool results → model … until `end_turn` or the turn limit.
 //!
 //! History is append-only, so cached prefixes and thinking blocks stay valid across
-//! requests, with three bounded exceptions, each of which keeps the history sendable (and
+//! requests, with four bounded exceptions, each of which keeps the history sendable (and
 //! each of which the session store records, see [`Session::commit`]):
 //!
+//! - **compaction**: before the conversation reaches the end of the model's context
+//!   window, its older part is replaced by a summary (see [`Session::compact`] and
+//!   [`super::compact`]);
 //! - **image elision**: past [`media::MAX_IMAGES_IN_HISTORY`] image blocks, the oldest are
 //!   replaced by text placeholders (see [`Session::bound_images`]);
 //! - **image rejection recovery**: if the API rejects a request over an image, the images
@@ -23,22 +26,27 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
 
+use super::budget::{Budget, TurnGuard};
+use super::compact::{MAX_TOKENS_CONTINUE, cut_index, rebuild, summary_request, summary_text};
+use super::context::{ContextConfig, ContextUsage, Meter, cap_result};
 use super::exec::{CancelToken, ToolCallRef, ToolExecutor};
 use super::history::{
     History, count_images, echo_content, replace_images, short, strip_thinking_from,
+    unanswered_calls,
 };
 use super::timing::{Clock, StepTimings, ToolTiming, TurnTimings};
-use super::{Emitter, EngineConfig, EventKind, InFlight, Notice, TurnOutcome};
+use super::{CompactReason, Emitter, EngineConfig, EventKind, InFlight, Notice, TurnOutcome};
 use crate::cost::UsageTotals;
-use crate::llm::{LlmClient, LlmError, LlmEvent, Request, Response, Usage};
+use crate::llm::{ErrorClass, LlmClient, LlmError, LlmEvent, Request, Response, Usage};
 use crate::media;
-use crate::store::{Record, SessionWriter, TurnRecord, now_ts};
+use crate::store::{
+    BackgroundSync, Compaction, Record, SessionWriter, StepRecord, TurnRecord, now_ts,
+};
 use crate::tools::ToolOutcome;
 
 const MAX_TOKENS_TOOL: &str = "Your response hit the max_tokens limit while writing this tool \
     call, so it was not run. Split the work into smaller steps (for example, write a large file \
     in several parts using file_write with append: true).";
-const MAX_TOKENS_CONTINUE: &str = "(Your previous response was cut off by the max_tokens limit. Continue from where you stopped.)";
 
 /// `(id, name, input)` of a `tool_use` block.
 type Call = (String, String, Value);
@@ -63,6 +71,10 @@ async fn give_up(deadline: Option<tokio::time::Instant>, force: &CancelToken) {
     }
 }
 
+/// The result of a tool call that a resumed journal shows as started and never answered.
+const PROCESS_STOPPED: &str = "the agent process stopped while this tool call was running; \
+    whether it ran, and how far it got, is not known. Check the state before repeating it";
+
 const NOT_STARTED: &str = "the user interrupted the turn before this tool call started; \
     it was not run";
 const ABANDONED: &str = "the user interrupted this tool call; it did not stop in time and \
@@ -83,24 +95,86 @@ pub(crate) struct Session {
     out: Arc<Emitter>,
     turns: u64,
     cancel_wait: Duration,
+    /// What kind of model failure ended the running turn, for [`EventKind::TurnFinished`].
+    failure: Option<ErrorClass>,
+    /// Flushes the step records to the disk off this task. Started with the first one.
+    sync: Option<BackgroundSync>,
+    ctx: ContextConfig,
+    budget: Budget,
+    /// How full the context window is.
+    meter: Meter,
+    /// What the running turn has spent.
+    guard: TurnGuard,
+    /// Where the running turn's messages start: what a rollback removes. A compaction
+    /// moves it to the end of the compacted history.
+    turn_start: usize,
+    /// No more automatic compaction in this turn: one failed, or found nothing to do.
+    auto_off: bool,
+    /// Compact before the next request whatever the meter says (the model stopped because
+    /// its window was full).
+    force_compact: bool,
+    /// The note that a cost cap cannot be enforced was given.
+    cost_warned: bool,
 }
 
-/// What ended the model request of a step.
+/// What ended a model request.
 enum Reply {
-    Cancelled { blocks: usize },
+    Cancelled {
+        blocks: usize,
+    },
     Failed(LlmError),
     Message(Box<Response>),
+    /// The prompt's retry budget is used up.
+    Budget(String),
+}
+
+/// Why a compaction did not happen. The conversation is unchanged.
+enum CompactFail {
+    /// There is nothing old enough to summarise.
+    Nothing,
+    Cancelled,
+    Budget(String),
+    Failed(String),
 }
 
 impl Session {
     pub(crate) fn new(cfg: EngineConfig, out: Arc<Emitter>) -> Self {
+        // A resumed conversation is what the store holds already.
+        let mut history = History::stored(cfg.history);
+        // A journal that stops inside a round of tool calls (the process died there): the
+        // calls are answered as interrupted, so the history can be sent again and the
+        // model knows what it cannot rely on. Written with the next record.
+        let open = unanswered_calls(history.as_slice());
+        if !open.is_empty() {
+            let blocks: Vec<Value> = open
+                .iter()
+                .map(|(id, name)| {
+                    ToolOutcome::harness_error(
+                        id,
+                        name,
+                        Value::Null,
+                        "interrupted",
+                        PROCESS_STOPPED,
+                    )
+                    .result_block()
+                })
+                .collect();
+            history.push(json!({"role": "user", "content": blocks}));
+        }
         Self {
+            meter: Meter::new(&cfg.system, &cfg.tools),
+            ctx: cfg.context,
+            budget: cfg.budget,
+            guard: TurnGuard::new(),
+            turn_start: 0,
+            auto_off: false,
+            force_compact: false,
+            cost_warned: false,
             llm: cfg.llm,
             exec: cfg.exec,
             system: cfg.system,
             tools: cfg.tools,
-            // A resumed conversation is what the store holds already.
-            history: History::stored(cfg.history),
+            history,
             max_turns: cfg.max_turns.max(1),
             usage: cfg.usage,
             store: cfg.store,
@@ -109,6 +183,8 @@ impl Session {
             out,
             turns: cfg.turns,
             cancel_wait: cfg.cancel_wait,
+            failure: None,
+            sync: None,
         }
     }
 
@@ -134,14 +210,65 @@ impl Session {
         }
     }
 
-    /// Bring the journal up to date with the history, as one `turn` record.
+    /// Bring the journal up to date with the history inside a turn, as one `step` record:
+    /// "keep `base` messages, then these". Called whenever the history reached a state
+    /// worth keeping: after an assistant message, after a round of tool results.
     ///
-    /// This is the only point where messages are persisted. During a turn the history is
-    /// not a resumable state (a `tool_use` waits for its result, a rejected request may
-    /// still be rolled back, an image may still be dropped), so nothing is written then;
-    /// at the end of the turn it is sendable again, and whatever the turn did to it
-    /// (appends, and the bounded rewrites of earlier messages) collapses into "keep `base`
-    /// messages, then these". A crash mid-turn loses that turn and nothing else.
+    /// This is on the turn's hot path, so it is one `write` of what changed since the last
+    /// record (not of the history) and no wait for the disk: the record is in the file at
+    /// once, which is what a killed or crashed process leaves behind, and its `fdatasync`
+    /// runs on a blocking thread ([`BackgroundSync`]).
+    ///
+    /// A state between an assistant message and its tool results is written on purpose:
+    /// a resume answers the open calls as interrupted ([`Session::new`]).
+    fn journal_step(&mut self, step: u32) {
+        self.journal(step, None);
+    }
+
+    fn journal(&mut self, step: u32, compaction: Option<Compaction>) {
+        let Some(mut store) = self.store.take() else {
+            return;
+        };
+        let (base, messages) = self.history.pending();
+        if messages.is_empty() && base == self.history.len() && compaction.is_none() {
+            self.store = Some(store);
+            return;
+        }
+        let res = store.append_unsynced(&Record::Step(StepRecord {
+            ts: now_ts(),
+            turn: self.turns,
+            step,
+            model: self.llm.model().to_owned(),
+            base,
+            messages: std::borrow::Cow::Borrowed(messages),
+            totals: self.usage.clone(),
+            compaction,
+        }));
+        match res {
+            Ok(()) => {
+                if let Some(file) = store.sync_file() {
+                    self.sync
+                        .get_or_insert_with(BackgroundSync::start)
+                        .request(file);
+                }
+                self.store = Some(store);
+                self.history.mark_stored();
+            }
+            Err(e) => self.store_failed(&e),
+        }
+    }
+
+    /// The session is closing: wait for a background flush of the journal that is running.
+    /// After this nothing but the session's writer holds the journal.
+    pub(crate) async fn stop_sync(&mut self) {
+        if let Some(mut sync) = self.sync.take() {
+            sync.stop().await;
+        }
+    }
+
+    /// Close the turn in the journal, as one `turn` record: what the steps have not
+    /// written yet (after a rollback, a smaller `base`), the outcome, the usage and the
+    /// timing marks, followed by `fdatasync`. When this returns the whole turn is on disk.
     fn commit(
         &mut self,
         turn: u64,
@@ -188,7 +315,7 @@ impl Session {
 
     /// The session is closing.
     pub(crate) fn end(&mut self) {
-        // A session that never finished a turn has no journal, and gets none now.
+        // A session that never got an answer has no journal, and gets none now.
         if self.store.as_ref().is_some_and(SessionWriter::started) {
             let record = Record::End {
                 ts: now_ts(),
@@ -202,6 +329,7 @@ impl Session {
     /// Forget the conversation (same sandbox, same workspace contents).
     pub(crate) fn reset(&mut self) {
         self.history.clear();
+        self.meter.forget();
         if self.store.as_ref().is_some_and(SessionWriter::started) {
             self.append(&Record::Reset { ts: now_ts() });
         }
@@ -216,16 +344,21 @@ impl Session {
         self.emit(EventKind::TurnStarted { turn });
         let before = self.usage.total();
         let mut timings = TurnTimings::default();
+        self.failure = None;
+        self.guard = TurnGuard::new();
+        self.auto_off = false;
         let (outcome, in_flight) = self.turn_loop(&prompt, stop, &clock, &mut timings).await;
         timings.total_us = clock.now();
         let usage = usage_since(&self.usage.total(), &before);
         self.commit(turn, started, &outcome, in_flight.as_ref(), usage, &timings);
+        let failure = self.failure.take();
         self.emit(EventKind::TurnFinished {
             turn,
             outcome,
             usage,
             timings,
             in_flight,
+            failure,
         });
     }
 
@@ -236,7 +369,7 @@ impl Session {
         clock: &Clock,
         timings: &mut TurnTimings,
     ) -> (TurnOutcome, Option<InFlight>) {
-        let turn_start = self.history.len();
+        self.turn_start = self.history.len();
         // What comes with the prompt goes in front of it as content blocks of the same
         // message: the system prompt, and with it the cached prefix, never changes.
         let mut blocks = Vec::new();
@@ -263,7 +396,15 @@ impl Session {
                 start_us: clock.now(),
                 ..StepTimings::default()
             });
-            let (end, in_flight) = self.step(step, turn_start, stop, clock, timings).await;
+            let (end, in_flight) = match self.before_request(step, stop).await {
+                Some(end) => (Some(end.0), end.1),
+                None => self.step(step, stop, clock, timings).await,
+            };
+            // The step's tool results (or whatever else it left) are in the journal before
+            // the next model request starts.
+            if end.is_none() {
+                self.journal_step(step);
+            }
             if let Some(t) = timings.steps.last_mut() {
                 t.end_us = clock.now();
             }
@@ -277,11 +418,245 @@ impl Session {
         (TurnOutcome::MaxTurns, None)
     }
 
+    /// How full the context window is with the conversation as it is.
+    fn context_usage(&self) -> ContextUsage {
+        ContextUsage {
+            used: self.meter.used(self.history.as_slice()),
+            window: self.meter.window(&self.ctx, self.llm.model()),
+        }
+    }
+
+    /// What is checked before every model request of a turn: the prompt's budget, and
+    /// whether the conversation has to be compacted first. `Some`: the turn ends here.
+    async fn before_request(
+        &mut self,
+        step: u32,
+        stop: &TurnStop,
+    ) -> Option<(TurnOutcome, Option<InFlight>)> {
+        if let Some(msg) = self.guard.exceeded(&self.budget) {
+            return Some(self.over_budget(msg));
+        }
+        if !self.cost_warned
+            && let Some(model) = self.guard.unpriced(&self.budget)
+        {
+            self.cost_warned = true;
+            self.emit(EventKind::Error {
+                message: format!(
+                    "the cost cap cannot be enforced: no price is known for model `{model}` and the server reports none"
+                ),
+            });
+        }
+        let c = self.context_usage();
+        let due = self.force_compact
+            || (!self.auto_off && self.ctx.compact_at(c.window).is_some_and(|at| c.used >= at));
+        if !due {
+            return None;
+        }
+        let reason = if self.force_compact {
+            CompactReason::Overflow
+        } else {
+            CompactReason::Auto
+        };
+        self.force_compact = false;
+        match self.compact(reason, stop, step).await {
+            Ok(()) => None,
+            Err(CompactFail::Nothing) => {
+                self.auto_off = true;
+                None
+            }
+            Err(CompactFail::Failed(why)) => {
+                // The request is sent as it is: if it does not fit, the provider says so
+                // and that path ends the turn cleanly.
+                self.auto_off = true;
+                self.emit(EventKind::Error {
+                    message: format!(
+                        "the conversation could not be compacted ({why}); going on with all of it"
+                    ),
+                });
+                None
+            }
+            Err(CompactFail::Cancelled) => Some((
+                TurnOutcome::Interrupted,
+                Some(InFlight::Model { step, blocks: 0 }),
+            )),
+            Err(CompactFail::Budget(msg)) => Some(self.over_budget(msg)),
+        }
+    }
+
+    fn over_budget(&mut self, msg: String) -> (TurnOutcome, Option<InFlight>) {
+        self.emit(EventKind::Error {
+            message: format!("stopped at a limit of this prompt: {msg}"),
+        });
+        (TurnOutcome::BudgetExceeded(msg), None)
+    }
+
+    /// Count a model response: session totals, the turn's budget, the `Usage` event.
+    /// `covers`: the leading messages of the history its prompt and answer are (`None`
+    /// for a request that was not the conversation itself).
+    fn account(&mut self, step: u32, resp: &Response, covers: Option<usize>) {
+        let served = if resp.model.is_empty() {
+            self.llm.model().to_owned()
+        } else {
+            resp.model.clone()
+        };
+        self.usage.add(&served, &resp.usage);
+        self.guard.spent(&served, &resp.usage);
+        if let Some(n) = covers {
+            self.meter.observe(&resp.usage, n);
+        }
+        self.emit(EventKind::Usage {
+            step,
+            model: served,
+            usage: resp.usage,
+            context: self.context_usage(),
+        });
+    }
+
+    /// Replace the older part of the conversation by a summary that the model writes.
+    ///
+    /// The request for the summary is the conversation up to the cut plus one user message
+    /// ([`super::compact::COMPACT_PROMPT`]), with the session's system prompt and tools:
+    /// the same prefix as the requests before it, so it is read from the provider's cache.
+    /// If that request is itself too long, it is sent once more with tool results cut
+    /// short. Nothing is streamed to the front end; the usage is counted.
+    ///
+    /// On success the history is the summary message and the recent messages
+    /// ([`rebuild`]), the journal has it as one record (a resume replays it and never
+    /// summarises again), and [`EventKind::Compacted`] is emitted. On failure nothing
+    /// changed.
+    async fn compact(
+        &mut self,
+        reason: CompactReason,
+        stop: &TurnStop,
+        step: u32,
+    ) -> Result<(), CompactFail> {
+        let before = self.context_usage();
+        let messages_before = self.history.len();
+        let mut keep = self.ctx.keep_tokens(before.window);
+        if reason != CompactReason::Auto {
+            // Asked for, or the provider says it does not fit whatever the meter says:
+            // compact also a conversation that is far from the threshold.
+            keep = keep.min(before.used / 4);
+        }
+        let Some(k) = cut_index(self.history.as_slice(), keep) else {
+            return Err(CompactFail::Nothing);
+        };
+        let mut clipped = false;
+        let summary = loop {
+            let req = summary_request(&self.history.as_slice()[..k], clipped);
+            match self.summarise(&req, stop).await {
+                Reply::Message(resp) => {
+                    self.account(step, &resp, None);
+                    match summary_text(&resp.content) {
+                        Some(s) => break s,
+                        None => {
+                            return Err(CompactFail::Failed(
+                                "the model returned no summary".into(),
+                            ));
+                        }
+                    }
+                }
+                Reply::Failed(e) if !clipped && e.class() == ErrorClass::ContextTooLong => {
+                    clipped = true;
+                }
+                Reply::Failed(e) => return Err(CompactFail::Failed(e.to_string())),
+                Reply::Cancelled { .. } => return Err(CompactFail::Cancelled),
+                Reply::Budget(msg) => return Err(CompactFail::Budget(msg)),
+            }
+        };
+        let new = rebuild(self.history.as_slice(), k, &summary);
+        self.history.replace(new);
+        self.meter.forget();
+        self.turn_start = self.history.len();
+        let after = self.context_usage();
+        self.journal(
+            step,
+            Some(Compaction {
+                reason: reason.as_str().to_owned(),
+                messages_before,
+                messages_after: self.history.len(),
+                tokens_before: before.used,
+                tokens_after: after.used,
+            }),
+        );
+        self.emit(EventKind::Compacted {
+            reason,
+            messages_before,
+            messages_after: self.history.len(),
+            tokens_before: before.used,
+            tokens_after: after.used,
+            window: after.window,
+        });
+        Ok(())
+    }
+
+    /// [`Op::Compact`](super::Op::Compact): compact now, between turns.
+    pub(crate) async fn run_compact(&mut self, stop: &TurnStop) {
+        self.guard = TurnGuard::new();
+        let message = match self.compact(CompactReason::Manual, stop, 0).await {
+            Ok(()) => return,
+            Err(CompactFail::Nothing) => {
+                "nothing to compact: the conversation is too short to summarise".to_owned()
+            }
+            Err(CompactFail::Cancelled) => {
+                "compaction cancelled: the conversation is unchanged".to_owned()
+            }
+            Err(CompactFail::Budget(why) | CompactFail::Failed(why)) => {
+                format!("compaction failed, the conversation is unchanged: {why}")
+            }
+        };
+        self.emit(EventKind::Error { message });
+    }
+
+    /// Send `messages` (a request for a summary) and wait for the answer. Only retries are
+    /// reported to the front end.
+    async fn summarise(&mut self, messages: &[Value], stop: &TurnStop) -> Reply {
+        let mut stream = self.llm.send(&Request {
+            system: &self.system,
+            tools: &self.tools,
+            messages,
+        });
+        loop {
+            let ev = tokio::select! {
+                biased;
+                () = stop.cancel.cancelled() => {
+                    drop(stream);
+                    return Reply::Cancelled { blocks: 0 };
+                }
+                ev = stream.next() => ev,
+            };
+            match ev {
+                Some(Ok(LlmEvent::Retry {
+                    attempt,
+                    wait,
+                    reason,
+                })) => {
+                    if let Some(msg) = self.guard.retried(&self.budget) {
+                        drop(stream);
+                        return Reply::Budget(msg);
+                    }
+                    self.emit(EventKind::Retry {
+                        attempt,
+                        wait,
+                        reason,
+                    });
+                }
+                Some(Ok(LlmEvent::Done(resp))) => return Reply::Message(resp),
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Reply::Failed(e),
+                None => {
+                    return Reply::Failed(LlmError::Stream(
+                        "the model stream ended without a result".into(),
+                    ));
+                }
+            }
+        }
+    }
+
     /// One model request and its tool calls. `Some(outcome)` ends the turn.
     async fn step(
         &mut self,
         step: u32,
-        turn_start: usize,
         stop: &TurnStop,
         clock: &Clock,
         timings: &mut TurnTimings,
@@ -289,15 +664,35 @@ impl Session {
         let model = self.llm.model().to_owned();
         let mut block_stops: HashMap<String, u64> = HashMap::new();
         let mut retried = false;
+        let mut compacted = false;
+        // Why compacting after a "context too long" answer did not help.
+        let mut not_compacted: Option<String> = None;
         let reply = loop {
             let t = timings.steps.last_mut().expect("step pushed");
             let r = self.request(stop, clock, t, &mut block_stops).await;
             match r {
                 // One automatic retry per request, without the images.
-                Reply::Failed(e) if !retried && e.is_image_rejection() => {
+                Reply::Failed(e) if !retried && e.class() == ErrorClass::ImageRejected => {
                     retried = true;
-                    if self.drop_rejected_images(turn_start, &e) {
+                    if self.drop_rejected_images(self.turn_start, &e) {
                         continue;
+                    }
+                    break Reply::Failed(e);
+                }
+                // The provider says the conversation is too long for the model: whatever
+                // the window was taken to be, it is smaller. Compact and send again, once.
+                Reply::Failed(e) if !compacted && e.class() == ErrorClass::ContextTooLong => {
+                    compacted = true;
+                    let used = self.meter.used(self.history.as_slice());
+                    self.meter.learn_overflow(&self.ctx, &model, used);
+                    match self.compact(CompactReason::Overflow, stop, step).await {
+                        Ok(()) => continue,
+                        Err(CompactFail::Cancelled) => break Reply::Cancelled { blocks: 0 },
+                        Err(CompactFail::Budget(msg)) => break Reply::Budget(msg),
+                        Err(CompactFail::Nothing) => {
+                            not_compacted = Some("there is nothing left to summarise".into());
+                        }
+                        Err(CompactFail::Failed(why)) => not_compacted = Some(why),
                     }
                     break Reply::Failed(e);
                 }
@@ -311,30 +706,46 @@ impl Session {
                     Some(InFlight::Model { step, blocks }),
                 );
             }
+            Reply::Budget(msg) => {
+                let (outcome, in_flight) = self.over_budget(msg);
+                return (Some(outcome), in_flight);
+            }
+            // Too long for the model even after compacting. The turn's finished rounds
+            // stay (their effects in the sandbox are real, and they are in the journal);
+            // the session goes on, and the outcome says what happened.
+            Reply::Failed(e) if e.class() == ErrorClass::ContextTooLong => {
+                self.failure = Some(ErrorClass::ContextTooLong);
+                let why = match not_compacted {
+                    Some(why) => format!("compacting it did not work: {why}"),
+                    None => "it was compacted and is still too long".to_owned(),
+                };
+                let msg = format!(
+                    "the conversation does not fit the model's context window, and {why}. Nothing was removed: what this turn did is kept. The provider said: {e}"
+                );
+                self.emit(EventKind::Error {
+                    message: msg.clone(),
+                });
+                return (Some(TurnOutcome::ContextFull(msg)), None);
+            }
             Reply::Failed(e) => {
                 let msg = e.to_string();
                 self.emit(EventKind::Error {
                     message: msg.clone(),
                 });
-                if e.is_request_rejection() {
-                    self.rollback(turn_start, e.is_image_rejection());
+                // Only a request the API refused as invalid is undone: sending it again
+                // fails the same way. A key, a missing model, an empty account or a server
+                // in trouble say nothing against the history, which stays.
+                let class = e.class();
+                self.failure = Some(class);
+                match class {
+                    ErrorClass::InvalidRequest => self.rollback(self.turn_start, false),
+                    ErrorClass::ImageRejected => self.rollback(self.turn_start, true),
+                    _ => {}
                 }
                 return (Some(TurnOutcome::Failed(msg)), None);
             }
             Reply::Message(r) => *r,
         };
-        let served = if resp.model.is_empty() {
-            model
-        } else {
-            resp.model.clone()
-        };
-        self.usage.add(&served, &resp.usage);
-        self.emit(EventKind::Usage {
-            step,
-            model: served,
-            usage: resp.usage,
-        });
-
         let content = echo_content(&resp.content);
         let calls: Vec<Call> = content
             .iter()
@@ -351,8 +762,19 @@ impl Session {
             self.history
                 .push(json!({"role": "assistant", "content": content}));
         }
+        // The provider's count covers the request and this answer.
+        self.account(step, &resp, Some(self.history.len()));
+        // The prompt and the model's answer are in the journal before any tool runs.
+        self.journal_step(step);
 
-        match resp.stop_reason.as_deref().unwrap_or("end_turn") {
+        let mut stop_reason = resp.stop_reason.as_deref().unwrap_or("end_turn");
+        if stop_reason == "model_context_window_exceeded" {
+            // The answer was cut where the window ended: handled like a cut at
+            // `max_tokens`, after making room.
+            self.force_compact = true;
+            stop_reason = "max_tokens";
+        }
+        match stop_reason {
             "refusal" => {
                 if !calls.is_empty() {
                     let results =
@@ -407,6 +829,12 @@ impl Session {
                 if let Some(msg) = lost.or_else(|| fatal_message(&results)) {
                     return (Some(TurnOutcome::SandboxLost(msg)), None);
                 }
+                if let Some(msg) = self.guard.round(&self.budget, &results) {
+                    self.emit(EventKind::Error {
+                        message: format!("stopped, the model is going in circles: {msg}"),
+                    });
+                    return (Some(TurnOutcome::LoopDetected(msg)), None);
+                }
                 (None, None)
             }
             _ => (Some(TurnOutcome::Done), None),
@@ -415,7 +843,7 @@ impl Session {
 
     /// Send the history and follow the stream to its end, forwarding progress as events.
     async fn request(
-        &self,
+        &mut self,
         stop: &TurnStop,
         clock: &Clock,
         t: &mut StepTimings,
@@ -484,6 +912,10 @@ impl Session {
                     wait,
                     reason,
                 } => {
+                    if let Some(msg) = self.guard.retried(&self.budget) {
+                        drop(stream);
+                        return Reply::Budget(msg);
+                    }
                     // The failed attempt's output is void: its marks go with it.
                     t.void_attempt();
                     blocks = 0;
@@ -588,6 +1020,7 @@ impl Session {
     /// After an image rejection, the images left in history go too.
     fn rollback(&mut self, turn_start: usize, image: bool) {
         self.history.truncate(turn_start);
+        self.meter.forget();
         if image {
             self.history.edit(|m| {
                 let first = replace_images(m, 0, 0, "removed after the API rejected a request")?;
@@ -642,6 +1075,10 @@ impl Session {
             Some(Err(m)) => Some(m),
         };
 
+        // What one result of this round may take of the conversation.
+        let cap = self
+            .ctx
+            .result_cap(self.meter.window(&self.ctx, self.llm.model()), calls.len());
         let mut set = JoinSet::new();
         if !interrupted && lost.is_none() {
             for (i, (id, name, input)) in calls.iter().enumerate() {
@@ -677,6 +1114,9 @@ impl Session {
                     let mut o =
                         ToolOutcome::from_dispatch(&id, &name, input, reply, start.elapsed());
                     attach_media(&*exec, &mut o, &token).await;
+                    // Whatever the tool is (the sandbox's, a host's MCP server), its
+                    // result cannot fill the window: the middle is cut out and says so.
+                    cap_result(&mut o.output, cap);
                     let end = Instant::now();
                     o.elapsed = end.duration_since(start);
                     (i, o, start, end)

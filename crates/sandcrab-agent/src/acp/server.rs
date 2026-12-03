@@ -193,6 +193,8 @@ pub struct ServerOptions {
     pub permission_timeout: Duration,
     /// Model calls per prompt turn.
     pub max_turns: u32,
+    /// The context window and what one prompt may spend, for every session.
+    pub limits: engine::Limits,
     /// How long connecting to a session's MCP servers may take (they are connected at the
     /// same time): the longest `session/new` waits for them.
     pub mcp_connect_timeout: Duration,
@@ -210,6 +212,7 @@ impl Default for ServerOptions {
             default_mode: Mode::Ask,
             permission_timeout: Duration::from_secs(600),
             max_turns: 100,
+            limits: engine::Limits::default(),
             mcp_connect_timeout: mcp::CONNECT_TIMEOUT,
             mcp_call_timeout: mcp::CALL_TIMEOUT,
             process_start: None,
@@ -326,7 +329,12 @@ async fn pump(
             } => {
                 tracing::warn!(session = %session.id, attempt, "model request retried: {reason}");
             }
-            EventKind::TurnFinished { outcome, usage, .. } => {
+            EventKind::TurnFinished {
+                outcome,
+                usage,
+                failure,
+                ..
+            } => {
                 for u in mapper.close_open() {
                     if let Some(id) = u["toolCallId"].as_str() {
                         gate.announced().remove(id);
@@ -340,7 +348,7 @@ async fn pump(
                 if let Some(id) = active {
                     let result = match broken {
                         Some(m) => Err(sandbox_error(&m)),
-                        None => map::prompt_result(&outcome, &usage),
+                        None => map::prompt_result(&outcome, &usage, failure),
                     };
                     conn.respond(&id, result);
                 }
@@ -687,6 +695,8 @@ impl Shared {
         let mut cfg = EngineConfig::new(llm.clone(), exec, system.clone(), tools);
         cfg.session_id.clone_from(&id);
         cfg.max_turns = self.opts.max_turns.max(1);
+        cfg.context = self.opts.limits.context.clone();
+        cfg.budget = self.opts.limits.budget.clone();
         cfg.preamble = found.render();
         cfg.process_start = self.opts.process_start;
         let mut prior = UsageTotals::default();

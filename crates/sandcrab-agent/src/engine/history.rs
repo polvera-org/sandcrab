@@ -58,6 +58,19 @@ impl History {
         first
     }
 
+    /// Replace the conversation (a compaction). The leading messages that are the same
+    /// stay stored; the rest is written with the next record.
+    pub(crate) fn replace(&mut self, messages: Vec<Value>) {
+        let same = self
+            .messages
+            .iter()
+            .zip(&messages)
+            .take_while(|(a, b)| a == b)
+            .count();
+        self.stored = self.stored.min(same);
+        self.messages = messages;
+    }
+
     /// What the store lacks: how many leading messages it has, and the ones after them.
     pub(crate) fn pending(&self) -> (usize, &[Value]) {
         (self.stored, &self.messages[self.stored..])
@@ -67,6 +80,26 @@ impl History {
     pub(crate) fn mark_stored(&mut self) {
         self.stored = self.messages.len();
     }
+}
+
+/// The `(id, name)` of the tool calls of the last message when nothing answers them: the
+/// history then cannot be sent (every `tool_use` needs its `tool_result`). That is how a
+/// journal ends whose process died while a round of tool calls was running.
+#[must_use]
+pub fn unanswered_calls(messages: &[Value]) -> Vec<(String, String)> {
+    let Some(last) = messages.last().filter(|m| m["role"] == "assistant") else {
+        return Vec::new();
+    };
+    last["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|b| b["type"] == "tool_use")
+        .map(|b| {
+            let s = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
+            (s("id"), s("name"))
+        })
+        .collect()
 }
 
 /// What to send back for an assistant turn: the content as produced, except that after a

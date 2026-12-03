@@ -93,6 +93,7 @@ pub async fn main(cli: Cli, args: AcpArgs, started: Instant) -> anyhow::Result<u
         mcp_connect_timeout: Duration::from_secs(args.mcp_connect_timeout_secs.max(1)),
         mcp_call_timeout: Duration::from_secs(args.mcp_call_timeout_secs.max(1)),
         max_turns: cli.max_turns,
+        limits: cli.limits(),
         process_start: Some(started),
         ending: Some(ending.clone()),
     };

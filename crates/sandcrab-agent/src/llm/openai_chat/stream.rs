@@ -161,7 +161,7 @@ impl ChatAccumulator {
                 let id = tc["id"]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .map_or_else(|| format!("call_{block}"), str::to_owned);
+                    .map_or_else(|| crate::llm::synthetic_call_id(block), str::to_owned);
                 self.resp.content.push(json!({
                     "type": "tool_use",
                     "id": id,
@@ -698,7 +698,21 @@ mod tests {
             json!({"tool_calls": [{"index": 0, "function": {"name": "bash", "arguments": "{}"}}]});
         let r = feed(&[delta(call.clone(), Some("stop"))]).unwrap();
         assert_eq!(r.stop_reason.as_deref(), Some("tool_use"));
-        assert_eq!(r.content[0]["id"], "call_0", "a missing id is filled in");
+        // A missing id is filled in, and never with one an earlier response already used:
+        // the history, the tool-call updates and the permission gate are keyed by it.
+        let id = |r: &Response| r.content[0]["id"].as_str().unwrap().to_owned();
+        let again = feed(&[delta(call.clone(), Some("stop"))]).unwrap();
+        assert!(
+            id(&r).starts_with("call_") && id(&r).ends_with("_0"),
+            "{}",
+            id(&r)
+        );
+        assert_ne!(id(&r), id(&again), "synthetic ids repeat across responses");
+        let two = json!({"tool_calls": [
+            {"index": 0, "function": {"name": "bash", "arguments": "{}"}},
+            {"index": 1, "function": {"name": "bash", "arguments": "{}"}}]});
+        let r2 = feed(&[delta(two, Some("tool_calls"))]).unwrap();
+        assert_ne!(r2.content[0]["id"], r2.content[1]["id"]);
 
         // Cut before any finish reason: an error (retried by the client).
         let e = feed(&[delta(json!({"content": "par"}), None)]).unwrap_err();
