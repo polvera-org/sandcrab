@@ -49,7 +49,9 @@ pub use config::{
     CRABD_ENV, DockerConfig, DockerLimits, DockerTransport, TRANSPORT_ENV, check_static_crabd,
     default_crabd_path, default_state_dir,
 };
-pub use reap::{Owner, ReapReport, ReapScope, ReapedContainer, boot_id, state_dir_key};
+pub use reap::{
+    Owner, ReapReport, ReapScope, ReapedContainer, boot_id, process_start, state_dir_key,
+};
 
 /// Pre-rename name of [`DockerBackend`]; kept for one release.
 #[deprecated(note = "renamed to `DockerBackend`")]
