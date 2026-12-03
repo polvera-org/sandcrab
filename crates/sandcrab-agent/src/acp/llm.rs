@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use crate::llm::{LlmClient, LlmStream, Request};
+use crate::llm::{LlmClient, LlmStream, ProviderId, Request};
 
 /// `s` for the life of the process. [`LlmClient::model`] hands out a borrowed id, which a
 /// client that can change cannot borrow from itself; ids are interned instead (one small
@@ -57,6 +57,10 @@ impl SwitchLlm {
 impl LlmClient for SwitchLlm {
     fn model(&self) -> &str {
         self.current.read().expect("lock").model
+    }
+
+    fn provider(&self) -> ProviderId {
+        self.current.read().expect("lock").client.provider()
     }
 
     fn send(&self, req: &Request<'_>) -> LlmStream {

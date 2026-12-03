@@ -1020,6 +1020,25 @@ mod tests {
         assert!(u[0].get("cost").is_none());
         assert_eq!(u[0]["size"], 0);
         assert_eq!(u[0]["_meta"]["sandcrab"]["costKnown"], false);
+        // A model no price table knows, whose server says what it charged (OpenRouter's
+        // `usage.cost`): that is the cost.
+        let mut m = Mapper::new("/w", UsageTotals::default());
+        let u = m.updates(
+            &EventKind::Usage {
+                step: 1,
+                model: "openai/gpt-5.4-nano".into(),
+                usage: Usage {
+                    input_tokens: 100,
+                    output_tokens: 7,
+                    cost_nanousd: Some(41_600),
+                    ..Usage::default()
+                },
+            },
+            &never,
+        );
+        let said = u[0]["cost"]["amount"].as_f64().unwrap();
+        assert!((said - 0.000_041_6).abs() < 1e-12, "{said}");
+        assert_eq!(u[0]["_meta"]["sandcrab"]["costKnown"], true);
     }
 
     #[test]

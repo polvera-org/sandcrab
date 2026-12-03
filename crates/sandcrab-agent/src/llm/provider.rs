@@ -252,6 +252,50 @@ impl ResolvedProvider {
     }
 }
 
+/// Why [`resolve`] could not settle a provider. The two sign-in cases are their own
+/// variants: a front end without a terminal (`crabagent acp`) answers them with
+/// "authentication required" and names the variable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveError {
+    /// No provider is named and none of the hosted providers' keys is set.
+    NoKey,
+    /// The provider is settled and the variable its key is read from is unset.
+    MissingKey {
+        provider: ProviderArg,
+        key_env: String,
+    },
+    /// Everything else: an unknown provider, two keys and no choice, no base URL, no model.
+    Invalid(String),
+}
+
+impl std::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoKey => write!(
+                f,
+                "no API key: set {ANTHROPIC_KEY_ENV}, {OPENCODE_KEY_ENV} or \
+                 {OPENROUTER_KEY_ENV} (environment or .env), or name a provider with \
+                 --provider"
+            ),
+            Self::MissingKey { provider, key_env } => write!(
+                f,
+                "{key_env} is not set (the key for provider {}): export it or put it in a \
+                 .env file",
+                provider.name()
+            ),
+            Self::Invalid(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for ResolveError {}
+
+impl From<String> for ResolveError {
+    fn from(m: String) -> Self {
+        Self::Invalid(m)
+    }
+}
+
 /// Settle provider, base URL, key and model. `lookup` reads a variable (process
 /// environment, then `.env`); empty values count as unset.
 ///
@@ -262,7 +306,7 @@ impl ResolvedProvider {
 pub fn resolve(
     req: &ProviderRequest<'_>,
     lookup: &dyn Fn(&str) -> Option<String>,
-) -> Result<ResolvedProvider, String> {
+) -> Result<ResolvedProvider, ResolveError> {
     let get = |k: &str| lookup(k).filter(|v| !v.trim().is_empty());
     let flag = |v: Option<&str>| {
         v.map(str::trim)
@@ -284,7 +328,8 @@ pub fn resolve(
             return Err(format!(
                 "a base URL is set (--base-url / {BASE_URL_ENV}) but no provider: name the API \
                  it speaks with --provider {PROVIDER_NAMES} (or {PROVIDER_ENV})"
-            ));
+            )
+            .into());
         }
         None => {
             let set: Vec<(ProviderArg, &str)> = HOSTED
@@ -295,13 +340,7 @@ pub fn resolve(
                 // Unchanged from before provider selection existed: not announced.
                 [(ProviderArg::Anthropic, _)] => (ProviderArg::Anthropic, false),
                 [(p, _)] => (*p, true),
-                [] => {
-                    return Err(format!(
-                        "no API key: set {ANTHROPIC_KEY_ENV}, {OPENCODE_KEY_ENV} or \
-                         {OPENROUTER_KEY_ENV} (environment or .env), or name a provider with \
-                         --provider"
-                    ));
-                }
+                [] => return Err(ResolveError::NoKey),
                 many => {
                     let vars: Vec<&str> = many.iter().map(|(_, v)| *v).collect();
                     let names: Vec<&str> = many.iter().map(|(p, _)| p.name()).collect();
@@ -310,7 +349,8 @@ pub fn resolve(
                          {PROVIDER_ENV})",
                         vars.join(", "),
                         names.join("|")
-                    ));
+                    )
+                    .into());
                 }
             }
         }
@@ -322,10 +362,7 @@ pub fn resolve(
         .unwrap_or_else(|| provider.default_key_env().to_owned());
     let key = get(&key_env).map(Secret::new);
     if key.is_none() && (provider.key_required() || key_env_named.is_some()) {
-        return Err(format!(
-            "{key_env} is not set (the key for provider {}): export it or put it in a .env file",
-            provider.name()
-        ));
+        return Err(ResolveError::MissingKey { provider, key_env });
     }
 
     let base_url = base_url_given
@@ -344,9 +381,7 @@ pub fn resolve(
             )
         })?;
     if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
-        return Err(format!(
-            "base URL `{base_url}` must start with http:// or https://"
-        ));
+        return Err(format!("base URL `{base_url}` must start with http:// or https://").into());
     }
 
     let model = flag(req.model)
@@ -480,7 +515,9 @@ mod tests {
         assert_eq!(p.model, anthropic::DEFAULT_MODEL);
 
         // Only anthropic has a default model.
-        let e = resolve(&req(None), &env(&[(OPENCODE_KEY_ENV, KEY)])).unwrap_err();
+        let e = resolve(&req(None), &env(&[(OPENCODE_KEY_ENV, KEY)]))
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("provider opencode has no default model"), "{e}");
         let with_model = ProviderRequest {
             model: Some("kimi-k3"),
@@ -500,7 +537,7 @@ mod tests {
         );
 
         let both = [(ANTHROPIC_KEY_ENV, "sk-ant-x"), (OPENCODE_KEY_ENV, KEY)];
-        let e = resolve(&req(None), &env(&both)).unwrap_err();
+        let e = resolve(&req(None), &env(&both)).unwrap_err().to_string();
         assert!(
             e.contains("more than one API key") && e.contains("--provider anthropic|opencode"),
             "{e}"
@@ -521,7 +558,7 @@ mod tests {
 
         // OpenRouter: its key selects it, and it has no default model.
         let or = [(OPENROUTER_KEY_ENV, KEY)];
-        let e = resolve(&req(None), &env(&or)).unwrap_err();
+        let e = resolve(&req(None), &env(&or)).unwrap_err().to_string();
         assert!(e.contains("no default model"), "{e}");
         let r = ProviderRequest {
             model: Some("vendor/model"),
@@ -532,9 +569,11 @@ mod tests {
         assert_eq!(p.base_url, OPENROUTER_BASE_URL);
         assert!(p.inferred);
 
-        let e = resolve(&req(None), &env(&[])).unwrap_err();
+        let e = resolve(&req(None), &env(&[])).unwrap_err().to_string();
         assert!(e.contains("no API key"), "{e}");
-        let e = resolve(&req(None), &env(&[(PROVIDER_ENV, "bedrock")])).unwrap_err();
+        let e = resolve(&req(None), &env(&[(PROVIDER_ENV, "bedrock")]))
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("unknown provider `bedrock`"), "{e}");
     }
 
@@ -570,7 +609,7 @@ mod tests {
             model: Some("m"),
             api_key_env: Some("NOPE"),
         };
-        let e = resolve(&r, &env(&vars)).unwrap_err();
+        let e = resolve(&r, &env(&vars)).unwrap_err().to_string();
         assert!(e.contains("NOPE is not set"), "{e}");
     }
 
@@ -578,13 +617,13 @@ mod tests {
     fn openai_compatible_needs_url_and_model_but_not_a_key() {
         let none = env(&[]);
         let r = req(Some(ProviderArg::OpenAiCompatible));
-        let e = resolve(&r, &none).unwrap_err();
+        let e = resolve(&r, &none).unwrap_err().to_string();
         assert!(e.contains("needs a base URL"), "{e}");
         let r = ProviderRequest {
             base_url: Some("http://127.0.0.1:11434/v1"),
             ..r
         };
-        let e = resolve(&r, &none).unwrap_err();
+        let e = resolve(&r, &none).unwrap_err().to_string();
         assert!(e.contains("no default model"), "{e}");
         let r = ProviderRequest {
             model: Some("qwen"),
@@ -600,7 +639,9 @@ mod tests {
             base_url: Some("http://127.0.0.1:11434/v1"),
             ..ProviderRequest::default()
         };
-        let e = resolve(&r, &env(&[(ANTHROPIC_KEY_ENV, "k")])).unwrap_err();
+        let e = resolve(&r, &env(&[(ANTHROPIC_KEY_ENV, "k")]))
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("no provider"), "{e}");
         let r = ProviderRequest {
             provider: Some(ProviderArg::OpenAiCompatible),
@@ -608,9 +649,16 @@ mod tests {
             model: Some("m"),
             api_key_env: None,
         };
-        assert!(resolve(&r, &none).unwrap_err().contains("http://"));
+        assert!(
+            resolve(&r, &none)
+                .unwrap_err()
+                .to_string()
+                .contains("http://")
+        );
         // Hosted providers always need their key.
-        let e = resolve(&req(Some(ProviderArg::Opencode)), &none).unwrap_err();
+        let e = resolve(&req(Some(ProviderArg::Opencode)), &none)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("OPENCODE_API_KEY is not set"), "{e}");
     }
 

@@ -1,5 +1,6 @@
-//! The real [`Host`]: Claude over the Anthropic API, tools in a Sandcrab sandbox on the
-//! backend the operator chose, the session's directories mounted at their own paths.
+//! The real [`Host`]: a model at the provider the environment names (the same selection as
+//! the command line, [`crate::llm::provider`]), tools in a Sandcrab sandbox on the backend
+//! the operator chose, the session's directories mounted at their own paths.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -15,11 +16,14 @@ use crate::cli::{AcpArgs, Cli, DEFAULT_TEMPLATE};
 use crate::engine::SandboxExecutor;
 use crate::engine::exec::fake::FakeExecutor;
 use crate::llm::LlmClient;
-use crate::llm::anthropic::{AnthropicClient, AnthropicConfig, DEFAULT_MODEL};
+use crate::llm::provider::{
+    self, ClientOptions, ProviderArg, ResolveError, ResolvedProvider, WireApi,
+};
 use crate::session::build_sandcrab_with;
 
-/// Model ids offered as values of the `model` option, besides the configured one. Any other
-/// well-formed id is accepted too: the provider decides whether it exists.
+/// Model ids offered as values of the `model` option on the Anthropic API, besides the
+/// configured one. Other providers offer the configured one only: their catalogues are
+/// theirs. Any other well-formed id is accepted too: the provider decides whether it exists.
 pub const KNOWN_MODELS: [&str; 4] = [
     "claude-sonnet-5-5",
     "claude-opus-5-5",
@@ -31,8 +35,10 @@ pub const KNOWN_MODELS: [&str; 4] = [
 pub struct SandboxHost {
     cli: Cli,
     fake_executor: bool,
-    api_key: Option<String>,
-    base_url: Option<String>,
+    /// Settled once, when the process starts. A sign-in problem is kept, not fatal: the
+    /// client hears it as "authentication required" when it opens a session.
+    provider: Result<ResolvedProvider, ResolveError>,
+    options: ClientOptions,
     state_root: Option<PathBuf>,
     sessions_dir: Option<PathBuf>,
     /// One `Sandcrab` per open session: its mount policy allows that session's directories
@@ -44,7 +50,8 @@ impl std::fmt::Debug for SandboxHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SandboxHost")
             .field("backend", &self.cli.backend)
-            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            // `ResolvedProvider` keeps its key out of `Debug`.
+            .field("provider", &self.provider)
             .field("sessions_dir", &self.sessions_dir)
             .finish_non_exhaustive()
     }
@@ -55,9 +62,13 @@ fn env(name: &str) -> Option<String> {
 }
 
 impl SandboxHost {
-    /// Reads `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL` from the environment, and only
-    /// from there: a host program hands this process its exact environment, so no `.env`
-    /// file is looked for.
+    /// Settles the provider like the command line does (flags, then `CRABAGENT_*`, then
+    /// the provider's defaults), with one difference: variables are read from the
+    /// environment only. A host program hands this process its exact environment, so no
+    /// `.env` file is looked for.
+    ///
+    /// A provider that cannot be settled for another reason than a missing key (an unknown
+    /// name, no base URL, no model) is an error here: no session could ever work.
     pub fn new(cli: Cli, args: &AcpArgs) -> anyhow::Result<Self> {
         if !args.fake_executor && cli.backend.is_none() {
             anyhow::bail!(
@@ -74,11 +85,24 @@ impl SandboxHost {
             .sessions_dir
             .clone()
             .or_else(|| state_root.as_deref().map(crate::store::sessions_dir));
+        let provider = match provider::resolve(&cli.provider_request(), &env) {
+            Err(ResolveError::Invalid(e)) => anyhow::bail!("{e}"),
+            other => other,
+        };
+        match &provider {
+            // Anthropic by its own key needs no announcement, as on the command line.
+            Ok(p) if p.inferred || p.provider != ProviderArg::Anthropic => {
+                eprintln!("crabagent: {}", p.notice());
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("no session can start: {}", auth_message(e)),
+        }
+        let options = cli.client_options(&env);
         Ok(Self {
             cli,
             fake_executor: args.fake_executor,
-            api_key: env("ANTHROPIC_API_KEY"),
-            base_url: env("ANTHROPIC_BASE_URL"),
+            provider,
+            options,
             state_root,
             sessions_dir,
             live: Mutex::default(),
@@ -118,6 +142,26 @@ impl SandboxHost {
     }
 }
 
+/// What the client is told, after "Authentication required: ", when there is nothing to
+/// sign in with. Names the variable this process expected, never a value.
+fn auth_message(e: &ResolveError) -> String {
+    match e {
+        ResolveError::MissingKey { provider, key_env } => format!(
+            "{key_env} is not set in the agent's environment (the key for provider {})",
+            provider.name()
+        ),
+        ResolveError::NoKey => format!(
+            "no API key in the agent's environment: set {}, {} or {}, or name a provider \
+             with {}",
+            provider::ANTHROPIC_KEY_ENV,
+            provider::OPENCODE_KEY_ENV,
+            provider::OPENROUTER_KEY_ENV,
+            provider::PROVIDER_ENV
+        ),
+        ResolveError::Invalid(m) => m.clone(),
+    }
+}
+
 fn mode_of(read_only: bool) -> MountMode {
     if read_only {
         MountMode::ReadOnly
@@ -129,41 +173,39 @@ fn mode_of(read_only: bool) -> MountMode {
 #[async_trait]
 impl Host for SandboxHost {
     fn default_model(&self) -> String {
-        self.cli
-            .model
-            .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_owned())
+        match &self.provider {
+            Ok(p) => p.model.clone(),
+            // Never used for a request: `llm` refuses first.
+            Err(_) => self.cli.model.clone().unwrap_or_default(),
+        }
     }
 
     fn models(&self) -> Vec<String> {
         let first = self.default_model();
         let mut out = vec![first.clone()];
-        for m in KNOWN_MODELS {
-            if m != first {
-                out.push(m.to_owned());
-            }
+        if matches!(&self.provider, Ok(p) if p.provider.wire() == WireApi::AnthropicMessages) {
+            out.extend(
+                KNOWN_MODELS
+                    .into_iter()
+                    .filter(|m| *m != first)
+                    .map(str::to_owned),
+            );
         }
         out
     }
 
+    /// The settled provider with `model` in place of the configured one: a switch of model
+    /// keeps the provider, its base URL and its key.
     fn llm(&self, model: &str) -> Result<Arc<dyn LlmClient>, RpcError> {
-        let Some(key) = &self.api_key else {
-            return Err(RpcError::auth_required(
-                "Authentication required: ANTHROPIC_API_KEY is not set in the agent's environment",
-            ));
+        let chosen = match &self.provider {
+            Ok(p) => ResolvedProvider {
+                model: model.to_owned(),
+                ..p.clone()
+            },
+            Err(e) => return Err(RpcError::auth_required(auth_message(e))),
         };
-        let mut cfg = AnthropicConfig::new(key.clone(), model);
-        if let Some(n) = self.cli.max_tokens {
-            cfg.max_tokens = n;
-        }
-        cfg.effort.clone_from(&self.cli.effort);
-        cfg.fallback = !self.cli.no_fallback;
-        if let Some(url) = &self.base_url {
-            cfg.base_url.clone_from(url);
-        }
-        let client = AnthropicClient::new(cfg)
-            .map_err(|e| RpcError::internal(format!("cannot set up the model client: {e}")))?;
-        Ok(Arc::new(client))
+        provider::build_client(&chosen, &self.options)
+            .map_err(|e| RpcError::internal(format!("cannot set up the model client: {e}")))
     }
 
     fn sessions_dir(&self) -> Option<PathBuf> {

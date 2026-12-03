@@ -1,6 +1,6 @@
 //! `crabagent acp` as a host program sees it: the built binary on pipes, a loopback model
-//! (the real Anthropic client talks to it) and the scripted tool executor
-//! (`--fake-executor`). No network, no API key, no sandbox.
+//! (the real Anthropic and Chat Completions clients talk to it) and the scripted tool
+//! executor (`--fake-executor`). No network, no API key, no sandbox.
 #![cfg(unix)]
 
 use std::collections::VecDeque;
@@ -52,6 +52,8 @@ fn respond(stream: &mut TcpStream, status: &str, headers: &str, body: &str) {
 enum Step {
     /// Stream this message.
     Reply(Vec<Value>, &'static str),
+    /// Stream this body as it is (a Chat Completions stream).
+    Raw(String),
     /// Start a message and never finish it.
     Stall,
     /// Answer with an API error.
@@ -103,6 +105,8 @@ fn sse(blocks: &[Value], stop: &str) -> String {
 struct Model {
     url: String,
     bodies: Arc<Mutex<Vec<Value>>>,
+    /// The request heads (request line and headers), lower-cased.
+    heads: Arc<Mutex<Vec<String>>>,
 }
 
 impl Model {
@@ -110,16 +114,18 @@ impl Model {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
-        let seen = bodies.clone();
+        let heads: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (seen, seen_heads) = (bodies.clone(), heads.clone());
         let steps = Arc::new(Mutex::new(VecDeque::from(steps)));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
-                let (steps, seen) = (steps.clone(), seen.clone());
+                let (steps, seen, seen_heads) = (steps.clone(), seen.clone(), seen_heads.clone());
                 std::thread::spawn(move || {
-                    let Some((_, body)) = read_request(&mut stream) else {
+                    let Some((request_head, body)) = read_request(&mut stream) else {
                         return;
                     };
+                    seen_heads.lock().unwrap().push(request_head);
                     seen.lock()
                         .unwrap()
                         .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
@@ -129,6 +135,10 @@ impl Model {
                         Some(Step::Reply(blocks, stop)) => {
                             let _ = stream.write_all(head.as_bytes());
                             let _ = stream.write_all(sse(&blocks, stop).as_bytes());
+                        }
+                        Some(Step::Raw(body)) => {
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(body.as_bytes());
                         }
                         Some(Step::Stall) => {
                             let _ = stream.write_all(head.as_bytes());
@@ -157,7 +167,11 @@ impl Model {
                 });
             }
         });
-        Self { url, bodies }
+        Self { url, bodies, heads }
+    }
+
+    fn heads(&self) -> Vec<String> {
+        self.heads.lock().unwrap().clone()
     }
 
     fn bodies(&self) -> Vec<Value> {
@@ -201,21 +215,27 @@ impl Dirs {
 
 impl Agent {
     fn spawn(dirs: &Dirs, model_url: Option<&str>, key: Option<&str>, args: &[&str]) -> Self {
+        let mut env = Vec::new();
+        if let Some(url) = model_url {
+            env.push(("ANTHROPIC_BASE_URL", url));
+        }
+        if let Some(key) = key {
+            env.push(("ANTHROPIC_API_KEY", key));
+        }
+        Self::spawn_env(dirs, &env, args)
+    }
+
+    /// The agent with exactly `env`, as a host gives it: nothing inherited.
+    fn spawn_env(dirs: &Dirs, env: &[(&str, &str)], args: &[&str]) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_crabagent"));
-        // The exact environment, as a host gives it: nothing inherited.
         cmd.env_clear()
             .env("SANDCRAB_HOME", dirs.root.join("state"))
             // Everything the process can log, so the tests see what would leak.
             .env("RUST_LOG", "debug")
+            .envs(env.iter().copied())
             .current_dir(dirs.root.join("work"))
             .args(["acp", "--fake-executor"])
             .args(args);
-        if let Some(url) = model_url {
-            cmd.env("ANTHROPIC_BASE_URL", url);
-        }
-        if let Some(key) = key {
-            cmd.env("ANTHROPIC_API_KEY", key);
-        }
         Self::run(cmd)
     }
 
@@ -904,6 +924,43 @@ fn sign_in_problems_are_authentication_required() {
     );
     assert_eq!(a.finish().0, 0);
 
+    // The error names the variable this provider's key is read from: the preset's, or the
+    // one the host named.
+    for (env, var) in [
+        (
+            vec![("CRABAGENT_PROVIDER", "openrouter")],
+            "OPENROUTER_API_KEY",
+        ),
+        (
+            vec![
+                ("CRABAGENT_PROVIDER", "openai-compatible"),
+                ("CRABAGENT_BASE_URL", "http://127.0.0.1:9/v1"),
+                ("CRABAGENT_API_KEY_ENV", "HOST_LLM_KEY"),
+                // Not the one that was named.
+                ("OPENAI_API_KEY", "unused"),
+            ],
+            "HOST_LLM_KEY",
+        ),
+    ] {
+        let mut env = env;
+        env.push(("CRABAGENT_MODEL", "vendor/model"));
+        let mut a = Agent::spawn_env(&dirs, &env, &[]);
+        a.initialize();
+        let r = a.call(
+            "session/new",
+            json!({"cwd": dirs.path("work"), "mcpServers": []}),
+        );
+        assert_eq!(r["error"]["code"], -32000, "{r}");
+        let message = r["error"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("Authentication required: ")
+                && !message.contains("required: Authentication")
+                && message.contains(var),
+            "{message}"
+        );
+        assert_eq!(a.finish().0, 0);
+    }
+
     // A key the API refuses: the prompt fails, with an error, at once.
     let model = Model::start(vec![
         Step::Status(401, "authentication_error"),
@@ -1401,4 +1458,220 @@ fn a_session_runs_in_a_docker_sandbox_on_its_own_directories() {
         !mounts.contains(&work),
         "a container still mounts {work}: {mounts}"
     );
+}
+
+// ---------------------------------------------------------------- other providers
+
+/// One Chat Completions stream: `deltas` as chunks, then the finish reason and the usage.
+fn chat_sse(model: &str, deltas: &[Value], finish: &str, usage: &Value) -> String {
+    let chunk = |delta: &Value, finish: Value| {
+        let v = json!({
+            "id": "c", "object": "chat.completion.chunk", "created": 0, "model": model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        });
+        format!("data: {v}\n\n")
+    };
+    let mut s: String = deltas.iter().map(|d| chunk(d, Value::Null)).collect();
+    s += &chunk(&json!({"content": ""}), json!(finish));
+    let last = json!({
+        "id": "c", "object": "chat.completion.chunk", "created": 0, "model": model,
+        "choices": [], "usage": usage,
+    });
+    s += &format!("data: {last}\n\ndata: [DONE]\n\n");
+    s
+}
+
+fn usage_updates(a: &Agent) -> Vec<Value> {
+    a.updates()
+        .into_iter()
+        .filter(|u| u["sessionUpdate"] == "usage_update")
+        .collect()
+}
+
+/// The provider comes from the environment, as on the command line: an OpenAI-compatible
+/// server at a base URL, the key in a variable the host named, a model id with a vendor
+/// prefix; the `model` option switches the model on the same provider.
+#[test]
+fn an_openai_compatible_provider_is_selected_by_the_environment() {
+    const KEY: &str = "sk-host-very-secret";
+    const FIRST: &str = "openai/gpt-5.4-nano";
+    const SECOND: &str = "vendor/other-model:free";
+    let dirs = Dirs::new();
+    let call = json!({"role": "assistant", "content": null, "tool_calls": [{
+        "index": 0, "id": "call_1", "type": "function",
+        "function": {"name": "file_read", "arguments": "{\"path\":\"a.txt\"}"},
+    }]});
+    let model = Model::start(vec![
+        // No cost in the usage: none may be reported.
+        Step::Raw(chat_sse(
+            SECOND,
+            &[call],
+            "tool_calls",
+            &json!({"prompt_tokens": 100, "completion_tokens": 7,
+                    "prompt_tokens_details": {"cached_tokens": 60}}),
+        )),
+        Step::Raw(chat_sse(
+            SECOND,
+            &[json!({"role": "assistant", "content": "Read it."})],
+            "stop",
+            &json!({"prompt_tokens": 150, "completion_tokens": 3}),
+        )),
+        // The server says what it charged.
+        Step::Raw(chat_sse(
+            FIRST,
+            &[json!({"role": "assistant", "content": "Again."})],
+            "stop",
+            &json!({"prompt_tokens": 200, "completion_tokens": 2, "cost": 0.000_041_6}),
+        )),
+    ]);
+    let base = format!("{}/v1", model.url);
+    let env = [
+        ("CRABAGENT_PROVIDER", "openai-compatible"),
+        ("CRABAGENT_BASE_URL", base.as_str()),
+        ("CRABAGENT_MODEL", FIRST),
+        ("CRABAGENT_API_KEY_ENV", "HOST_LLM_KEY"),
+        ("HOST_LLM_KEY", KEY),
+    ];
+    let mut a = Agent::spawn_env(&dirs, &env, &["--mode", "auto"]);
+    a.initialize();
+    let new = a.ok(
+        "session/new",
+        json!({"cwd": dirs.path("work"), "mcpServers": []}),
+    );
+    let sid = new["sessionId"].as_str().unwrap().to_owned();
+    let model_option = |r: &Value| {
+        r["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == "model")
+            .unwrap_or_else(|| panic!("{r}"))
+            .clone()
+    };
+    let offered = model_option(&new);
+    assert_eq!(offered["currentValue"], FIRST);
+    // No Claude ids are offered on a provider that is not the Anthropic API.
+    assert!(!offered.to_string().contains("claude-"), "{offered}");
+
+    let r = a.ok(
+        "session/set_config_option",
+        json!({"sessionId": sid, "configId": "model", "value": SECOND}),
+    );
+    assert_eq!(model_option(&r)["currentValue"], SECOND);
+    let say = |t: &str| json!({"sessionId": sid, "prompt": [{"type": "text", "text": t}]});
+    let r = a.call("session/prompt", say("read a.txt"));
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    // Uncached input: 40 of the first request, 150 of the second.
+    assert_eq!(r["result"]["usage"]["inputTokens"], 190);
+    assert_eq!(r["result"]["usage"]["outputTokens"], 10);
+    assert_eq!(r["result"]["usage"]["cachedReadTokens"], 60);
+    assert_tool_calls_paired(&a.updates());
+
+    // The request went where the environment said, as that provider's API, with the key.
+    let (heads, bodies) = (model.heads(), model.bodies());
+    assert!(
+        heads[0].starts_with("post /v1/chat/completions "),
+        "{}",
+        heads[0].lines().next().unwrap_or("")
+    );
+    assert!(heads[0].contains(&format!("authorization: bearer {KEY}")));
+    assert_eq!(bodies[0]["model"], SECOND);
+    assert_eq!(bodies[1]["model"], SECOND);
+    assert!(bodies[0]["tools"].is_array());
+    // The tool result went back in the Chat Completions shape.
+    assert!(
+        bodies[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool" && m["tool_call_id"] == "call_1"),
+        "{}",
+        bodies[1]["messages"]
+    );
+
+    // Usage is reported; a cost is not, as long as nobody knows it.
+    let usage = usage_updates(&a);
+    assert_eq!(usage.len(), 2, "{usage:#?}");
+    for u in &usage {
+        assert!(u.get("cost").is_none(), "{u}");
+        assert_eq!(u["_meta"]["sandcrab"]["costKnown"], false);
+        assert_eq!(u["_meta"]["sandcrab"]["model"], SECOND);
+    }
+    assert_eq!(usage[0]["used"], 107);
+
+    // Back to the first model, whose server reports what it charged. The session's total
+    // stays unknown, because the other model's share is.
+    a.ok(
+        "session/set_config_option",
+        json!({"sessionId": sid, "configId": "model", "value": FIRST}),
+    );
+    let r = a.call("session/prompt", say("again"));
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    assert_eq!(model.bodies()[2]["model"], FIRST);
+    let last = usage_updates(&a).pop().unwrap();
+    assert!(last.get("cost").is_none(), "{last}");
+    assert_eq!(last["_meta"]["sandcrab"]["costKnown"], false);
+
+    let (code, stderr, seen) = a.finish();
+    assert_eq!(code, 0, "{stderr}");
+    // The provider is announced on stderr; the key is nowhere.
+    assert!(
+        stderr.contains("provider openai-compatible") && stderr.contains("key from $HOST_LLM_KEY"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(KEY), "{stderr}");
+    assert!(!format!("{seen:?}").contains(KEY));
+
+    // The session is stored with its provider: a process on another provider cannot take
+    // it over (a history is not portable between wire APIs).
+    let resume = json!({"sessionId": sid, "cwd": dirs.path("work"), "mcpServers": []});
+    let mut b = Agent::spawn(&dirs, None, Some("k"), &[]);
+    b.initialize();
+    let r = b.call("session/resume", resume.clone());
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert_eq!(r["error"]["data"]["kind"], "provider_mismatch");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ran on provider openai-compatible"),
+        "{r}"
+    );
+    assert_eq!(b.finish().0, 0);
+    // The same provider can, and goes on with the model the session used last.
+    let mut b = Agent::spawn_env(&dirs, &env, &[]);
+    b.initialize();
+    let r = b.ok("session/resume", resume);
+    assert!(model_option(&r)["currentValue"].is_string());
+    assert_eq!(b.finish().0, 0);
+}
+
+/// A provider that can never work is said at once, on stderr, not session by session.
+#[test]
+fn a_provider_that_cannot_be_settled_ends_the_process_with_the_reason() {
+    let dirs = Dirs::new();
+    for (env, reason) in [
+        (
+            vec![("CRABAGENT_PROVIDER", "openai-compatible")],
+            "needs a base URL",
+        ),
+        (
+            vec![
+                ("CRABAGENT_PROVIDER", "openrouter"),
+                ("OPENROUTER_API_KEY", "k"),
+            ],
+            "has no default model",
+        ),
+        (vec![("CRABAGENT_PROVIDER", "bedrock")], "unknown provider"),
+        (
+            vec![("ANTHROPIC_API_KEY", "k"), ("OPENROUTER_API_KEY", "k")],
+            "more than one API key",
+        ),
+    ] {
+        let mut a = Agent::spawn_env(&dirs, &env, &[]);
+        let code = a.wait_exit();
+        let stderr = a.stderr.lock().unwrap().clone();
+        assert_eq!(code, 1, "{env:?}: {stderr}");
+        assert!(stderr.contains(reason), "{env:?}: {stderr}");
+    }
 }

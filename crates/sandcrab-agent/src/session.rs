@@ -26,7 +26,7 @@ use crate::engine::{
 };
 use crate::instructions;
 use crate::interrupt::Interrupt;
-use crate::llm::provider::{self, ClientOptions, ProviderRequest};
+use crate::llm::provider;
 use crate::llm::{LlmClient, ProviderId};
 use crate::prompt::{MountInfo, PromptContext, system_prompt};
 use crate::store::{
@@ -473,7 +473,7 @@ pub fn resolve_resume(
 /// wire API (thinking signatures, reasoning details, tool-call ids) is not valid on
 /// another. A different provider is refused; a different base URL is a warning, returned.
 /// Sessions from before the provider was recorded ran on Anthropic.
-fn check_resumed_provider(
+pub(crate) fn check_resumed_provider(
     id: &str,
     header: &SessionHeader,
     now: &ProviderId,
@@ -489,7 +489,8 @@ fn check_resumed_provider(
     if stored != now.name {
         bail!(
             "session {id} ran on provider {stored}; this run uses {}. A history is not \
-             portable between providers: resume it with --provider {stored}{}",
+             portable between providers: resume it with --provider {stored} (or \
+             CRABAGENT_PROVIDER){}",
             now.name,
             if header.base_url.is_empty() {
                 String::new()
@@ -1487,34 +1488,16 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let dot = DotEnv::load(cli.env_file.as_deref(), &cwd)?;
     let lookup = |k: &str| dot.lookup(k);
-    let chosen = provider::resolve(
-        &ProviderRequest {
-            provider: cli.provider,
-            base_url: cli.base_url.as_deref(),
-            model: cli.model.as_deref(),
-            api_key_env: cli.api_key_env.as_deref(),
-        },
-        &lookup,
-    )
-    .map_err(|e| match &dot.path {
-        Some(p) => anyhow::anyhow!("{e} (.env: {})", p.display()),
-        None => anyhow::anyhow!("{e}"),
-    })?;
+    let chosen =
+        provider::resolve(&cli.provider_request(), &lookup).map_err(|e| match &dot.path {
+            Some(p) => anyhow::anyhow!("{e} (.env: {})", p.display()),
+            None => anyhow::anyhow!("{e}"),
+        })?;
     // Anthropic by its own key is what crabagent always did; anything else is announced.
     if chosen.inferred || chosen.provider != provider::ProviderArg::Anthropic {
         eprintln!("crabagent: {}", chosen.notice());
     }
-    let on = |flag: Option<bool>, var: &str| flag.or_else(|| lookup(var).map(|v| truthy(&v)));
-    let llm = provider::build_client(
-        &chosen,
-        &ClientOptions {
-            max_tokens: cli.max_tokens,
-            effort: cli.effort.clone(),
-            fallback: !cli.no_fallback,
-            echo_reasoning: on(cli.echo_reasoning, provider::ECHO_REASONING_ENV),
-            cache_control: on(cli.cache_control, provider::CACHE_CONTROL_ENV),
-        },
-    )?;
+    let llm = provider::build_client(&chosen, &cli.client_options(&lookup))?;
 
     let mut opts = SessionOptions::from_cli(&cli)?;
     opts.process_start = Some(started);
