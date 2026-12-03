@@ -6,11 +6,12 @@ pub mod fake;
 pub mod sse;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::mpsc;
 
 /// Token usage of one response (or a running total).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,25 +82,49 @@ pub struct Response {
     pub invalid_tool_inputs: HashMap<String, String>,
 }
 
-/// Streaming progress, for live terminal output.
-#[derive(Debug, Clone, Copy)]
-pub enum StreamEvent<'a> {
-    TextDelta(&'a str),
-    /// Progress-update / summarized thinking text.
-    ThinkingDelta(&'a str),
+/// One event of a streamed response, in the order the provider produced it.
+///
+/// Provider-neutral: nothing here is specific to one API. A stream is zero or more progress
+/// events and then exactly one [`LlmEvent::Done`], or an error.
+#[derive(Debug, Clone)]
+pub enum LlmEvent {
+    /// The request is encoded and its bytes are about to be written (once per attempt).
+    RequestSent,
+    /// The first response byte of this attempt arrived.
+    FirstByte,
+    /// The provider's first event was decoded: the response has begun. Content may follow
+    /// much later; the time from [`LlmEvent::FirstByte`] to here is the client's own.
+    Started,
     BlockStart {
-        kind: &'a str,
+        index: usize,
+        kind: String,
     },
-    BlockStop,
+    TextDelta(String),
+    /// Progress-update / summarized thinking text.
+    ThinkingDelta(String),
+    /// A content block is complete. `block` is the finished block exactly as it will appear
+    /// in [`Response::content`] (a `tool_use` block has its parsed `input`).
+    BlockStop {
+        index: usize,
+        block: Value,
+        /// A `tool_use` block whose streamed input was not a JSON object: the raw text. The
+        /// tool must not be run (see [`Response::invalid_tool_inputs`]).
+        invalid_input: Option<String>,
+    },
+    /// The attempt failed and the request is sent again after `wait`. Everything received
+    /// for this request so far is void: a consumer that kept partial output must discard it.
     Retry {
         attempt: u32,
         wait: Duration,
-        reason: &'a str,
+        reason: String,
     },
+    /// The complete message. Always the last event.
+    Done(Box<Response>),
 }
 
+/// Where a provider pushes the events of one response.
 pub trait EventSink: Send {
-    fn on_event(&mut self, ev: StreamEvent<'_>);
+    fn on_event(&mut self, ev: LlmEvent);
 }
 
 /// Discards events.
@@ -107,7 +132,82 @@ pub trait EventSink: Send {
 pub struct NoopSink;
 
 impl EventSink for NoopSink {
-    fn on_event(&mut self, _ev: StreamEvent<'_>) {}
+    fn on_event(&mut self, _ev: LlmEvent) {}
+}
+
+/// The sending half of an [`LlmStream`], handed to the task that produces the response.
+#[derive(Debug, Clone)]
+pub struct LlmSender {
+    tx: mpsc::UnboundedSender<Result<LlmEvent, LlmError>>,
+}
+
+impl EventSink for LlmSender {
+    fn on_event(&mut self, ev: LlmEvent) {
+        // The receiver is gone when the consumer cancelled: nothing to do.
+        let _ = self.tx.send(Ok(ev));
+    }
+}
+
+/// The events of one response. Dropping it cancels the request.
+#[derive(Debug)]
+pub struct LlmStream {
+    rx: mpsc::UnboundedReceiver<Result<LlmEvent, LlmError>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl LlmStream {
+    /// Run `produce` on its own task: it pushes progress into the sender and returns the
+    /// complete message, which becomes the final [`LlmEvent::Done`] (or the stream's error).
+    /// Must be called inside a Tokio runtime.
+    pub fn spawn<F, Fut>(produce: F) -> Self
+    where
+        F: FnOnce(LlmSender) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Response, LlmError>> + Send + 'static,
+    {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let res = produce(LlmSender { tx: tx.clone() }).await;
+            let _ = tx.send(res.map(|r| LlmEvent::Done(Box::new(r))));
+        });
+        Self {
+            rx,
+            task: Some(task),
+        }
+    }
+
+    /// A stream that fails at once (the request could not even be built).
+    #[must_use]
+    pub fn failed(e: LlmError) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(Err(e));
+        Self { rx, task: None }
+    }
+
+    /// The next event; `None` once the stream is over.
+    pub async fn next(&mut self) -> Option<Result<LlmEvent, LlmError>> {
+        self.rx.recv().await
+    }
+
+    /// Drain the stream: progress goes to `sink`, the complete message is returned.
+    pub async fn collect(mut self, sink: &mut dyn EventSink) -> Result<Response, LlmError> {
+        while let Some(ev) = self.next().await {
+            match ev? {
+                LlmEvent::Done(r) => return Ok(*r),
+                ev => sink.on_event(ev),
+            }
+        }
+        Err(LlmError::Stream(
+            "the model stream ended without a result".into(),
+        ))
+    }
+}
+
+impl Drop for LlmStream {
+    fn drop(&mut self) {
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -177,12 +277,13 @@ impl LlmError {
     }
 }
 
-#[async_trait]
+/// The only boundary between the agent loop and a model provider.
 pub trait LlmClient: Send + Sync {
     /// Model id requests are sent with.
     fn model(&self) -> &str;
 
-    /// Send one request; stream progress into `sink`; return the full message.
-    async fn send(&self, req: &Request<'_>, sink: &mut dyn EventSink)
-    -> Result<Response, LlmError>;
+    /// Send one request. The response arrives as a stream of events, each block as soon as
+    /// it is finished; retries happen inside and show up as [`LlmEvent::Retry`]. Must be
+    /// called inside a Tokio runtime. Dropping the stream cancels the request.
+    fn send(&self, req: &Request<'_>) -> LlmStream;
 }

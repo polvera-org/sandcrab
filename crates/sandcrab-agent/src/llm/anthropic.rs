@@ -2,13 +2,13 @@
 //! adaptive thinking with progress updates, server-side refusal fallback, and
 //! retry/backoff on 408/409/429/5xx/overloaded.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use super::sse::{MessageAccumulator, SseParser};
-use super::{EventSink, LlmClient, LlmError, Request, Response, StreamEvent};
+use super::{EventSink, LlmClient, LlmError, LlmEvent, LlmStream, Request, Response};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 pub const API_VERSION: &str = "2026-10-21";
@@ -87,10 +87,12 @@ impl AnthropicConfig {
     }
 }
 
-#[derive(Debug)]
+/// Cheap to clone: the HTTP client (one keep-alive connection pool) and the configuration
+/// are shared, so every request of a session reuses the same connections.
+#[derive(Debug, Clone)]
 pub struct AnthropicClient {
     http: reqwest::Client,
-    cfg: AnthropicConfig,
+    cfg: Arc<AnthropicConfig>,
 }
 
 impl AnthropicClient {
@@ -106,7 +108,10 @@ impl AnthropicClient {
             .user_agent(concat!("crabagent/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| LlmError::Config(format!("HTTP client: {e}")))?;
-        Ok(Self { http, cfg })
+        Ok(Self {
+            http,
+            cfg: Arc::new(cfg),
+        })
     }
 
     #[must_use]
@@ -176,8 +181,9 @@ impl AnthropicClient {
         if !betas.is_empty() {
             rb = rb.header("anthropic-beta", betas.join(","));
         }
+        let rb = rb.body(body.to_vec());
+        sink.on_event(LlmEvent::RequestSent);
         let mut resp = rb
-            .body(body.to_vec())
             .send()
             .await
             .map_err(|e| LlmError::Transport(e.without_url().to_string()))?;
@@ -196,11 +202,15 @@ impl AnthropicClient {
 
         let mut parser = SseParser::default();
         let mut acc = MessageAccumulator::default();
+        let mut first = true;
         while let Some(chunk) = resp
             .chunk()
             .await
             .map_err(|e| LlmError::Transport(e.without_url().to_string()))?
         {
+            if std::mem::take(&mut first) {
+                sink.on_event(LlmEvent::FirstByte);
+            }
             for frame in parser.feed(&chunk) {
                 acc.apply_frame(&frame, sink)?;
             }
@@ -245,31 +255,25 @@ pub fn backoff(attempt: u32) -> Duration {
     Duration::from_secs_f64(base + jitter)
 }
 
-#[async_trait]
-impl LlmClient for AnthropicClient {
-    fn model(&self) -> &str {
-        &self.cfg.model
-    }
-
-    async fn send(
+impl AnthropicClient {
+    /// One request with retries: a failed attempt that may be retried is announced with
+    /// [`LlmEvent::Retry`] (its partial output is void) and sent again with the same bytes.
+    async fn send_with_retries(
         &self,
-        req: &Request<'_>,
+        body: &[u8],
         sink: &mut dyn EventSink,
     ) -> Result<Response, LlmError> {
-        let body = serde_json::to_vec(&self.build_body(req))
-            .map_err(|e| LlmError::Config(format!("request encoding: {e}")))?;
         let mut attempt = 0;
         loop {
             attempt += 1;
-            match self.send_once(&body, sink).await {
+            match self.send_once(body, sink).await {
                 Ok(r) => return Ok(r),
                 Err(e) if e.is_retryable() && attempt < MAX_ATTEMPTS => {
                     let wait = e.retry_after().unwrap_or_else(|| backoff(attempt));
-                    let reason = e.to_string();
-                    sink.on_event(StreamEvent::Retry {
+                    sink.on_event(LlmEvent::Retry {
                         attempt,
                         wait,
-                        reason: &reason,
+                        reason: e.to_string(),
                     });
                     tokio::time::sleep(wait).await;
                 }
@@ -279,12 +283,177 @@ impl LlmClient for AnthropicClient {
     }
 }
 
+impl LlmClient for AnthropicClient {
+    fn model(&self) -> &str {
+        &self.cfg.model
+    }
+
+    fn send(&self, req: &Request<'_>) -> LlmStream {
+        // Encoded here, on the caller's side: the stream owns the bytes, not the history.
+        let body = match serde_json::to_vec(&self.build_body(req)) {
+            Ok(b) => b,
+            Err(e) => {
+                return LlmStream::failed(LlmError::Config(format!("request encoding: {e}")));
+            }
+        };
+        let me = self.clone();
+        LlmStream::spawn(move |mut tx| async move { me.send_with_retries(&body, &mut tx).await })
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
+
+    const TOOL_STREAM: &str = include_str!("../../tests/fixtures/stream_tool_use.sse");
 
     fn client(model: &str) -> AnthropicClient {
         AnthropicClient::new(AnthropicConfig::new("sk-ant-secret-test", model)).unwrap()
+    }
+
+    /// A loopback HTTP server that answers one request with `body` as an event stream, in
+    /// two parts; returns its base URL and, once served, the request it received.
+    async fn serve_once(body: &'static str) -> (String, tokio::task::JoinHandle<(String, Value)>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let (head, json) = loop {
+                let mut chunk = [0u8; 4096];
+                let n = sock.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "request cut short");
+                buf.extend_from_slice(&chunk[..n]);
+                let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .map(|v| v.trim().parse().unwrap())
+                    .unwrap();
+                if buf.len() >= end + 4 + len {
+                    let json = serde_json::from_slice(&buf[end + 4..end + 4 + len]).unwrap();
+                    break (head, json);
+                }
+            };
+            let (a, b) = body.as_bytes().split_at(body.len() / 2);
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            sock.write_all(a).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            sock.write_all(b).await.unwrap();
+            sock.shutdown().await.unwrap();
+            (head, json)
+        });
+        (url, served)
+    }
+
+    /// The whole path over real HTTP, no API: what is sent is the body `build_body` makes
+    /// (cache breakpoints where they were), and the response arrives as events, each block
+    /// when it is finished, with the blocks of the final message verbatim.
+    #[tokio::test]
+    async fn send_streams_blocks_as_they_finish() {
+        let (url, served) = serve_once(TOOL_STREAM).await;
+        let mut cfg = AnthropicConfig::new("sk-ant-secret-test", "claude-sonnet-5-5");
+        cfg.base_url = url;
+        let c = AnthropicClient::new(cfg).unwrap();
+        let tools = [json!({"name": "bash", "input_schema": {"type": "object"}})];
+        let msgs = [json!({"role": "user", "content": "hi"})];
+        let req = Request {
+            system: "sys",
+            tools: &tools,
+            messages: &msgs,
+        };
+        let expected_body = c.build_body(&req);
+        let mut stream = c.send(&req);
+
+        let mut names = Vec::new();
+        let mut stops = Vec::new();
+        let mut done = None;
+        while let Some(ev) = stream.next().await {
+            match ev.unwrap() {
+                LlmEvent::RequestSent => names.push("sent".to_owned()),
+                LlmEvent::FirstByte => names.push("first_byte".to_owned()),
+                LlmEvent::Started => names.push("started".to_owned()),
+                LlmEvent::BlockStart { index, kind } => names.push(format!("start:{index}:{kind}")),
+                LlmEvent::TextDelta(_) => names.push("text".to_owned()),
+                LlmEvent::ThinkingDelta(_) => names.push("thinking".to_owned()),
+                LlmEvent::BlockStop { index, block, .. } => {
+                    names.push(format!("stop:{index}"));
+                    stops.push(block);
+                }
+                LlmEvent::Retry { .. } => names.push("retry".to_owned()),
+                LlmEvent::Done(r) => done = Some(*r),
+            }
+        }
+        let resp = done.expect("a final message");
+        assert_eq!(names[..3], ["sent", "first_byte", "started"]);
+        names.dedup();
+        assert_eq!(
+            names,
+            [
+                "sent",
+                "first_byte",
+                "started",
+                "start:0:thinking",
+                "thinking",
+                "stop:0",
+                "start:1:text",
+                "text",
+                "stop:1",
+                "start:2:tool_use",
+                "stop:2",
+                "start:3:tool_use",
+                "stop:3",
+            ]
+        );
+        // The finished blocks are the message's blocks, thinking signature included.
+        assert_eq!(stops, resp.content);
+        assert_eq!(resp.content[0]["signature"], "c2lnbmF0dXJl");
+        assert_eq!(resp.stop_reason.as_deref(), Some("tool_use"));
+        assert_eq!(resp.usage.cache_read_input_tokens, 4096);
+
+        let (head, body) = served.await.unwrap();
+        assert_eq!(body, expected_body);
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(body["cache_control"]["type"], "ephemeral");
+        assert!(head.starts_with("post /v1/messages "), "{head}");
+        assert!(head.contains("x-api-key: sk-ant-secret-test"));
+        assert!(head.contains(&format!("anthropic-version: {API_VERSION}")));
+        assert!(head.contains("anthropic-beta: "), "{head}");
+    }
+
+    /// Dropping the stream cancels the request: the connection is closed.
+    #[tokio::test]
+    async fn dropping_the_stream_closes_the_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = AnthropicConfig::new("k", "claude-sonnet-5-5");
+        cfg.base_url = format!("http://{}", listener.local_addr().unwrap());
+        let c = AnthropicClient::new(cfg).unwrap();
+        let mut stream = c.send(&Request {
+            system: "s",
+            tools: &[],
+            messages: &[],
+        });
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(LlmEvent::RequestSent))
+        ));
+        let (mut sock, _) = listener.accept().await.unwrap();
+        // Never answer. The client gives up when the stream is dropped: the read ends.
+        drop(stream);
+        let mut sink = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), sock.read_to_end(&mut sink));
+        // EOF or a reset, but not a hang.
+        let _ = read.await.expect("the connection was closed");
     }
 
     #[test]

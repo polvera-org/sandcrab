@@ -152,6 +152,102 @@ pub fn parse_mount_host(s: &str) -> Result<HostMount, String> {
     })
 }
 
+/// A `--rw` / `--ro` value: a host directory and, optionally, where to mount it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirMount {
+    pub host: PathBuf,
+    /// `None`: [`DEFAULT_DIR_MOUNT_ROOT`]`/<directory name>`.
+    pub guest: Option<PathBuf>,
+}
+
+/// Where `--rw` / `--ro` directories are mounted when no guest path is given.
+pub const DEFAULT_DIR_MOUNT_ROOT: &str = "/work";
+
+/// `<host_dir>[:<guest_path>]`. The mode comes from the flag, not from the value.
+pub fn parse_dir_mount(s: &str) -> Result<DirMount, String> {
+    let (host, guest) = match s.rsplit_once(':') {
+        None => (s, None),
+        Some((_, "ro" | "rw")) => {
+            return Err(format!(
+                "`{s}`: the mode comes from the flag (--rw or --ro); write <host_dir>[:<guest_path>]"
+            ));
+        }
+        Some((h, g)) if g.starts_with('/') => (h, Some(g)),
+        Some((_, g)) => return Err(format!("`{s}`: guest path `{g}` must be absolute")),
+    };
+    if host.is_empty() {
+        return Err(format!("`{s}`: empty host directory"));
+    }
+    Ok(DirMount {
+        host: PathBuf::from(host),
+        guest: guest.map(PathBuf::from),
+    })
+}
+
+/// Turn `--rw` / `--ro` into host mounts, after `explicit` (the `--mount-host` ones): every
+/// directory must exist, and no two host mounts may share a guest path. `--rw` comes before
+/// `--ro`, each in command-line order.
+pub fn resolve_dir_mounts(
+    explicit: &[HostMount],
+    rw: &[DirMount],
+    ro: &[DirMount],
+) -> Result<Vec<HostMount>, String> {
+    // (mount, how the user wrote it)
+    let mut out: Vec<(HostMount, String)> = explicit
+        .iter()
+        .map(|m| (m.clone(), format!("--mount-host {}", m.host.display())))
+        .collect();
+    let dirs = rw
+        .iter()
+        .map(|d| (d, "--rw", MountMode::ReadWrite))
+        .chain(ro.iter().map(|d| (d, "--ro", MountMode::ReadOnly)));
+    for (d, flag, mode) in dirs {
+        let shown = format!("{flag} {}", d.host.display());
+        match std::fs::metadata(&d.host) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(format!("{shown}: not a directory")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("{shown}: no such directory"));
+            }
+            Err(e) => return Err(format!("{shown}: {e}")),
+        }
+        let guest = match &d.guest {
+            Some(g) => g.clone(),
+            None => {
+                // The name of the directory itself, also for `.` or a symlink.
+                let name = std::fs::canonicalize(&d.host)
+                    .ok()
+                    .and_then(|c| c.file_name().map(|n| n.to_owned()));
+                let Some(name) = name else {
+                    return Err(format!(
+                        "{shown}: the directory has no name to mount it under; give a guest \
+                         path, e.g. `{shown}:{DEFAULT_DIR_MOUNT_ROOT}/root`"
+                    ));
+                };
+                Path::new(DEFAULT_DIR_MOUNT_ROOT).join(name)
+            }
+        };
+        if let Some((_, other)) = out.iter().find(|(m, _)| m.guest == guest) {
+            return Err(format!(
+                "{shown}: guest path `{}` is already used by {other}; give one of them its \
+                 own, e.g. `{flag} {}:{}-2`",
+                guest.display(),
+                d.host.display(),
+                guest.display()
+            ));
+        }
+        out.push((
+            HostMount {
+                host: d.host.clone(),
+                guest,
+                mode,
+            },
+            shown,
+        ));
+    }
+    Ok(out.into_iter().map(|(m, _)| m).collect())
+}
+
 /// `KEY=VALUE`.
 pub fn parse_env(s: &str) -> Result<(String, String), String> {
     let (k, v) = s
@@ -208,6 +304,9 @@ pub fn host_workspace_name(dir: &Path) -> String {
         Hardware-isolated microVM (libkrun on Apple Silicon / Linux; `sandcrab libkrun install` \
         first):\n  crabagent --template base --mount-host .:/workspace:rw --network disabled \
         --backend libkrun\n\n\
+        Work on host directories (mounted at /work/<name>; the first --rw is the working \
+        directory):\n  crabagent --backend libkrun --rw ~/code/app --rw ~/code/lib \
+        --ro ~/code/design-system\n\n\
         ANTHROPIC_API_KEY is read from the environment or a .env file (cwd up to the repo root)."
 )]
 pub struct Cli {
@@ -228,6 +327,17 @@ pub struct Cli {
     /// it: `<host_dir>:<guest_path>[:ro|rw]` (default ro). Repeatable.
     #[arg(long = "mount-host", value_parser = parse_mount_host)]
     pub mount_hosts: Vec<HostMount>,
+
+    /// Mount a host directory read-write: `<dir>[:<guest_path>]`, guest path
+    /// `/work/<dir name>` by default. Repeatable. The first read-write mount is the working
+    /// directory unless --cwd says otherwise.
+    #[arg(long = "rw", value_name = "DIR[:GUEST_PATH]", value_parser = parse_dir_mount)]
+    pub rw: Vec<DirMount>,
+
+    /// Mount a host directory read-only: `<dir>[:<guest_path>]`, guest path
+    /// `/work/<dir name>` by default. Repeatable.
+    #[arg(long = "ro", value_name = "DIR[:GUEST_PATH]", value_parser = parse_dir_mount)]
+    pub ro: Vec<DirMount>,
 
     /// Working directory in the sandbox (default: /workspace with --workspace, else the
     /// first rw mount, else the template workdir).
@@ -309,9 +419,22 @@ pub struct Cli {
     #[arg(long)]
     pub env_file: Option<PathBuf>,
 
+    /// Print timing marks: start-up, sandbox spawn, and per turn the time to first token,
+    /// each tool round trip and the harness overhead of every step.
+    #[arg(long)]
+    pub timings: bool,
+
     /// Debug logs to stderr (-vv for more).
     #[arg(long, short = 'v', action = clap::ArgAction::Count)]
     pub verbose: u8,
+}
+
+impl Cli {
+    /// Every host directory to mount: `--mount-host`, then `--rw`, then `--ro`. Fails on a
+    /// missing `--rw` / `--ro` directory and on two host mounts with one guest path.
+    pub fn host_mounts(&self) -> Result<Vec<HostMount>, String> {
+        resolve_dir_mounts(&self.mount_hosts, &self.rw, &self.ro)
+    }
 }
 
 #[cfg(test)]
@@ -334,6 +457,107 @@ mod tests {
         for bad in ["a", "a:b", ":/b", "a:/b:rx", "a:/b:ro:x"] {
             assert!(parse_mount_host(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn rw_ro_specs() {
+        let d = parse_dir_mount("~/code/app").unwrap();
+        assert_eq!(d.host, PathBuf::from("~/code/app"));
+        assert_eq!(d.guest, None);
+        let d = parse_dir_mount("../lib:/src/lib").unwrap();
+        assert_eq!(d.host, PathBuf::from("../lib"));
+        assert_eq!(d.guest, Some(PathBuf::from("/src/lib")));
+        let e = parse_dir_mount("a:/b:rw").unwrap_err();
+        assert!(e.contains("the mode comes from the flag"), "{e}");
+        let e = parse_dir_mount("a:b").unwrap_err();
+        assert!(e.contains("must be absolute"), "{e}");
+        assert!(parse_dir_mount(":/b").is_err());
+        assert!(parse_dir_mount("").is_err());
+
+        let c = Cli::try_parse_from([
+            "crabagent",
+            "--rw",
+            "a",
+            "--ro",
+            "b:/kit",
+            "--rw",
+            "c",
+            "--timings",
+        ])
+        .unwrap();
+        assert_eq!(c.rw.len(), 2);
+        assert_eq!(c.rw[1].host, PathBuf::from("c"));
+        assert_eq!(c.ro[0].guest, Some(PathBuf::from("/kit")));
+        assert!(c.timings);
+        assert!(Cli::try_parse_from(["crabagent", "--rw", "a:rel"]).is_err());
+    }
+
+    #[test]
+    fn rw_ro_resolve_to_host_mounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        let lib = dir.path().join("lib");
+        let other_app = dir.path().join("other/app");
+        for d in [&app, &lib, &other_app] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(dir.path().join("file"), "x").unwrap();
+        let dm = |host: &Path, guest: Option<&str>| DirMount {
+            host: host.to_owned(),
+            guest: guest.map(PathBuf::from),
+        };
+
+        // Defaults: /work/<name>; --rw before --ro; modes from the flags.
+        let m = resolve_dir_mounts(&[], &[dm(&app, None)], &[dm(&lib, Some("/kit"))]).unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].host, app);
+        assert_eq!(m[0].guest, PathBuf::from("/work/app"));
+        assert_eq!(m[0].mode, MountMode::ReadWrite);
+        assert_eq!(m[1].guest, PathBuf::from("/kit"));
+        assert_eq!(m[1].mode, MountMode::ReadOnly);
+
+        // `--mount-host` mounts come first and are kept as they are.
+        let explicit = parse_mount_host("docs:/docs").unwrap();
+        let m =
+            resolve_dir_mounts(std::slice::from_ref(&explicit), &[dm(&app, None)], &[]).unwrap();
+        assert_eq!(m[0], explicit);
+        assert_eq!(m[1].guest, PathBuf::from("/work/app"));
+
+        // The name is the directory's own, also through `.`.
+        let m = resolve_dir_mounts(&[], &[dm(&app.join("."), None)], &[]).unwrap();
+        assert_eq!(m[0].guest, PathBuf::from("/work/app"));
+
+        // Missing directory, a file, a duplicate guest path: clear errors.
+        let gone = dir.path().join("gone");
+        let e = resolve_dir_mounts(&[], &[dm(&gone, None)], &[]).unwrap_err();
+        assert_eq!(e, format!("--rw {}: no such directory", gone.display()));
+        let file = dir.path().join("file");
+        let e = resolve_dir_mounts(&[], &[], &[dm(&file, None)]).unwrap_err();
+        assert_eq!(e, format!("--ro {}: not a directory", file.display()));
+        let e = resolve_dir_mounts(&[], &[dm(&app, None)], &[dm(&other_app, None)]).unwrap_err();
+        assert!(
+            e.starts_with(&format!("--ro {}", other_app.display())),
+            "{e}"
+        );
+        assert!(
+            e.contains("guest path `/work/app` is already used by --rw")
+                && e.contains(":/work/app-2"),
+            "{e}"
+        );
+        let e = resolve_dir_mounts(
+            &[parse_mount_host("docs:/kit").unwrap()],
+            &[dm(&app, Some("/kit"))],
+            &[],
+        )
+        .unwrap_err();
+        assert!(e.contains("already used by --mount-host docs"), "{e}");
+        // An explicit guest path settles it.
+        resolve_dir_mounts(
+            &[],
+            &[dm(&app, None)],
+            &[dm(&other_app, Some("/work/app-2"))],
+        )
+        .unwrap();
     }
 
     #[test]

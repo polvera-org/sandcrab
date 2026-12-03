@@ -1,14 +1,23 @@
-//! `crabagent`: a minimal, pi-coding-agent-style coding agent that drives Claude (Anthropic
-//! Messages API) whose tools are exactly Sandcrab's sandbox tools.
+//! `crabagent`: a coding agent that drives Claude (Anthropic Messages API) whose tools are
+//! exactly Sandcrab's sandbox tools.
 //!
-//! - [`llm`]: the LLM client trait, the streaming Anthropic client and a scripted fake.
-//! - [`agent`]: the tool-use loop (parallel tool calls via `Sandbox::tool_dispatch`).
-//! - [`media`]: images in tool results become `image` blocks; no base64 as text.
-//! - [`session`]: workspace resolution, sandbox lifecycle, REPL / one-shot.
+//! The engine (a library, no terminal code):
+//!
+//! - [`engine`]: one task per session owns the history and the sandbox; operations in,
+//!   ordered events out; the tool-use loop (parallel tool calls) and its timing marks.
+//! - [`llm`]: the model boundary ([`llm::LlmClient`], a stream of events per request), the
+//!   streaming Anthropic client and a scripted fake.
+//! - [`media`], [`tools`], [`prompt`], [`cost`], [`transcript`]: what the engine is made of.
+//!
+//! The `crabagent` front end, one consumer of the engine's events:
+//!
+//! - [`session`]: workspace resolution, sandbox spawn, REPL / one-shot.
+//! - [`ui`]: terminal rendering of events. [`cli`]: arguments. [`interrupt`]: signals.
 
-pub mod agent;
 pub mod cli;
 pub mod cost;
+pub mod engine;
+pub mod interrupt;
 pub mod llm;
 pub mod media;
 pub mod prompt;

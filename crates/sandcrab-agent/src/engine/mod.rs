@@ -1,0 +1,493 @@
+//! The session engine: one task per session owns the conversation history and the tool
+//! executor (the sandbox). Front ends never call into it; they send [`Op`]s and read an
+//! ordered stream of [`Event`]s. The REPL renders the events, tests assert on them, and a
+//! machine interface can serialise them.
+//!
+//! Nothing in this module tree touches a terminal, parses a command line or names a
+//! backend: tools run through a [`ToolExecutor`], the model through an
+//! [`LlmClient`](crate::llm::LlmClient).
+//!
+//! ```text
+//!   front end ── Op ──▶ ┌────────────── engine task ──────────────┐
+//!                       │ history · usage · transcript            │ ── LlmClient ──▶ model
+//!   front end ◀─ Event ─│ prompt → model → tools → model … → end  │ ── ToolExecutor ▶ sandbox
+//!                       └─────────────────────────────────────────┘
+//! ```
+
+pub mod exec;
+pub mod history;
+pub mod timing;
+mod turn;
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot, watch};
+
+pub use self::exec::{ExecutorInfo, SandboxExecutor, SandboxSlot, ToolExecutor};
+pub use self::timing::{StepTimings, ToolTiming, TurnTimings};
+use self::turn::Session;
+use crate::llm::{LlmClient, Usage};
+use crate::tools::ToolOutcome;
+use crate::transcript::Transcript;
+
+/// An operation a front end sends to the engine.
+#[derive(Debug)]
+pub enum Op {
+    /// Start a user turn. Rejected (an [`EventKind::Error`]) while a turn is running.
+    Prompt { content: String },
+    /// Stop the running turn: the model stream is dropped, running tool calls are abandoned
+    /// on the host side and answered as interrupted. No effect between turns.
+    Cancel,
+    /// Forget the conversation; the sandbox stays. Rejected while a turn is running.
+    Reset,
+    /// A copy of the conversation as it would be sent to the model. Answered between turns.
+    History(oneshot::Sender<Vec<Value>>),
+    /// End the session: cancel the running turn, destroy the sandbox, emit
+    /// [`EventKind::Closed`]. Dropping every [`EngineHandle`] does the same.
+    Close,
+    /// Reserved: input for the running turn, delivered with the next tool results.
+    /// Not implemented: answered with an [`EventKind::Error`].
+    Steer { content: String },
+    /// Reserved: compact the history. Not implemented: answered with an
+    /// [`EventKind::Error`].
+    Compact,
+}
+
+impl Op {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Prompt { .. } => "prompt",
+            Self::Cancel => "cancel",
+            Self::Reset => "reset",
+            Self::History(_) => "history",
+            Self::Close => "close",
+            Self::Steer { .. } => "steer",
+            Self::Compact => "compact",
+        }
+    }
+}
+
+/// How a user turn ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnOutcome {
+    /// The model finished (`end_turn`).
+    Done,
+    MaxTurns,
+    /// The model declined (`stop_reason: refusal`).
+    Refused,
+    /// Cancelled ([`Op::Cancel`]).
+    Interrupted,
+    /// The sandbox is gone or never came up; the session cannot continue.
+    SandboxLost(String),
+    /// The API failed after retries.
+    Failed(String),
+}
+
+/// What a cancelled turn was doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InFlight {
+    /// A model request: `blocks` content blocks had started when it was dropped. Nothing of
+    /// that response is kept in the history.
+    Model { step: u32, blocks: usize },
+    /// Tool calls: `(id, name)` of those that had not returned. The host stopped waiting
+    /// for them; whether the program in the sandbox was stopped is up to `crabd`.
+    Tools {
+        step: u32,
+        running: Vec<(String, String)>,
+    },
+}
+
+/// Something the engine did on its own that a person would want to know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    /// `max_tokens` cut a response; the model is asked to continue.
+    MaxTokensContinue,
+    /// `max_tokens` cut a tool call; it was not run.
+    MaxTokensToolTruncated,
+    /// The API rejected an image; the request is retried without it.
+    ImageRejected,
+    /// A turn the API rejected was removed from the history.
+    RolledBack,
+    /// Old images were replaced by placeholders to bound the history.
+    ImagesElided,
+    /// The model declined the request.
+    Refused { category: String },
+    /// The turn stopped at the limit of model calls per turn.
+    MaxTurns { max: u32 },
+}
+
+/// One event. `seq` starts at 1 and has no gaps: events arrive in `seq` order.
+#[derive(Debug, Clone)]
+pub struct Event {
+    pub session: Arc<str>,
+    pub seq: u64,
+    /// Time since the engine started.
+    pub at: Duration,
+    pub kind: EventKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum EventKind {
+    /// The engine accepts operations. `startup` is the time since the process started, when
+    /// the front end said when that was.
+    Ready {
+        startup: Option<Duration>,
+    },
+    /// Tool calls can run. May arrive at any point, a running turn included.
+    SandboxReady {
+        info: ExecutorInfo,
+    },
+    /// Tool calls will never run: the session cannot do its work.
+    SandboxFailed {
+        message: String,
+    },
+    TurnStarted {
+        turn: u64,
+    },
+    /// A content block of the model's response began (`text`, `thinking`, `tool_use`, ...).
+    BlockStarted {
+        kind: String,
+    },
+    TextDelta {
+        text: String,
+    },
+    ThinkingDelta {
+        text: String,
+    },
+    BlockFinished {
+        kind: String,
+    },
+    /// The model request failed and is sent again after `wait`; output of the failed
+    /// attempt (deltas already delivered) is void.
+    Retry {
+        attempt: u32,
+        wait: Duration,
+        reason: String,
+    },
+    /// Token usage of one model response.
+    Usage {
+        step: u32,
+        model: String,
+        usage: Usage,
+    },
+    ToolCallStarted {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    /// The result of a tool call, with how long it took (`outcome.elapsed`) and where in
+    /// the turn it ran (`timing`; `None` when the call was not dispatched).
+    ToolCallFinished {
+        outcome: Arc<ToolOutcome>,
+        timing: Option<ToolTiming>,
+    },
+    Notice(Notice),
+    /// A failed model request (the turn then ends with [`TurnOutcome::Failed`]) or a
+    /// rejected operation.
+    Error {
+        message: String,
+    },
+    TurnFinished {
+        turn: u64,
+        outcome: TurnOutcome,
+        /// Token usage of the turn.
+        usage: Usage,
+        timings: TurnTimings,
+        /// Set when the turn was cancelled.
+        in_flight: Option<InFlight>,
+    },
+    /// The conversation was forgotten ([`Op::Reset`]).
+    HistoryReset,
+    /// Last event: the session is over.
+    Closed {
+        /// The sandbox that was destroyed, if one was up.
+        sandbox: Option<String>,
+        destroy_error: Option<String>,
+    },
+}
+
+/// Ordered event output, shared by the engine task and its sandbox watcher.
+#[derive(Debug)]
+pub(crate) struct Emitter {
+    session: Arc<str>,
+    started: Instant,
+    out: Mutex<(u64, mpsc::UnboundedSender<Event>)>,
+}
+
+impl Emitter {
+    pub(crate) fn emit(&self, kind: EventKind) {
+        // Numbered and sent under one lock, so `seq` order is channel order.
+        let mut out = self.out.lock().expect("emitter lock");
+        out.0 += 1;
+        // A front end that stopped listening does not stop the session.
+        let _ = out.1.send(Event {
+            session: self.session.clone(),
+            seq: out.0,
+            at: self.started.elapsed(),
+            kind,
+        });
+    }
+}
+
+/// Everything a session needs. The front end has already validated mounts and chosen the
+/// backend; the executor may still be starting.
+pub struct EngineConfig {
+    pub session_id: String,
+    pub llm: Arc<dyn LlmClient>,
+    pub exec: Arc<dyn ToolExecutor>,
+    /// System prompt: fixed for the session (it is the cached prefix).
+    pub system: String,
+    /// Tool definitions in API shape: fixed for the session.
+    pub tools: Vec<Value>,
+    /// Model calls per user turn.
+    pub max_turns: u32,
+    /// Messages to start from (a resumed conversation). Empty for a new session.
+    pub history: Vec<Value>,
+    pub transcript: Option<Transcript>,
+    /// Extra fields of the transcript's `session_start` record (template, mounts, ...).
+    pub session_meta: Value,
+    /// When the process started, for the `startup` mark of [`EventKind::Ready`].
+    pub process_start: Option<Instant>,
+}
+
+impl EngineConfig {
+    #[must_use]
+    pub fn new(
+        llm: Arc<dyn LlmClient>,
+        exec: Arc<dyn ToolExecutor>,
+        system: impl Into<String>,
+        tools: Vec<Value>,
+    ) -> Self {
+        Self {
+            session_id: crate::transcript::new_session_id(),
+            llm,
+            exec,
+            system: system.into(),
+            tools,
+            max_turns: 100,
+            history: Vec::new(),
+            transcript: None,
+            session_meta: Value::Null,
+            process_start: None,
+        }
+    }
+}
+
+/// The engine is gone (it closed, or its task died).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the session engine has stopped")]
+pub struct EngineStopped;
+
+/// Sends operations to one session. Cloneable; the session closes when the last one drops.
+#[derive(Debug, Clone)]
+pub struct EngineHandle {
+    session: Arc<str>,
+    ops: mpsc::UnboundedSender<Op>,
+}
+
+impl EngineHandle {
+    #[must_use]
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    pub fn send(&self, op: Op) -> Result<(), EngineStopped> {
+        self.ops.send(op).map_err(|_| EngineStopped)
+    }
+
+    pub fn prompt(&self, content: impl Into<String>) -> Result<(), EngineStopped> {
+        self.send(Op::Prompt {
+            content: content.into(),
+        })
+    }
+
+    pub fn cancel(&self) -> Result<(), EngineStopped> {
+        self.send(Op::Cancel)
+    }
+
+    pub fn reset(&self) -> Result<(), EngineStopped> {
+        self.send(Op::Reset)
+    }
+
+    pub fn close(&self) -> Result<(), EngineStopped> {
+        self.send(Op::Close)
+    }
+
+    /// The conversation, once no turn is running.
+    pub async fn history(&self) -> Result<Vec<Value>, EngineStopped> {
+        let (tx, rx) = oneshot::channel();
+        self.send(Op::History(tx))?;
+        rx.await.map_err(|_| EngineStopped)
+    }
+}
+
+/// The events of one session, in order. Ends after [`EventKind::Closed`].
+pub type Events = mpsc::UnboundedReceiver<Event>;
+
+/// Start a session: spawns its task on the current Tokio runtime.
+pub fn start(cfg: EngineConfig) -> (EngineHandle, Events) {
+    let (ops_tx, ops_rx) = mpsc::unbounded_channel();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let session: Arc<str> = Arc::from(cfg.session_id.as_str());
+    let out = Arc::new(Emitter {
+        session: session.clone(),
+        started: Instant::now(),
+        out: Mutex::new((0, ev_tx)),
+    });
+    tokio::spawn(run(cfg, ops_rx, out));
+    (
+        EngineHandle {
+            session,
+            ops: ops_tx,
+        },
+        ev_rx,
+    )
+}
+
+async fn run(cfg: EngineConfig, mut ops: mpsc::UnboundedReceiver<Op>, out: Arc<Emitter>) {
+    let startup = cfg.process_start.map(|t| t.elapsed());
+    let exec = cfg.exec.clone();
+    let mut s = Session::new(cfg, out.clone());
+    s.log_session_start();
+    out.emit(EventKind::Ready { startup });
+
+    // Report the sandbox as soon as it is up (or failed), whatever the session is doing.
+    let watcher = {
+        let (exec, out) = (exec.clone(), out.clone());
+        tokio::spawn(async move {
+            out.emit(match exec.ready().await {
+                Ok(info) => EventKind::SandboxReady { info },
+                Err(message) => EventKind::SandboxFailed { message },
+            });
+        })
+    };
+
+    let mut deferred: VecDeque<Op> = VecDeque::new();
+    let mut closing = false;
+    while !closing {
+        let op = match deferred.pop_front() {
+            Some(op) => op,
+            None => match ops.recv().await {
+                Some(op) => op,
+                None => break,
+            },
+        };
+        match op {
+            Op::Prompt { content } => {
+                let (cancel, mut cancelled) = watch::channel(false);
+                let turn = s.run_turn(content, &mut cancelled);
+                tokio::pin!(turn);
+                let mut open = true;
+                loop {
+                    tokio::select! {
+                        () = &mut turn => break,
+                        op = ops.recv(), if open => match op {
+                            Some(Op::Cancel) => {
+                                cancel.send_replace(true);
+                            }
+                            Some(Op::Close) => {
+                                cancel.send_replace(true);
+                                closing = true;
+                            }
+                            None => {
+                                cancel.send_replace(true);
+                                closing = true;
+                                open = false;
+                            }
+                            Some(op @ Op::History(_)) => deferred.push_back(op),
+                            Some(op @ (Op::Steer { .. } | Op::Compact)) => unsupported(&out, &op),
+                            Some(op @ (Op::Prompt { .. } | Op::Reset)) => {
+                                out.emit(EventKind::Error {
+                                    message: format!(
+                                        "`{}` rejected: a turn is running (cancel it first)",
+                                        op.name()
+                                    ),
+                                });
+                            }
+                        },
+                    }
+                }
+            }
+            Op::Cancel => {}
+            Op::Reset => {
+                s.reset();
+                out.emit(EventKind::HistoryReset);
+            }
+            Op::History(reply) => {
+                let _ = reply.send(s.messages().to_vec());
+            }
+            op @ (Op::Steer { .. } | Op::Compact) => unsupported(&out, &op),
+            Op::Close => closing = true,
+        }
+    }
+
+    s.log_session_end();
+    drop(s);
+    // The watcher only reports; `close` itself waits for a spawn that is still in flight.
+    let closed = exec.close().await;
+    watcher.abort();
+    let _ = watcher.await;
+    let (sandbox, destroy_error) = match closed {
+        Ok(id) => (id, None),
+        Err(e) => (None, Some(e)),
+    };
+    out.emit(EventKind::Closed {
+        sandbox,
+        destroy_error,
+    });
+}
+
+fn unsupported(out: &Emitter, op: &Op) {
+    out.emit(EventKind::Error {
+        message: format!("`{}` is not implemented yet", op.name()),
+    });
+}
+
+/// `{"type": ..}` summary of an outcome for the transcript.
+pub(crate) fn outcome_json(o: &TurnOutcome) -> Value {
+    match o {
+        TurnOutcome::Done => json!({"type": "done"}),
+        TurnOutcome::MaxTurns => json!({"type": "max_turns"}),
+        TurnOutcome::Refused => json!({"type": "refused"}),
+        TurnOutcome::Interrupted => json!({"type": "interrupted"}),
+        TurnOutcome::SandboxLost(m) => json!({"type": "sandbox_lost", "message": m}),
+        TurnOutcome::Failed(m) => json!({"type": "failed", "message": m}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The engine is a library: no terminal, no command line, no backend names.
+    #[test]
+    fn engine_sources_have_no_front_end_code() {
+        let sources = [
+            include_str!("mod.rs").split("#[cfg(test)]").next().unwrap(),
+            include_str!("turn.rs"),
+            include_str!("exec.rs"),
+            include_str!("history.rs"),
+            include_str!("timing.rs"),
+        ];
+        for needle in [
+            "crate::ui",
+            "crate::cli",
+            "crate::session",
+            "crate::interrupt",
+            "rustyline",
+            "clap",
+            "println!",
+            "eprintln!",
+            "std::io::stdout",
+            "sandcrab_backend",
+            "DockerConfig",
+            "LibkrunConfig",
+            "FirecrackerConfig",
+        ] {
+            for (i, src) in sources.iter().enumerate() {
+                assert!(!src.contains(needle), "engine source {i} mentions {needle}");
+            }
+        }
+    }
+}

@@ -6,6 +6,7 @@ use clap::Parser;
 use sandcrab_agent::cli::Cli;
 
 fn main() -> ExitCode {
+    let started = std::time::Instant::now();
     let cli = Cli::parse();
     let filter = match cli.verbose {
         // The "disk_mb not enforced" warning is part of the session's backend warning line.
@@ -31,7 +32,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match rt.block_on(sandcrab_agent::session::main(cli)) {
+    match rt.block_on(sandcrab_agent::session::main(cli, started)) {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("error: {e:#}");

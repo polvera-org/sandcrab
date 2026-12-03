@@ -1,17 +1,20 @@
-//! Agent loop end-to-end against core's fake backend + mock crabd (bash echoes the command,
-//! file_read → not_found, other tools → unimplemented), driven by a scripted fake LLM.
+//! The session (front end + engine) and the engine on a real `SandboxExecutor`, against
+//! core's fake backend + mock crabd (bash echoes the command, file_read → not_found, other
+//! tools → unimplemented), driven by a scripted fake LLM. The engine's own behaviour, with
+//! no sandbox at all, is in `engine.rs`.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
-use sandcrab_agent::agent::{Agent, Interrupt, TurnOutcome};
+use sandcrab_agent::engine::{
+    self, EngineConfig, EngineHandle, EventKind, Events, SandboxExecutor, TurnOutcome,
+};
+use sandcrab_agent::interrupt::Interrupt;
 use sandcrab_agent::llm::fake::{ScriptedLlm, bad_request, reply, text, tool_use};
-use sandcrab_agent::llm::{EventSink, LlmClient, LlmError, Request, Response};
+use sandcrab_agent::llm::{LlmClient, LlmError, Response};
 use sandcrab_agent::session::{SessionOptions, run_session};
 use sandcrab_agent::tools::anthropic_tools;
-use sandcrab_agent::ui::Ui;
 use sandcrab_core::testing::{FakeBackend, FakeEvent};
 use sandcrab_sdk::{SandboxConfig, Sandcrab, WorkspaceRef};
 use serde_json::{Value, json};
@@ -140,15 +143,76 @@ async fn one_shot_session_runs_tools_and_cleans_up() {
     assert_eq!(lines.last().unwrap()["requests"], 3);
 }
 
-async fn agent_with(sc: &Sandcrab, llm: Arc<dyn LlmClient>) -> (Agent, Arc<sandcrab_sdk::Sandbox>) {
-    let sb = Arc::new(
-        sc.spawn(SandboxConfig::from_template("base"))
-            .await
-            .unwrap(),
-    );
+/// An engine whose executor is a sandbox of the fake backend, already up.
+struct Rig {
+    engine: EngineHandle,
+    events: Events,
+    usage_events: u64,
+}
+
+async fn rig(sc: &Sandcrab, llm: Arc<dyn LlmClient>, max_turns: u32) -> Rig {
+    let sb = sc
+        .spawn(SandboxConfig::from_template("base"))
+        .await
+        .unwrap();
     let tools = anthropic_tools(&sb.tool_definitions());
-    let agent = Agent::new(llm, sb.clone(), "sys".into(), tools).with_ui(Ui::quiet());
-    (agent, sb)
+    let mut cfg = EngineConfig::new(llm, Arc::new(SandboxExecutor::ready(sb)), "sys", tools);
+    cfg.max_turns = max_turns;
+    let (engine, events) = engine::start(cfg);
+    Rig {
+        engine,
+        events,
+        usage_events: 0,
+    }
+}
+
+impl Rig {
+    async fn until(&mut self, stop: impl Fn(&EventKind) -> bool) -> EventKind {
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(20), self.events.recv())
+                .await
+                .expect("an event before the deadline")
+                .expect("the event stream is open");
+            if matches!(ev.kind, EventKind::Usage { .. }) {
+                self.usage_events += 1;
+            }
+            if stop(&ev.kind) {
+                return ev.kind;
+            }
+        }
+    }
+
+    async fn turn(&mut self, prompt: &str) -> TurnOutcome {
+        self.engine.prompt(prompt).unwrap();
+        match self
+            .until(|k| matches!(k, EventKind::TurnFinished { .. }))
+            .await
+        {
+            EventKind::TurnFinished { outcome, .. } => outcome,
+            _ => unreachable!(),
+        }
+    }
+
+    async fn history(&self) -> Vec<Value> {
+        self.engine.history().await.unwrap()
+    }
+
+    /// Close: the engine destroys the sandbox it owns.
+    async fn close(mut self, sc: &Sandcrab) {
+        self.engine.close().unwrap();
+        let closed = self.until(|k| matches!(k, EventKind::Closed { .. })).await;
+        assert!(
+            matches!(
+                closed,
+                EventKind::Closed {
+                    sandbox: Some(_),
+                    destroy_error: None
+                }
+            ),
+            "{closed:?}"
+        );
+        assert!(sc.list_sandboxes().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -174,21 +238,20 @@ async fn invalid_unknown_truncated_and_refused_calls() {
         reply(vec![text("partial")], "max_tokens"),
         refusal,
     ]));
-    let (mut agent, sb) = agent_with(&sc, llm.clone()).await;
-    let out = agent.run("go", &Interrupt::default()).await;
-    assert_eq!(out, TurnOutcome::Refused);
+    let mut r = rig(&sc, llm.clone(), 100).await;
+    assert_eq!(r.turn("go").await, TurnOutcome::Refused);
     let reqs = llm.requests();
     assert_eq!(reqs.len(), 5);
 
-    let r = last_user_blocks(&reqs[1]);
-    assert_eq!(r[0]["is_error"], true);
-    assert_eq!(result_json(&r[0])["error"]["code"], "INVALID_JSON");
+    let res = last_user_blocks(&reqs[1]);
+    assert_eq!(res[0]["is_error"], true);
+    assert_eq!(result_json(&res[0])["error"]["code"], "INVALID_JSON");
 
-    let r = last_user_blocks(&reqs[2]);
-    assert_eq!(result_json(&r[0])["error"]["code"], "unknown_tool");
+    let res = last_user_blocks(&reqs[2]);
+    assert_eq!(result_json(&res[0])["error"]["code"], "unknown_tool");
 
-    let r = last_user_blocks(&reqs[3]);
-    assert_eq!(result_json(&r[0])["error"]["code"], "max_tokens");
+    let res = last_user_blocks(&reqs[3]);
+    assert_eq!(result_json(&res[0])["error"]["code"], "max_tokens");
 
     // max_tokens without a tool call → a "continue" user message
     let last = reqs[4].last().unwrap();
@@ -196,13 +259,11 @@ async fn invalid_unknown_truncated_and_refused_calls() {
     assert!(last["content"].as_str().unwrap().contains("max_tokens"));
 
     // refusal: tool not run, but still answered so the history stays valid
-    let r = last_user_blocks(agent.messages());
-    assert_eq!(r[0]["tool_use_id"], "t5");
-    assert_eq!(result_json(&r[0])["error"]["code"], "refused");
-    assert_eq!(agent.usage.requests, 5);
-
-    drop(agent);
-    Arc::try_unwrap(sb).unwrap().destroy().await.unwrap();
+    let res = last_user_blocks(&r.history().await);
+    assert_eq!(res[0]["tool_use_id"], "t5");
+    assert_eq!(result_json(&res[0])["error"]["code"], "refused");
+    assert_eq!(r.usage_events, 5);
+    r.close(&sc).await;
 }
 
 #[tokio::test]
@@ -222,50 +283,14 @@ async fn max_turns_and_reset() {
         })
         .collect();
     let llm = Arc::new(ScriptedLlm::new(looping));
-    let (mut agent, sb) = agent_with(&sc, llm.clone()).await;
-    agent.max_turns = 2;
-    assert_eq!(
-        agent.run("loop", &Interrupt::default()).await,
-        TurnOutcome::MaxTurns
-    );
+    let mut r = rig(&sc, llm.clone(), 2).await;
+    assert_eq!(r.turn("loop").await, TurnOutcome::MaxTurns);
     assert_eq!(llm.requests().len(), 2);
-    assert!(!agent.messages().is_empty());
-    agent.reset();
-    assert!(agent.messages().is_empty());
-    drop(agent);
-    Arc::try_unwrap(sb).unwrap().destroy().await.unwrap();
-}
-
-/// An LLM that never answers.
-struct Hang;
-
-#[async_trait]
-impl LlmClient for Hang {
-    fn model(&self) -> &str {
-        "hang"
-    }
-    async fn send(&self, _r: &Request<'_>, _s: &mut dyn EventSink) -> Result<Response, LlmError> {
-        std::future::pending().await
-    }
-}
-
-#[tokio::test]
-async fn ctrl_c_interrupts_a_turn() {
-    let dir = tempfile::tempdir().unwrap();
-    let (sc, _b) = setup(dir.path());
-    let (mut agent, sb) = agent_with(&sc, Arc::new(Hang)).await;
-    let intr = Interrupt::default();
-    let i2 = intr.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        i2.trigger();
-    });
-    let out = tokio::time::timeout(Duration::from_secs(5), agent.run("hi", &intr))
-        .await
-        .unwrap();
-    assert_eq!(out, TurnOutcome::Interrupted);
-    drop(agent);
-    Arc::try_unwrap(sb).unwrap().destroy().await.unwrap();
+    assert!(!r.history().await.is_empty());
+    r.engine.reset().unwrap();
+    r.until(|k| matches!(k, EventKind::HistoryReset)).await;
+    assert!(r.history().await.is_empty());
+    r.close(&sc).await;
 }
 
 #[tokio::test]
@@ -289,6 +314,107 @@ async fn api_failure_ends_the_turn() {
     assert!(sc.list_sandboxes().is_empty());
 }
 
+/// Ctrl-C during a one-shot task cancels the turn; the session still tears down.
+#[tokio::test]
+async fn ctrl_c_interrupts_a_one_shot_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sc, _b) = setup(dir.path());
+    // The model takes a minute to answer; the interrupt arrives long before.
+    let llm = Arc::new(
+        ScriptedLlm::new(vec![reply(vec![text("late")], "end_turn")])
+            .with_delay(Duration::from_secs(60)),
+    );
+    let opts = SessionOptions {
+        template: "base".into(),
+        max_turns: 3,
+        transcript: Some(dir.path().join("t.jsonl")),
+        prompt: Some("x".into()),
+        quiet: true,
+        ..SessionOptions::default()
+    };
+    let intr = Interrupt::default();
+    let i2 = intr.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        i2.trigger();
+    });
+    let report = tokio::time::timeout(Duration::from_secs(20), run_session(&sc, llm, opts, &intr))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.exit_code, 130);
+    assert_eq!(report.outcome, Some(TurnOutcome::Interrupted));
+    assert!(sc.list_sandboxes().is_empty());
+}
+
+/// A sandbox that cannot be spawned fails the session with the spawn error, even though the
+/// model request was already under way.
+#[tokio::test]
+async fn a_failed_spawn_fails_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sc, _b) = setup(dir.path());
+    let llm = Arc::new(
+        ScriptedLlm::new(vec![reply(vec![text("late")], "end_turn")])
+            .with_delay(Duration::from_secs(60)),
+    );
+    let opts = SessionOptions {
+        template: "no-such-template".into(),
+        max_turns: 3,
+        transcript: Some(dir.path().join("t.jsonl")),
+        prompt: Some("x".into()),
+        // An explicit cwd: without one the session waits for the sandbox to learn it.
+        cwd: Some("/workspace".into()),
+        quiet: true,
+        ..SessionOptions::default()
+    };
+    let err = tokio::time::timeout(
+        Duration::from_secs(20),
+        run_session(&sc, llm.clone(), opts, &Interrupt::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.starts_with("spawning a `no-such-template` sandbox: "),
+        "{msg}"
+    );
+    assert_eq!(llm.requests().len(), 1, "the request did not wait");
+    assert!(sc.list_sandboxes().is_empty());
+}
+
+/// Two mounts on one guest path are refused before anything is spawned.
+#[tokio::test]
+async fn duplicate_guest_paths_are_refused_up_front() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sc, backend) = setup(dir.path());
+    let host = dir.path().join("repo");
+    std::fs::create_dir_all(&host).unwrap();
+    let opts = SessionOptions {
+        workspace: Some("site".into()),
+        template: "base".into(),
+        host_mounts: vec![sandcrab_agent::cli::HostMount {
+            host: host.clone(),
+            guest: "/workspace".into(),
+            mode: sandcrab_sdk::MountMode::ReadOnly,
+        }],
+        prompt: Some("x".into()),
+        quiet: true,
+        ..SessionOptions::default()
+    };
+    let llm = Arc::new(ScriptedLlm::new(Vec::new()));
+    let err = run_session(&sc, llm.clone(), opts, &Interrupt::default())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with("two mounts target `/workspace`: workspace `site` and host directory "),
+        "{err}"
+    );
+    assert!(llm.requests().is_empty());
+    assert!(backend.events().is_empty(), "nothing was spawned");
+}
+
 /// A turn the API rejects (HTTP 400) is rolled back, so the REPL keeps working.
 #[tokio::test]
 async fn rejected_turn_is_rolled_back_and_the_next_turn_works() {
@@ -305,27 +431,25 @@ async fn rejected_turn_is_rolled_back_and_the_next_turn_works() {
         )),
         Ok(reply(vec![text("fine")], "end_turn")),
     ]));
-    let (mut agent, sb) = agent_with(&sc, llm.clone()).await;
-    let intr = Interrupt::default();
-    assert_eq!(agent.run("first", &intr).await, TurnOutcome::Done);
-    let kept = agent.messages().to_vec();
+    let mut r = rig(&sc, llm.clone(), 100).await;
+    assert_eq!(r.turn("first").await, TurnOutcome::Done);
+    let kept = r.history().await;
     assert_eq!(kept.len(), 2);
 
-    let out = agent.run("second", &intr).await;
+    let out = r.turn("second").await;
     assert!(
         matches!(out, TurnOutcome::Failed(ref m) if m.contains("HTTP 400")),
         "{out:?}"
     );
-    assert_eq!(agent.messages(), &kept[..], "the failed turn is gone");
+    assert_eq!(r.history().await, kept, "the failed turn is gone");
 
-    assert_eq!(agent.run("third", &intr).await, TurnOutcome::Done);
+    assert_eq!(r.turn("third").await, TurnOutcome::Done);
     let reqs = llm.requests();
     assert_eq!(reqs.len(), 4);
     assert_eq!(reqs[3].len(), 3);
     assert_eq!(reqs[3][..2], kept[..]);
     assert_eq!(reqs[3][2]["content"], "third");
-    drop(agent);
-    Arc::try_unwrap(sb).unwrap().destroy().await.unwrap();
+    r.close(&sc).await;
 }
 
 /// Transient failures (retries exhausted) keep the turn: the history is still valid.
@@ -337,15 +461,10 @@ async fn transient_failure_keeps_the_history() {
         Err(LlmError::Transport("connection reset".into())),
         Ok(reply(vec![text("ok")], "end_turn")),
     ]));
-    let (mut agent, sb) = agent_with(&sc, llm.clone()).await;
-    let intr = Interrupt::default();
-    assert!(matches!(
-        agent.run("a", &intr).await,
-        TurnOutcome::Failed(_)
-    ));
-    assert_eq!(agent.messages().len(), 1);
-    assert_eq!(agent.run("b", &intr).await, TurnOutcome::Done);
+    let mut r = rig(&sc, llm.clone(), 100).await;
+    assert!(matches!(r.turn("a").await, TurnOutcome::Failed(_)));
+    assert_eq!(r.history().await.len(), 1);
+    assert_eq!(r.turn("b").await, TurnOutcome::Done);
     assert_eq!(llm.requests()[1].len(), 2);
-    drop(agent);
-    Arc::try_unwrap(sb).unwrap().destroy().await.unwrap();
+    r.close(&sc).await;
 }

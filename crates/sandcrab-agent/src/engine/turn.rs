@@ -1,0 +1,810 @@
+//! The agent loop of one session: prompt → model → tool calls (in parallel, in the sandbox)
+//! → tool results → model … until `end_turn` or the turn limit.
+//!
+//! History is append-only, so cached prefixes and thinking blocks stay valid across
+//! requests, with three bounded exceptions, each of which keeps the history sendable:
+//!
+//! - **image elision**: past [`media::MAX_IMAGES_IN_HISTORY`] image blocks, the oldest are
+//!   replaced by text placeholders (see [`Session::bound_images`]);
+//! - **image rejection recovery**: if the API rejects a request over an image, the images
+//!   are replaced by a note and the request is retried once;
+//! - **rollback**: a turn the API rejects outright is removed, so one bad request does not
+//!   fail every later turn.
+//!
+//! Every edit of an earlier message also strips the `thinking` blocks that follow it (see
+//! [`strip_thinking_from`]): models with preserved thinking reject a thinking block whose
+//! preceding history changed.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+
+use super::exec::ToolExecutor;
+use super::history::{count_images, echo_content, replace_images, short, strip_thinking_from};
+use super::timing::{Clock, StepTimings, ToolTiming, TurnTimings};
+use super::{Emitter, EngineConfig, EventKind, InFlight, Notice, TurnOutcome, outcome_json};
+use crate::cost::UsageTotals;
+use crate::llm::{LlmClient, LlmError, LlmEvent, Request, Response, Usage};
+use crate::media;
+use crate::tools::ToolOutcome;
+use crate::transcript::Transcript;
+
+const MAX_TOKENS_TOOL: &str = "Your response hit the max_tokens limit while writing this tool \
+    call, so it was not run. Split the work into smaller steps (for example, write a large file \
+    in several parts using file_write with append: true).";
+const MAX_TOKENS_CONTINUE: &str = "(Your previous response was cut off by the max_tokens limit. Continue from where you stopped.)";
+
+/// `(id, name, input)` of a `tool_use` block.
+type Call = (String, String, Value);
+
+/// Resolves when the turn is cancelled. Never resolves if the canceller is gone.
+async fn cancelled(rx: &mut watch::Receiver<bool>) {
+    if rx.wait_for(|c| *c).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// The state one session task owns.
+pub(crate) struct Session {
+    session_id: String,
+    llm: Arc<dyn LlmClient>,
+    exec: Arc<dyn ToolExecutor>,
+    system: String,
+    tools: Vec<Value>,
+    messages: Vec<Value>,
+    logged: usize,
+    max_turns: u32,
+    usage: UsageTotals,
+    transcript: Option<Transcript>,
+    session_meta: Value,
+    out: Arc<Emitter>,
+    turns: u64,
+    last_outcome: Option<TurnOutcome>,
+}
+
+/// What ended the model request of a step.
+enum Reply {
+    Cancelled { blocks: usize },
+    Failed(LlmError),
+    Message(Box<Response>),
+}
+
+impl Session {
+    pub(crate) fn new(cfg: EngineConfig, out: Arc<Emitter>) -> Self {
+        Self {
+            session_id: cfg.session_id,
+            llm: cfg.llm,
+            exec: cfg.exec,
+            system: cfg.system,
+            tools: cfg.tools,
+            logged: cfg.history.len(),
+            messages: cfg.history,
+            max_turns: cfg.max_turns.max(1),
+            usage: UsageTotals::default(),
+            transcript: cfg.transcript,
+            session_meta: cfg.session_meta,
+            out,
+            turns: 0,
+            last_outcome: None,
+        }
+    }
+
+    pub(crate) fn messages(&self) -> &[Value] {
+        &self.messages
+    }
+
+    fn log(&mut self, kind: &str, fields: Value) {
+        if let Some(t) = &mut self.transcript {
+            t.log(kind, fields);
+        }
+    }
+
+    fn emit(&self, kind: EventKind) {
+        self.out.emit(kind);
+    }
+
+    fn notice(&self, n: Notice) {
+        self.emit(EventKind::Notice(n));
+    }
+
+    pub(crate) fn log_session_start(&mut self) {
+        if self.transcript.is_none() {
+            return;
+        }
+        let mut fields = json!({
+            "session": self.session_id,
+            "model": self.llm.model(),
+            "system": self.system,
+            "tools": self.tools.iter().map(|t| t["name"].clone()).collect::<Vec<_>>(),
+            "resumed_messages": self.messages.len(),
+        });
+        if let (Some(o), Value::Object(meta)) = (fields.as_object_mut(), self.session_meta.take()) {
+            o.extend(meta);
+        }
+        self.log("session_start", fields);
+    }
+
+    pub(crate) fn log_session_end(&mut self) {
+        let fields = json!({
+            "outcome": self.last_outcome.as_ref().map(outcome_json),
+            "turns": self.turns,
+            "usage": self.usage.by_model,
+            "requests": self.usage.requests,
+            "cost_usd": self.usage.cost().0,
+        });
+        self.log("session_end", fields);
+    }
+
+    /// Forget the conversation (same sandbox, same workspace contents).
+    pub(crate) fn reset(&mut self) {
+        self.messages.clear();
+        self.logged = 0;
+        self.log("reset", json!({}));
+    }
+
+    /// Run one user turn to completion: `TurnStarted` … `TurnFinished`.
+    pub(crate) async fn run_turn(&mut self, prompt: String, cancel: &mut watch::Receiver<bool>) {
+        let clock = Clock::start();
+        self.turns += 1;
+        let turn = self.turns;
+        self.emit(EventKind::TurnStarted { turn });
+        let before = self.usage.total();
+        let mut timings = TurnTimings::default();
+        let (outcome, in_flight) = self.turn_loop(&prompt, cancel, &clock, &mut timings).await;
+        timings.total_us = clock.now();
+        let usage = usage_since(&self.usage.total(), &before);
+        self.log(
+            "turn",
+            json!({
+                "turn": turn,
+                "outcome": outcome_json(&outcome),
+                "usage": usage,
+                "timings": timings,
+            }),
+        );
+        self.last_outcome = Some(outcome.clone());
+        self.emit(EventKind::TurnFinished {
+            turn,
+            outcome,
+            usage,
+            timings,
+            in_flight,
+        });
+    }
+
+    async fn turn_loop(
+        &mut self,
+        prompt: &str,
+        cancel: &mut watch::Receiver<bool>,
+        clock: &Clock,
+        timings: &mut TurnTimings,
+    ) -> (TurnOutcome, Option<InFlight>) {
+        let turn_start = self.messages.len();
+        self.messages
+            .push(json!({"role": "user", "content": prompt}));
+        self.log("user", json!({ "text": prompt }));
+
+        for step in 1..=self.max_turns {
+            timings.steps.push(StepTimings {
+                step,
+                start_us: clock.now(),
+                ..StepTimings::default()
+            });
+            let (end, in_flight) = self.step(step, turn_start, cancel, clock, timings).await;
+            if let Some(t) = timings.steps.last_mut() {
+                t.end_us = clock.now();
+            }
+            if let Some(outcome) = end {
+                return (outcome, in_flight);
+            }
+        }
+        self.notice(Notice::MaxTurns {
+            max: self.max_turns,
+        });
+        self.log("max_turns", json!({ "max_turns": self.max_turns }));
+        (TurnOutcome::MaxTurns, None)
+    }
+
+    /// One model request and its tool calls. `Some(outcome)` ends the turn.
+    async fn step(
+        &mut self,
+        step: u32,
+        turn_start: usize,
+        cancel: &mut watch::Receiver<bool>,
+        clock: &Clock,
+        timings: &mut TurnTimings,
+    ) -> (Option<TurnOutcome>, Option<InFlight>) {
+        let model = self.llm.model().to_owned();
+        if self.transcript.is_some() {
+            let new_msgs = self.messages[self.logged..].to_vec();
+            let fields = json!({
+                "step": step,
+                "model": model,
+                "n_messages": self.messages.len(),
+                "new_messages": media::redact_images(&Value::Array(new_msgs)),
+            });
+            self.log("request", fields);
+        }
+        self.logged = self.messages.len();
+
+        let started = Instant::now();
+        let mut block_stops: HashMap<String, u64> = HashMap::new();
+        let mut retried = false;
+        let reply = loop {
+            let t = timings.steps.last_mut().expect("step pushed");
+            let r = self.request(cancel, clock, t, &mut block_stops).await;
+            match r {
+                // One automatic retry per request, without the images.
+                Reply::Failed(e) if !retried && e.is_image_rejection() => {
+                    retried = true;
+                    if self.drop_rejected_images(turn_start, &e) {
+                        continue;
+                    }
+                    break Reply::Failed(e);
+                }
+                other => break other,
+            }
+        };
+        let ms = started.elapsed().as_millis() as u64;
+        let resp = match reply {
+            Reply::Cancelled { blocks } => {
+                self.log("interrupted", json!({ "step": step, "during": "model" }));
+                return (
+                    Some(TurnOutcome::Interrupted),
+                    Some(InFlight::Model { step, blocks }),
+                );
+            }
+            Reply::Failed(e) => {
+                let msg = e.to_string();
+                self.emit(EventKind::Error {
+                    message: msg.clone(),
+                });
+                self.log("error", json!({ "step": step, "error": msg, "ms": ms }));
+                if e.is_request_rejection() {
+                    self.rollback(turn_start, e.is_image_rejection());
+                }
+                return (Some(TurnOutcome::Failed(msg)), None);
+            }
+            Reply::Message(r) => *r,
+        };
+        let served = if resp.model.is_empty() {
+            model
+        } else {
+            resp.model.clone()
+        };
+        self.usage.add(&served, &resp.usage);
+        self.emit(EventKind::Usage {
+            step,
+            model: served.clone(),
+            usage: resp.usage,
+        });
+        if self.transcript.is_some() {
+            let fields = json!({
+                "step": step,
+                "id": resp.id,
+                "model": served,
+                "stop_reason": resp.stop_reason,
+                "stop_details": resp.stop_details,
+                "usage": resp.usage,
+                "content": resp.content,
+                "ms": ms,
+            });
+            self.log("response", fields);
+        }
+
+        let content = echo_content(&resp.content);
+        let calls: Vec<Call> = content
+            .iter()
+            .filter(|b| b["type"] == "tool_use")
+            .map(|b| {
+                (
+                    b["id"].as_str().unwrap_or_default().to_owned(),
+                    b["name"].as_str().unwrap_or_default().to_owned(),
+                    b["input"].clone(),
+                )
+            })
+            .collect();
+        if !content.is_empty() {
+            self.messages
+                .push(json!({"role": "assistant", "content": content}));
+        }
+        self.logged = self.messages.len();
+
+        match resp.stop_reason.as_deref().unwrap_or("end_turn") {
+            "refusal" => {
+                if !calls.is_empty() {
+                    let results =
+                        self.not_run(&calls, "refused", "not run: the response was declined");
+                    self.push_results(&results);
+                }
+                let category = resp
+                    .stop_details
+                    .as_ref()
+                    .and_then(|d| d["category"].as_str())
+                    .unwrap_or("unspecified")
+                    .to_owned();
+                self.notice(Notice::Refused { category });
+                (Some(TurnOutcome::Refused), None)
+            }
+            "max_tokens" if !calls.is_empty() => {
+                self.notice(Notice::MaxTokensToolTruncated);
+                let results = self.not_run(&calls, "max_tokens", MAX_TOKENS_TOOL);
+                self.push_results(&results);
+                (None, None)
+            }
+            "max_tokens" => {
+                self.notice(Notice::MaxTokensContinue);
+                self.messages
+                    .push(json!({"role": "user", "content": MAX_TOKENS_CONTINUE}));
+                (None, None)
+            }
+            "pause_turn" => (None, None),
+            _ if !calls.is_empty() => {
+                let t = timings.steps.last_mut().expect("step pushed");
+                let (results, running, lost) = self
+                    .run_tools(
+                        &calls,
+                        &resp.invalid_tool_inputs,
+                        cancel,
+                        clock,
+                        t,
+                        &block_stops,
+                    )
+                    .await;
+                self.push_results(&results);
+                if let Some(running) = running {
+                    self.log("interrupted", json!({ "step": step, "during": "tools" }));
+                    return (
+                        Some(TurnOutcome::Interrupted),
+                        Some(InFlight::Tools { step, running }),
+                    );
+                }
+                if let Some(msg) = lost.or_else(|| fatal_message(&results)) {
+                    return (Some(TurnOutcome::SandboxLost(msg)), None);
+                }
+                (None, None)
+            }
+            _ => (Some(TurnOutcome::Done), None),
+        }
+    }
+
+    /// Send the history and follow the stream to its end, forwarding progress as events.
+    async fn request(
+        &self,
+        cancel: &mut watch::Receiver<bool>,
+        clock: &Clock,
+        t: &mut StepTimings,
+        block_stops: &mut HashMap<String, u64>,
+    ) -> Reply {
+        let mut stream = self.llm.send(&Request {
+            system: &self.system,
+            tools: &self.tools,
+            messages: &self.messages,
+        });
+        let mut blocks = 0usize;
+        let mut kinds: Vec<String> = Vec::new();
+        loop {
+            let ev = tokio::select! {
+                biased;
+                () = cancelled(cancel) => {
+                    // Dropping the stream aborts the request: nothing of it is kept.
+                    drop(stream);
+                    return Reply::Cancelled { blocks };
+                }
+                ev = stream.next() => ev,
+            };
+            let ev = match ev {
+                Some(Ok(ev)) => ev,
+                Some(Err(e)) => return Reply::Failed(e),
+                None => {
+                    return Reply::Failed(LlmError::Stream(
+                        "the model stream ended without a result".into(),
+                    ));
+                }
+            };
+            match ev {
+                LlmEvent::RequestSent => {
+                    t.request_sent_us.get_or_insert_with(|| clock.now());
+                }
+                LlmEvent::FirstByte => t.first_byte_us = Some(clock.now()),
+                LlmEvent::Started => t.mark_event(clock.now(), false),
+                LlmEvent::BlockStart { index, kind } => {
+                    t.mark_event(clock.now(), true);
+                    blocks += 1;
+                    if kinds.len() <= index {
+                        kinds.resize(index + 1, String::new());
+                    }
+                    kinds[index].clone_from(&kind);
+                    self.emit(EventKind::BlockStarted { kind });
+                }
+                LlmEvent::TextDelta(text) => {
+                    t.mark_event(clock.now(), true);
+                    self.emit(EventKind::TextDelta { text });
+                }
+                LlmEvent::ThinkingDelta(text) => {
+                    t.mark_event(clock.now(), true);
+                    self.emit(EventKind::ThinkingDelta { text });
+                }
+                LlmEvent::BlockStop { index, block, .. } => {
+                    if block["type"] == "tool_use"
+                        && let Some(id) = block["id"].as_str()
+                    {
+                        block_stops.insert(id.to_owned(), clock.now());
+                    }
+                    let kind = kinds.get(index).cloned().unwrap_or_default();
+                    self.emit(EventKind::BlockFinished { kind });
+                }
+                LlmEvent::Retry {
+                    attempt,
+                    wait,
+                    reason,
+                } => {
+                    // The failed attempt's output is void: its marks go with it.
+                    t.void_attempt();
+                    blocks = 0;
+                    kinds.clear();
+                    block_stops.clear();
+                    self.emit(EventKind::Retry {
+                        attempt,
+                        wait,
+                        reason,
+                    });
+                }
+                LlmEvent::Done(resp) => {
+                    t.message_stop_us = Some(clock.now());
+                    return Reply::Message(resp);
+                }
+            }
+        }
+    }
+
+    /// Error results for calls that are answered without being run.
+    fn not_run(&self, calls: &[Call], code: &str, message: &str) -> Vec<Arc<ToolOutcome>> {
+        calls
+            .iter()
+            .map(|(id, name, input)| {
+                let o = Arc::new(ToolOutcome::harness_error(
+                    id,
+                    name,
+                    input.clone(),
+                    code,
+                    message,
+                ));
+                self.emit(EventKind::ToolCallFinished {
+                    outcome: o.clone(),
+                    timing: None,
+                });
+                o
+            })
+            .collect()
+    }
+
+    /// All results of one assistant turn go back in a single user message, in call order.
+    fn push_results(&mut self, results: &[Arc<ToolOutcome>]) {
+        let blocks: Vec<Value> = results.iter().map(|o| o.result_block()).collect();
+        self.messages
+            .push(json!({"role": "user", "content": blocks}));
+        if results.iter().any(|r| r.image.is_some()) {
+            self.bound_images();
+        }
+    }
+
+    /// Keep at most [`media::MAX_IMAGES_IN_HISTORY`] image blocks in history: past that, the
+    /// oldest are replaced by `[image elided: …]` placeholders, down to
+    /// [`media::KEEP_IMAGES_AFTER_ELISION`]. This keeps every request under the API's
+    /// 20-image threshold (above which each image must be ≤ 2000 px per side) and stops
+    /// screenshots from being re-sent (and re-billed) on every request.
+    ///
+    /// Trade-off: eliding edits an earlier message, which invalidates the prompt cache from
+    /// that message on and (with preserved thinking) every later thinking block, which
+    /// [`strip_thinking_from`] removes. Eliding one image per new image would pay that on
+    /// every request; eliding in a batch (8 → 4) pays it once per 5 new images, and the
+    /// requests in between hit the cache as usual.
+    fn bound_images(&mut self) {
+        if count_images(&self.messages) <= media::MAX_IMAGES_IN_HISTORY {
+            return;
+        }
+        if let Some(first) = replace_images(
+            &mut self.messages,
+            0,
+            media::KEEP_IMAGES_AFTER_ELISION,
+            "elided to save context; download it again to look at it",
+        ) {
+            strip_thinking_from(&mut self.messages, first);
+            self.notice(Notice::ImagesElided);
+            self.log(
+                "images_elided",
+                json!({ "first_message": first, "kept": media::KEEP_IMAGES_AFTER_ELISION }),
+            );
+        }
+    }
+
+    /// After the API rejected a request over an image: replace the images added this turn
+    /// (or, if there are none, every image) with a note. `true` if anything changed.
+    fn drop_rejected_images(&mut self, turn_start: usize, e: &LlmError) -> bool {
+        let why = format!(
+            "removed: the API rejected it ({})",
+            short(&e.to_string(), 160)
+        );
+        let first = replace_images(&mut self.messages, turn_start, 0, &why)
+            .or_else(|| replace_images(&mut self.messages, 0, 0, &why));
+        let Some(first) = first else {
+            return false;
+        };
+        strip_thinking_from(&mut self.messages, first);
+        self.notice(Notice::ImageRejected);
+        self.log(
+            "image_rejected",
+            json!({ "error": e.to_string(), "first_message": first }),
+        );
+        true
+    }
+
+    /// Undo a turn the API rejected, so the next turn starts from a history that worked.
+    /// After an image rejection, the images left in history go too.
+    fn rollback(&mut self, turn_start: usize, image: bool) {
+        self.messages.truncate(turn_start);
+        self.logged = self.logged.min(turn_start);
+        if image
+            && let Some(first) = replace_images(
+                &mut self.messages,
+                0,
+                0,
+                "removed after the API rejected a request",
+            )
+        {
+            strip_thinking_from(&mut self.messages, first);
+        }
+        self.notice(Notice::RolledBack);
+        self.log("rollback", json!({ "n_messages": self.messages.len() }));
+    }
+
+    /// Run every call of one response concurrently; results in call order. Also returns the
+    /// calls still running when the turn was cancelled (`Some`), and the reason when the
+    /// sandbox never came up.
+    #[allow(clippy::type_complexity)]
+    async fn run_tools(
+        &mut self,
+        calls: &[Call],
+        invalid: &HashMap<String, String>,
+        cancel: &mut watch::Receiver<bool>,
+        clock: &Clock,
+        t: &mut StepTimings,
+        block_stops: &HashMap<String, u64>,
+    ) -> (
+        Vec<Arc<ToolOutcome>>,
+        Option<Vec<(String, String)>>,
+        Option<String>,
+    ) {
+        let mut slots: Vec<Option<Arc<ToolOutcome>>> = vec![None; calls.len()];
+        let mut marks: Vec<Option<ToolTiming>> = vec![None; calls.len()];
+        let mut interrupted = false;
+
+        // The first tool call of a session is what waits for the sandbox, not the model
+        // request before it. Once the sandbox is up this returns at once.
+        let waited = Instant::now();
+        let ready = tokio::select! {
+            biased;
+            () = cancelled(cancel) => None,
+            r = self.exec.ready() => Some(r),
+        };
+        t.sandbox_wait_us = super::timing::us(waited.elapsed());
+        let lost = match ready {
+            None => {
+                interrupted = true;
+                None
+            }
+            Some(Ok(_)) => None,
+            Some(Err(m)) => Some(m),
+        };
+
+        let mut set = JoinSet::new();
+        if !interrupted && lost.is_none() {
+            for (i, (id, name, input)) in calls.iter().enumerate() {
+                if let Some(raw) = invalid.get(id) {
+                    let o = Arc::new(ToolOutcome::harness_error(
+                        id,
+                        name,
+                        input.clone(),
+                        "INVALID_JSON",
+                        &format!(
+                            "tool input was not a valid JSON object, so the tool was not run: {raw}"
+                        ),
+                    ));
+                    self.finish_tool(&o, None);
+                    slots[i] = Some(o);
+                    continue;
+                }
+                self.emit(EventKind::ToolCallStarted {
+                    id: id.clone(),
+                    name: name.clone(),
+                    input: input.clone(),
+                });
+                let exec = self.exec.clone();
+                let (id, name, input) = (id.clone(), name.clone(), input.clone());
+                set.spawn(async move {
+                    let start = Instant::now();
+                    let reply = exec.dispatch(&name, input.clone()).await;
+                    let mut o =
+                        ToolOutcome::from_dispatch(&id, &name, input, reply, start.elapsed());
+                    attach_media(&*exec, &mut o).await;
+                    let end = Instant::now();
+                    o.elapsed = end.duration_since(start);
+                    (i, o, start, end)
+                });
+            }
+        }
+
+        loop {
+            tokio::select! {
+                next = set.join_next() => match next {
+                    None => break,
+                    Some(Ok((i, o, start, end))) => {
+                        let timing = ToolTiming {
+                            id: o.id.clone(),
+                            name: o.name.clone(),
+                            block_stop_us: block_stops.get(&o.id).copied(),
+                            start_us: clock.at(start),
+                            end_us: clock.at(end),
+                        };
+                        let o = Arc::new(o);
+                        self.finish_tool(&o, Some(timing.clone()));
+                        marks[i] = Some(timing);
+                        slots[i] = Some(o);
+                    }
+                    Some(Err(e)) if e.is_cancelled() => {}
+                    Some(Err(e)) => tracing::warn!("tool task failed: {e}"),
+                },
+                () = cancelled(cancel), if !interrupted => {
+                    interrupted = true;
+                    set.abort_all();
+                }
+            }
+        }
+        t.tools = marks.into_iter().flatten().collect();
+
+        let mut running = Vec::new();
+        let results = slots
+            .into_iter()
+            .zip(calls)
+            .map(|(slot, (id, name, input))| {
+                slot.unwrap_or_else(|| {
+                    let (code, msg) = if let Some(m) = &lost {
+                        ("sandbox_unavailable", m.as_str())
+                    } else if interrupted {
+                        running.push((id.clone(), name.clone()));
+                        ("interrupted", "the user interrupted this tool call")
+                    } else {
+                        ("internal_error", "the tool call crashed in the harness")
+                    };
+                    let o = Arc::new(ToolOutcome::harness_error(
+                        id,
+                        name,
+                        input.clone(),
+                        code,
+                        msg,
+                    ));
+                    self.emit(EventKind::ToolCallFinished {
+                        outcome: o.clone(),
+                        timing: None,
+                    });
+                    o
+                })
+            })
+            .collect();
+        (results, interrupted.then_some(running), lost)
+    }
+
+    fn finish_tool(&mut self, o: &Arc<ToolOutcome>, timing: Option<ToolTiming>) {
+        if self.transcript.is_some() {
+            let fields = json!({
+                "id": o.id,
+                "name": o.name,
+                "input": o.input,
+                "output": o.output,
+                "is_error": o.is_error,
+                "image": o.image.as_ref().map(|i| json!({"media_type": i.media_type, "bytes": i.bytes})),
+                "ms": o.elapsed.as_millis() as u64,
+            });
+            self.log("tool", fields);
+        }
+        self.emit(EventKind::ToolCallFinished {
+            outcome: o.clone(),
+            timing,
+        });
+    }
+}
+
+fn fatal_message(results: &[Arc<ToolOutcome>]) -> Option<String> {
+    results.iter().find(|o| o.fatal).map(|f| {
+        f.output["error"]["message"]
+            .as_str()
+            .unwrap_or("sandbox lost")
+            .to_owned()
+    })
+}
+
+fn usage_since(now: &Usage, before: &Usage) -> Usage {
+    Usage {
+        input_tokens: now.input_tokens.saturating_sub(before.input_tokens),
+        output_tokens: now.output_tokens.saturating_sub(before.output_tokens),
+        cache_creation_input_tokens: now
+            .cache_creation_input_tokens
+            .saturating_sub(before.cache_creation_input_tokens),
+        cache_read_input_tokens: now
+            .cache_read_input_tokens
+            .saturating_sub(before.cache_read_input_tokens),
+    }
+}
+
+/// Images reach the model as `image` blocks, never as base64 text: a `download` is
+/// reshaped; a binary `file_read` of an image path fetches the bytes with `download`.
+async fn attach_media(exec: &dyn ToolExecutor, o: &mut ToolOutcome) {
+    if o.is_error {
+        return;
+    }
+    match o.name.as_str() {
+        "download" => o.shape_download(),
+        "file_read" => {
+            let Some(path) = media::file_read_image_path(&o.input, &o.output) else {
+                return;
+            };
+            let params = json!({"path": path, "max_bytes": media::MAX_IMAGE_BYTES});
+            let dl = match exec.dispatch("download", params).await {
+                Ok(v) => v,
+                Err(e) => e.to_json(),
+            };
+            let (out, img) = media::attach_to_file_read(&o.output, &dl);
+            o.output = out;
+            o.image = img;
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use tokio::sync::mpsc;
+
+    use super::super::exec::fake::FakeExecutor;
+    use super::super::history::tests::{assistant_with_thinking, image_result};
+    use super::*;
+    use crate::llm::fake::ScriptedLlm;
+
+    #[tokio::test]
+    async fn bounded_images_edit_history_in_batches() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let out = Arc::new(Emitter {
+            session: Arc::from("s"),
+            started: Instant::now(),
+            out: Mutex::new((0, tx)),
+        });
+        let cfg = EngineConfig::new(
+            Arc::new(ScriptedLlm::new(Vec::new())),
+            Arc::new(FakeExecutor::new()),
+            "sys",
+            Vec::new(),
+        );
+        let mut s = Session::new(cfg, out);
+        let mut edits = 0;
+        for i in 0..20 {
+            s.messages.push(assistant_with_thinking(&format!("t{i}")));
+            let before = s.messages.clone();
+            s.messages.push(image_result(&format!("t{i}"), "s.png"));
+            s.bound_images();
+            assert!(count_images(&s.messages) <= media::MAX_IMAGES_IN_HISTORY);
+            if s.messages[..before.len()] != before[..] {
+                edits += 1;
+            }
+        }
+        // 20 images: elide at the 9th, 14th and 19th → 3 cache-breaking edits, not 12.
+        assert_eq!(edits, 3);
+        assert_eq!(count_images(&s.messages), 5);
+    }
+}

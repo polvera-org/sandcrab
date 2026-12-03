@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use super::{EventSink, LlmError, Response, StreamEvent};
+use super::{EventSink, LlmError, LlmEvent, Response};
 
 /// One SSE frame (`event:` + joined `data:` lines).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +115,7 @@ impl MessageAccumulator {
                 self.resp.usage.merge_json(&m["usage"]);
                 // A fallback restart re-sends message_start; content already received
                 // is kept (the API never invalidates it).
+                sink.on_event(LlmEvent::Started);
             }
             "content_block_start" => {
                 let i = index.ok_or_else(|| LlmError::Stream("block without index".into()))?;
@@ -128,7 +129,7 @@ impl MessageAccumulator {
                     self.json_bufs[i] = Some(String::new());
                 }
                 self.resp.content[i] = block;
-                sink.on_event(StreamEvent::BlockStart { kind: &kind });
+                sink.on_event(LlmEvent::BlockStart { index: i, kind });
             }
             "content_block_delta" => {
                 let i = index.ok_or_else(|| LlmError::Stream("delta without index".into()))?;
@@ -142,12 +143,12 @@ impl MessageAccumulator {
                     "text_delta" => {
                         let t = d["text"].as_str().unwrap_or("");
                         append_str(block, "text", t);
-                        sink.on_event(StreamEvent::TextDelta(t));
+                        sink.on_event(LlmEvent::TextDelta(t.to_owned()));
                     }
                     "thinking_delta" => {
                         let t = d["thinking"].as_str().unwrap_or("");
                         append_str(block, "thinking", t);
-                        sink.on_event(StreamEvent::ThinkingDelta(t));
+                        sink.on_event(LlmEvent::ThinkingDelta(t.to_owned()));
                     }
                     "signature_delta" => {
                         if let Some(obj) = block.as_object_mut() {
@@ -174,6 +175,7 @@ impl MessageAccumulator {
             }
             "content_block_stop" => {
                 let i = index.ok_or_else(|| LlmError::Stream("stop without index".into()))?;
+                let mut invalid_input = None;
                 if let Some(buf) = self.json_bufs.get_mut(i).and_then(Option::take) {
                     let block = &mut self.resp.content[i];
                     let parsed = if buf.trim().is_empty() {
@@ -193,7 +195,8 @@ impl MessageAccumulator {
                         Ok(v) => v,
                         Err(_) => {
                             let id = block["id"].as_str().unwrap_or_default().to_owned();
-                            self.resp.invalid_tool_inputs.insert(id, buf);
+                            self.resp.invalid_tool_inputs.insert(id, buf.clone());
+                            invalid_input = Some(buf);
                             Value::Object(serde_json::Map::new())
                         }
                     };
@@ -201,7 +204,14 @@ impl MessageAccumulator {
                         obj.insert("input".into(), input);
                     }
                 }
-                sink.on_event(StreamEvent::BlockStop);
+                // The finished block, as it will be echoed: a consumer may act on it before
+                // the message ends.
+                let block = self.resp.content.get(i).cloned().unwrap_or(Value::Null);
+                sink.on_event(LlmEvent::BlockStop {
+                    index: i,
+                    block,
+                    invalid_input,
+                });
             }
             "message_delta" => {
                 let d = &ev["delta"];
@@ -278,15 +288,21 @@ mod tests {
     const ERROR_STREAM: &str = include_str!("../../tests/fixtures/stream_overloaded.sse");
 
     #[derive(Default)]
-    struct Rec(Vec<String>);
+    struct Rec(Vec<String>, Vec<Value>);
     impl EventSink for Rec {
-        fn on_event(&mut self, ev: StreamEvent<'_>) {
+        fn on_event(&mut self, ev: LlmEvent) {
             match ev {
-                StreamEvent::TextDelta(t) => self.0.push(format!("text:{t}")),
-                StreamEvent::ThinkingDelta(t) => self.0.push(format!("think:{t}")),
-                StreamEvent::BlockStart { kind } => self.0.push(format!("start:{kind}")),
-                StreamEvent::BlockStop => self.0.push("stop".into()),
-                StreamEvent::Retry { .. } => self.0.push("retry".into()),
+                LlmEvent::TextDelta(t) => self.0.push(format!("text:{t}")),
+                LlmEvent::ThinkingDelta(t) => self.0.push(format!("think:{t}")),
+                LlmEvent::BlockStart { kind, .. } => self.0.push(format!("start:{kind}")),
+                LlmEvent::BlockStop { index, block, .. } => {
+                    let kind = block["type"].as_str().unwrap_or("?");
+                    self.0.push(format!("stop:{index}:{kind}"));
+                    self.1.push(block);
+                }
+                LlmEvent::Retry { .. } => self.0.push("retry".into()),
+                LlmEvent::Started => self.0.push("started".into()),
+                LlmEvent::RequestSent | LlmEvent::FirstByte | LlmEvent::Done(_) => {}
             }
         }
     }
@@ -340,6 +356,24 @@ mod tests {
             assert_eq!(r.content[3]["input"], serde_json::json!({"command": "ls"}));
             assert!(r.invalid_tool_inputs.is_empty());
             assert!(rec.0.contains(&"think:Writing the page first.".to_owned()));
+            // Every block is announced as finished, in order, and the block in the event is
+            // the block of the final message (thinking signature included).
+            let stops: Vec<&str> = rec
+                .0
+                .iter()
+                .filter(|e| e.starts_with("stop:"))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                stops,
+                [
+                    "stop:0:thinking",
+                    "stop:1:text",
+                    "stop:2:tool_use",
+                    "stop:3:tool_use"
+                ]
+            );
+            assert_eq!(rec.1, r.content);
             assert_eq!(
                 rec.0.iter().filter(|e| e.starts_with("text:")).count(),
                 2,
