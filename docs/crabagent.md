@@ -1,7 +1,8 @@
 # crabagent
 
-`crabagent` is a minimal coding agent: Claude (Anthropic Messages API) whose only tools are
-Sandcrab's 16 tools, running inside one ephemeral sandbox per session, on persistent
+`crabagent` is a minimal coding agent: a model (Claude through the Anthropic Messages API, or
+any model behind an OpenAI-compatible Chat Completions server, see
+[Model providers](#model-providers)) whose only tools are Sandcrab's 16 tools, running inside one ephemeral sandbox per session, on persistent
 workspaces that survive across sessions. It is the V1 test harness. It drives the SDK the
 way a real agent product would. Crate: [`crates/sandcrab-agent`](../crates/sandcrab-agent/README.md).
 
@@ -53,6 +54,145 @@ echo 'CRABAGENT_SSH_HOST=user@your-dev-host' >> .env
 **Never commit `.env`.** It is in `.gitignore`. Debug output redacts its values. The
 key never enters the sandbox: crabagent calls the API from the host. `ANTHROPIC_BASE_URL`
 in the environment or `.env` overrides the API endpoint.
+
+## Model providers
+
+crabagent speaks two wire APIs, each through its own small client behind one boundary
+(`LlmClient`); no provider framework is involved. The engine and its history are the same
+on both.
+
+| `--provider` | Wire API | Base URL | Key variable | Default model |
+| --- | --- | --- | --- | --- |
+| `anthropic` | Anthropic Messages | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` | `claude-sonnet-5-5` |
+| `openai-compatible` | OpenAI Chat Completions | none: `--base-url` is required | `OPENAI_API_KEY`, optional (a local server may need none) | none: `--model` is required |
+| `opencode` | OpenAI Chat Completions (preset) | `https://opencode.ai/inference/openai/v1` | `OPENCODE_API_KEY` | `claude-sonnet-5-5` |
+| `openrouter` | OpenAI Chat Completions (preset) | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | none: `--model` is required |
+
+```sh
+# One OpenCode Console key (pay-as-you-go); every text model of the Console answers here
+OPENCODE_API_KEY=... crabagent --provider opencode -w demo --backend docker
+crabagent --provider opencode --model kimi-k3 -w demo --backend docker
+
+# OpenRouter
+crabagent --provider openrouter --model <vendor/model> -w demo --backend docker
+
+# Any OpenAI-compatible server
+crabagent --provider openai-compatible --base-url http://127.0.0.1:11434/v1 --model <id> \
+  -w demo --backend docker
+crabagent --provider openai-compatible --base-url https://llm.example/v1 --api-key-env MY_LLM_KEY \
+  --model <id> -w demo --backend docker
+```
+
+For OpenAI-compatible providers the base URL ends with the version segment (`.../v1`);
+crabagent appends `/chat/completions`. The OpenCode Go plan is served from
+`https://opencode.ai/inference/go/openai/v1`: pass it with `--base-url`.
+
+### Precedence
+
+Each setting is settled on its own, in this order:
+
+| Setting | 1. Flag | 2. Variable | 3. Otherwise |
+| --- | --- | --- | --- |
+| Provider | `--provider` | `CRABAGENT_PROVIDER` | The one of `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` that is set. More than one set: an error that asks for `--provider`. None: an error |
+| Base URL | `--base-url` | `CRABAGENT_BASE_URL` (then `ANTHROPIC_BASE_URL`, for `anthropic` only) | The provider's |
+| Key variable | `--api-key-env <VAR>` | `CRABAGENT_API_KEY_ENV` | The provider's |
+| Model | `--model` | `CRABAGENT_MODEL` | The provider's default, if it has one |
+
+Variables are read from the process environment, then from the `.env` file; an empty value
+counts as unset. A base URL without a provider is an error: the URL does not say which API
+it speaks. There is never a silent switch: when the provider follows from a key (other than
+plain Anthropic, the behaviour before providers existed) or is not `anthropic`, the session
+starts with a line on stderr such as
+
+```text
+crabagent: provider opencode (chosen because only $OPENCODE_API_KEY is set): https://opencode.ai/inference/openai/v1, model claude-sonnet-5-5, key from $OPENCODE_API_KEY
+```
+
+The key itself is never printed: it is held in a type whose `Debug` output is
+`<redacted>`, sent only in the `Authorization: Bearer` header, and replaced by `<redacted>`
+in any error text a server echoes it into. It does not appear in transcripts or events.
+
+### What the OpenAI-compatible path translates
+
+The history stays in the Anthropic shape; the client translates at its boundary.
+
+| Engine (Anthropic shape) | Chat Completions |
+| --- | --- |
+| System prompt | First message, `role: "system"` |
+| Tool `{name, description, input_schema}` | `{type: "function", function: {name, description, parameters}}` |
+| User text | `role: "user"` |
+| `image` block | `image_url` part (`data:` URL) |
+| `tool_result` block | `role: "tool"` message with `tool_call_id`, text only. Images of a tool result follow in a `user` message |
+| Assistant `text` blocks | `content` |
+| Assistant `tool_use` blocks | `tool_calls[]`, `arguments` as a JSON string |
+| `delta.content` | `text` block |
+| `delta.tool_calls[]` pieces, by `index` | One `tool_use` block per call, arguments parsed when the message finishes. Arguments that are not a JSON object are answered with an error and the tool is not run |
+| `delta.reasoning_content` or `delta.reasoning` | `thinking` block for display, without a signature; the field name is recorded in the block |
+| `finish_reason` `stop` / `tool_calls` / `length` / `content_filter` | `end_turn` / `tool_use` / `max_tokens` / `refusal` |
+| `usage.prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens` (also `cache_write_tokens`, `prompt_cache_hit_tokens`) | Uncached input, output, cache-read (and cache-write) tokens |
+| `--effort` | `reasoning_effort` (`xhigh` and `max` become `high`) |
+| `--max-tokens` | `max_tokens`, only when given |
+
+### What degrades on the OpenAI-compatible path
+
+- **Prompt-cache control.** No `cache_control` breakpoints are sent, so caching is whatever
+  the server does on its own. `--cache-control` (`CRABAGENT_CACHE_CONTROL=1`) sends the same
+  two breakpoints as the Anthropic client (system prompt, end of the history) as content
+  parts, for servers that route them to a model with explicit caching. A server that rejects
+  them answers with an error that names the field.
+- **Thinking round-trip.** Reasoning is shown, stored and written to the transcript, but
+  not sent back: there are no signatures, and servers disagree on whether they want it.
+  `--echo-reasoning` (`CRABAGENT_ECHO_REASONING=1`) sends it back in the field it arrived in.
+  A model that needs its reasoning verbatim across tool calls may work worse or refuse
+  without it.
+- **No adaptive thinking configuration, no beta headers, no server-side refusal fallback**
+  (`--no-fallback` has no effect). A `content_filter` finish is reported as a refusal.
+- **Tool calls start when the message is finished,** not block by block: this API does not
+  mark the end of one call.
+- **Tool-result images** arrive as a separate user message; a model without vision rejects
+  them, and the engine then retries once without images, as it does on Anthropic.
+- **Cost estimates** use Anthropic list prices by model id; a gateway's prices can differ,
+  and models without a known price show tokens only.
+- A session history written on one provider is not meant to be continued on another
+  (`thinking` blocks from this path carry no signature).
+
+### Errors
+
+| Answer | Reported as | Retried |
+| --- | --- | --- |
+| 401 / 403 | `authentication_error` / `permission_error`, naming the variable the key came from | no |
+| 402, or a credit, quota, billing or budget message on 400 / 403 / 429 | `insufficient_credits`: add credits or raise the budget | no |
+| 404 or 400 about the model | `model_not_available`, naming the model and the base URL | no |
+| Other 404 | `not_found_error`: check `--base-url` | no |
+| 429 | `rate_limit_error`; `Retry-After` is honoured | yes |
+| 400 / 422 | `invalid_request_error`; when the server names a field crabagent sent (`reasoning_effort`, `cache_control`, `max_tokens`, ...), the message names it and the flag to drop | no |
+| 408, 409, 5xx, a cut stream, an in-stream overload | as on Anthropic | yes, with backoff |
+
+### What is verified
+
+No request of this path has been sent to a live server yet: the client is built from the
+providers' documentation and tested against a loopback HTTP server with hand-written
+fixtures (`tests/fixtures/openai-compatible/`, each marked as synthetic).
+
+| | OpenCode Console | OpenRouter |
+| --- | --- | --- |
+| Base URL, `Authorization: Bearer`, model ids | from the docs (read 2026-12-03) | from the docs |
+| Streamed tool call, argument assembly, `finish_reason` | not verified live | not verified live |
+| Parallel tool calls | not verified live | not verified live |
+| Usage in the stream, cached-token fields | not verified live | not verified live |
+| Reasoning field name, echo requirement | not verified live | not verified live |
+| `cache_control` parts accepted | not verified live | not verified live |
+| Error bodies (bad key, unknown model, no credits, rate limit) | not verified live | not verified live |
+| `x-opencode-session` header (sent by the `opencode` preset, one id per session) | from the docs | not applicable |
+| A real `crabagent` run end to end | not verified | not verified |
+
+To verify, run the probe with a key in the environment. It sends the same request shapes,
+prints a summary and writes sanitized responses that can replace the synthetic fixtures:
+
+```sh
+OPENCODE_API_KEY=...   crates/sandcrab-agent/scripts/gateway-probe.sh opencode   <cheap model>
+OPENROUTER_API_KEY=... crates/sandcrab-agent/scripts/gateway-probe.sh openrouter <cheap model>
+```
 
 ## Usage
 
@@ -124,15 +264,20 @@ crabagent -w landing --port 5173 --network unrestricted --backend docker \
 | `--state-dir <dir>` | `$SANDCRAB_HOME`, else `~/.sandcrab` | State root |
 | `--templates-dir <dir>` | `./templates`, then `<state root>/templates` | Repeatable, first wins |
 | `--crabd <path>` | `$SANDCRAB_CRABD`, else `<target dir>/<arch>-unknown-linux-musl/release/crabd` (target dir: `$CARGO_TARGET_DIR`, else `target/`) | Static `crabd` |
-| `--model <id>` | `claude-sonnet-5-5` | Also `CRABAGENT_MODEL` |
-| `--effort low\|medium\|high\|xhigh\|max` | model default | `output_config.effort`. Also `CRABAGENT_EFFORT` |
-| `--max-tokens <n>` | `64000` | Per model response |
+| `--provider anthropic\|openai-compatible\|opencode\|openrouter` | the one whose key is set | See [Model providers](#model-providers). Also `CRABAGENT_PROVIDER` |
+| `--base-url <url>` | the provider's | Needs a provider. Also `CRABAGENT_BASE_URL` |
+| `--api-key-env <VAR>` | the provider's | Name of the variable that holds the key. Also `CRABAGENT_API_KEY_ENV` |
+| `--model <id>` | `claude-sonnet-5-5` (`anthropic`, `opencode`); none otherwise | Also `CRABAGENT_MODEL` |
+| `--effort low\|medium\|high\|xhigh\|max` | model default | `output_config.effort`; `reasoning_effort` on OpenAI-compatible providers. Also `CRABAGENT_EFFORT` |
+| `--max-tokens <n>` | `64000` on `anthropic`; not sent otherwise | Per model response |
+| `--echo-reasoning` | off | OpenAI-compatible providers: send reasoning back. Also `CRABAGENT_ECHO_REASONING` |
+| `--cache-control` | off | OpenAI-compatible providers: send `cache_control` breakpoints. Also `CRABAGENT_CACHE_CONTROL` |
 | `--max-turns <n>` | `100` | Model calls per user turn |
-| `--no-fallback` | off | Do not send the server-side refusal fallback |
+| `--no-fallback` | off | Do not send the server-side refusal fallback (`anthropic` only) |
 | `--transcript <path>` | `<state root>/transcripts/<session>.jsonl` | JSONL transcript |
 | `-p, --prompt <task>` | REPL | One task; `-` reads it from stdin |
 | `--keep-alive <secs>` | `0` | Requires `-p`; see above |
-| `--env-file <path>` | first `.env` from cwd up to the repo root | Where `ANTHROPIC_API_KEY` is read |
+| `--env-file <path>` | first `.env` from cwd up to the repo root | Where the API key and the `CRABAGENT_*` variables are read |
 | `--timings` | off | Print timing marks: start-up, sandbox spawn, and per turn the time to first token, each tool round trip and the harness overhead of every step |
 | `-v` / `-vv` | off | Debug logs to stderr |
 

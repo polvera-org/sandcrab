@@ -1,7 +1,8 @@
 # crabagent
 
-`crabagent` is a small coding-agent CLI in the style of pi-coding-agent. Claude, through the
-Anthropic Messages API, works inside a Sandcrab sandbox. Its only tools are Sandcrab's 16
+`crabagent` is a small coding-agent CLI in the style of pi-coding-agent. A model (Claude
+through the Anthropic Messages API, or any model behind an OpenAI-compatible Chat
+Completions server) works inside a Sandcrab sandbox. Its only tools are Sandcrab's 16
 sandbox tools (`bash`, `file_read`, `file_write`, `file_edit`, `glob`, `grep`,
 `process_start`, `process_poll`, ...), passed through 1:1 from `Sandbox::tool_definitions()`
 and run with `Sandbox::tool_dispatch()`. Use it to see how smoothly an agent does real
@@ -23,6 +24,42 @@ echo 'ANTHROPIC_API_KEY=sk-ant-...' >> .env
 # Optional: the ssh target printed in port-forward hints
 echo 'CRABAGENT_SSH_HOST=user@your-dev-host' >> .env
 ```
+
+### Model providers
+
+```sh
+# One OpenCode Console key instead of an Anthropic key
+echo 'OPENCODE_API_KEY=...' >> .env
+crabagent --provider opencode -w demo --backend docker            # default model claude-sonnet-5-5
+crabagent --provider opencode --model kimi-k3 -w demo --backend docker
+
+# OpenRouter, or any OpenAI-compatible Chat Completions server
+crabagent --provider openrouter --model <vendor/model> -w demo --backend docker
+crabagent --provider openai-compatible --base-url http://127.0.0.1:11434/v1 --model <id> -w demo --backend docker
+```
+
+| Variable | |
+| --- | --- |
+| `CRABAGENT_PROVIDER` | `anthropic`, `openai-compatible`, `opencode`, `openrouter` (flag: `--provider`) |
+| `CRABAGENT_BASE_URL` | API base URL (flag: `--base-url`); needs a provider |
+| `CRABAGENT_API_KEY_ENV` | Name of the variable that holds the key (flag: `--api-key-env`) |
+| `CRABAGENT_MODEL` | Model id (flag: `--model`) |
+| `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY` | The default key variable of `anthropic`, `opencode`, `openrouter`, `openai-compatible` |
+| `CRABAGENT_ECHO_REASONING`, `CRABAGENT_CACHE_CONTROL` | `1` to turn on `--echo-reasoning` / `--cache-control` |
+
+Precedence, for each setting on its own: the flag, then its `CRABAGENT_*` variable, then the
+provider's default. Without a named provider, the one of `ANTHROPIC_API_KEY`,
+`OPENCODE_API_KEY`, `OPENROUTER_API_KEY` that is set decides; more than one set is an error
+that asks for `--provider`. A provider other than plain Anthropic is announced on stderr at
+start, with its base URL and model, never with the key.
+
+The OpenAI-compatible path translates the Anthropic-shaped history at the client boundary.
+It has no prompt-cache control (opt in with `--cache-control`) and does not send reasoning
+back (opt in with `--echo-reasoning`). **It has not been run against a live server yet**:
+it is built from the providers' documentation and tested on a loopback server with
+synthetic fixtures. `scripts/gateway-probe.sh` checks a real server and records sanitized
+fixtures. Translation table, what degrades, error mapping and the verification table:
+[docs/crabagent.md](../../docs/crabagent.md#model-providers).
 
 ### Landing-page run
 
@@ -108,15 +145,19 @@ error or lost sandbox) and `130` on Ctrl-C.
 | `--port <n>` | none | Publish a guest port on host loopback. Repeatable. |
 | `-e KEY=VALUE` | none | Sandbox environment variable. |
 | `--backend docker\|libkrun\|firecracker` | none | Backend; always explicit (no default, no fallback). `libkrun`: macOS Apple Silicon and Linux; `firecracker`: Linux. Also `SANDCRAB_BACKEND`. The old `--allow-insecure` / `SANDCRAB_ALLOW_INSECURE` opt-in is a deprecated no-op. |
-| `--model` | `claude-sonnet-5-5` | Also `CRABAGENT_MODEL`. |
-| `--effort low\|medium\|high\|xhigh\|max` | model's | `output_config.effort`. Also `CRABAGENT_EFFORT`. |
+| `--provider anthropic\|openai-compatible\|opencode\|openrouter` | the one whose key is set | Model provider. Also `CRABAGENT_PROVIDER`. |
+| `--base-url <url>` | provider's | API base URL; needs a provider. Also `CRABAGENT_BASE_URL`. |
+| `--api-key-env <VAR>` | provider's | Variable that holds the key. Also `CRABAGENT_API_KEY_ENV`. |
+| `--model` | `claude-sonnet-5-5` (`anthropic`, `opencode`) | Also `CRABAGENT_MODEL`. |
+| `--effort low\|medium\|high\|xhigh\|max` | model's | `output_config.effort`, or `reasoning_effort`. Also `CRABAGENT_EFFORT`. |
+| `--echo-reasoning`, `--cache-control` | off | OpenAI-compatible providers only. |
 | `--max-turns <n>` | `100` | Model calls per user turn. |
-| `--max-tokens <n>` | `64000` | Per response. |
+| `--max-tokens <n>` | `64000` on `anthropic`; not sent otherwise | Per response. |
 | `--transcript <path>` | `~/.sandcrab/transcripts/<session>.jsonl` | JSONL transcript. |
-| `--no-fallback` | off | Disable the server-side refusal fallback. |
+| `--no-fallback` | off | Disable the server-side refusal fallback (`anthropic` only). |
 | `-p, --prompt <task>` | REPL | Run a single task (`-` reads it from stdin). |
 | `--keep-alive <secs>` | `0` | With `-p`: keep the sandbox and its ports up this long after the task (Ctrl-C ends it early). |
-| `--env-file <path>` | first `.env` up to the repo root | Where `ANTHROPIC_API_KEY` is read from. |
+| `--env-file <path>` | first `.env` up to the repo root | Where the API key and the `CRABAGENT_*` variables are read from. |
 
 ## How it works
 
@@ -157,7 +198,10 @@ error or lost sandbox) and `130` on Ctrl-C.
   cut off by `max_tokens`, get an error result and the tool is not run.
 - **Parallel calls.** All `tool_use` blocks in one response run concurrently. Their results
   go back in a single user message, in call order.
-- **API.** Requests are streamed over SSE with adaptive thinking (`display: "updates"`, so
+- **API.** `LlmClient` is the only boundary to a model provider: the Anthropic client, the
+  OpenAI-compatible Chat Completions client (`src/llm/openai_chat/`, which translates the
+  history in both directions) and the scripted fake implement it. Credentials come through a
+  `TokenSource` (a static key today). On Anthropic, requests are streamed over SSE with adaptive thinking (`display: "updates"`, so
   the model's short progress notes show up dimmed). Prompt caching covers the system prompt
   plus tools and the growing history. Refusals fall back server-side (`fallbacks:
   "default"`). Failed requests are retried with backoff on 408, 409, 429, 5xx and
