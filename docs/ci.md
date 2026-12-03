@@ -12,8 +12,8 @@ them run on GitHub-hosted runners only.
 
 ## CI (`ci.yml`)
 
-Triggers: every pull request, every push to `main`, and `workflow_dispatch`. A newer push to a
-PR cancels the older run; pushes to `main` always finish.
+Triggers: every pull request, every push to `main` or a `release/**` branch, and
+`workflow_dispatch`. A newer push to a PR cancels the older run; pushes always finish.
 
 Jobs:
 
@@ -23,7 +23,9 @@ Jobs:
 2. **`fmt`**: `cargo fmt --all -- --check` on `ubuntu-24.04`.
 3. **`check`**: `cargo clippy --workspace --all-targets --locked -- -D warnings` and
    `cargo test --workspace --locked` on `ubuntu-24.04` (x86_64), `ubuntu-24.04-arm` (arm64) and
-   `macos-26` (Apple Silicon). Linux also installs `e2fsprogs` and `fakeroot`, so the rootfs and
+   `macos-26` (Apple Silicon). macOS is left out on pushes to `main`: when GitHub has no macOS
+   runner free it cancels the job, and one cancelled job marks the commit failed. Code reaches
+   `main` through a PR or a release branch, where macOS runs. Linux also installs `e2fsprogs` and `fakeroot`, so the rootfs and
    fake-VMM tests run instead of skipping. Only non-ignored tests run here.
 4. **`crabd-musl`**: `scripts/build-crabd.sh` for x86_64 and aarch64; the static `crabd` and its
    `.sha256` are uploaded as workflow artifacts (kept 3 days).
@@ -69,9 +71,10 @@ The `publish` job then checks every `.sha256`, writes a combined `SHA256SUMS` an
 
 To cut a release:
 
-1. Bump the workspace version in `Cargo.toml`, update `CHANGELOG.md`, merge to `main`.
-2. Tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
-3. Wait for the workflow, then open the draft on GitHub, check the assets and notes, and
+1. On a `release/0.2.0` branch: bump the workspace version in `Cargo.toml`, update
+   `CHANGELOG.md`, push the branch, and wait for CI to pass there, macOS included.
+2. Move `main` to it (fast-forward), then tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
+3. Wait for the release workflow, then open the draft on GitHub, check the assets and notes, and
    publish it by hand.
 
 Details:
