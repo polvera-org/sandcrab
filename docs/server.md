@@ -4,6 +4,12 @@
 backend you name. The API is in [design/server-and-sdk.md](design/server-and-sdk.md) §5; this
 page is for the operator. Host prerequisites per backend are in [hosting.md](hosting.md).
 
+Versions: the server speaks **server API 1.1** to its clients and still serves 1.0 clients
+(1.1 only adds: synced mounts, `sandbox.sync`, `sync` on destroy;
+[protocol.md](protocol.md#server-api-client--sandcrab-server)). To `crabd` it speaks
+**protocol 0.4**, and both sides refuse another version: after an upgrade, install the
+`crabd` of the same build (`scripts/build-crabd.sh`) before you start the server.
+
 | Host | How it runs |
 | --- | --- |
 | Linux | A root service under systemd, socket in `/run/sandcrab-server/` ([below](#linux-a-root-service)) |
@@ -244,9 +250,10 @@ Mount paths under `/tmp` arrive in the sandbox as `/private/tmp/...`; use the SD
 With `backend = "vercel"` every sandbox is a microVM at the provider (Vercel Sandbox), on any
 host that can reach it: no Docker, no KVM. The server keeps the provider token, the port URL
 and the `crabd` token of each sandbox to itself; clients see none of them, in no answer and
-in no log line. The backend's own setup (credentials, the image that carries `crabd`, limits,
-cost) is in [design/cloud-backend-vercel.md](design/cloud-backend-vercel.md) §5; this section
-is what changes for the operator and the client of a server.
+in no log line. The backend's own setup (credentials, how `crabd` gets in, limits, cost, and
+what is not verified) is in the operator guide [cloud-vercel.md](cloud-vercel.md); the design
+is [design/cloud-backend-vercel.md](design/cloud-backend-vercel.md). This section is what
+changes for the operator and the client of a server.
 
 ```toml
 socket = "/run/sandcrab-server/server.sock"
@@ -271,6 +278,11 @@ max_session_secs = 86400                    # the plan's session limit
 [vercel.images]
 base = "<repo>@sha256:<digest>"
 ```
+
+This example is image mode, which is **not verified** yet. The mode that is verified adds
+`crabd = "upload"`, `crabd_path` and `crabd_sha256` to `[vercel]`, with the provider's managed
+image under `[vercel.images]`: [cloud-vercel.md](cloud-vercel.md#config). On the Hobby plan
+`max_session_secs` is 2700.
 
 The `[vercel]` table sits in the server config (`sandcrab server --config FILE`); with
 `--vercel-config OTHER` it is read from that file instead. The token is never in a config

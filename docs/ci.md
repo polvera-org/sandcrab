@@ -198,7 +198,9 @@ cargo test -p sandcrab-backend-vercel --test vercel_e2e -- --ignored --test-thre
 Without `SANDCRAB_VERCEL_E2E=1` every test in the file returns at once, also under `--ignored`.
 
 First live runs, 2026-12-03 (Hobby plan, region `iad1`, test host `kvm-dedicated`): green twice
-in a row, nothing left at the provider.
+in a row, nothing left at the provider. A third run, on the integrated branch after the review
+fixes, was green with the same numbers:
+[reviews/vercel-backend-results.md](reviews/vercel-backend-results.md#live-run).
 
 | Measured | Value | Note |
 | --- | --- | --- |
