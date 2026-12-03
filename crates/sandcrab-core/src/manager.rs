@@ -16,23 +16,36 @@ use serde::Serialize;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::archive::IgnoreSet;
 use crate::client::{Connector, DEFAULT_CALL_TIMEOUT};
 use crate::forward::{ForwardAcceptor, ForwardConfig, ForwardTarget};
 use crate::pins::{PinStore, effective_pin};
 use crate::process::{DEFAULT_PROCESS_OPEN_TIMEOUT, ProcessStream, ProcessTable};
+use crate::sync::{
+    DestroyOptions, DestroySync, LostMount, MountSyncReport, OnConflict, SyncConfig, SyncEngine,
+    SyncOutOptions, SyncReport, SyncStats, SyncStatus, SyncTarget, SyncedMountInfo,
+    TreeFingerprint, commit_ignoring, fingerprint_ignoring, fresh_staging, guest_supports_sync,
+    staging_dir,
+};
 use crate::template::ImageArch;
 use crate::{
     BackendCapabilities, BackendKind, BackendStatus, ControlClient, ControlHealth, CrabdClient,
-    ForwardSpec, HostMount, LifecyclePhase, LifecycleTimings, MountPolicy, NetworkPolicy,
-    PublishedPort, RequestedOptions, ResolvedSpec, Result, RuntimeBackend, SandboxConfig,
-    SandboxError, SandboxHandle, SandboxId, StatusProbe, TemplateRegistry, TimingMarks,
-    WorkspaceLease, WorkspaceRegistry, resolve_mounts, validate_labels, wait_ready,
+    ForwardSpec, HostMount, LifecyclePhase, LifecycleTimings, MountDelivery, MountMode,
+    MountPolicy, NetworkPolicy, PublishedPort, RequestedOptions, ResolvedMount, ResolvedSpec,
+    Result, RootIdentity, RuntimeBackend, SandboxConfig, SandboxError, SandboxHandle, SandboxId,
+    StatusProbe, SyncSpec, TemplateRegistry, TimingMarks, WorkspaceBacking, WorkspaceId,
+    WorkspaceLease, WorkspaceRegistry, normalize_guest_path, resolve_mounts, validate_labels,
+    verify_workspace_root, wait_ready,
 };
 
 /// How long a backend's status probe may take before its answer counts as unknown.
 const STATUS_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Backend exits kept for [`SandboxManager::take_backend_exits`] when nobody takes them.
 const MAX_BACKEND_EXITS: usize = 1024;
+/// Sandboxes kept for [`SandboxManager::take_lost_mounts`] when nobody takes them.
+const MAX_LOST_MOUNTS: usize = 1024;
+/// Pause before a failed copy back is tried again at a destroy.
+const SYNC_RETRY_PAUSE: Duration = Duration::from_millis(200);
 
 /// Manager-wide policy and timeouts.
 #[derive(Debug, Clone)]
@@ -51,6 +64,9 @@ pub struct ManagerConfig {
     pub template_pins: Option<PinStore>,
     /// Allowed roots for [`SandboxConfig::host_mounts`]. `None`: every host mount is refused.
     pub mount_policy: Option<MountPolicy>,
+    /// Limits, deadlines and retries of workspace sync ([`crate::sync`]). Only used on a
+    /// backend that reports [`BackendCapabilities::supports_sync`].
+    pub sync: SyncConfig,
 }
 
 impl Default for ManagerConfig {
@@ -62,6 +78,7 @@ impl Default for ManagerConfig {
             shutdown_timeout: Duration::from_secs(60),
             template_pins: None,
             mount_policy: None,
+            sync: SyncConfig::default(),
         }
     }
 }
@@ -79,6 +96,10 @@ struct ManagerInner {
     reaper: Mutex<Option<JoinHandle<()>>>,
     /// Sandboxes torn down because their backend was gone, until taken.
     backend_exits: Mutex<Vec<SandboxId>>,
+    /// Shared by every sandbox: the cap on concurrent syncs is manager-wide.
+    sync: SyncEngine,
+    /// Sandboxes that ended with mounts not copied back, until taken.
+    lost_mounts: Mutex<Vec<(SandboxId, Vec<LostMount>)>>,
 }
 
 impl Drop for ManagerInner {
@@ -119,6 +140,7 @@ impl SandboxManager {
         templates: TemplateRegistry,
         config: ManagerConfig,
     ) -> Result<Self> {
+        let sync = SyncEngine::new(config.sync.clone())?;
         Ok(Self {
             inner: Arc::new(ManagerInner {
                 backend,
@@ -128,6 +150,8 @@ impl SandboxManager {
                 active: Mutex::new(HashMap::new()),
                 reaper: Mutex::new(None),
                 backend_exits: Mutex::new(Vec::new()),
+                sync,
+                lost_mounts: Mutex::new(Vec::new()),
             }),
         })
     }
@@ -223,12 +247,20 @@ impl SandboxManager {
         let resources = config.resources.apply(&manifest.resources)?;
         let user = config.user.or(manifest.template.user);
 
-        let resolved = resolve_mounts(
+        let mut resolved = resolve_mounts(
             &config.mounts,
             config.default_cwd.as_deref(),
             &manifest.workspace.workdir,
             |r| inner.workspaces.get(r),
         )?;
+        // How each mount reaches the sandbox is decided here, by name, and never changed
+        // for the caller: a live mount is not turned into a copy, nor the reverse.
+        for (m, asked) in resolved.mounts.iter_mut().zip(&config.mounts) {
+            m.sync = workspace_delivery(backend.kind(), &caps, m, asked.sync.as_ref())?;
+        }
+        for m in &config.host_mounts {
+            check_host_delivery(backend.kind(), &caps, m)?;
+        }
         let host_mounts = if config.host_mounts.is_empty() {
             Vec::new()
         } else {
@@ -264,6 +296,26 @@ impl SandboxManager {
             m.root_identity = lease.root_identity();
             m.generation = lease.generation();
             leases.push(lease);
+        }
+
+        // Synced mounts: the host trees are measured against the limits before anything is
+        // created at the backend.
+        let synced: Vec<SyncedMount> = mounts
+            .iter()
+            .map(|m| (m, false))
+            .chain(host_mounts.iter().map(|m| (m, true)))
+            .filter_map(|(m, adhoc)| SyncedMount::new(m, adhoc).transpose())
+            .collect::<Result<_>>()?;
+        let mut sync_sizes = Vec::with_capacity(synced.len());
+        for m in &synced {
+            m.host.verify()?;
+            let scan = inner.sync.scan(&m.target).await.map_err(|e| match e {
+                SandboxError::TooLarge(why) => {
+                    SandboxError::TooLarge(format!("mount `{}`: {why}", m.host.name))
+                }
+                other => other,
+            })?;
+            sync_sizes.push(scan.apparent_bytes);
         }
 
         let spec = ResolvedSpec {
@@ -334,6 +386,27 @@ impl SandboxManager {
             }
             return Err(e);
         }
+        // Copy the synced mounts in. A copy that fails ends the spawn: the sandbox is
+        // destroyed, the leases are released clean, and the host was only read.
+        if !synced.is_empty()
+            && let Err(e) = sync_in(
+                &inner.sync,
+                &ready.hello,
+                connector.as_ref(),
+                guard.handle(),
+                &synced,
+                &sync_sizes,
+            )
+            .await
+        {
+            ready.client.close().await;
+            if let Some(handle) = guard.0.take()
+                && let Err(de) = handle.destroy().await
+            {
+                tracing::warn!(%id, error = %de, "destroy after a failed sync-in also failed");
+            }
+            return Err(e);
+        }
         let handle = guard.0.take().expect("handle present until readiness");
         let ports = handle.published_ports();
         // Only a handle that opts in gets a control connection that is opened again.
@@ -365,12 +438,26 @@ impl SandboxManager {
                 labels: config.labels,
                 host_mounts: host_mounts
                     .into_iter()
-                    .map(|m| HostMount::new(m.host_path, m.mode))
+                    .map(|m| HostMount {
+                        path: m.host_path,
+                        mode: m.mode,
+                        delivery: if m.sync.is_some() {
+                            MountDelivery::Synced
+                        } else {
+                            MountDelivery::Live
+                        },
+                        sync: m.sync,
+                    })
                     .collect(),
                 forwards: config.forwards,
                 created_at: Utc::now(),
                 expires_at: Mutex::new(expires_at),
                 destroyed: AtomicBool::new(false),
+                sync: inner.sync.clone(),
+                workspaces: inner.workspaces.clone(),
+                synced,
+                sync_gate: tokio::sync::Mutex::new(()),
+                lost: Mutex::new(Vec::new()),
                 live: Mutex::new(Some(Live { handle, leases })),
                 teardown: watch::Sender::new(None),
                 manager: Arc::downgrade(&self.inner),
@@ -474,17 +561,28 @@ impl SandboxManager {
         let mut pending: HashSet<SandboxId> = all.iter().map(Sandbox::id).collect();
         let mut tasks = tokio::task::JoinSet::new();
         for s in all {
-            tasks.spawn(async move { (s.id(), s.destroy().await) });
+            // The manager is going away, so no sandbox can be kept for a later copy back:
+            // a mount that cannot be synced is lost, and reported below.
+            tasks.spawn(async move {
+                let result = s.shared.end(DestroySync::Required, Ending::Forced).await;
+                (s.id(), result, s.mounts_lost())
+            });
         }
         let mut failures = Vec::new();
         loop {
             match tokio::time::timeout_at(deadline, tasks.join_next()).await {
                 Ok(None) => break,
-                Ok(Some(Ok((id, result)))) => {
+                Ok(Some(Ok((id, result, lost)))) => {
                     pending.remove(&id);
                     if let Err(e) = result {
                         tracing::warn!(%id, error = %e, "destroy during shutdown failed");
                         failures.push(format!("{id}: {e}"));
+                    } else if !lost.is_empty() {
+                        failures.push(format!(
+                            "{id}: destroyed, but {} mount(s) could not be copied back: {}",
+                            lost.len(),
+                            lost_paths(&lost)
+                        ));
                     }
                 }
                 Ok(Some(Err(join))) => failures.push(format!("teardown waiter failed: {join}")),
@@ -523,6 +621,22 @@ impl SandboxManager {
     #[must_use]
     pub fn take_backend_exits(&self) -> Vec<SandboxId> {
         std::mem::take(&mut *lock(&self.inner.backend_exits))
+    }
+
+    /// The sandboxes that ended since the last call with read-write synced mounts not
+    /// copied back, oldest first, each with those mounts: the backend was gone, the copy
+    /// back failed at TTL expiry or at shutdown, or the sandbox was dropped. For a caller
+    /// that announces them (`mounts_lost` of `sandbox.destroyed`). The host copies are
+    /// intact and stale. Also on each sandbox: [`Sandbox::mounts_lost`].
+    #[must_use]
+    pub fn take_lost_mounts(&self) -> Vec<(SandboxId, Vec<LostMount>)> {
+        std::mem::take(&mut *lock(&self.inner.lost_mounts))
+    }
+
+    /// The sync engine every sandbox of this manager uses.
+    #[must_use]
+    pub fn sync_engine(&self) -> &SyncEngine {
+        &self.inner.sync
     }
 
     fn ensure_reaper(&self) {
@@ -612,15 +726,300 @@ fn expired(inner: &ManagerInner) -> Vec<Sandbox> {
         .collect()
 }
 
+/// Destroy expired sandboxes, each on its own task: a copy back that takes its deadline
+/// must not hold up the others. At expiry a sandbox goes whether or not its mounts could
+/// be copied back ([`Ending::Forced`]).
 async fn destroy_all(sandboxes: Vec<Sandbox>) -> usize {
     let n = sandboxes.len();
+    let mut tasks = tokio::task::JoinSet::new();
     for s in sandboxes {
-        tracing::info!(id = %s.id(), "TTL expired; destroying sandbox");
-        if let Err(e) = s.destroy().await {
-            tracing::warn!(id = %s.id(), error = %e, "TTL destroy failed");
+        tasks.spawn(async move {
+            tracing::info!(id = %s.id(), "TTL expired; destroying sandbox");
+            if let Err(e) = s.shared.end(DestroySync::Required, Ending::Forced).await {
+                tracing::warn!(id = %s.id(), error = %e, "TTL destroy failed");
+            }
+        });
+    }
+    while tasks.join_next().await.is_some() {}
+    n
+}
+
+fn lost_paths(lost: &[LostMount]) -> String {
+    let paths: Vec<String> = lost
+        .iter()
+        .map(|l| l.guest_path.display().to_string())
+        .collect();
+    paths.join(", ")
+}
+
+/// How a registered workspace reaches the sandbox: `Some` when the manager syncs it.
+fn workspace_delivery(
+    kind: BackendKind,
+    caps: &BackendCapabilities,
+    m: &ResolvedMount,
+    asked: Option<&SyncSpec>,
+) -> Result<Option<SyncSpec>> {
+    if caps.syncs_workspaces() {
+        if !m.backing.is_dir() {
+            return Err(SandboxError::PolicyUnenforceable(format!(
+                "workspace `{}` is a block volume; the {kind} backend delivers workspaces by \
+                 sync, which needs a directory",
+                m.workspace_name
+            )));
+        }
+        let spec = asked.cloned().unwrap_or_default();
+        IgnoreSet::new(&spec.ignore)?;
+        return Ok(Some(spec));
+    }
+    if asked.is_some_and(|s| !s.ignore.is_empty()) {
+        return Err(SandboxError::PolicyUnenforceable(format!(
+            "mount `{}`: ignore patterns need a mount that is delivered by sync, and the {kind} \
+             backend does not sync workspaces through crabd",
+            m.guest_path.display()
+        )));
+    }
+    Ok(None)
+}
+
+/// An ad-hoc host mount is delivered the way it asks for, or refused.
+fn check_host_delivery(kind: BackendKind, caps: &BackendCapabilities, m: &HostMount) -> Result<()> {
+    let path = m.path.display();
+    match m.delivery {
+        MountDelivery::Live => {
+            // A backend that can only copy never gets a live mount turned into a copy for
+            // the caller. (A backend that can do neither refuses host mounts itself.)
+            if caps.syncs_workspaces() {
+                return Err(SandboxError::PolicyUnenforceable(format!(
+                    "host mount `{path}`: the {kind} backend cannot share a host directory \
+                     live; ask for `delivery: synced` to have it copied in and copied back"
+                )));
+            }
+            if m.sync.as_ref().is_some_and(|s| !s.ignore.is_empty()) {
+                return Err(SandboxError::InvalidConfig(format!(
+                    "host mount `{path}`: ignore patterns need `delivery: synced`"
+                )));
+            }
+        }
+        MountDelivery::Synced => {
+            if !caps.supports_sync {
+                return Err(SandboxError::PolicyUnenforceable(format!(
+                    "host mount `{path}`: `delivery: synced` is not supported by the {kind} \
+                     backend"
+                )));
+            }
+            if let Some(spec) = &m.sync {
+                IgnoreSet::new(&spec.ignore)?;
+            }
         }
     }
-    n
+    Ok(())
+}
+
+/// The host side of one synced mount: what is needed to check, read and write the host
+/// directory from a blocking thread.
+#[derive(Debug, Clone)]
+struct HostSide {
+    /// What errors call the mount: the workspace name, or the path of an ad-hoc mount.
+    name: String,
+    root: PathBuf,
+    backing: WorkspaceBacking,
+    /// Shared by the clones. Re-recorded after a commit that swapped the directory
+    /// ([`Self::repin`]).
+    root_identity: Arc<Mutex<Option<RootIdentity>>>,
+    ignore: IgnoreSet,
+}
+
+impl HostSide {
+    /// The root is still the directory that was leased or opened: symlink-free path, same
+    /// `(dev, ino)`. Checked right before the host tree is read and right before it is
+    /// written.
+    fn verify(&self) -> Result<()> {
+        let expected = *lock(&self.root_identity);
+        verify_workspace_root(&self.name, &self.root, expected).map(drop)
+    }
+
+    /// A managed directory is committed by swapping the staged tree in, so its root is a
+    /// new directory afterwards: record that one for the next check, as the registry does
+    /// when the lease ends. It lives in the private state root, out of a sandbox's reach.
+    /// A host directory is mirrored in place and keeps the identity it was opened with.
+    fn repin(&self) {
+        if matches!(self.backing, WorkspaceBacking::ManagedDir(_))
+            && let Ok(now) = verify_workspace_root(&self.name, &self.root, None)
+        {
+            *lock(&self.root_identity) = Some(now);
+        }
+    }
+
+    fn fingerprint(&self) -> Result<TreeFingerprint> {
+        fingerprint_ignoring(&self.root, &self.ignore)
+            .map_err(|e| SandboxError::io_at(&self.root, e))
+    }
+}
+
+/// How the copy back of one mount ended, before it becomes a [`MountSyncReport`].
+type CopyBack = std::result::Result<SyncStats, (SyncStatus, String)>;
+
+fn copy_failed(e: SandboxError) -> (SyncStatus, String) {
+    (SyncStatus::Failed, e.to_string())
+}
+
+/// One synced mount of a sandbox.
+struct SyncedMount {
+    target: SyncTarget,
+    host: HostSide,
+    mode: MountMode,
+    /// `Some`: a registered workspace (leased, so the host cannot change it through the
+    /// registry). `None`: an ad-hoc host mount, guarded by [`Self::baseline`].
+    workspace: Option<WorkspaceId>,
+    /// Ad-hoc read-write mounts: the host tree as it was when it was last copied in or
+    /// back. A different tree at the next copy back is a conflict.
+    baseline: Mutex<Option<TreeFingerprint>>,
+}
+
+impl SyncedMount {
+    /// `None` for a mount the backend delivers itself.
+    fn new(m: &ResolvedMount, adhoc: bool) -> Result<Option<Self>> {
+        let Some(spec) = &m.sync else {
+            return Ok(None);
+        };
+        let ignore = IgnoreSet::new(&spec.ignore)?;
+        Ok(Some(Self {
+            target: SyncTarget {
+                host_root: m.host_path.clone(),
+                guest_path: m.guest_path.clone(),
+                read_only: !m.mode.is_writable(),
+                ignore: ignore.clone(),
+            },
+            host: HostSide {
+                name: m.workspace_name.clone(),
+                root: m.host_path.clone(),
+                backing: m.backing.clone(),
+                root_identity: Arc::new(Mutex::new(m.root_identity)),
+                ignore,
+            },
+            mode: m.mode,
+            workspace: (!adhoc).then_some(m.workspace_id),
+            baseline: Mutex::new(None),
+        }))
+    }
+
+    fn lost(&self) -> LostMount {
+        LostMount {
+            guest_path: self.target.guest_path.clone(),
+            host_path: self.host.root.clone(),
+            workspace: self.workspace.map(|_| self.host.name.clone()),
+        }
+    }
+
+    fn info(&self) -> SyncedMountInfo {
+        SyncedMountInfo {
+            guest_path: self.target.guest_path.clone(),
+            host_path: self.host.root.clone(),
+            mode: self.mode,
+            workspace: self.workspace.map(|_| self.host.name.clone()),
+            ignore: self.host.ignore.patterns().to_vec(),
+        }
+    }
+
+    fn report(&self, outcome: CopyBack) -> MountSyncReport {
+        let (stats, status, error) = match outcome {
+            Ok(stats) => (stats, SyncStatus::Synced, None),
+            Err((status, why)) => (SyncStats::default(), status, Some(why)),
+        };
+        MountSyncReport {
+            guest_path: self.target.guest_path.clone(),
+            host_path: self.host.root.clone(),
+            files: stats.files,
+            entries: stats.entries,
+            bytes: stats.bytes,
+            status,
+            error,
+        }
+    }
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| Err(SandboxError::Workspace(format!("sync task failed: {e}"))))
+}
+
+/// Copy every synced mount into the sandbox, in mount order, then have the backend seal
+/// the read-only ones. The first failure ends it.
+async fn sync_in(
+    engine: &SyncEngine,
+    hello: &HelloResult,
+    connector: &dyn Connector,
+    handle: &dyn SandboxHandle,
+    synced: &[SyncedMount],
+    sizes: &[u64],
+) -> Result<()> {
+    if !guest_supports_sync(hello) {
+        return Err(SandboxError::PolicyUnenforceable(format!(
+            "crabd in this sandbox does not serve workspace sync (`{}` is not in its \
+             features); synced mounts cannot be delivered",
+            features::WORKSPACE_SYNC
+        )));
+    }
+    for (m, bytes) in synced.iter().zip(sizes) {
+        // Re-checked right before the tree is read. The fingerprint is taken before the
+        // pack, so a host edit during the copy shows as a conflict later.
+        let host = m.host.clone();
+        let adhoc_rw = m.workspace.is_none() && m.mode.is_writable();
+        let baseline = blocking(move || {
+            host.verify()?;
+            adhoc_rw.then(|| host.fingerprint()).transpose()
+        })
+        .await?;
+        *lock(&m.baseline) = baseline;
+        engine
+            .import(connector, &m.target, *bytes)
+            .await
+            .map_err(|e| {
+                SandboxError::SyncFailed(format!(
+                    "copying mount `{}` into the sandbox at `{}` failed: {e}",
+                    m.host.name,
+                    m.target.guest_path.display()
+                ))
+            })?;
+    }
+    let sealed: Vec<PathBuf> = synced
+        .iter()
+        .filter(|m| !m.mode.is_writable())
+        .map(|m| m.target.guest_path.clone())
+        .collect();
+    if !sealed.is_empty() {
+        handle.seal_read_only(&sealed).await?;
+    }
+    Ok(())
+}
+
+/// Removes a staging directory that was not committed, also when the sync is cancelled.
+struct StagingGuard {
+    staging: PathBuf,
+    run_dir: PathBuf,
+    cleared: bool,
+}
+
+impl StagingGuard {
+    fn clear_now(&mut self) {
+        if !std::mem::replace(&mut self.cleared, true) {
+            let _ = std::fs::remove_dir_all(&self.staging);
+            // Only when empty: other mounts of the sandbox stage beside it.
+            let _ = std::fs::remove_dir(&self.run_dir);
+        }
+    }
+
+    /// Remove it off the async threads (a partial tree can be large).
+    async fn clear(mut self) {
+        let _ = tokio::task::spawn_blocking(move || self.clear_now()).await;
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        self.clear_now();
+    }
 }
 
 async fn reap(inner: &ManagerInner) -> usize {
@@ -706,6 +1105,16 @@ struct SandboxShared {
     /// Changed by [`Sandbox::set_ttl`].
     expires_at: Mutex<Option<Instant>>,
     destroyed: AtomicBool,
+    sync: SyncEngine,
+    workspaces: WorkspaceRegistry,
+    /// The mounts the manager syncs, in mount order (workspaces, then host mounts). Empty
+    /// on a backend that mounts everything itself.
+    synced: Vec<SyncedMount>,
+    /// One sync per sandbox at a time: held by a copy back on demand and by the copy back
+    /// of a destroy.
+    sync_gate: tokio::sync::Mutex<()>,
+    /// Read-write synced mounts the sandbox ended without copying back.
+    lost: Mutex<Vec<LostMount>>,
     /// Backend handle + leases until the (single) teardown claims them.
     live: Mutex<Option<Live>>,
     /// `Some` once the teardown has finished, successfully or not.
@@ -714,11 +1123,59 @@ struct SandboxShared {
 }
 
 impl SandboxShared {
-    /// Single-flight teardown: the first caller starts it, every caller (explicit destroy,
-    /// SDK drop guard, TTL reaper, `shutdown`) awaits the same outcome. The sandbox stays
-    /// in the manager's active list until the backend teardown has finished.
-    async fn destroy(self: &Arc<Self>) -> Result<TimingMarks> {
-        self.start_teardown();
+    /// End the sandbox on request: copy the read-write synced mounts back (unless `sync`
+    /// says to skip that), then tear down. Single-flight: the first caller starts the
+    /// teardown, every caller (explicit destroy, SDK drop guard, TTL reaper, `shutdown`)
+    /// awaits the same outcome. The sandbox stays in the manager's active list until the
+    /// backend teardown has finished.
+    ///
+    /// A copy back that fails: [`Ending::Requested`] returns [`SandboxError::SyncFailed`]
+    /// and leaves the sandbox running, since it holds the only copy of the work;
+    /// [`Ending::Forced`] tears down anyway and records the mounts as lost.
+    async fn end(self: &Arc<Self>, sync: DestroySync, ending: Ending) -> Result<TimingMarks> {
+        if !self.destroyed.load(Ordering::SeqCst) {
+            let rw = self.rw_synced();
+            if sync == DestroySync::Skip || rw.is_empty() {
+                // Skipped by the caller: what the sandbox changed is discarded, not lost.
+                self.start_teardown_with(&[], false);
+            } else {
+                // Waits for a copy back on demand that is running; later destroys wait here.
+                let _gate = self.sync_gate.lock().await;
+                if !self.destroyed.load(Ordering::SeqCst) {
+                    let config = self.sync.config();
+                    let attempts = match ending {
+                        Ending::Requested => config.destroy_attempts,
+                        Ending::Forced => config.expiry_attempts,
+                    };
+                    let failed = self.copy_back_before_teardown(&rw, attempts).await;
+                    if failed.is_empty() {
+                        self.start_teardown_with(&[], false);
+                    } else if ending == Ending::Forced {
+                        let lost: Vec<usize> = failed.iter().map(|(i, _)| *i).collect();
+                        tracing::warn!(
+                            id = %self.id,
+                            mounts = %self.describe(&failed),
+                            "copy back failed; destroying the sandbox anyway, the mounts are lost"
+                        );
+                        self.start_teardown_with(&lost, true);
+                    } else if self.backend_gone().await {
+                        // Nothing is left to copy from.
+                        self.backend_exit("the backend reports that it exited");
+                    } else {
+                        return Err(SandboxError::SyncFailed(format!(
+                            "sandbox {} was not destroyed, it holds the only copy of: {}",
+                            self.id,
+                            self.describe(&failed)
+                        )));
+                    }
+                }
+            }
+        }
+        self.wait_teardown().await
+    }
+
+    /// Await the outcome of the teardown that was started.
+    async fn wait_teardown(self: &Arc<Self>) -> Result<TimingMarks> {
         let mut rx = self.teardown.subscribe();
         match rx.wait_for(Option::is_some).await {
             Ok(outcome) => outcome.clone().expect("checked by wait_for"),
@@ -727,12 +1184,36 @@ impl SandboxShared {
         }
     }
 
-    /// Claim the live handle and run its teardown on a runtime task (so a cancelled caller
-    /// cannot abort it). No-op if a teardown was already started.
+    /// Tear down without a copy back (the manager or the last handle was dropped): every
+    /// read-write synced mount is lost, and its workspace is flagged dirty.
     fn start_teardown(self: &Arc<Self>) {
+        self.start_teardown_with(&self.rw_synced(), true);
+    }
+
+    /// Claim the live handle and run its teardown on a runtime task (so a cancelled caller
+    /// cannot abort it). No-op if a teardown was already started. `lost` are the synced
+    /// mounts (indices) that were not copied back; with `dirty` their registered
+    /// workspaces become `DirtySession`.
+    fn start_teardown_with(self: &Arc<Self>, lost: &[usize], dirty: bool) {
         let Some(Live { handle, leases }) = lock(&self.live).take() else {
             return;
         };
+        let dirty: HashSet<WorkspaceId> = lost
+            .iter()
+            .filter(|_| dirty)
+            .filter_map(|i| self.synced[*i].workspace)
+            .collect();
+        if !lost.is_empty() {
+            let lost: Vec<LostMount> = lost.iter().map(|i| self.synced[*i].lost()).collect();
+            if let Some(manager) = self.manager.upgrade() {
+                let mut all = lock(&manager.lost_mounts);
+                if all.len() == MAX_LOST_MOUNTS {
+                    all.remove(0);
+                }
+                all.push((self.id, lost.clone()));
+            }
+            *lock(&self.lost) = lost;
+        }
         self.destroyed.store(true, Ordering::SeqCst);
         self.timings.mark(LifecyclePhase::TeardownStarted);
         // Forwards end with the sandbox: dropping the acceptor cuts every relayed connection.
@@ -740,6 +1221,7 @@ impl SandboxShared {
         let mut guard = TeardownGuard {
             shared: Arc::clone(self),
             leases: Some(leases),
+            dirty,
         };
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
@@ -810,8 +1292,250 @@ impl SandboxShared {
             }
             exits.push(self.id);
         }
-        self.start_teardown();
+        // Nothing to copy back from: the read-write synced mounts are lost. The host copies
+        // are intact and stale, so the workspaces are not flagged dirty.
+        self.start_teardown_with(&self.rw_synced(), false);
     }
+
+    /// Whether the backend's status probe says the sandbox is gone for good.
+    async fn backend_gone(&self) -> bool {
+        let Some(probe) = &self.probe else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(STATUS_PROBE_TIMEOUT, probe.status()).await,
+            Ok(Ok(BackendStatus::Exited))
+        )
+    }
+
+    /// Indices of the read-write synced mounts: the ones that are copied back.
+    fn rw_synced(&self) -> Vec<usize> {
+        (0..self.synced.len())
+            .filter(|i| self.synced[*i].mode.is_writable())
+            .collect()
+    }
+
+    fn describe(&self, failed: &[(usize, String)]) -> String {
+        let all: Vec<String> = failed
+            .iter()
+            .map(|(i, why)| format!("`{}` ({why})", self.synced[*i].target.guest_path.display()))
+            .collect();
+        all.join("; ")
+    }
+
+    /// The synced mounts `paths` name (guest paths), or every read-write one.
+    fn select_mounts(&self, paths: Option<&[PathBuf]>) -> Result<Vec<usize>> {
+        let Some(paths) = paths else {
+            return Ok(self.rw_synced());
+        };
+        let mut out = Vec::with_capacity(paths.len());
+        for path in paths {
+            let guest = normalize_guest_path(path)?;
+            let Some(i) = self
+                .synced
+                .iter()
+                .position(|m| m.target.guest_path == guest)
+            else {
+                return Err(SandboxError::not_found("synced mount", guest.display()));
+            };
+            if !self.synced[i].mode.is_writable() {
+                return Err(SandboxError::InvalidConfig(format!(
+                    "mount `{}` is read-only; a read-only mount is never copied back",
+                    guest.display()
+                )));
+            }
+            if !out.contains(&i) {
+                out.push(i);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Copy the given mounts back, one after the other, in the order given. Each stands on
+    /// its own: one that fails does not undo another. The caller holds `sync_gate`.
+    async fn copy_back_all(
+        &self,
+        which: &[usize],
+        on_conflict: OnConflict,
+    ) -> Vec<MountSyncReport> {
+        let mut reports = Vec::with_capacity(which.len());
+        for &i in which {
+            let outcome = self.copy_back(i, on_conflict).await;
+            if let Err((status, why)) = &outcome {
+                tracing::warn!(
+                    id = %self.id,
+                    mount = %self.synced[i].target.guest_path.display(),
+                    ?status,
+                    why,
+                    "copy back did not complete; the host directory is untouched"
+                );
+            }
+            reports.push(self.synced[i].report(outcome));
+        }
+        reports
+    }
+
+    /// Copy one mount back: export into a fresh staging directory, then commit. Until the
+    /// commit, the only thing written on the host is staging, and it is discarded on every
+    /// failure.
+    async fn copy_back(&self, index: usize, on_conflict: OnConflict) -> CopyBack {
+        let m = &self.synced[index];
+        let adhoc = m.workspace.is_none();
+        let baseline = (*lock(&m.baseline)).filter(|_| on_conflict == OnConflict::Refuse);
+        let conflict = |host: &HostSide| {
+            (
+                SyncStatus::Conflict,
+                format!(
+                    "the host directory `{}` changed since it was copied into the sandbox",
+                    host.root.display()
+                ),
+            )
+        };
+
+        // A changed host tree is refused before anything is transferred.
+        let run_dir = self.staging_run_dir();
+        let staging = staging_dir(
+            &m.host.backing,
+            &m.host.root,
+            &run_dir,
+            &format!("{}-{index}", self.id),
+        );
+        let prepared = {
+            let (host, run_dir, staging) = (m.host.clone(), run_dir.clone(), staging.clone());
+            tokio::task::spawn_blocking(move || -> CopyBack {
+                host.verify().map_err(copy_failed)?;
+                if let Some(base) = baseline
+                    && host.fingerprint().map_err(copy_failed)? != base
+                {
+                    return Err(conflict(&host));
+                }
+                create_private(&run_dir).map_err(copy_failed)?;
+                fresh_staging(&staging).map_err(copy_failed)?;
+                Ok(SyncStats::default())
+            })
+            .await
+        };
+        // From here on the staging directory exists; the guard removes it on every way out.
+        let guard = StagingGuard {
+            staging: staging.clone(),
+            run_dir,
+            cleared: false,
+        };
+        let exported = match prepared {
+            Ok(Ok(_)) => self
+                .sync
+                .export(self.connector.as_ref(), &m.target, &staging)
+                .await
+                .map_err(copy_failed),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err((SyncStatus::Failed, format!("sync task failed: {e}"))),
+        };
+        let stats = match exported {
+            Ok(stats) => stats,
+            Err(e) => {
+                guard.clear().await;
+                return Err(e);
+            }
+        };
+
+        // Commit. The root is checked again right before it is written, and so is the
+        // host tree: a host edit during the transfer is a conflict too.
+        let committed = {
+            let host = m.host.clone();
+            tokio::task::spawn_blocking(
+                move || -> std::result::Result<Option<TreeFingerprint>, (SyncStatus, String)> {
+                    host.verify().map_err(copy_failed)?;
+                    if let Some(base) = baseline
+                        && host.fingerprint().map_err(copy_failed)? != base
+                    {
+                        return Err(conflict(&host));
+                    }
+                    commit_ignoring(&host.backing, &staging, &host.root, &host.ignore)
+                        .map_err(copy_failed)?;
+                    host.repin();
+                    // What the next copy back is compared with.
+                    adhoc
+                        .then(|| host.fingerprint())
+                        .transpose()
+                        .map_err(copy_failed)
+                },
+            )
+            .await
+            .unwrap_or_else(|e| Err((SyncStatus::Failed, format!("sync task failed: {e}"))))
+        };
+        guard.clear().await;
+        let fingerprint = committed?;
+        if adhoc {
+            *lock(&m.baseline) = fingerprint;
+        }
+        if let Some(id) = m.workspace
+            && let Err(e) = self.workspaces.bump_generation(&id.into())
+        {
+            tracing::warn!(id = %self.id, error = %e, "could not bump the workspace generation");
+        }
+        Ok(stats)
+    }
+
+    /// Where this sandbox stages trees that are not staged beside their target.
+    fn staging_run_dir(&self) -> PathBuf {
+        self.sync
+            .config()
+            .staging_root
+            .clone()
+            .unwrap_or_else(|| self.workspaces.state_root().join("sync-staging"))
+            .join(self.id.to_string())
+    }
+
+    /// The copy back of a destroy: up to `attempts` tries per mount. Returns the mounts
+    /// that are still not copied back, each with the reason. A conflict is not tried again:
+    /// only the caller can resolve it.
+    async fn copy_back_before_teardown(
+        &self,
+        which: &[usize],
+        attempts: u32,
+    ) -> Vec<(usize, String)> {
+        let mut pending = which.to_vec();
+        let mut failed = Vec::new();
+        for attempt in 1..=attempts.max(1) {
+            let reports = self.copy_back_all(&pending, OnConflict::Refuse).await;
+            let mut again = Vec::new();
+            for (i, report) in pending.iter().zip(reports) {
+                let why = report.error.unwrap_or_default();
+                match report.status {
+                    SyncStatus::Synced => {}
+                    SyncStatus::Conflict => failed.push((*i, why)),
+                    SyncStatus::Failed if attempt >= attempts => failed.push((*i, why)),
+                    SyncStatus::Failed => again.push(*i),
+                }
+            }
+            pending = again;
+            if pending.is_empty() {
+                break;
+            }
+            tokio::time::sleep(SYNC_RETRY_PAUSE).await;
+        }
+        failed.sort_by_key(|(i, _)| *i);
+        failed
+    }
+}
+
+/// Who ends a sandbox, which decides what a failed copy back means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// An explicit destroy: the sandbox stays when the copy back fails.
+    Requested,
+    /// TTL expiry or shutdown: the sandbox goes either way.
+    Forced,
+}
+
+/// `mkdir -p`, mode 0700.
+fn create_private(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| SandboxError::io_at(dir, e))
 }
 
 /// Owns a running teardown's leases and guarantees an outcome is published even if the
@@ -819,6 +1543,8 @@ impl SandboxShared {
 struct TeardownGuard {
     shared: Arc<SandboxShared>,
     leases: Option<Vec<WorkspaceLease>>,
+    /// Workspaces whose last copy back did not happen: released as a failed session.
+    dirty: HashSet<WorkspaceId>,
 }
 
 impl TeardownGuard {
@@ -827,7 +1553,13 @@ impl TeardownGuard {
             return;
         };
         match &result {
-            Ok(()) => drop(leases),
+            Ok(()) => {
+                for lease in leases {
+                    if lease.mode().is_writable() && self.dirty.contains(&lease.workspace().id) {
+                        lease.release_failed();
+                    }
+                }
+            }
             Err(e) => {
                 tracing::warn!(id = %self.shared.id, error = %e, "sandbox teardown failed");
                 leases.into_iter().for_each(release_after_failure);
@@ -1072,8 +1804,63 @@ impl Sandbox {
     }
 
     /// Tear down (idempotent). Returns the final timing marks.
+    ///
+    /// Read-write synced mounts are copied back first ([`Self::destroy_with`] with the
+    /// default options): when that fails, so does the destroy, and the sandbox stays.
     pub async fn destroy(&self) -> Result<TimingMarks> {
-        self.shared.destroy().await
+        self.destroy_with(DestroyOptions::default()).await
+    }
+
+    /// Tear down (idempotent). With [`DestroySync::Required`], the default, every read-write
+    /// synced mount is copied back first, up to [`SyncConfig::destroy_attempts`] times. If
+    /// one still fails, or its host tree changed (a conflict), the destroy fails with
+    /// [`SandboxError::SyncFailed`] and **the sandbox stays** until its TTL: it holds the
+    /// only copy of the work. [`DestroySync::Skip`] destroys without copying anything back.
+    /// A sandbox whose backend reports that it exited is torn down, its mounts lost
+    /// ([`Self::mounts_lost`]).
+    pub async fn destroy_with(&self, options: DestroyOptions) -> Result<TimingMarks> {
+        self.shared.end(options.sync, Ending::Requested).await
+    }
+
+    /// Copy read-write synced mounts back to their host directories, now. Each mount is
+    /// exported into a staging directory and committed only when the whole archive passed
+    /// the safe unpacker; a mount that fails leaves its host directory untouched and can be
+    /// tried again. Mounts are independent: the report lists each one, and one failure does
+    /// not undo another's commit ([`SyncReport::into_result`] turns any into an error).
+    ///
+    /// An ad-hoc host mount whose host tree changed since it was copied in (or last copied
+    /// back) is [`SyncStatus::Conflict`], unless `on_conflict` is
+    /// [`OnConflict::Overwrite`]. One sync per sandbox at a time: a second call while one
+    /// runs is [`SandboxError::SyncConflict`]. A sandbox without synced mounts answers an
+    /// empty report.
+    pub async fn sync_out(&self, options: SyncOutOptions) -> Result<SyncReport> {
+        self.require_live()?;
+        let s = &self.shared;
+        let which = s.select_mounts(options.mounts.as_deref())?;
+        let Ok(_gate) = s.sync_gate.try_lock() else {
+            return Err(SandboxError::SyncConflict(format!(
+                "a sync of sandbox {} is already running",
+                self.id()
+            )));
+        };
+        self.require_live()?;
+        Ok(SyncReport {
+            mounts: s.copy_back_all(&which, options.on_conflict).await,
+        })
+    }
+
+    /// The mounts the manager syncs for this sandbox, in mount order.
+    #[must_use]
+    pub fn synced_mounts(&self) -> Vec<SyncedMountInfo> {
+        self.shared.synced.iter().map(SyncedMount::info).collect()
+    }
+
+    /// The read-write synced mounts this sandbox ended without copying back: its backend
+    /// was gone, the copy back failed at TTL expiry or shutdown, or it was dropped. Empty
+    /// while it lives, and after a clean destroy or one that skipped the sync on request.
+    #[must_use]
+    pub fn mounts_lost(&self) -> Vec<LostMount> {
+        lock(&self.shared.lost).clone()
     }
 
     /// Opens fresh transport connections to this sandbox's `crabd` (`auth` included).

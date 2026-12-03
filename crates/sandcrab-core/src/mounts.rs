@@ -8,8 +8,8 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    MountMode, Result, RootIdentity, SandboxError, Workspace, WorkspaceBacking, WorkspaceId,
-    WorkspaceMount, WorkspaceRef,
+    MountMode, Result, RootIdentity, SandboxError, SyncSpec, Workspace, WorkspaceBacking,
+    WorkspaceId, WorkspaceMount, WorkspaceRef,
 };
 
 /// Guest paths that may never be a mount target (or contain one): kernel pseudo-filesystems
@@ -35,6 +35,13 @@ pub struct ResolvedMount {
     /// re-check it with [`crate::verify_workspace_root`] right before using `host_path`.
     #[serde(default)]
     pub root_identity: Option<RootIdentity>,
+    /// `Some`: the mount is delivered by sync ([`crate::sync`]), with these options. The
+    /// backend mounts nothing at `guest_path`; it only makes `guest_path` a sync root of
+    /// `crabd`, and the manager copies the tree in once the sandbox is ready. Set by the
+    /// manager, and only on a backend that reports
+    /// [`crate::BackendCapabilities::supports_sync`]. `None`: mounted by the backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncSpec>,
 }
 
 /// Result of [`resolve_mounts`].
@@ -137,6 +144,7 @@ pub fn resolve_mounts(
             mode: m.mode,
             generation: ws.generation,
             root_identity: ws.root_identity,
+            sync: None,
         });
     }
 
@@ -207,6 +215,7 @@ mod tests {
             workspace: ws.into(),
             guest_path: guest.into(),
             mode,
+            sync: None,
         }
     }
 
@@ -338,6 +347,7 @@ mod tests {
             workspace: id.into(),
             guest_path: "/y".into(),
             mode: RO,
+            sync: None,
         };
         assert!(resolve(&reg, &[m("a", "/x", RW), by_id], None).is_err());
     }

@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::{
     ForwardSpec, HostMount, MAX_FORWARDS, MountMode, NetworkConfig, PortSpec, ResourceOverrides,
-    Result, SandboxError, SecretSpec, UserSpec, WorkspaceMount, WorkspaceRef,
+    Result, SandboxError, SecretSpec, SyncSpec, UserSpec, WorkspaceMount, WorkspaceRef,
 };
 
 /// Unique identifier for an ephemeral sandbox instance.
@@ -203,7 +203,26 @@ impl SandboxConfig {
             workspace: workspace.into(),
             guest_path: guest_path.into(),
             mode,
+            sync: None,
         });
+        self
+    }
+
+    /// A host mount that is copied in at spawn and copied back on demand and at destroy
+    /// ([`crate::MountDelivery::Synced`]), leaving out what `ignore` matches.
+    #[must_use]
+    pub fn synced_host_mount<I, S>(
+        mut self,
+        path: impl Into<PathBuf>,
+        mode: MountMode,
+        ignore: I,
+    ) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.host_mounts
+            .push(HostMount::synced(path, mode, SyncSpec::ignoring(ignore)));
         self
     }
 

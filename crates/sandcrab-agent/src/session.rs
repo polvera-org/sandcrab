@@ -277,6 +277,7 @@ pub async fn run_session(
             workspace: WorkspaceRef::parse(name),
             guest_path: PathBuf::from(&guest),
             mode: MountMode::ReadWrite,
+            sync: None,
         });
         if created {
             ui.info(&format!("created workspace `{name}`"));
@@ -289,6 +290,7 @@ pub async fn run_session(
             workspace: WorkspaceRef::parse(&name),
             guest_path: h.guest.clone(),
             mode: h.mode,
+            sync: None,
         });
     }
     for m in &mounts {
@@ -919,6 +921,7 @@ mod tests {
             supports_process_limits: false,
             mount_identity_checked: false,
             nproc_scope: sandcrab_sdk::core::NprocScope::HostUid,
+            supports_sync: false,
         };
         let l = backend_line("docker", docker, false);
         assert!(l.starts_with("warning: backend `docker`:"), "{l}");
@@ -961,6 +964,7 @@ mod tests {
             workspace: WorkspaceRef::parse(name),
             guest_path: PathBuf::from(guest),
             mode,
+            sync: None,
         };
         let managed = [mount("site", "/workspace", MountMode::ReadWrite)];
         assert_eq!(

@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::fsx::{DIR_FLAGS, identity};
 use crate::{
-    MountMode, ResolvedMount, Result, RootIdentity, SandboxError, WorkspaceBacking, WorkspaceId,
-    validate_mount_target,
+    MountDelivery, MountMode, ResolvedMount, Result, RootIdentity, SandboxError, SyncSpec,
+    WorkspaceBacking, WorkspaceId, validate_mount_target,
 };
 
 /// Mounts one sandbox may have, host mounts and workspace mounts together (the libkrun
@@ -40,14 +40,35 @@ pub struct HostMount {
     /// Absolute, symlink-free host path; also the guest path.
     pub path: PathBuf,
     pub mode: MountMode,
+    /// `Live` unless asked otherwise. A backend that cannot share a host directory refuses
+    /// a `Live` mount; it never turns it into a copy.
+    #[serde(default, skip_serializing_if = "MountDelivery::is_live")]
+    pub delivery: MountDelivery,
+    /// Sync options (ignore patterns); only with [`MountDelivery::Synced`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncSpec>,
 }
 
 impl HostMount {
+    /// A live mount.
     #[must_use]
     pub fn new(path: impl Into<PathBuf>, mode: MountMode) -> Self {
         Self {
             path: path.into(),
             mode,
+            delivery: MountDelivery::Live,
+            sync: None,
+        }
+    }
+
+    /// A synced mount ([`MountDelivery::Synced`]).
+    #[must_use]
+    pub fn synced(path: impl Into<PathBuf>, mode: MountMode, sync: SyncSpec) -> Self {
+        Self {
+            path: path.into(),
+            mode,
+            delivery: MountDelivery::Synced,
+            sync: Some(sync),
         }
     }
 }
@@ -209,6 +230,8 @@ impl MountPolicy {
                     dev: ident.0,
                     ino: ident.1,
                 }),
+                sync: (m.delivery == MountDelivery::Synced)
+                    .then(|| m.sync.clone().unwrap_or_default()),
             });
         }
         Ok(out)

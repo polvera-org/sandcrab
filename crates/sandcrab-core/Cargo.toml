@@ -32,6 +32,8 @@ sandcrab-archive.workspace = true
 tempfile.workspace = true
 # archive round-trip tests use the guest packer
 sandcrab-guest = { path = "../sandcrab-guest" }
+# hostile archives for the sync tests, written entry by entry
+tar.workspace = true
 
 [lints]
 workspace = true

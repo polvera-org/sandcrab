@@ -668,6 +668,7 @@ image = "sandcrab/base:0.1.0"
             mode,
             generation: 1,
             root_identity: None,
+            sync: None,
         }
     }
 

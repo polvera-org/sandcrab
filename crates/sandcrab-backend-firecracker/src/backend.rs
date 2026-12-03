@@ -567,6 +567,9 @@ impl RuntimeBackend for FirecrackerBackend {
             supports_process_limits: false,
             mount_identity_checked: false,
             nproc_scope: NprocScope::Sandbox,
+            // The copy goes through workspace drives and `init.export`, at spawn and at
+            // destroy only: no on-demand sync through `crabd`.
+            supports_sync: false,
         }
     }
 

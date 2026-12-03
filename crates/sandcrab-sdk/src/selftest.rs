@@ -348,7 +348,7 @@ impl Scratch {
 #[must_use]
 pub fn guest_crabd(kind: BackendKind) -> &'static str {
     match kind {
-        BackendKind::Docker => "/opt/sandcrab/crabd",
+        BackendKind::Docker | BackendKind::Vercel => "/opt/sandcrab/crabd",
         BackendKind::Firecracker | BackendKind::CloudHypervisor | BackendKind::Libkrun => {
             "/sbin/crabd"
         }
