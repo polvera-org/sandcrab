@@ -321,10 +321,8 @@ fn refresh_error_code(body: &str) -> Option<String> {
 
 impl CodexAuth {
     pub fn new(file: impl Into<PathBuf>) -> Result<Self, LlmError> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
+        let http = super::http::client_builder()
             .timeout(REFRESH_TIMEOUT)
-            .user_agent(concat!("crabagent/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| LlmError::Config(format!("HTTP client: {e}")))?;
         Ok(Self {

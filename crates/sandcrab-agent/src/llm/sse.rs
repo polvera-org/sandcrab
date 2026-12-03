@@ -15,23 +15,59 @@ pub struct SseFrame {
 #[derive(Debug, Default)]
 pub struct SseParser {
     buf: Vec<u8>,
+    /// Bytes of `buf` already searched for a newline.
+    scanned: usize,
     event: Option<String>,
     data: Option<String>,
+    /// A line or an event grew past [`MAX_EVENT_BYTES`]; nothing more is read.
+    overflowed: bool,
 }
+
+/// Longest line, and longest event (its `data:` lines together), of a model stream that is
+/// kept. The peer decides what it sends; an event of this size is not a model answer.
+pub const MAX_EVENT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Most content blocks one model response may have. A block index comes from the server
+/// and sizes an allocation.
+pub const MAX_BLOCKS: usize = 4096;
 
 impl SseParser {
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<SseFrame> {
-        self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+        if self.overflowed {
+            return out;
+        }
+        self.buf.extend_from_slice(chunk);
+        // Only the new bytes are searched: a long line is not scanned again per chunk.
+        while let Some(found) = self.buf[self.scanned..].iter().position(|&b| b == b'\n') {
+            let pos = self.scanned + found;
             let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
+            self.scanned = 0;
             line.pop();
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
             self.line(&String::from_utf8_lossy(&line), &mut out);
         }
+        self.scanned = self.buf.len();
+        if self.buf.len() + self.data.as_ref().map_or(0, String::len) > MAX_EVENT_BYTES {
+            self.overflowed = true;
+            self.buf = Vec::new();
+            self.scanned = 0;
+            self.data = None;
+        }
         out
+    }
+
+    /// Fails once the stream sent a line or an event longer than [`MAX_EVENT_BYTES`]: the
+    /// caller stops reading.
+    pub fn check(&self) -> Result<(), LlmError> {
+        if self.overflowed {
+            return Err(LlmError::Stream(format!(
+                "an event of the model stream is longer than {MAX_EVENT_BYTES} bytes"
+            )));
+        }
+        Ok(())
     }
 
     /// Flush a final frame that was not terminated by a blank line.
@@ -121,6 +157,11 @@ impl MessageAccumulator {
                 let i = index.ok_or_else(|| LlmError::Stream("block without index".into()))?;
                 let block = ev["content_block"].clone();
                 let kind = block["type"].as_str().unwrap_or("").to_owned();
+                if i >= MAX_BLOCKS {
+                    return Err(LlmError::Stream(format!(
+                        "content block index {i} is out of range (at most {MAX_BLOCKS} blocks)"
+                    )));
+                }
                 if self.resp.content.len() <= i {
                     self.resp.content.resize(i + 1, Value::Null);
                     self.json_bufs.resize(i + 1, None);
@@ -228,7 +269,7 @@ impl MessageAccumulator {
                 let e = &ev["error"];
                 return Err(LlmError::StreamApi {
                     kind: e["type"].as_str().unwrap_or("unknown").to_owned(),
-                    message: e["message"].as_str().unwrap_or("").to_owned(),
+                    message: super::http::cut_message(e["message"].as_str().unwrap_or("")),
                 });
             }
             _ => {} // ping and future event types

@@ -101,12 +101,10 @@ impl AnthropicClient {
         if cfg.api_key.trim().is_empty() {
             return Err(LlmError::Config("ANTHROPIC_API_KEY is empty".into()));
         }
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
+        let http = super::http::client_builder()
             // Streaming: no total timeout, but a stalled stream (no bytes, not even pings)
             // is a failure worth retrying.
             .read_timeout(Duration::from_secs(300))
-            .user_agent(concat!("crabagent/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| LlmError::Config(format!("HTTP client: {e}")))?;
         Ok(Self {
@@ -118,6 +116,12 @@ impl AnthropicClient {
     #[must_use]
     pub fn config(&self) -> &AnthropicConfig {
         &self.cfg
+    }
+
+    /// `e` without the key, wherever a server echoed it.
+    fn redact(&self, e: LlmError) -> LlmError {
+        let secret = super::provider::Secret::new(self.cfg.api_key.clone());
+        super::openai_chat::redact(e, Some(&secret))
     }
 
     /// `anthropic-beta` values for this model.
@@ -191,13 +195,8 @@ impl AnthropicClient {
 
         let status = resp.status();
         if !status.is_success() {
-            let retry_after = resp
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<f64>().ok())
-                .map(|s| Duration::from_secs_f64(s.clamp(0.0, 300.0)));
-            let text = resp.text().await.unwrap_or_default();
+            let retry_after = super::http::retry_after(resp.headers());
+            let text = super::http::error_body(&mut resp).await;
             return Err(api_error(status.as_u16(), &text, retry_after));
         }
 
@@ -215,6 +214,7 @@ impl AnthropicClient {
             for frame in parser.feed(&chunk) {
                 acc.apply_frame(&frame, sink)?;
             }
+            parser.check()?;
             if acc.is_done() {
                 break;
             }
@@ -234,9 +234,8 @@ pub fn api_error(status: u16, body: &str, retry_after: Option<Duration>) -> LlmE
         .as_str()
         .unwrap_or("http_error")
         .to_owned();
-    let message = v["error"]["message"]
-        .as_str()
-        .map_or_else(|| body.chars().take(500).collect::<String>(), str::to_owned);
+    // Cut like on the other providers: the text goes to stderr, the journal and the client.
+    let message = super::http::cut_message(v["error"]["message"].as_str().unwrap_or(body));
     LlmError::Api {
         status,
         kind,
@@ -258,7 +257,9 @@ impl AnthropicClient {
             attempt += 1;
             match self.send_once(body, sink).await {
                 Ok(r) => return Ok(r),
-                Err(e) => pause_or_fail(e, attempt, sink).await?,
+                // A gateway that echoes the key into an error must not put it on stderr, in
+                // the journal or in front of the model.
+                Err(e) => pause_or_fail(self.redact(e), attempt, sink).await?,
             }
         }
     }
