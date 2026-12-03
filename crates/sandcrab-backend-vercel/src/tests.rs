@@ -608,6 +608,18 @@ async fn every_recorded_exchange_round_trips() {
     assert_eq!(kind(out), ErrorKind::Refused);
     assert_eq!(r.requests.lock().unwrap()[0].param("sortBy"), Some("name"));
 
+    // A page larger than 50 is refused by the provider (found by the live e2e: the reaper
+    // asked for 100). The client never sends one; the refusal still maps.
+    let r = replay("list_err_400_limit_over_50", s).await;
+    let big = ListQuery {
+        limit: Some(100),
+        ..prefix_query()
+    };
+    let out = r.client.list_page(&big, None).await;
+    r.check("list_err_400_limit_over_50", AnswerOnly);
+    assert_eq!(kind(out), ErrorKind::Refused);
+    assert_eq!(r.requests.lock().unwrap()[0].param("limit"), Some("50"));
+
     // ---- bootstrap files
     let r = replay("fs_mkdir", s).await;
     r.client.mkdir(SESSION, "/tmp/sc").await.unwrap();

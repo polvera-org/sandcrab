@@ -953,6 +953,9 @@ impl Inner {
             .and_then(|l| l.parse().ok())
             .filter(|l| *l > 0)
             .unwrap_or(50);
+        if limit > crate::api::LIST_PAGE_MAX as usize {
+            return bad_request("Invalid request: `limit` should be <= 50.");
+        }
         let offset: usize = match request.param("cursor") {
             None => 0,
             Some(cursor) => match cursor
