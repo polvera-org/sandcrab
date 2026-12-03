@@ -300,6 +300,8 @@ pub(crate) fn map_err(e: SandboxError, template: &str) -> ApiError {
         SandboxError::Backend { .. }
         | SandboxError::Unavailable(_)
         | SandboxError::Lost(_)
+        // Its own code (`CONNECTION_LOST`) comes with server API 1.1.
+        | SandboxError::ConnectionLost(_)
         | SandboxError::Transport(_)
         | SandboxError::Timeout { .. }
         | SandboxError::Io(_) => ApiError::Unavailable(detail(&e)),

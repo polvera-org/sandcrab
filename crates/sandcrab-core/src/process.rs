@@ -500,17 +500,8 @@ impl ProcessTable {
         process_id: &str,
         grace_ms: Option<u64>,
     ) -> Result<ProcessCancelResult> {
-        {
-            let mut t = self.lock();
-            if let Some(entry) = t.get_mut(process_id) {
-                entry.cancel = Some(grace_ms);
-                if !entry.written {
-                    return Ok(ProcessCancelResult {
-                        was_running: false,
-                        tree_clean: true,
-                    });
-                }
-            }
+        if let Some(done) = self.note_cancel(process_id, grace_ms) {
+            return Ok(done);
         }
         client
             .process_cancel(ProcessCancelParams {
@@ -518,6 +509,23 @@ impl ProcessTable {
                 grace_ms,
             })
             .await
+    }
+
+    /// The table's half of [`Self::cancel`]: remember the cancel for an open of
+    /// `process_id`. `Some`: its request was not written yet, so the cancel is already done
+    /// and nothing is to be sent.
+    pub(crate) fn note_cancel(
+        &self,
+        process_id: &str,
+        grace_ms: Option<u64>,
+    ) -> Option<ProcessCancelResult> {
+        let mut t = self.lock();
+        let entry = t.get_mut(process_id)?;
+        entry.cancel = Some(grace_ms);
+        (!entry.written).then_some(ProcessCancelResult {
+            was_running: false,
+            tree_clean: true,
+        })
     }
 }
 

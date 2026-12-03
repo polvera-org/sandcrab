@@ -84,6 +84,13 @@ pub enum SandboxError {
     #[error("process lost: {0}")]
     Lost(String),
 
+    /// The control connection to `crabd` ended while this call was in flight: the call may
+    /// have run, and its result is unknown. Never retried by Sandcrab; the next call opens a
+    /// new connection. Only from a backend whose handle opts in to reconnecting
+    /// ([`crate::SandboxHandle::reconnect`]); the others report [`Self::Transport`].
+    #[error("connection lost: {0}")]
+    ConnectionLost(String),
+
     /// A pinned image/rootfs digest does not match the artifact actually present.
     #[error("digest mismatch for `{image}`: expected {expected}, got {actual}")]
     DigestMismatch {
@@ -144,6 +151,7 @@ impl Clone for SandboxError {
             },
             Self::Unavailable(s) => Self::Unavailable(s.clone()),
             Self::Lost(s) => Self::Lost(s.clone()),
+            Self::ConnectionLost(s) => Self::ConnectionLost(s.clone()),
             Self::DigestMismatch {
                 image,
                 expected,

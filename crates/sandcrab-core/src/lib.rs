@@ -21,6 +21,7 @@ pub mod pins;
 pub mod policy;
 pub mod private_dir;
 pub mod process;
+pub mod reconnect;
 pub mod registry;
 pub mod sandbox;
 pub mod template;
@@ -32,8 +33,8 @@ pub mod workspace;
 
 pub use auth::{AuthConnector, DEFAULT_AUTH_HANDSHAKE_TIMEOUT, generate_auth_token};
 pub use backend::{
-    BackendCapabilities, BackendKind, NprocScope, RequestedOptions, ResolvedSpec, RuntimeBackend,
-    SandboxHandle,
+    BackendCapabilities, BackendKind, BackendStatus, NprocScope, Reconnect, RequestedOptions,
+    ResolvedSpec, RuntimeBackend, SandboxHandle, StatusProbe,
 };
 pub use client::{
     AsyncStream, BoxedStream, CALL_TIMEOUT_GRACE, Connector, CrabdClient, DEFAULT_CALL_TIMEOUT,
@@ -62,6 +63,7 @@ pub use process::{
     DEFAULT_PROCESS_OPEN_TIMEOUT, ProcessEvent, ProcessOutput, ProcessStdin, ProcessStream,
     ProcessTable, open_process,
 };
+pub use reconnect::{ControlClient, ControlHealth, ReconnectPolicy};
 pub use registry::{
     DEFAULT_READ_LIMIT, FileEntry, FileKind, HostWriteOptions, STATE_ROOT_ENV, WorkspaceLease,
     WorkspaceRegistry, default_state_root, verify_workspace_root,
