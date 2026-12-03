@@ -905,7 +905,29 @@ and copied byte for byte to `sdk/typescript/schema/`, from which the SDK generat
 `methods` table names each method's kind (`control` or `connection`), params and result; it also
 has `notifications`, `errors` and `records` tables.
 
-API version **`1.0`** (`API_VERSION`). Features: `forwards`, `mounts`, `selftest`.
+API version **`1.1`** (`API_VERSION`). Features: `forwards`, `mounts`, `selftest`, `sync`.
+
+**1.1 only adds to 1.0** (design: [design/cloud-backend-vercel.md](design/cloud-backend-vercel.md) §3.6).
+A 1.1 server serves 1.0 clients, and every new field may be absent, which means what 1.0 did:
+
+| Added in 1.1 | Absent means |
+| --- | --- |
+| `delivery` and `ignore` on a mount of `sandbox.create` | `delivery: "live"`, nothing ignored |
+| Method `sandbox.sync` | |
+| `sync` on `sandbox.destroy` | `"required"` |
+| `mounts_live`, `mounts_synced` in `server.capabilities` | A 1.0 server: read `supports_host_dir_mounts` as `mounts_live`, and no synced mounts |
+| Feature `sync` in `server.hello` | No synced mounts, no `sandbox.sync`, no `sync` on destroy |
+| Error codes `SYNC_FAILED` (-32109) and `CONNECTION_LOST` (-32110) | |
+| `mounts_lost` on `sandbox.destroyed` | Nothing lost |
+| `backend` may be `vercel` | |
+
+A 1.0 server rejects fields it does not know, so a client sends `delivery`, `ignore`, `sync` and
+`sandbox.sync` only to a server whose `features` name `sync`. The types leave each of them off the
+wire at its default, so a 1.1 request that asks for nothing new is the 1.0 request, byte for byte.
+
+**Status.** The types, the schema and the error mapping are in place. `sandcrab server` does not
+serve synced mounts yet: it does not name the feature `sync`, answers `sandbox.sync` with `-32601`,
+reports `mounts_synced: false` and never sends `mounts_lost`.
 
 ### Wire
 
@@ -945,7 +967,7 @@ sandboxes.
 
 | Params | Result |
 | --- | --- |
-| `client: string` (free form), `api_version: "major.minor"` | `server_version`, `api_version`, `features: string[]`, `backend` (`docker`, `libkrun` or `firecracker`), `limits` |
+| `client: string` (free form), `api_version: "major.minor"` | `server_version`, `api_version`, `features: string[]`, `backend` (`docker`, `libkrun`, `firecracker` or `vercel`), `limits` |
 
 `limits`: `max_connections`, `max_requests_in_flight`, `max_sandboxes`,
 `max_processes_per_sandbox`, `max_mounts`, `max_vcpu`, `max_memory_mb`, `max_pids`,
@@ -955,9 +977,10 @@ depends on the server's fd limit). `max_mounts` is the backend's real room: 4 on
 
 **Versions.** A server at `M.N` serves clients of major `M` and minor `N - 1` or later. Another
 major, an older minor or a malformed version is `-32009 UNSUPPORTED_VERSION {server, client}`,
-then close. A stopping server answers `SHUTTING_DOWN`. The TypeScript SDK also refuses a server
+then close. So a 1.1 server serves clients at 1.0 and later, and a 1.0 server serves a 1.1 client
+(which then uses only what `features` names). A stopping server answers `SHUTTING_DOWN`. The TypeScript SDK also refuses a server
 older than its own minimum and checks `features` before it uses mounts, forwards or the
-self-test.
+self-test, and `sync` before it sends a synced mount, `sandbox.sync` or `sync` on a destroy.
 
 A second `server.hello` on a control connection is `-32600`.
 
@@ -965,13 +988,14 @@ A second `server.hello` on a control connection is `-32600`.
 
 | Method | Params | Result | Notes |
 | --- | --- | --- | --- |
-| `server.capabilities` | `template?` | `backend`, `hardware_isolated`, `multi_tenant_safe`, `supports_host_dir_mounts`, `supports_forwards`, `tree_kill` (`subreaper` \| `process_group`), `nproc_scope` (`host_uid` \| `sandbox`), `mount_identity_checked`, `max_mounts`, `selftest` | `selftest` is `{template, ok, reason, age_secs}` for the last self-test of that template **as the caller's uid:gid**, or `null`: no template named, or never run for this user. Read `null` as "isolation not proven". `tree_kill` says `subreaper` unless a live sandbox reported the fallback |
+| `server.capabilities` | `template?` | `backend`, `hardware_isolated`, `multi_tenant_safe`, `supports_host_dir_mounts`, `mounts_live`, `mounts_synced`, `supports_forwards`, `tree_kill` (`subreaper` \| `process_group`), `nproc_scope` (`host_uid` \| `sandbox`), `mount_identity_checked`, `max_mounts`, `selftest` | `selftest` is `{template, ok, reason, age_secs}` for the last self-test of that template **as the caller's uid:gid**, or `null`: no template named, or never run for this user. Read `null` as "isolation not proven". `tree_kill` says `subreaper` unless a live sandbox reported the fallback. `supports_host_dir_mounts`: `mounts` are served at all. `mounts_live` and `mounts_synced` (1.1) say which `delivery` is |
 | `server.selftest` | `template`, `max_age_secs?` | `SelftestReport`: `ok`, `reason`, `backend`, `template`, `started_at`, `duration_ms`, `lines[]` of `{id, status: pass \| fail \| inconclusive, required, detail, evidence}` | Runs as the caller's uid:gid. Returns the last report for that template and user when it is younger than `max_age_secs`; otherwise runs one (one at a time per template, at most 180 s). A run that cannot start is `ok: false` with no lines and a reason that starts "isolation not proven". An empty `template` means the server's `default_template` |
 | `sandbox.create` | `SandboxCreate` (below) | `SandboxInfo` | The creating connection serves the sandbox's forwards |
 | `sandbox.get` | `sandbox_id` | `SandboxInfo` | With fresh forward counters from the guest |
 | `sandbox.list` | `labels?` (all must match), `created_after?`, `created_before?` (RFC 3339) | `SandboxInfo[]` | The caller's sandboxes only. Forward counters are zero here; use `sandbox.get` |
 | `sandbox.set_ttl` | `sandbox_id`, `ttl_secs: u64 \| null` (required; `null`: no TTL) | `SandboxInfo` | 0 is `-32602`; above `max_ttl_secs` is `LIMIT_EXCEEDED` |
-| `sandbox.destroy` | `sandbox_id` | `{destroyed}` | `false`: already gone, or not the caller's |
+| `sandbox.destroy` | `sandbox_id`, `sync?: "required" \| "skip"` (1.1; default `required`) | `{destroyed}` | `false`: already gone, or not the caller's. `required` copies the read-write synced mounts back first; when that fails the answer is `SYNC_FAILED` and **the sandbox stays** until its TTL, because it holds the only copy. `skip` destroys without copying back. Without synced mounts `sync` changes nothing |
+| `sandbox.sync` (1.1) | `sandbox_id`, `paths?: string[]` (mount paths; absent: every read-write synced mount), `on_conflict?: "refuse" \| "overwrite"` (default `refuse`) | `{mounts: [{path, files, entries, bytes, status: "synced" \| "conflict" \| "failed", error}]}` | Copies synced mounts back to the host while the sandbox runs. One entry per mount, in mount order; mounts are independent, so one that failed does not undo another. `conflict`: the host folder changed since it was copied in, and nothing was written (`overwrite` forces it). `failed`: nothing was written, try again. `error` is `null` when `synced`. One sync per sandbox at a time: a second is `CONFLICT` |
 | `sandbox.destroy_by_label` | `labels` (not empty) | `{matched, destroyed, remaining: string[], empty}` | Within the caller's sandboxes: destroy every match, then look again. `empty` only when every destroy succeeded and the second look finds none |
 | `process.cancel` | `process_id`, `grace_ms?` (default 5000; 0 forces) | `{was_running, tree_clean}` | Answers when the tree is gone. A cancel for an id not yet open is remembered (60 s, at most 1024), and that spawn is answered `CANCELLED` |
 | `forward.serve` | `sandbox_id` | `{ports}` | This connection now serves the sandbox's forwards (after a reconnect or a client restart) |
@@ -984,7 +1008,7 @@ A second `server.hello` on a control connection is `-32600`.
 | `template` | required | Empty: the server's `default_template` |
 | `labels` | `{}` | At most 16. Key `[a-z0-9][a-z0-9._-]{0,62}`, not starting with `sandcrab.`; value at most 256 bytes |
 | `ttl_secs` | the server's `default_ttl_secs` | Absent: the default. `null`: no TTL. At most `max_ttl_secs` |
-| `mounts` | `[]` | `{path, mode: "ro" \| "rw"}`. At most `max_mounts`, none nested in another. `path` is absolute, resolved and the same on the host and in the sandbox; it must lie under an allowed root and contain no symlink |
+| `mounts` | `[]` | `{path, mode: "ro" \| "rw", delivery?, ignore?}`. At most `max_mounts`, none nested in another. `path` is absolute, resolved and the same on the host and in the sandbox; it must lie under an allowed root and contain no symlink. `delivery` (1.1): `"live"` (the default: shared with the sandbox) or `"synced"` (copied in at create, copied back by `sandbox.sync` and at destroy; a `ro` mount is never copied back). `live` on a backend without live mounts, or `synced` on one without sync, is `POLICY_UNENFORCEABLE`: the server never picks the other one. `ignore` (1.1, only with `synced`): glob patterns relative to the mount root, copied neither in nor back; a trailing `/` means the directory and everything in it |
 | `network` | `"disabled"` | Or `"unrestricted"` |
 | `forwards` | `[]` | `{guest_port, max_connections?}`, at most 16. `max_connections` defaults to 64 |
 | `user` | the peer's uid:gid | `"uid:gid"`. Another uid or gid needs the server's `allow_sandbox_uids` / `allow_sandbox_gids`; uid or gid 0 needs `allow_root_user`. Refusal: `POLICY_UNENFORCEABLE` |
@@ -993,7 +1017,8 @@ A second `server.hello` on a control connection is `-32600`.
 | `tmp_size_mb` | 256 | Size of `/tmp` (counts against the sandbox's memory) |
 
 `SandboxInfo`: `sandbox_id` (a UUID), `template`, `labels`, `state` (`running` \|
-`destroying`), `created_at`, `expires_at` (RFC 3339 or `null`), `backend`, `mounts`,
+`destroying`), `created_at`, `expires_at` (RFC 3339 or `null`), `backend`, `mounts` (as
+created; `delivery` and `ignore` appear only on a synced mount),
 `forwards[]` of `{guest_port, accepted, refused: {no_listener, cap, unclaimed, rejected}}`,
 `forwards_served`.
 
@@ -1055,7 +1080,7 @@ The server never connects to anything on a client's say-so.
 | Notification | Params | Sent |
 | --- | --- | --- |
 | `forward.incoming` | `{conn_id, sandbox_id, guest_port}` | On the control connection that serves the sandbox's forwards |
-| `sandbox.destroyed` | `{sandbox_id, reason: "destroyed" \| "ttl" \| "backend_exit"}` | To every control connection of the owner uid, after `sandbox.destroy`, `sandbox.destroy_by_label` (`destroyed`) and a TTL expiry (`ttl`, noticed within about a second). **`backend_exit` is never sent**: a sandbox whose container or VM died stays listed until it is destroyed. A race can send one twice |
+| `sandbox.destroyed` | `{sandbox_id, reason: "destroyed" \| "ttl" \| "backend_exit", mounts_lost?: [{path}]}` | To every control connection of the owner uid, after `sandbox.destroy`, `sandbox.destroy_by_label` (`destroyed`) and a TTL expiry (`ttl`, noticed within about a second). **`backend_exit` is never sent**: a sandbox whose container or VM died stays listed until it is destroyed. A race can send one twice. `mounts_lost` (1.1): the read-write synced mounts whose changes went with the sandbox (a TTL expiry whose copy back failed, a sandbox that died first); the host folder is intact and as old as the last sync. Absent: nothing lost |
 | `server.shutdown` | `{grace_ms}` (5000) | To every control connection, when the server starts to stop. Then processes are cancelled with that grace and every sandbox is destroyed |
 
 ### Error codes
@@ -1072,9 +1097,14 @@ The server never connects to anything on a client's say-so.
 | -32105 | `POLICY_UNENFORCEABLE` | The backend cannot enforce what was asked (forwards on Firecracker), or a sandbox user the config does not allow | `{detail}` |
 | -32106 | `TEMPLATE_ERROR` | Template not found, unpinned, or its pin does not match | `{kind: not_found \| unpinned \| pin_mismatch, template}` |
 | -32107 | `SHUTTING_DOWN` | The server is stopping | `{}` |
-| -32108 | `CONFLICT` | A `process_id` in use by a live process | `{detail}` |
+| -32108 | `CONFLICT` | A `process_id` in use by a live process; a `sandbox.sync` while another runs for that sandbox | `{detail}` |
+| -32109 | `SYNC_FAILED` | (1.1) A synced mount could not be copied in (the create fails, nothing is left) or back (`sandbox.destroy`: the sandbox stays). The host folder is untouched | `{detail}` |
+| -32110 | `CONNECTION_LOST` | (1.1) The server's connection to the sandbox dropped while the call was in flight. **The call may have run**; the server did not send it again. Unlike `UNAVAILABLE`, do not retry blindly | `{detail, may_have_run: true}` |
 | -32009 | `UNSUPPORTED_VERSION` | `server.hello` with an `api_version` the server does not serve | `{server, client}` |
 | -32008 | `UNAUTHORIZED` | The peer's uid is not allowed. One frame (`id: null`), then close | `{}` |
+
+There is no `SYNC_CONFLICT` code. A mount whose host folder changed is the status `conflict` of
+that mount in the `sandbox.sync` result, and a second sync at once is `CONFLICT`.
 
 Two codes share the name `LIMIT_EXCEEDED`: the server's `-32104` and `crabd`'s `-32011` (the
 guest's process limit, passed through `process.spawn`). Compare the number, not the name.

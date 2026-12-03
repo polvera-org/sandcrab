@@ -18,7 +18,7 @@ async fn hello_and_the_first_frame() {
 
     let mut c = Client::connect(&h.socket).await;
     let r = c.ok("server.hello", hello("1.0")).await;
-    assert_eq!(r["api_version"], "1.0");
+    assert_eq!(r["api_version"], "1.1");
     assert_eq!(r["backend"], "docker");
     assert_eq!(r["features"], json!(["forwards", "mounts", "selftest"]));
     assert_eq!(r["limits"]["max_sandboxes"], 64);
@@ -32,7 +32,7 @@ async fn hello_and_the_first_frame() {
         let mut c = Client::connect(&h.socket).await;
         let e = c.err("server.hello", hello(v)).await;
         assert_eq!(code(&e), -32009, "{v}: {e}");
-        assert_eq!(e["data"], json!({"server": "1.0", "client": v}));
+        assert_eq!(e["data"], json!({"server": "1.1", "client": v}));
         assert!(c.closed().await);
     }
     // Unknown params are refused.
