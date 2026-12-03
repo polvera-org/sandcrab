@@ -93,6 +93,7 @@ program in the sandbox sees its connection closed).
 | `[sync] max_entries` | `200000` | Directories, files and symlinks in one synced mount |
 | `[sync] max_file_bytes` | `1073741824` | Bytes of one file in a synced mount (1 GiB) |
 | `[sync] max_concurrent` | `8` | Syncs at once, for the whole server; one more waits |
+| `[sync] allow_git_control_writes` | `false` | May a copy back write git's control files on the host. See [what a copy back never writes](#what-a-copy-back-never-writes) |
 | `[vercel]`, `[vercel.images]` | none | The vercel backend's table: required with `backend = "vercel"`, ignored otherwise. Keys in [design/cloud-backend-vercel.md](design/cloud-backend-vercel.md) §5.6; unknown keys are refused |
 
 Flags of `sandcrab server`: `--config`, `--socket`, `--socket-mode`, `--socket-group`,
@@ -287,6 +288,35 @@ file. `sandcrab doctor --server-config FILE` runs the vercel checks with that ta
 | A host folder that changed since the copy in | That mount's status is `conflict` and nothing is written; `on_conflict: "overwrite"` forces it. At a destroy it counts as a failed copy back |
 | A destroy that cannot copy back | Answers `SYNC_FAILED` and **the sandbox stays** until its TTL, because it holds the only copy. Try again, look at `sandbox.sync` for the mount that fails, or destroy with `sync: "skip"` to discard the changes. `sandbox.destroy_by_label` leaves such a sandbox in `remaining` |
 | At the TTL | One more attempt, then the sandbox is destroyed; what could not be copied is named in `mounts_lost` of `sandbox.destroyed` |
+
+### What a copy back never writes
+
+Everything that comes back from a sandbox was written by the code it ran. The server unpacks
+it into a private staging folder first and then mirrors it over the host folder, with three
+rules that hold whatever the sandbox sends:
+
+- **Ignored paths.** A path the mount's `ignore` patterns match is left as it is on the
+  host: not written, not deleted. Patterns match by bytes, but a filesystem that folds
+  letter case or normalises Unicode (APFS on macOS by default) sees `.GIT` and `.git` as
+  one name. So a name from the sandbox that is another spelling of an existing host entry
+  fails that mount's copy back (status `failed`, the error names both spellings), and on
+  macOS so does a name that matches an ignore pattern only when case is ignored. What was
+  mirrored before the offending name stays mirrored: the mirror is not atomic.
+- **Git's control files.** In every `.git` directory of the tree (and its `modules/` and
+  `worktrees/`), `hooks/`, `config`, `config.worktree` and `commondir` are kept as they are
+  on the host, whether or not `.git/` is ignored: a sandbox that could write them would run
+  code on the host at your next `git commit`. They are still copied **in**, so `git` works in
+  the sandbox, and commits made there come back (objects, refs, `HEAD`, the index). What
+  does not come back is a change to the repository's configuration, for example a new
+  remote or the upstream of a new branch; the server logs a warning when the sandbox changed
+  one of these files. `[sync] allow_git_control_writes = true` turns the rule off. It does
+  not apply to a managed workspace without ignore patterns, which is swapped in as a whole.
+- **Limits.** More entries or bytes than `[sync]` allows, counting what the ignore patterns
+  drop, fail the copy back before the host folder is touched.
+
+This is a narrow guard. The rest of the tree (build scripts, `package.json`, editor task
+files, a `Makefile`) is what the sandbox made of it, exactly as with a live mount: review it
+like any change from an untrusted author before you run it.
 
 What else differs from a local backend:
 

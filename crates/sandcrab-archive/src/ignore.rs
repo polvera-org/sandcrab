@@ -9,6 +9,10 @@
 //!
 //! The same set is applied by the packer, by the unpacker and by the host's mirror apply, so
 //! an ignored path travels in neither direction and is left alone where it already exists.
+//!
+//! Matching is by bytes. A filesystem that folds case or normalises Unicode sees fewer
+//! distinct names than that, so the host's mirror apply also refuses a name that is another
+//! spelling of an existing or ignored one (`sandcrab_core::sync`).
 
 use std::path::Path;
 
@@ -26,6 +30,10 @@ pub struct IgnoreSet {
     any: GlobSet,
     /// Patterns with a trailing `/` (stripped): directories only.
     dirs: GlobSet,
+    /// `any` and `dirs` again, matching without regard to case
+    /// ([`Self::matches_ignoring_case`]).
+    any_caseless: GlobSet,
+    dirs_caseless: GlobSet,
     patterns: Vec<String>,
 }
 
@@ -42,6 +50,8 @@ impl IgnoreSet {
         Self {
             any: GlobSet::empty(),
             dirs: GlobSet::empty(),
+            any_caseless: GlobSet::empty(),
+            dirs_caseless: GlobSet::empty(),
             patterns: Vec::new(),
         }
     }
@@ -55,6 +65,8 @@ impl IgnoreSet {
     {
         let mut any = GlobSetBuilder::new();
         let mut dirs = GlobSetBuilder::new();
+        let mut any_caseless = GlobSetBuilder::new();
+        let mut dirs_caseless = GlobSetBuilder::new();
         let mut kept = Vec::new();
         for p in patterns {
             let p = p.as_ref();
@@ -83,15 +95,20 @@ impl IgnoreSet {
             if body.contains('\0') {
                 return Err(Error::InvalidPattern("a pattern contains NUL".into()));
             }
-            let glob = GlobBuilder::new(body)
-                .literal_separator(true)
-                .backslash_escape(true)
-                .build()
-                .map_err(|e| Error::InvalidPattern(e.to_string()))?;
+            let build = |caseless: bool| {
+                GlobBuilder::new(body)
+                    .literal_separator(true)
+                    .backslash_escape(true)
+                    .case_insensitive(caseless)
+                    .build()
+                    .map_err(|e| Error::InvalidPattern(e.to_string()))
+            };
             if dir_only {
-                dirs.add(glob);
+                dirs.add(build(false)?);
+                dirs_caseless.add(build(true)?);
             } else {
-                any.add(glob);
+                any.add(build(false)?);
+                any_caseless.add(build(true)?);
             }
             kept.push(p.to_owned());
         }
@@ -100,6 +117,12 @@ impl IgnoreSet {
                 .build()
                 .map_err(|e| Error::InvalidPattern(e.to_string()))?,
             dirs: dirs
+                .build()
+                .map_err(|e| Error::InvalidPattern(e.to_string()))?,
+            any_caseless: any_caseless
+                .build()
+                .map_err(|e| Error::InvalidPattern(e.to_string()))?,
+            dirs_caseless: dirs_caseless
                 .build()
                 .map_err(|e| Error::InvalidPattern(e.to_string()))?,
             patterns: kept,
@@ -127,6 +150,17 @@ impl IgnoreSet {
         self.any.is_match(rel) || (is_dir && self.dirs.is_match(rel))
     }
 
+    /// [`Self::matches`] without regard to letter case. Matching is by bytes everywhere
+    /// else; this is for a receiver whose filesystem treats `.GIT` and `.git` as one name, so
+    /// that it can refuse a name that reaches an ignored path only there.
+    #[must_use]
+    pub fn matches_ignoring_case(&self, rel: &Path, is_dir: bool) -> bool {
+        if self.patterns.is_empty() {
+            return false;
+        }
+        self.any_caseless.is_match(rel) || (is_dir && self.dirs_caseless.is_match(rel))
+    }
+
     /// Does a pattern match `rel` or one of its parent directories? For paths that do not
     /// come from a pruning walk (archive entries).
     #[must_use]
@@ -149,6 +183,24 @@ mod tests {
 
     fn set(p: &[&str]) -> IgnoreSet {
         IgnoreSet::new(p).unwrap()
+    }
+
+    #[test]
+    fn matching_is_by_bytes_unless_asked_to_ignore_case() {
+        let s = set(&[".git/", "**/node_modules/", "*.log"]);
+        for (path, is_dir) in [
+            (".GIT", true),
+            ("web/Node_Modules", true),
+            ("ERROR.LOG", false),
+        ] {
+            assert!(!s.matches(Path::new(path), is_dir), "{path}");
+            assert!(s.matches_ignoring_case(Path::new(path), is_dir), "{path}");
+        }
+        assert!(s.matches_ignoring_case(Path::new(".git"), true));
+        // Still a directory-only pattern, and still no match across a `/`.
+        assert!(!s.matches_ignoring_case(Path::new(".GIT"), false));
+        assert!(!s.matches_ignoring_case(Path::new("a/ERROR.TXT"), false));
+        assert!(!IgnoreSet::empty().matches_ignoring_case(Path::new(".GIT"), true));
     }
 
     #[test]

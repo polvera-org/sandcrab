@@ -151,6 +151,13 @@ Firecracker). `staging_dir`, `commit` and `mirror_apply` move from the Firecrack
   caller's choice. The docs suggest `node_modules/`, `target/`, `.venv/`.
 - An ignored path is ignored in **both** directions, and `mirror_apply` leaves ignored host paths untouched.
   So a host `node_modules` that never went in is not deleted on the way back.
+- Patterns match by bytes; the host filesystem may not (APFS folds case and normalises Unicode). The mirror
+  refuses a staged name that the host resolves to an entry it lists under another spelling, and on macOS a
+  name that matches a pattern only when case is ignored (review M1).
+- Because `.git` is not ignored by default, the mirror keeps git's control files (`hooks/`, `config`,
+  `config.worktree`, `commondir`, also beneath `modules/` and `worktrees/`) as they are on the host unless
+  `[sync] allow_git_control_writes` is set. Not covered: a managed directory without ignore patterns (swapped
+  as a whole), the Firecracker drive copy, and everything else in a tree that a host tool may execute.
 - **Limits**, checked by a stat-only walk before the first byte is sent, and again by the receiver:
 
 | Limit | Default | Where set |

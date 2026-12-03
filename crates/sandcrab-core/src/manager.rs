@@ -24,7 +24,7 @@ use crate::process::{DEFAULT_PROCESS_OPEN_TIMEOUT, ProcessStream, ProcessTable};
 use crate::sync::{
     DestroyOptions, DestroySync, LostMount, MountSyncReport, OnConflict, SyncConfig, SyncEngine,
     SyncOutOptions, SyncReport, SyncStats, SyncStatus, SyncTarget, SyncedMountInfo,
-    TreeFingerprint, commit_ignoring, fingerprint_ignoring, fresh_staging, guest_supports_sync,
+    TreeFingerprint, commit_guarded, fingerprint_ignoring, fresh_staging, guest_supports_sync,
     staging_dir,
 };
 use crate::template::ImageArch;
@@ -1442,6 +1442,7 @@ impl SandboxShared {
         // host tree: a host edit during the transfer is a conflict too.
         let committed = {
             let host = m.host.clone();
+            let protect_git = !self.sync.config().allow_git_control_writes;
             tokio::task::spawn_blocking(
                 move || -> std::result::Result<Option<TreeFingerprint>, (SyncStatus, String)> {
                     host.verify().map_err(copy_failed)?;
@@ -1450,8 +1451,14 @@ impl SandboxShared {
                     {
                         return Err(conflict(&host));
                     }
-                    commit_ignoring(&host.backing, &staging, &host.root, &host.ignore)
-                        .map_err(copy_failed)?;
+                    commit_guarded(
+                        &host.backing,
+                        &staging,
+                        &host.root,
+                        &host.ignore,
+                        protect_git,
+                    )
+                    .map_err(copy_failed)?;
                     host.repin();
                     // What the next copy back is compared with.
                     adhoc
