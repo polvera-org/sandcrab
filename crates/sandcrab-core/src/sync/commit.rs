@@ -930,7 +930,15 @@ mod tests {
             fs::read_to_string(target.join("Docs/README.md")).unwrap(),
             "new"
         );
-        assert!(!target.join("docs").exists());
+        // Compare the stored names: on a host that folds case (APFS), `docs` still resolves.
+        let names = |d: &Path| -> Vec<String> {
+            fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(names(&target), ["Docs"]);
+        assert_eq!(names(&target.join("Docs")), ["README.md"]);
     }
 
     /// Where the host folds case, a name that reaches an ignored path only that way is
