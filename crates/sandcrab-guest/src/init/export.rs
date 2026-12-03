@@ -1,6 +1,9 @@
 //! Guest side of workspace sync-back: pack a tree into the `sandcrab-tar-v1` archive format
 //! (see [`sandcrab_protocol::init::archive`]) and stream it over an async connection.
 //!
+//! The packer itself ([`pack_tree`], [`scan_tree`], [`check_fits`]) lives in the shared
+//! `sandcrab-archive` crate and is re-exported here.
+//!
 //! Before acking an export, the control handler runs [`precheck`]: a stat-only walk that
 //! refuses (with a clear JSON-RPC error, while one can still be sent) a tree whose archive
 //! would exceed the drive's capacity — sparse files and hard links are stored at their full
@@ -8,195 +11,15 @@
 //! file. The host enforces the same bound independently (`UnpackLimits::for_capacity`).
 
 use std::{
-    fs::{self, Metadata},
-    io::{self, BufWriter, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
 };
 
-use sandcrab_protocol::init::archive::{DIR_PERMISSION_MASK, PERMISSION_MASK, SKIPPED_ROOT_ENTRY};
+pub use sandcrab_archive::{PackStats, TreeScan, check_fits, pack_tree, scan_tree};
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
     sync::mpsc,
 };
-use tracing::debug;
-
-/// What [`pack_tree`] wrote.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PackStats {
-    pub dirs: u64,
-    pub files: u64,
-    pub symlinks: u64,
-    /// File content bytes (excluding headers / padding).
-    pub bytes: u64,
-    /// Sockets, FIFOs and device nodes that were skipped.
-    pub skipped_special: u64,
-    /// Entries on another filesystem (nested mounts) that were skipped.
-    pub skipped_other_fs: u64,
-}
-
-/// Pack the tree under `root` into `w` (see the format rules in
-/// [`sandcrab_protocol::init::archive`]). `owner` overrides the recorded uid/gid.
-///
-/// Entries that vanish while packing are skipped; a file that shrinks is zero-padded and one
-/// that grows is truncated to its size at `stat` time, so the archive always stays well-formed.
-pub fn pack_tree<W: Write>(root: &Path, owner: Option<(u32, u32)>, w: W) -> io::Result<PackStats> {
-    let root_md = fs::symlink_metadata(root)?;
-    if !root_md.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} is not a directory", root.display()),
-        ));
-    }
-    let root_dev = root_md.dev();
-    let mut stats = PackStats::default();
-    let mut builder = tar::Builder::new(w);
-    // Stack of (relative path, absolute path); children pushed in reverse byte order so they
-    // pop in order, giving a deterministic pre-order walk.
-    let mut stack: Vec<(PathBuf, PathBuf)> = Vec::new();
-    push_children(root, Path::new(""), true, &mut stack)?;
-
-    while let Some((rel, abs)) = stack.pop() {
-        let md = match fs::symlink_metadata(&abs) {
-            Ok(md) => md,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        let ft = md.file_type();
-        if md.dev() != root_dev {
-            stats.skipped_other_fs += 1;
-            continue;
-        }
-        let mut header = base_header(&md, owner);
-        if ft.is_dir() {
-            header.set_entry_type(tar::EntryType::Directory);
-            header.set_mode(md.mode() & DIR_PERMISSION_MASK);
-            header.set_size(0);
-            builder.append_data(&mut header, &rel, io::empty())?;
-            stats.dirs += 1;
-            match push_children(&abs, &rel, false, &mut stack) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        } else if ft.is_symlink() {
-            let target = match fs::read_link(&abs) {
-                Ok(t) => t,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            header.set_entry_type(tar::EntryType::Symlink);
-            header.set_mode(PERMISSION_MASK);
-            header.set_size(0);
-            builder.append_link(&mut header, &rel, &target)?;
-            stats.symlinks += 1;
-        } else if ft.is_file() {
-            // O_NOFOLLOW: never read through a symlink swapped in after the lstat.
-            let file = match fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-                .open(&abs)
-            {
-                Ok(f) => f,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => {
-                    debug!(path = %abs.display(), error = %e, "cannot open file for export");
-                    return Err(e);
-                }
-            };
-            let size = md.len();
-            header.set_entry_type(tar::EntryType::Regular);
-            header.set_mode(md.mode() & PERMISSION_MASK);
-            header.set_size(size);
-            builder.append_data(&mut header, &rel, ExactSize::new(file, size))?;
-            stats.files += 1;
-            stats.bytes += size;
-        } else {
-            stats.skipped_special += 1;
-        }
-    }
-    let mut w = builder.into_inner()?;
-    w.flush()?;
-    Ok(stats)
-}
-
-/// What a [`precheck`] walk saw (same filters as [`pack_tree`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TreeScan {
-    /// Directories + files + symlinks.
-    pub entries: u64,
-    /// Sum of regular-file apparent sizes (what the archive will carry).
-    pub apparent_bytes: u64,
-    /// Sum of regular-file allocated sizes.
-    pub allocated_bytes: u64,
-    /// The file whose apparent size exceeds its allocation the most:
-    /// (relative path, apparent, allocated).
-    pub most_sparse: Option<(PathBuf, u64, u64)>,
-}
-
-/// Stat-only walk of `root` (no file contents read).
-pub fn scan_tree(root: &Path) -> io::Result<TreeScan> {
-    let root_dev = fs::symlink_metadata(root)?.dev();
-    let mut scan = TreeScan::default();
-    let mut stack: Vec<(PathBuf, PathBuf)> = Vec::new();
-    push_children(root, Path::new(""), true, &mut stack)?;
-    while let Some((rel, abs)) = stack.pop() {
-        let md = match fs::symlink_metadata(&abs) {
-            Ok(md) => md,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        let ft = md.file_type();
-        if md.dev() != root_dev || !(ft.is_dir() || ft.is_file() || ft.is_symlink()) {
-            continue;
-        }
-        scan.entries += 1;
-        if ft.is_dir() {
-            match push_children(&abs, &rel, false, &mut stack) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        } else if ft.is_file() {
-            let (size, alloc) = (md.len(), md.blocks().saturating_mul(512));
-            scan.apparent_bytes = scan.apparent_bytes.saturating_add(size);
-            scan.allocated_bytes = scan.allocated_bytes.saturating_add(alloc);
-            let gap = size.saturating_sub(alloc);
-            if gap > 0
-                && scan
-                    .most_sparse
-                    .as_ref()
-                    .is_none_or(|(_, s, a)| gap > s.saturating_sub(*a))
-            {
-                scan.most_sparse = Some((rel, size, alloc));
-            }
-        }
-    }
-    Ok(scan)
-}
-
-/// Refuse an export whose archive content would exceed `capacity` bytes.
-pub fn check_fits(scan: &TreeScan, capacity: u64) -> io::Result<()> {
-    if scan.apparent_bytes <= capacity {
-        return Ok(());
-    }
-    let hint = match &scan.most_sparse {
-        Some((p, size, alloc)) => format!(
-            "; sparse file `{}` alone is {size} bytes apparent / {alloc} allocated",
-            p.display()
-        ),
-        None => String::new(),
-    };
-    Err(io::Error::new(
-        io::ErrorKind::FileTooLarge,
-        format!(
-            "workspace export would carry {} bytes of file content but the drive holds {capacity} \
-             (sparse files and hard links are exported at their full apparent size){hint}; \
-             shrink or delete them before the sandbox is destroyed",
-            scan.apparent_bytes
-        ),
-    ))
-}
 
 /// Size of the filesystem holding `root` (`statvfs`: blocks × fragment size).
 pub fn fs_capacity(root: &Path) -> io::Result<u64> {
@@ -209,68 +32,6 @@ pub fn precheck(root: &Path) -> io::Result<TreeScan> {
     let scan = scan_tree(root)?;
     check_fits(&scan, fs_capacity(root)?)?;
     Ok(scan)
-}
-
-fn push_children(
-    dir: &Path,
-    rel: &Path,
-    is_root: bool,
-    stack: &mut Vec<(PathBuf, PathBuf)>,
-) -> io::Result<()> {
-    let mut names: Vec<_> = fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .map(|e| e.file_name())
-        .filter(|n| !(is_root && n == SKIPPED_ROOT_ENTRY))
-        .collect();
-    names.sort_by(|a, b| a.as_encoded_bytes().cmp(b.as_encoded_bytes()));
-    for name in names.into_iter().rev() {
-        stack.push((rel.join(&name), dir.join(&name)));
-    }
-    Ok(())
-}
-
-fn base_header(md: &Metadata, owner: Option<(u32, u32)>) -> tar::Header {
-    let mut h = tar::Header::new_gnu();
-    let (uid, gid) = owner.unwrap_or((md.uid(), md.gid()));
-    h.set_uid(u64::from(uid));
-    h.set_gid(u64::from(gid));
-    h.set_mtime(u64::try_from(md.mtime()).unwrap_or(0));
-    h
-}
-
-/// Reader that yields exactly `size` bytes: truncates growth, zero-pads shrinkage.
-struct ExactSize<R> {
-    inner: io::Take<R>,
-    remaining: u64,
-}
-
-impl<R: Read> ExactSize<R> {
-    fn new(inner: R, size: u64) -> Self {
-        Self {
-            inner: inner.take(size),
-            remaining: size,
-        }
-    }
-}
-
-impl<R: Read> Read for ExactSize<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.remaining == 0 || buf.is_empty() {
-            return Ok(0);
-        }
-        let n = match self.inner.read(buf)? {
-            0 => {
-                let n = usize::try_from(self.remaining)
-                    .unwrap_or(usize::MAX)
-                    .min(buf.len());
-                buf[..n].fill(0);
-                n
-            }
-            n => n,
-        };
-        self.remaining -= n as u64;
-        Ok(n)
-    }
 }
 
 /// `Write` adapter sending chunks to an async consumer (backpressure via a bounded channel).
@@ -327,7 +88,11 @@ pub async fn stream_tree<W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::{
+        fs,
+        io::Read,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
 
     fn tree() -> tempfile::TempDir {
         let t = tempfile::tempdir().unwrap();
@@ -431,20 +196,6 @@ mod tests {
             assert_eq!(e.header().uid().unwrap(), 4242);
             assert_eq!(e.header().gid().unwrap(), 4343);
         }
-    }
-
-    #[test]
-    fn exact_size_pads_and_truncates() {
-        let mut out = Vec::new();
-        ExactSize::new(&b"abc"[..], 5)
-            .read_to_end(&mut out)
-            .unwrap();
-        assert_eq!(out, b"abc\0\0");
-        out.clear();
-        ExactSize::new(&b"abcdef"[..], 2)
-            .read_to_end(&mut out)
-            .unwrap();
-        assert_eq!(out, b"ab");
     }
 
     #[test]
