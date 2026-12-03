@@ -2125,6 +2125,92 @@ fn a_killed_process_does_not_leave_its_sandbox_running() {
     assert!(docker::containers_mounting(&other_work).is_empty());
 }
 
+/// What a host's stop does after the kill: SIGKILL of the agent's process group, then a
+/// termination signal to every process the user has left, which includes the watcher (it
+/// is in a session of its own). The watcher finishes its one job all the same, and is gone
+/// within its bound.
+#[cfg(feature = "docker")]
+#[test]
+#[ignore = "needs Docker, template images and a musl crabd"]
+fn a_termination_sweep_after_the_kill_does_not_stop_the_watcher() {
+    /// The watcher's bound after the owner is gone (`REAP_DEADLINE`), and some room for
+    /// the polling here.
+    const BOUND: Duration = Duration::from_secs(32);
+
+    let dirs = Dirs::new();
+    let work = dirs.path("work");
+    let _cleanup = docker::Cleanup(work.clone());
+    let model = docker::busy_model();
+    let state = dirs.root.join("state");
+    let mut killed = docker::agent(&dirs, &model.url, Some(&state));
+    docker::session_in_a_turn(&mut killed, &dirs);
+    assert_eq!(docker::containers_mounting(&work).len(), 1);
+
+    let pid = killed.child.id();
+    let ps = Command::new("ps")
+        .args(["-eo", "pid=,args="])
+        .output()
+        .unwrap();
+    let ps = String::from_utf8_lossy(&ps.stdout).into_owned();
+    let watchers: Vec<&str> = ps
+        .lines()
+        .filter(|l| l.contains("reap-on-exit") && l.contains(&format!("--owner-pid {pid}")))
+        .collect();
+    assert_eq!(watchers.len(), 1, "one watcher per process: {watchers:?}");
+    let watcher = watchers[0].split_whitespace().next().unwrap().to_owned();
+    // Gone, or dead and not yet collected by whoever inherited it.
+    let watcher_exited = || {
+        let out = Command::new("ps")
+            .args(["-o", "stat=", "-p", &watcher])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        stat.is_empty() || stat.starts_with('Z')
+    };
+    assert!(!watcher_exited(), "the watcher runs while its owner does");
+
+    let t = Instant::now();
+    let sent = Command::new("kill")
+        .args(["-9", "--", &format!("-{pid}")])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    // At once, not after the agent was waited for: the sweep does not wait either.
+    // Only the first is known to arrive: a watcher that a signal ends is gone for the next.
+    for signal in ["-TERM", "-HUP", "-INT", "-QUIT"] {
+        let sent = Command::new("kill")
+            .args([signal, &watcher])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(
+            sent.success() || signal != "-TERM",
+            "{signal} to the watcher {watcher}"
+        );
+    }
+    killed.child.wait().unwrap();
+
+    let deadline = t + BOUND;
+    while !docker::containers_mounting(&work).is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the sandbox of a killed process is still there (watcher exited: {})",
+            watcher_exited()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let removed = t.elapsed();
+    while !watcher_exited() {
+        assert!(Instant::now() < deadline, "the watcher is still running");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    eprintln!(
+        "kill -9 of the group, then TERM, HUP, INT and QUIT to the watcher: container \
+         removed after {removed:?}, watcher gone after {:?}",
+        t.elapsed()
+    );
+}
+
 /// SIGKILL: the process can destroy nothing, and its container stays. The next
 /// `crabagent acp` on the same state root removes it as it starts, before any session, and
 /// leaves the sandboxes of processes that are alive.

@@ -25,11 +25,22 @@
 //!   ends with its owner through the same kind of lifeline, on its helper's stdin).
 //! - **Its own session** (`setsid`): a host that kills the agent's process group does not
 //!   kill the watcher with it.
+//! - **Deaf to SIGTERM, SIGHUP, SIGINT and SIGQUIT**, from before it says it is ready to
+//!   its end: a host that stops an agent often kills it and then sends a termination signal
+//!   to every process the user has left. That is the moment the watcher has its one job to
+//!   do, and there is nothing a signal could ask of it: it ends by itself.
+//! - **A hard end**: [`REAP_DEADLINE`] after the owner is gone the process exits, whatever
+//!   it is waiting for. A process that ignores signals must not be one that can stay.
 //!
-//! What it does not survive: a kill of every process of the user or of the cgroup (a
-//! systemd unit stopped with `KillMode=control-group`, a container runtime tearing down the
-//! container the agent runs in), and a Docker daemon that does not answer for half a
-//! minute. Then the sweep at the next start is what is left ([`super::host`]).
+//! It keeps nothing of the owner's: a session and a process group of its own, `/` as its
+//! working directory, its own pipes (the owner's stdin, stdout and stderr are not passed
+//! on), no descriptor the owner opened.
+//!
+//! What it does not survive: SIGKILL, so a host that kills every process of the user or of
+//! the cgroup with it (a systemd unit stopped with `KillMode=control-group`, a container
+//! runtime tearing down the container the agent runs in), and a Docker daemon that does
+//! not answer within [`REAP_DEADLINE`]. Then the sweep at the next start is what is left
+//! ([`super::host`]).
 //!
 //! The watcher gets no secret: it is started with a cleared environment (the variables the
 //! Docker client reads, nothing else), no model key, no session.
@@ -64,9 +75,14 @@ const PASSED_ENV: [&str; 11] = [
     "DOCKER_API_VERSION",
     "SANDCRAB_DOCKER_TRANSPORT",
 ];
-/// Tries and pause of the removal: a Docker daemon that is busy for a moment.
-const REAP_TRIES: u32 = 6;
+/// Pause between tries of the removal: a Docker daemon that is busy for a moment.
 const REAP_PAUSE: Duration = Duration::from_secs(5);
+/// The watcher's whole life after its owner is gone. Not a budget the tries add up to: a
+/// thread ends the process when it is over, also when a call to Docker never returns.
+pub const REAP_DEADLINE: Duration = Duration::from_secs(30);
+/// SIGTERM, SIGHUP, SIGINT, SIGQUIT: what a host sends to end processes. SIGKILL cannot
+/// be ignored, and is what the sweep at the next start is for.
+const IGNORED_SIGNALS: [i32; 4] = [15, 1, 2, 3];
 
 /// The agent's end of the pipe. Held for the life of the process and never written: its
 /// closing is the message.
@@ -82,6 +98,8 @@ pub struct Lifeline {
 /// process uses (the Docker backend checks that it has one, also to remove containers).
 pub async fn arm(state_root: &Path, crabd: &Path, owner_start: u64) -> Result<Lifeline, String> {
     let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
+    // Absolute: the watcher does not stay in this process's working directory.
+    let state_root = std::path::absolute(state_root).unwrap_or_else(|_| state_root.to_owned());
     let mut cmd = tokio::process::Command::new(exe);
     cmd.env_clear();
     for name in PASSED_ENV {
@@ -92,7 +110,7 @@ pub async fn arm(state_root: &Path, crabd: &Path, owner_start: u64) -> Result<Li
     cmd.arg("--backend")
         .arg("docker")
         .arg("--state-dir")
-        .arg(state_root)
+        .arg(&state_root)
         .arg("--crabd")
         .arg(crabd)
         .arg(COMMAND)
@@ -123,13 +141,29 @@ pub async fn arm(state_root: &Path, crabd: &Path, owner_start: u64) -> Result<Li
 }
 
 /// `crabagent reap-on-exit`: wait for the owner to be gone, then remove its sandboxes.
-/// Runs before any async runtime exists; it builds a small one when there is work.
+/// Runs before any async runtime exists; it builds a small one, which idles until there is
+/// work.
 #[must_use]
 pub fn run(cli: &Cli, args: &ReaperArgs) -> u8 {
     // A session of its own: a signal to the owner's process group (a terminal's hang-up,
     // a host's `kill -9 -<pgid>`) does not reach this process. Fails only for a process
     // that leads its group already, which a child that was just started does not.
     let _ = rustix::process::setsid();
+    // Not the owner's working directory: this process must not be what keeps it busy.
+    let _ = std::env::set_current_dir("/");
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return 1;
+    };
+    // Before it says it is ready: the owner starts no sandbox until then, so there is no
+    // moment in which a sandbox exists and a termination signal still ends this process.
+    // Not ready at all when it cannot: the owner then warns, as for a watcher that could
+    // not be started.
+    let Ok(_deaf) = ignore_termination_signals(&rt) else {
+        return 1;
+    };
     {
         let mut out = std::io::stdout().lock();
         if writeln!(out, "{ARMED}").and_then(|()| out.flush()).is_err() {
@@ -140,23 +174,45 @@ pub fn run(cli: &Cli, args: &ReaperArgs) -> u8 {
     // The owner never writes: this returns when it is gone, however it went.
     let mut rest = Vec::new();
     let _ = std::io::stdin().lock().read_to_end(&mut rest);
-    reap(cli, args)
+    // The hard end. A thread and not a timeout around the work: it also holds when the
+    // work does not yield. If the thread cannot be started the work is still bounded by
+    // its own deadline below, wherever it yields.
+    let _ = std::thread::Builder::new()
+        .name("deadline".into())
+        .spawn(|| {
+            std::thread::sleep(REAP_DEADLINE);
+            eprintln!("crabagent reap-on-exit: gave up after {REAP_DEADLINE:?}");
+            std::process::exit(1);
+        });
+    reap(&rt, cli, args)
+}
+
+/// Take SIGTERM, SIGHUP, SIGINT and SIGQUIT away from their default action, for the life
+/// of the process: each gets a handler that only notes the signal, and nothing ever reads
+/// the note. (Not `SIG_IGN`, which needs `unsafe` here; the effect differs in one way,
+/// which is welcome: a program this process would start gets the default actions back.)
+/// The handlers restart an interrupted system call, so the read of the pipe goes on.
+fn ignore_termination_signals(
+    rt: &tokio::runtime::Runtime,
+) -> std::io::Result<Vec<tokio::signal::unix::Signal>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let _in_runtime = rt.enter();
+    IGNORED_SIGNALS
+        .into_iter()
+        .map(|sig| signal(SignalKind::from_raw(sig)))
+        .collect()
 }
 
 #[cfg(feature = "docker")]
-fn reap(cli: &Cli, args: &ReaperArgs) -> u8 {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return 1;
-    };
+fn reap(rt: &tokio::runtime::Runtime, cli: &Cli, args: &ReaperArgs) -> u8 {
     let scope = sandcrab_sdk::ReapScope::OwnerGone {
         pid: args.owner_pid,
         start: args.owner_start,
     };
-    rt.block_on(async {
-        for attempt in 1..=REAP_TRIES {
+    let work = async {
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
             // Built per try: a daemon that was restarting gets a new connection.
             let reaped = match crate::session::build_sandcrab_with(cli, None, Some(Duration::ZERO))
             {
@@ -164,22 +220,20 @@ fn reap(cli: &Cli, args: &ReaperArgs) -> u8 {
                 Err(e) => Err(format!("{e:#}")),
             };
             match reaped {
-                Ok(_) => return 0,
+                Ok(_) => return 0u8,
                 // Stderr is nobody's when the agent started this; it is a terminal when a
                 // person runs it by hand to see why it removes nothing.
                 Err(e) => {
-                    eprintln!("crabagent reap-on-exit: try {attempt} of {REAP_TRIES}: {e}");
-                    if attempt < REAP_TRIES {
-                        tokio::time::sleep(REAP_PAUSE).await;
-                    }
+                    eprintln!("crabagent reap-on-exit: try {attempt}: {e}");
+                    tokio::time::sleep(REAP_PAUSE).await;
                 }
             }
         }
-        1
-    })
+    };
+    rt.block_on(async { tokio::time::timeout(REAP_DEADLINE, work).await.unwrap_or(1) })
 }
 
 #[cfg(not(feature = "docker"))]
-fn reap(_: &Cli, _: &ReaperArgs) -> u8 {
+fn reap(_: &tokio::runtime::Runtime, _: &Cli, _: &ReaperArgs) -> u8 {
     0
 }
