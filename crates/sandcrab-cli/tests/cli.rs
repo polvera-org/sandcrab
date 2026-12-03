@@ -227,6 +227,157 @@ fn backend_must_be_explicit_and_docker_needs_no_opt_in() {
 
 /// `--allow-insecure` / `SANDCRAB_ALLOW_INSECURE` are deprecated no-ops: still accepted
 /// (hidden from --help), they print a warning and change nothing.
+/// `--backend vercel` is explicit like every backend: without its config it is an error that
+/// names the file, never another backend; and `doctor` reports a missing token by name.
+/// Nothing here reaches a provider: no token is ever loaded.
+#[cfg(feature = "vercel")]
+#[test]
+fn vercel_needs_its_config_and_doctor_names_a_missing_token() {
+    let cli = Cli::new(false);
+    let vercel = |args: &[&str]| {
+        let mut c = cli.cmd(args);
+        c.env_remove("SANDCRAB_VERCEL_TOKEN")
+            .env_remove("SANDCRAB_VERCEL_CONFIG");
+        let out = c.output().unwrap();
+        eprintln!(
+            "$ sandcrab {}\n  -> {:?}\n  stdout: {}\n  stderr: {}",
+            args.join(" "),
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).trim_end(),
+            String::from_utf8_lossy(&out.stderr).trim_end()
+        );
+        out
+    };
+
+    // No config file: an error naming it and the flag.
+    let out = vercel(&["--backend", "vercel", "run", "--", "true"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("vercel.toml") && err.contains("--vercel-config"),
+        "{err}"
+    );
+    assert!(!err.contains("docker"), "{err}");
+
+    // The flag belongs to that backend only.
+    let out = vercel(&[
+        "--backend",
+        "docker",
+        "--vercel-config",
+        "/nonexistent/vercel.toml",
+        "run",
+        "--",
+        "true",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("--vercel-config only applies to --backend vercel"),
+        "{}",
+        stderr(&out)
+    );
+
+    // A config without a token: the spawn stops at the credentials.
+    let config = cli.state.path().join("my-vercel.toml");
+    std::fs::write(
+        &config,
+        "[vercel]\nteam_id = \"team_x\"\nproject_id = \"prj_x\"\n\n[vercel.images]\n\
+         base = \"team/base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n",
+    )
+    .unwrap();
+    let config = config.to_str().unwrap();
+    let out = vercel(&[
+        "--backend",
+        "vercel",
+        "--vercel-config",
+        config,
+        "run",
+        "--ttl",
+        "600",
+        "--vcpu",
+        "1",
+        "--memory-mb",
+        "2048",
+        "--",
+        "true",
+    ]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("vercel credentials"), "{err}");
+    assert!(err.contains("SANDCRAB_VERCEL_TOKEN"), "{err}");
+
+    // `sandcrab server` does not serve it yet, and says so.
+    let out = vercel(&["--backend", "vercel", "--vercel-config", config, "server"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("does not serve the vercel backend yet"),
+        "{}",
+        stderr(&out)
+    );
+
+    // doctor: the token is reported missing by name, as are the templates without an image;
+    // the template with one passes. It exits 1.
+    let out = vercel(&[
+        "--json",
+        "--backend",
+        "vercel",
+        "--vercel-config",
+        config,
+        "doctor",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    let check = |name: &str| {
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("no check `{name}` in {report}"))
+            .clone()
+    };
+    assert_eq!(check("vercel:config")["status"], "ok");
+    let token = check("vercel:token");
+    assert_eq!(token["status"], "fail");
+    assert!(
+        token["detail"]
+            .as_str()
+            .unwrap()
+            .contains("SANDCRAB_VERCEL_TOKEN"),
+        "{token}"
+    );
+    assert_eq!(check("vercel:image:base")["status"], "ok");
+    let missing = check("vercel:image:python-dev");
+    assert_eq!(missing["status"], "warn");
+    assert!(
+        missing["detail"].as_str().unwrap().contains("`python-dev`"),
+        "{missing}"
+    );
+    let summary = check("vercel");
+    assert_eq!(summary["status"], "fail");
+    assert!(
+        summary["detail"].as_str().unwrap().contains("token"),
+        "{summary}"
+    );
+
+    // Not selected and not configured: one informational line, and doctor's verdict is not
+    // the vercel backend's to change.
+    let out = vercel(&["--json", "doctor"]);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let line = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "vercel")
+        .unwrap()
+        .clone();
+    assert_eq!(line["status"], "info", "{line}");
+    assert!(
+        line["detail"].as_str().unwrap().contains("not configured"),
+        "{line}"
+    );
+}
+
 #[test]
 fn deprecated_allow_insecure_is_a_noop_with_warning() {
     let cli = Cli::new(false);

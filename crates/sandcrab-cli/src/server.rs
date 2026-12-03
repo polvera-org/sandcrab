@@ -106,6 +106,13 @@ pub async fn server(g: &Global, a: &ServerArgs) -> anyhow::Result<u8> {
              picks one"
         ),
     };
+    #[cfg(feature = "vercel")]
+    if matches!(backend, crate::args::BackendArg::Vercel) {
+        anyhow::bail!(
+            "`sandcrab server` does not serve the vercel backend yet (`run`, `tool` and \
+             `doctor` do); it never picks another backend instead"
+        );
+    }
     let mut g = g.clone();
     g.backend = Some(backend);
     if let Some(d) = &c.state_dir {
