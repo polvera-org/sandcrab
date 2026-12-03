@@ -369,6 +369,10 @@ The token is read once at start, held in memory behind a type whose `Debug` is r
 sent to a client. A token file readable by group or others is a start error. `sandcrab doctor --backend
 vercel` checks the token (one list call), the project, and that every configured image exists.
 
+Two keys are for tests against a fake provider and are not in the table above: `api_base` (`http://` is accepted
+on loopback only) and `reconnect_budget_secs` (the 30 s of §6, shortened), which is refused unless `api_base`
+is such a loopback `http://` address. It cannot be set against the real provider.
+
 ### 5.7 Timeouts, leaks, quotas
 
 | Topic | Rule |

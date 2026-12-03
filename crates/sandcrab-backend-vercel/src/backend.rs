@@ -232,7 +232,7 @@ impl VercelBackend {
             }),
             tls: tls_config()?,
             ws_timing: WsTiming::default(),
-            reconnect: ReconnectPolicy::default(),
+            reconnect: config.reconnect_policy(),
             ready_timeout: DEFAULT_READY_TIMEOUT,
             config: Arc::new(config),
         })
