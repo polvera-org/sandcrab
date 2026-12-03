@@ -93,6 +93,7 @@ program in the sandbox sees its connection closed).
 | `[sync] max_entries` | `200000` | Directories, files and symlinks in one synced mount |
 | `[sync] max_file_bytes` | `1073741824` | Bytes of one file in a synced mount (1 GiB) |
 | `[sync] max_concurrent` | `8` | Syncs at once, for the whole server; one more waits |
+| `[sync] allow_git_control_writes` | `false` | May a copy back write git's control files on the host. See [what a copy back never writes](#what-a-copy-back-never-writes) |
 | `[vercel]`, `[vercel.images]` | none | The vercel backend's table: required with `backend = "vercel"`, ignored otherwise. Keys in [design/cloud-backend-vercel.md](design/cloud-backend-vercel.md) §5.6; unknown keys are refused |
 
 Flags of `sandcrab server`: `--config`, `--socket`, `--socket-mode`, `--socket-group`,
@@ -273,7 +274,20 @@ base = "<repo>@sha256:<digest>"
 
 The `[vercel]` table sits in the server config (`sandcrab server --config FILE`); with
 `--vercel-config OTHER` it is read from that file instead. The token is never in a config
-file. `sandcrab doctor --server-config FILE` runs the vercel checks with that table.
+file. Calls to the provider's API honour `HTTPS_PROXY` when it is set in the server's
+environment: the request is TLS end to end (`CONNECT`), so the proxy sees the provider's
+host name and no token. The connection to a sandbox's port uses no proxy. `sandcrab doctor --server-config FILE` runs the vercel checks with that table.
+
+**One server per user.** On this backend the server process itself reads the host folder of
+a mount and writes it back, with the rights of the user it runs as. The uid of the client
+plays no part, and the kernel checks nothing for it (on a live mount the sandbox runs as the
+client, and the kernel does). So a synced mount, and `sandbox.sync`, are served only to a
+client whose uid **is** the server's effective uid; any other client gets
+`POLICY_UNENFORCEABLE`, whatever `allow_uids` and the mount roots say. Do not run this
+backend as the root service described above for several users: run `sandcrab server` as each
+user who needs it (a user unit, or the launchd agent on macOS), with that user's own socket,
+state directory and token file. Sandboxes without mounts are still served to every allowed
+uid, and each uid still sees only its own sandboxes.
 
 **Mounts are copied, never shared.** Nothing in the cloud can see a host folder, so:
 
@@ -283,10 +297,43 @@ file. `sandcrab doctor --server-config FILE` runs the vercel checks with that ta
 | Copied in at create | The whole folder, minus the mount's `ignore` patterns. A folder over a `[sync]` limit fails the create (`-32602`, naming the mount and the limit) before anything is created |
 | Copied back by `sandbox.sync` and by `sandbox.destroy` | Read-write mounts only; a `ro` mount is sealed in the sandbox and never copied back. Host edits during the run do not reach the sandbox |
 | The mount roots apply | A synced mount reads and writes the host folder, so it must lie under a `[[mount_roots]]` entry at a sufficient mode, exactly like a live one (`MOUNT_NOT_ALLOWED`) |
-| Files copied back | Belong to the server's user, with setuid, setgid and sticky bits removed |
+| Files copied back | Belong to the server's user (which is the client's: see above), with setuid, setgid and sticky bits removed |
 | A host folder that changed since the copy in | That mount's status is `conflict` and nothing is written; `on_conflict: "overwrite"` forces it. At a destroy it counts as a failed copy back |
 | A destroy that cannot copy back | Answers `SYNC_FAILED` and **the sandbox stays** until its TTL, because it holds the only copy. Try again, look at `sandbox.sync` for the mount that fails, or destroy with `sync: "skip"` to discard the changes. `sandbox.destroy_by_label` leaves such a sandbox in `remaining` |
 | At the TTL | One more attempt, then the sandbox is destroyed; what could not be copied is named in `mounts_lost` of `sandbox.destroyed` |
+
+### What a copy back never writes
+
+Everything that comes back from a sandbox was written by the code it ran. The server unpacks
+it into a private staging folder first and then mirrors it over the host folder, with three
+rules that hold whatever the sandbox sends:
+
+- **Ignored paths.** A path the mount's `ignore` patterns match is left as it is on the
+  host: not written, not deleted. Patterns match by bytes, but a filesystem that folds
+  letter case or normalises Unicode (APFS on macOS by default) sees `.GIT` and `.git` as
+  one name. So a name from the sandbox that is another spelling of an existing host entry
+  fails that mount's copy back (status `failed`, the error names both spellings), and on
+  macOS so does a name that matches an ignore pattern only when case is ignored. What was
+  mirrored before the offending name stays mirrored: the mirror is not atomic.
+- **Git's control files.** In every `.git` directory of the tree (and its `modules/` and
+  `worktrees/`), `hooks/`, `config`, `config.worktree` and `commondir` are kept as they are
+  on the host, whether or not `.git/` is ignored: a sandbox that could write them would run
+  code on the host at your next `git commit`. They are still copied **in**, so `git` works in
+  the sandbox, and commits made there come back (objects, refs, `HEAD`, the index). What
+  does not come back is a change to the repository's configuration, for example a new
+  remote or the upstream of a new branch; the server logs a warning when the sandbox changed
+  one of these files. `[sync] allow_git_control_writes = true` turns the rule off. It does
+  not apply to a managed workspace without ignore patterns, which is swapped in as a whole.
+- **Limits.** More entries or bytes than `[sync]` allows, counting what the ignore patterns
+  drop, fail the copy back before the host folder is touched.
+
+Symlinks come back as they are: a link from the sandbox with an absolute target or one with
+`..` is stored verbatim and never followed by Sandcrab, as on a live mount. A host tool that
+follows links in a synced folder (an archiver, an editor) is on its own.
+
+This is a narrow guard. The rest of the tree (build scripts, `package.json`, editor task
+files, a `Makefile`) is what the sandbox made of it, exactly as with a live mount: review it
+like any change from an untrusted author before you run it.
 
 What else differs from a local backend:
 
@@ -298,7 +345,11 @@ What else differs from a local backend:
 - **The sandbox user.** The rule "a sandbox runs as its client's uid" does not apply: no host
   file is ever written as the sandbox user. Without `user` a sandbox runs as
   `[vercel] sandbox_user` (default `1001:1001`); a `user` needs no `allow_sandbox_uids`
-  range. Uid or gid 0 still needs `allow_root_user`.
+  range. Uid or gid 0 still needs `allow_root_user`. The uid the provider runs commands as
+  (`[vercel] command_user_uid`, default `1000`) is refused with `POLICY_UNENFORCEABLE`, as a
+  `user` and as `sandbox_user`: it has password-less `sudo`, so tools would be root in the
+  sandbox and could undo the seal of a read-only mount. `[vercel] allow_command_user = true`
+  allows it.
 - **Not served.** Forwards (`POLICY_UNENFORCEABLE`), `resources` the provider does not offer
   (`vcpu` 1 or an even number, 2048 MiB per vCPU), and the self-test: it needs forwards, so
   its report is "isolation not proven" and `selftest_on_start` only logs that.

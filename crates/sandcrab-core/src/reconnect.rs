@@ -53,6 +53,12 @@ pub(crate) type StartIdFn = fn(&HelloResult) -> Option<String>;
 ///
 /// `None` from a `crabd` older than protocol 0.4: the check is then skipped, and a restarted
 /// `crabd` is not told from the old one.
+///
+/// A restart detector, not a security control: the value is not secret, whoever answers on
+/// the port can repeat it or leave it out, and it is compared only when both sides have one.
+/// It makes `may_have_run` honest after a restart; it does not tell an impostor from `crabd`
+/// (the token does not either once the sandbox user has read it: everything from the port is
+/// the sandbox user's word).
 #[must_use]
 pub fn hello_start_id(hello: &HelloResult) -> Option<String> {
     hello.start_id.clone()

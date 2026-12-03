@@ -17,6 +17,11 @@
 //!
 //! # A guest is hostile
 //!
+//! "The guest" is whoever answers on the sandbox port. The token that authenticates the
+//! port is readable by the sandbox user, who can stop `crabd` and listen in its place, so
+//! every byte of an export was written by the code the sandbox runs (review N1). Nothing
+//! below trusts it: not the ack, not the sizes it announces, not the archive.
+//!
 //! What comes back from a sandbox is unpacked by `sandcrab_archive::unpack_safe` and nothing
 //! else, into a staging directory that is not the host directory: a path with `..`, an
 //! absolute path, a hard link, a device, a write through a symlink, a missing end of archive
@@ -56,8 +61,8 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::time::Instant;
 
 pub use commit::{
-    TreeFingerprint, commit, commit_ignoring, fingerprint, fingerprint_ignoring, fresh_staging,
-    mirror_apply, mirror_apply_ignoring, staging_dir,
+    TreeFingerprint, commit, commit_guarded, commit_ignoring, fingerprint, fingerprint_ignoring,
+    fresh_staging, is_git_control_path, mirror_apply, mirror_apply_ignoring, staging_dir,
 };
 pub use sandcrab_protocol::sync::{SyncCompression, SyncLimits};
 
@@ -111,6 +116,12 @@ pub struct SyncConfig {
     /// `sync-staging` in the workspace registry's state root. Must be private to the
     /// server's user.
     pub staging_root: Option<PathBuf>,
+    /// Let a copy back write git's control files on the host (`hooks/`, `config`,
+    /// `config.worktree` and `commondir` of a `.git` directory, see
+    /// [`is_git_control_path`]). Off by default: a sandbox that could write them would run
+    /// code on the host at the user's next `git commit`, so a mirrored copy back leaves the
+    /// host's copies as they are and logs a warning when the sandbox changed them.
+    pub allow_git_control_writes: bool,
 }
 
 impl Default for SyncConfig {
@@ -125,6 +136,7 @@ impl Default for SyncConfig {
             destroy_attempts: DEFAULT_DESTROY_SYNC_ATTEMPTS,
             expiry_attempts: DEFAULT_EXPIRY_SYNC_ATTEMPTS,
             staging_root: None,
+            allow_git_control_writes: false,
         }
     }
 }

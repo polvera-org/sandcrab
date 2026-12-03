@@ -133,6 +133,11 @@ pub struct SyncLimitsConfig {
     pub max_file_bytes: u64,
     /// Syncs at once, for the whole server. One more waits for a slot.
     pub max_concurrent: u32,
+    /// Let a copy back write git's control files on the host (`hooks/`, `config`,
+    /// `config.worktree`, `commondir` in a `.git` directory). Off by default: the host's
+    /// copies are kept, because a sandbox that writes them runs code on the host at the
+    /// next `git commit`.
+    pub allow_git_control_writes: bool,
 }
 
 impl Default for SyncLimitsConfig {
@@ -143,6 +148,7 @@ impl Default for SyncLimitsConfig {
             max_entries: limits.max_entries,
             max_file_bytes: limits.max_file_bytes,
             max_concurrent: u32::try_from(DEFAULT_MAX_CONCURRENT_SYNCS).unwrap_or(u32::MAX),
+            allow_git_control_writes: false,
         }
     }
 }
@@ -158,6 +164,7 @@ impl SyncLimitsConfig {
                 max_file_bytes: self.max_file_bytes,
             },
             max_concurrent: self.max_concurrent as usize,
+            allow_git_control_writes: self.allow_git_control_writes,
             ..SyncConfig::default()
         }
     }
@@ -437,6 +444,10 @@ base = "team/base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456
         assert_eq!(c.sync.max_entries, SyncLimitsConfig::default().max_entries);
         let core = c.sync.to_core();
         assert_eq!((core.limits.max_bytes, core.max_concurrent), (1_048_576, 2));
+        // Git's control files are kept on the host unless the operator says otherwise.
+        assert!(!core.allow_git_control_writes);
+        let git: ServerConfig = toml::from_str("[sync]\nallow_git_control_writes = true").unwrap();
+        assert!(git.sync.to_core().allow_git_control_writes);
         // `[vercel]` is carried as written, for whoever builds the backend.
         let vercel = c.vercel.unwrap().0;
         assert_eq!(vercel["team_id"].as_str(), Some("team_x"));

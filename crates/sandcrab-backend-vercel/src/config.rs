@@ -11,6 +11,8 @@
 //! max_session_secs = 86400
 //! default_vcpu = 2
 //! sandbox_user = "1001:1001"                  # who crabd serve and every tool run as
+//! command_user_uid = 1000                     # the provider's command user (has sudo)
+//! allow_command_user = false                  # may a sandbox run as that user
 //! # crabd = "upload"                          # development only, with crabd_path and crabd_sha256
 //!
 //! [vercel.images]
@@ -240,6 +242,15 @@ pub struct VercelConfig {
     /// without a passwd entry is fine.
     #[serde(default = "default_sandbox_user")]
     pub sandbox_user: UserSpec,
+    /// The uid the provider runs commands as (1000 in the managed images). It has
+    /// password-less `sudo`, so a sandbox whose tools run as it is root in its microVM: it
+    /// can undo the seal of a read-only mount and replace `crabd`.
+    #[serde(default = "default_command_user_uid")]
+    pub command_user_uid: u32,
+    /// Let a sandbox run as [`Self::command_user_uid`], whether a caller names it or
+    /// [`Self::sandbox_user`] does. Off by default: such a sandbox is refused.
+    #[serde(default)]
+    pub allow_command_user: bool,
     #[serde(default)]
     pub crabd: CrabdDelivery,
     /// Only with `crabd = "upload"`.
@@ -278,6 +289,9 @@ fn default_vcpu() -> u32 {
 }
 fn default_sandbox_user() -> UserSpec {
     UserSpec::new(1001, 1001)
+}
+fn default_command_user_uid() -> u32 {
+    1000
 }
 
 /// The provider's rule for `resources.vcpus`: 1, or an even number. The plan's maximum is
@@ -332,6 +346,8 @@ impl VercelConfig {
             max_session_secs: default_max_session_secs(),
             default_vcpu: default_vcpu(),
             sandbox_user: default_sandbox_user(),
+            command_user_uid: default_command_user_uid(),
+            allow_command_user: false,
             crabd: CrabdDelivery::Image,
             crabd_path: None,
             crabd_sha256: None,
@@ -340,6 +356,20 @@ impl VercelConfig {
             reconnect_budget_secs: None,
             limits: Limits::default(),
         }
+    }
+
+    /// May a sandbox run as `user`? Not as the provider's command user, which has `sudo`,
+    /// unless `allow_command_user` says so. The error is the reason.
+    pub fn check_user(&self, user: UserSpec) -> std::result::Result<(), String> {
+        if user.uid == self.command_user_uid && !self.allow_command_user {
+            return Err(format!(
+                "uid {} is the user the provider runs commands as, who has `sudo`: tools would \
+                 be root in the sandbox and could undo the seal of a read-only mount (set \
+                 `allow_command_user = true` in `[vercel]` to allow it)",
+                user.uid
+            ));
+        }
+        Ok(())
     }
 
     /// Everything that can be checked without the token and without the network.
@@ -372,6 +402,9 @@ impl VercelConfig {
                 "sandbox_user must not be root: tools would run with every privilege in the sandbox"
                     .into(),
             );
+        }
+        if let Err(why) = self.check_user(self.sandbox_user) {
+            return bad(format!("sandbox_user: {why}"));
         }
         for template in self.images.keys() {
             if template.is_empty() {
@@ -518,6 +551,39 @@ mod tests {
         std::fs::write(&path, content).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         path
+    }
+
+    /// Review L1: neither the config nor a caller makes tools run as the provider's command
+    /// user, who has `sudo`, unless the config allows it.
+    #[test]
+    fn the_command_user_is_refused_unless_allowed() {
+        let mut cfg = VercelConfig::new("team_x", "prj_y");
+        assert_eq!(
+            (cfg.command_user_uid, cfg.allow_command_user),
+            (1000, false)
+        );
+        cfg.check_user(UserSpec::new(1001, 1001)).unwrap();
+        cfg.check_user(UserSpec::new(1234, 1000)).unwrap();
+        let why = cfg.check_user(UserSpec::new(1000, 1000)).unwrap_err();
+        assert!(
+            why.contains("sudo") && why.contains("allow_command_user"),
+            "{why}"
+        );
+        // Another image, another command user.
+        cfg.command_user_uid = 500;
+        cfg.check_user(UserSpec::new(1000, 1000)).unwrap();
+        cfg.check_user(UserSpec::new(500, 500)).unwrap_err();
+        cfg.allow_command_user = true;
+        cfg.check_user(UserSpec::new(500, 500)).unwrap();
+
+        let parsed: VercelConfig = toml::from_str(
+            "team_id = \"t\"\nproject_id = \"p\"\ncommand_user_uid = 1500\nallow_command_user = true",
+        )
+        .unwrap();
+        assert_eq!(
+            (parsed.command_user_uid, parsed.allow_command_user),
+            (1500, true)
+        );
     }
 
     #[test]
@@ -744,6 +810,14 @@ mod tests {
             ("vcpu 3", Box::new(|c| c.default_vcpu = 3)),
             ("vcpu 0", Box::new(|c| c.default_vcpu = 0)),
             ("root", Box::new(|c| c.sandbox_user = UserSpec::new(0, 0))),
+            (
+                "command user",
+                Box::new(|c| c.sandbox_user = UserSpec::new(1000, 1000)),
+            ),
+            (
+                "moved command user",
+                Box::new(|c| c.command_user_uid = c.sandbox_user.uid),
+            ),
             ("limits", Box::new(|c| c.limits.create_burst = 0)),
             (
                 "base",

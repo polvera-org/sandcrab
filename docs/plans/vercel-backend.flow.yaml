@@ -292,10 +292,14 @@ steps:
     agent: ada
     title: "Fix every finding of medium severity and up; file the rest in the ROADMAP backlog"
     depends_on: [review]
-    status: todo
+    status: done
     notes: >-
       Acceptance: each fixed finding has a test; the review file marks it closed. Verify: cargo test --workspace
       && SANDCRAB_VERCEL_E2E=1 cargo test -p sandcrab-backend-vercel --test vercel_e2e -- --ignored
+
+      Done on feat/vb-review-fixes: H1 d531bc2, H2 and L3 b2965c8, M1 a076c6a, M2 86499b1, L1 9859196; L2 verified
+      and documented (7752444), L4 commented; the rest is in the ROADMAP backlog. The live e2e was not run in this
+      step (no provider calls); M2 is shown in a private mount namespace as root, not on the provider.
 
   # ---- document
   - id: docs

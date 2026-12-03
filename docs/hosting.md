@@ -765,7 +765,38 @@ What differs from the local backends:
 - **Resources follow the provider's sizes**: 1 or an even number of vCPUs, and exactly 2048 MiB per vCPU. The
   shipped templates ask for less memory, so pass `--vcpu` and `--memory-mb`.
 - **No published ports and no forwards** in this version; both are refused by name.
-- `sandcrab server` does not serve this backend yet.
+- `sandcrab server` serves this backend to **one user per server**: see
+  [server.md](server.md#the-vercel-backend-synced-mounts).
+
+### What `multi_tenant_safe = true` rests on
+
+This is the only backend that reports `multi_tenant_safe = true`. It means: sandboxes of
+different tenants can run side by side. It rests on exactly four things, and on nothing else:
+
+1. **The provider's microVM boundary** between sandboxes. Sandcrab adds no shared host: no
+   two sandboxes share a kernel, a disk or a network that Sandcrab runs.
+2. **Egress denied by default**, sent in the create call (`deny-all`), so there is no window
+   in which a new sandbox can reach the network.
+3. **One 256-bit token per sandbox**, never reused, for the one public port. It is compared
+   in constant time and nothing is served before it.
+4. **The host treats everything from a sandbox as hostile.** The token is readable by the
+   sandbox user, so "the guest" means whoever answers on that port. Archives from it are
+   bounded before they are buffered, unpacked into a private staging folder under the
+   archive rules, and mirrored without touching ignored paths or git's control files.
+
+Where it stops:
+
+- It is a statement about **one server uid per tenant**. A server reads and writes synced
+  folders with its own rights, so it serves synced mounts only to its own user. Several
+  uids behind one root server are not supported, and the server refuses them
+  (`POLICY_UNENFORCEABLE`); see the ROADMAP backlog for what that would take.
+- Inside its sandbox a tenant is on its own: the provider's command user has `sudo`, and a
+  sandbox that runs as it (refused by default) is root in its microVM.
+- A tree that comes back from a sandbox is untrusted content. Sandcrab keeps it out of
+  ignored paths and of `.git/hooks` and `.git/config`; it does not make a `Makefile` safe to
+  run.
+- Nothing here has been checked against the provider's own isolation, its egress
+  enforcement or its TLS termination. Those are the provider's.
 
 ### Config file
 

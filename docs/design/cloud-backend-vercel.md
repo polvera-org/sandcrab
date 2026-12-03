@@ -74,7 +74,7 @@ spawn and synced back at teardown". Firecracker does that inside its backend (`w
 | Mount | Sync in (spawn) | Sync out | In the guest |
 | --- | --- | --- | --- |
 | `ReadWrite` | Whole tree, minus ignores | On demand, and at destroy | Writable |
-| `ReadOnly` | Whole tree, minus ignores | Never | Sealed: bind-remounted read-only after import; a write fails with `EROFS` |
+| `ReadOnly` | Whole tree, minus ignores | Never | Sealed: bind-remounted read-only after import; a write fails with `EROFS`. `crabd serve` runs in `/` and holds nothing of the tree from before the seal, and `seal` refuses a mount the sandbox user could move away by renaming a directory above it (review M2) |
 
 - **Multi-mount**: every mount syncs on its own, in the order given. No atomicity across mounts. The nesting
   and duplicate rules of `resolve_mounts` and `MountPolicy::resolve` are unchanged.
@@ -151,6 +151,13 @@ Firecracker). `staging_dir`, `commit` and `mirror_apply` move from the Firecrack
   caller's choice. The docs suggest `node_modules/`, `target/`, `.venv/`.
 - An ignored path is ignored in **both** directions, and `mirror_apply` leaves ignored host paths untouched.
   So a host `node_modules` that never went in is not deleted on the way back.
+- Patterns match by bytes; the host filesystem may not (APFS folds case and normalises Unicode). The mirror
+  refuses a staged name that the host resolves to an entry it lists under another spelling, and on macOS a
+  name that matches a pattern only when case is ignored (review M1).
+- Because `.git` is not ignored by default, the mirror keeps git's control files (`hooks/`, `config`,
+  `config.worktree`, `commondir`, also beneath `modules/` and `worktrees/`) as they are on the host unless
+  `[sync] allow_git_control_writes` is set. Not covered: a managed directory without ignore patterns (swapped
+  as a whole), the Firecracker drive copy, and everything else in a tree that a host tool may execute.
 - **Limits**, checked by a stat-only walk before the first byte is sent, and again by the receiver:
 
 | Limit | Default | Where set |
@@ -354,6 +361,9 @@ region = "iad1"
 crabd_port = 7070
 max_session_secs = 86400                    # the plan's session limit; caps limits.max_ttl_secs
 default_vcpu = 2
+sandbox_user = "1001:1001"                  # who crabd serve and every tool run as
+command_user_uid = 1000                     # the provider's command user, who has sudo
+allow_command_user = false                  # may a sandbox run as that user (review L1)
 # crabd = "upload"                          # development only
 
 [vercel.images]
@@ -564,7 +574,10 @@ Sections: `provider-contract` §11, §12; `archive-crate` §3.3, §3.4; `protoco
 Approved 2026-12-02; each answer is the recommended one.
 
 1. **`multi_tenant_safe` on this backend: `true`.** The tenant boundary is the provider's microVM and
-   Sandcrab adds no shared host.
+   Sandcrab adds no shared host. After the review this is stated in full in
+   [hosting.md §6](../hosting.md#what-multi_tenant_safe--true-rests-on): the microVM boundary, deny-all
+   egress at create, one 256-bit token per sandbox, and a host that treats everything from the port as
+   hostile; and it holds for one server uid per tenant, which the server enforces for synced mounts.
 2. **Synced ad-hoc mounts need an explicit `delivery: "synced"`.** A client that expects host edits to show
    up mid-run gets an error instead of a stale copy.
 3. **A destroy whose sync-out fails keeps the sandbox until its TTL.** It holds the only copy of the work;
