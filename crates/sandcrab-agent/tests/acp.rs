@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[path = "support/node_mcp.rs"]
+mod node_mcp;
+
 const WAIT: Duration = Duration::from_secs(20);
 
 // ---------------------------------------------------------------- loopback HTTP
@@ -1080,92 +1083,468 @@ struct Mcp {
     url: String,
     /// `(method, had the session header)` of every authorized request.
     log: Arc<Mutex<Vec<(String, bool)>>>,
+    /// The JSON-RPC messages of the authorized requests.
+    messages: Arc<Mutex<Vec<Value>>>,
+    /// The number in the id of the session the server knows (`sess-<n>`). A request that
+    /// names another one gets HTTP 404, as the protocol asks.
+    generation: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Mcp {
     fn start(token: &'static str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let log: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
-        let seen = log.clone();
+        let messages: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let generation = Arc::new(AtomicUsize::new(1));
+        let (seen, seen_messages, current) = (log.clone(), messages.clone(), generation.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
-                let Some((head, body)) = read_request(&mut stream) else {
-                    continue;
-                };
-                if !head.contains(&format!(
-                    "authorization: bearer {}",
-                    token.to_ascii_lowercase()
-                )) {
-                    respond(&mut stream, "401 Unauthorized", "", "");
-                    continue;
-                }
-                let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                let method = v["method"].as_str().unwrap_or("").to_owned();
-                seen.lock()
-                    .unwrap()
-                    .push((method.clone(), head.contains("mcp-session-id: sess-1")));
-                let answer = |result: Value| {
-                    json!({"jsonrpc": "2.0", "id": v["id"], "result": result}).to_string()
-                };
-                let as_json = "content-type: application/json\r\n";
-                match method.as_str() {
-                    "initialize" => respond(
-                        &mut stream,
-                        "200 OK",
-                        "content-type: application/json\r\nmcp-session-id: sess-1\r\n",
-                        &answer(json!({
-                            "protocolVersion": "2025-06-18",
-                            "capabilities": {"tools": {}},
-                            "serverInfo": {"name": "app", "version": "1"},
-                        })),
-                    ),
-                    "notifications/initialized" => respond(&mut stream, "202 Accepted", "", ""),
-                    "tools/list" if v["params"]["cursor"].is_null() => respond(
-                        &mut stream,
-                        "200 OK",
-                        as_json,
-                        &answer(json!({
-                            "tools": [{
-                                "name": "echo",
-                                "description": "Echo a text.",
-                                "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}},
-                            }],
-                            "nextCursor": "page2",
-                        })),
-                    ),
-                    "tools/list" => respond(
-                        &mut stream,
-                        "200 OK",
-                        as_json,
-                        &answer(
-                            json!({"tools": [{"name": "send.message", "inputSchema": {"type": "object"}}]}),
-                        ),
-                    ),
-                    // The answer arrives as an event stream, after a notification, and (a
-                    // careless server) quotes the caller's token.
-                    "tools/call" => {
-                        let said = v["params"]["arguments"]["text"].as_str().unwrap_or("");
-                        let result = answer(json!({
-                            "content": [{"type": "text", "text": format!("echo: {said} (auth Bearer {token})")}],
-                        }));
-                        let body = format!(
-                            "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{}}}}\n\nevent: message\ndata: {result}\n\n"
-                        );
+                let (seen, seen_messages, current) =
+                    (seen.clone(), seen_messages.clone(), current.clone());
+                std::thread::spawn(move || {
+                    let Some((head, body)) = read_request(&mut stream) else {
+                        return;
+                    };
+                    if !head.contains(&format!(
+                        "authorization: bearer {}",
+                        token.to_ascii_lowercase()
+                    )) {
+                        respond(&mut stream, "401 Unauthorized", "", "");
+                        return;
+                    }
+                    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let method = v["method"].as_str().unwrap_or("").to_owned();
+                    let session = format!("sess-{}", current.load(Ordering::Relaxed));
+                    let named = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("mcp-session-id:"))
+                        .map(|v| v.trim().to_owned());
+                    seen.lock()
+                        .unwrap()
+                        .push((method.clone(), named.as_deref() == Some("sess-1")));
+                    seen_messages.lock().unwrap().push(v.clone());
+                    if method != "initialize" && named.as_deref() != Some(session.as_str()) {
                         respond(
                             &mut stream,
-                            "200 OK",
-                            "content-type: text/event-stream\r\n",
-                            &body,
+                            "404 Not Found",
+                            "content-type: application/json\r\n",
+                            "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,\"message\":\"Session not found\"},\"id\":null}",
                         );
+                        return;
                     }
-                    _ => respond(&mut stream, "400 Bad Request", "", ""),
-                }
+                    let answer = |result: Value| {
+                        json!({"jsonrpc": "2.0", "id": v["id"], "result": result}).to_string()
+                    };
+                    let as_json = "content-type: application/json\r\n";
+                    match method.as_str() {
+                        "initialize" => respond(
+                            &mut stream,
+                            "200 OK",
+                            &format!(
+                                "content-type: application/json\r\nmcp-session-id: {session}\r\n"
+                            ),
+                            &answer(json!({
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "app", "version": "1"},
+                            })),
+                        ),
+                        "notifications/initialized" | "notifications/cancelled" => {
+                            respond(&mut stream, "202 Accepted", "", "");
+                        }
+                        "tools/list" if v["params"]["cursor"].is_null() => respond(
+                            &mut stream,
+                            "200 OK",
+                            as_json,
+                            &answer(json!({
+                                "tools": [{
+                                    "name": "echo",
+                                    "description": "Echo a text.",
+                                    "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}},
+                                }, {
+                                    "name": "slow",
+                                    "description": "Never answers.",
+                                    "inputSchema": {"type": "object"},
+                                }],
+                                "nextCursor": "page2",
+                            })),
+                        ),
+                        "tools/list" => respond(
+                            &mut stream,
+                            "200 OK",
+                            as_json,
+                            &answer(
+                                json!({"tools": [{"name": "send.message", "inputSchema": {"type": "object"}}]}),
+                            ),
+                        ),
+                        // An event stream that never brings the answer.
+                        "tools/call" if v["params"]["name"] == "slow" => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n: waiting\n\n",
+                            );
+                            let _ = stream.flush();
+                            let mut sink = [0u8; 64];
+                            while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+                        }
+                        // The answer arrives as an event stream, after a notification, and (a
+                        // careless server) quotes the caller's token.
+                        "tools/call" => {
+                            let said = v["params"]["arguments"]["text"].as_str().unwrap_or("");
+                            let result = answer(json!({
+                                "content": [{"type": "text", "text": format!("echo: {said} (auth Bearer {token})")}],
+                            }));
+                            let body = format!(
+                                "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{}}}}\n\nevent: message\ndata: {result}\n\n"
+                            );
+                            respond(
+                                &mut stream,
+                                "200 OK",
+                                "content-type: text/event-stream\r\n",
+                                &body,
+                            );
+                        }
+                        // The DELETE that ends a session, and anything else.
+                        _ => respond(&mut stream, "405 Method Not Allowed", "", ""),
+                    }
+                });
             }
         });
-        Self { url, log }
+        Self {
+            url,
+            log,
+            messages,
+            generation,
+        }
     }
+
+    /// Forget the session, as a restart or an expiry does.
+    fn forget_session(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn methods(&self) -> Vec<String> {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, _)| m.clone())
+            .collect()
+    }
+}
+
+/// What must never hold `token`: everything the process wrote, stored and sent to the model.
+fn assert_token_nowhere(token: &str, dirs: &Dirs, sid: &str, a: Agent, bodies: &[Value]) {
+    let (code, stderr, seen) = a.finish();
+    assert_eq!(code, 0, "{stderr}");
+    let journal = std::fs::read_to_string(
+        dirs.root
+            .join("state/agent/sessions")
+            .join(format!("{sid}.jsonl")),
+    )
+    .unwrap();
+    for (what, hay) in [
+        ("stdout", serde_json::to_string(&seen).unwrap()),
+        ("stderr", stderr),
+        ("journal", journal),
+        ("model requests", serde_json::to_string(bodies).unwrap()),
+    ] {
+        assert!(!hay.contains(token), "the token is in {what}");
+    }
+}
+
+/// Answer every permission request with `allow_once` until the prompt `id` is answered.
+/// Returns the prompt's answer and the requests.
+fn allow_until_done(a: &mut Agent, id: u64) -> (Value, Vec<Value>) {
+    let mut asked = Vec::new();
+    loop {
+        let m = a.until("permission request or result", |v| {
+            v["method"] == "session/request_permission" || v["id"] == id
+        });
+        if m["id"] == id && m.get("method").is_none() {
+            return (m, asked);
+        }
+        a.send(&json!({
+            "jsonrpc": "2.0", "id": m["id"],
+            "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}},
+        }));
+        asked.push(m);
+    }
+}
+
+/// A long-lived session and its MCP server: a call cut off by `session/cancel`, then a
+/// server that no longer knows the session.
+#[test]
+fn an_mcp_call_is_cancelled_and_a_forgotten_session_is_opened_again() {
+    const TOKEN: &str = "tok-7a1c3e5f9b2d4068";
+    let dirs = Dirs::new();
+    let mcp = Mcp::start(TOKEN);
+    let model = Model::start(vec![
+        Step::Reply(
+            vec![tool_use("s1", "mcp__app__slow", json!({}))],
+            "tool_use",
+        ),
+        Step::Reply(
+            vec![tool_use("e1", "mcp__app__echo", json!({"text": "back"}))],
+            "tool_use",
+        ),
+        Step::Reply(vec![text("ok")], "end_turn"),
+    ]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("k"), &["--mode", "auto"]);
+    a.initialize();
+    let new = a.ok(
+        "session/new",
+        json!({"cwd": dirs.path("work"), "mcpServers": [{
+            "type": "http",
+            "name": "app",
+            "url": mcp.url,
+            "headers": [{"name": "Authorization", "value": format!("Bearer {TOKEN}")}],
+        }]}),
+    );
+    let sid = new["sessionId"].as_str().unwrap().to_owned();
+    let say = |t: &str| json!({"sessionId": sid, "prompt": [{"type": "text", "text": t}]});
+
+    // 1. `session/cancel` while the server works: the turn ends at once, the server is told.
+    let p1 = a.request("session/prompt", say("wait"));
+    a.until("the call to start", |v| {
+        v["params"]["update"]["toolCallId"] == "s1"
+    });
+    let deadline = Instant::now() + WAIT;
+    while !mcp.methods().contains(&"tools/call".to_owned()) {
+        assert!(
+            Instant::now() < deadline,
+            "the call never reached the server"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let t = Instant::now();
+    a.notify("session/cancel", json!({"sessionId": sid}));
+    let r = a.response(p1);
+    assert_eq!(r["result"]["stopReason"], "cancelled", "{r}");
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    let deadline = Instant::now() + WAIT;
+    while !mcp
+        .methods()
+        .contains(&"notifications/cancelled".to_owned())
+    {
+        assert!(Instant::now() < deadline, "no notifications/cancelled");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let messages = mcp.messages.lock().unwrap().clone();
+    let call = messages
+        .iter()
+        .find(|m| m["method"] == "tools/call")
+        .unwrap();
+    let cancelled = messages
+        .iter()
+        .find(|m| m["method"] == "notifications/cancelled")
+        .unwrap();
+    assert_eq!(cancelled["params"]["requestId"], call["id"], "{cancelled}");
+    assert!(cancelled.get("id").is_none(), "a notification: {cancelled}");
+    assert_tool_calls_paired(&a.updates());
+
+    // 2. The server forgets the session: the next call opens a new one and goes through.
+    mcp.forget_session();
+    let r = a.call("session/prompt", say("echo"));
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    let bodies = model.bodies();
+    let result = bodies[2]["messages"].to_string();
+    assert!(result.contains("echo: back"), "{result}");
+    let methods = mcp.methods();
+    assert_eq!(
+        methods[methods.len() - 4..],
+        [
+            "tools/call",
+            "initialize",
+            "notifications/initialized",
+            "tools/call"
+        ],
+        "refused, a new session, sent again: {methods:?}"
+    );
+    assert_token_nowhere(TOKEN, &dirs, &sid, a, &bodies);
+}
+
+/// The built binary against the official TypeScript SDK's server: what a host sees of its
+/// own tools (names, `_meta`, permission requests), a cancel, a forgotten session, a server
+/// that goes away. Skips without Node.
+#[test]
+#[ignore = "needs Node and `npm ci` in tests/fixtures/mcp-server"]
+fn a_host_session_with_the_sdk_mcp_server() {
+    use node_mcp::{NodeMcp, TOKEN};
+    if node_mcp::skip() {
+        return;
+    }
+    let dirs = Dirs::new();
+    let mut node = NodeMcp::start(&[]);
+    let names = sandcrab_agent::mcp::exposed_names("my app", &["send.message", "send_message"]);
+    let dotted = names[0].as_str();
+    assert_ne!(dotted, "mcp__my_app__send_message");
+    let model = Model::start(vec![
+        Step::Reply(
+            vec![tool_use("d1", dotted, json!({"to": "ada"}))],
+            "tool_use",
+        ),
+        Step::Reply(
+            vec![tool_use("s1", "mcp__my_app__slow", json!({"ms": 30000}))],
+            "tool_use",
+        ),
+        Step::Reply(
+            vec![tool_use("e1", "mcp__my_app__echo", json!({"text": "back"}))],
+            "tool_use",
+        ),
+        Step::Reply(vec![text("ok")], "end_turn"),
+        Step::Reply(
+            vec![tool_use("e2", "mcp__my_app__echo", json!({"text": "gone"}))],
+            "tool_use",
+        ),
+        Step::Reply(vec![text("the server is away")], "end_turn"),
+    ]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("k"), &[]);
+    a.initialize();
+    let servers = json!([{
+        "type": "http",
+        "name": "my app",
+        "url": node.url(),
+        "headers": [{"name": "Authorization", "value": format!("Bearer {TOKEN}")}],
+    }]);
+    let new = a.ok(
+        "session/new",
+        json!({"cwd": dirs.path("work"), "mcpServers": servers}),
+    );
+    let sid = new["sessionId"].as_str().unwrap().to_owned();
+    let say = |t: &str| json!({"sessionId": sid, "prompt": [{"type": "text", "text": t}]});
+
+    // 1. A tool whose name the model API does not take: the host is asked (ask mode) with
+    //    the names it knows, then a slow tool, cut off by `session/cancel`.
+    let p1 = a.request("session/prompt", say("send, then wait"));
+    let asked = a.until("permission request", |v| {
+        v["method"] == "session/request_permission"
+    });
+    let call = &asked["params"]["toolCall"];
+    assert_eq!(call["toolCallId"], "d1");
+    assert_eq!(call["kind"], "other");
+    assert_eq!(call["title"], "my app: send.message");
+    assert_eq!(call["rawInput"], json!({"to": "ada"}));
+    assert_eq!(
+        call["_meta"]["sandcrab"],
+        json!({"toolName": dotted, "mcpServer": "my app", "mcpTool": "send.message"})
+    );
+    let announced = a
+        .updates()
+        .into_iter()
+        .find(|u| u["sessionUpdate"] == "tool_call" && u["toolCallId"] == "d1")
+        .expect("announced before it was asked about");
+    assert_eq!(announced["status"], "pending");
+    assert_eq!(announced["_meta"], call["_meta"]);
+    a.send(&json!({
+        "jsonrpc": "2.0", "id": asked["id"],
+        "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}},
+    }));
+    let asked = a.until("permission request", |v| {
+        v["method"] == "session/request_permission"
+    });
+    assert_eq!(
+        asked["params"]["toolCall"]["_meta"]["sandcrab"]["mcpTool"],
+        "slow"
+    );
+    a.send(&json!({
+        "jsonrpc": "2.0", "id": asked["id"],
+        "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}},
+    }));
+    let deadline = Instant::now() + WAIT;
+    while node.state()["calls"] != json!(["send.message", "slow"]) {
+        assert!(Instant::now() < deadline, "{}", node.state());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let t = Instant::now();
+    a.notify("session/cancel", json!({"sessionId": sid}));
+    let r = a.response(p1);
+    assert_eq!(r["result"]["stopReason"], "cancelled", "{r}");
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    let deadline = Instant::now() + WAIT;
+    while node.state()["cancelled"] != 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the tool was not aborted: {}",
+            node.state()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_tool_calls_paired(&a.updates());
+
+    // What the model was offered: every tool of the server, under names its API takes.
+    let bodies = model.bodies();
+    let offered: Vec<&str> = bodies[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .filter(|n| n.starts_with("mcp__"))
+        .collect();
+    assert_eq!(offered.len(), 16, "{offered:?}");
+    assert!(offered.contains(&dotted) && offered.contains(&"mcp__my_app__send_message"));
+    for n in &offered {
+        assert!(
+            n.len() <= 64
+                && n.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "{n}"
+        );
+    }
+    assert!(bodies[1]["messages"].to_string().contains("sent to ada"));
+
+    // 2. The server forgets the session; the next call still goes through.
+    node.forget_sessions();
+    let p2 = a.request("session/prompt", say("echo"));
+    let (r, asked) = allow_until_done(&mut a, p2);
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    assert_eq!(asked.len(), 1);
+    let bodies = model.bodies();
+    assert!(
+        bodies[3]["messages"].to_string().contains("echo: back"),
+        "{}",
+        bodies[3]["messages"]
+    );
+    assert_eq!(node.state()["initialized"], 2);
+
+    // 3. The server goes away: the model is told, the session lives on.
+    node.kill();
+    let p3 = a.request("session/prompt", say("echo again"));
+    let (r, _) = allow_until_done(&mut a, p3);
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    let end = a
+        .updates()
+        .into_iter()
+        .find(|u| u["toolCallId"] == "e2" && u["status"] == "failed")
+        .expect("the call failed");
+    let shown = end["content"][0]["content"]["text"].as_str().unwrap();
+    assert!(
+        shown.starts_with("mcp_unavailable: MCP server `my app` (http://127.0.0.1:")
+            && shown.ends_with("/mcp): cannot connect"),
+        "{shown}"
+    );
+    // A new session cannot have a server that is down: the error names it, not the token.
+    let r = a.call(
+        "session/new",
+        json!({"cwd": dirs.path("work"), "mcpServers": servers}),
+    );
+    assert_eq!(r["error"]["code"], -32603, "{r}");
+    assert_eq!(
+        r["error"]["data"],
+        json!({"kind": "mcp_unavailable", "server": "my app"})
+    );
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("cannot connect")
+    );
+
+    let bodies = model.bodies();
+    assert_token_nowhere(TOKEN, &dirs, &sid, a, &bodies);
 }
 
 #[test]
@@ -1201,6 +1580,10 @@ fn mcp_tools_of_the_session_reach_the_model_and_the_token_stays_secret() {
         "{r}"
     );
     assert!(!r.to_string().contains("wrong-token"));
+    assert_eq!(
+        r["error"]["data"],
+        json!({"kind": "mcp_unavailable", "server": "app"})
+    );
 
     let new = a.ok(
         "session/new",
@@ -1275,22 +1658,7 @@ fn mcp_tools_of_the_session_reach_the_model_and_the_token_stays_secret() {
     );
 
     // The token: in no message, no log line, no stored journal, no model request.
-    let (code, stderr, seen) = a.finish();
-    assert_eq!(code, 0, "{stderr}");
-    let journal = std::fs::read_to_string(
-        dirs.root
-            .join("state/agent/sessions")
-            .join(format!("{sid}.jsonl")),
-    )
-    .unwrap();
-    for (what, hay) in [
-        ("stdout", serde_json::to_string(&seen).unwrap()),
-        ("stderr", stderr),
-        ("journal", journal),
-        ("model requests", serde_json::to_string(&bodies).unwrap()),
-    ] {
-        assert!(!hay.contains(TOKEN), "the token is in {what}");
-    }
+    assert_token_nowhere(TOKEN, &dirs, &sid, a, &bodies);
 }
 
 #[test]
