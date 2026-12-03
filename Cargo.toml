@@ -9,6 +9,7 @@ members = [
     "crates/sandcrab-rootfs",
     "crates/sandcrab-backend-firecracker",
     "crates/sandcrab-backend-libkrun",
+    "crates/sandcrab-backend-vercel",
     "crates/sandcrab-sdk",
     "crates/sandcrab-server",
     "crates/sandcrab-cli",

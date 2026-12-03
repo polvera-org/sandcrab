@@ -1,0 +1,32 @@
+[package]
+name = "sandcrab-backend-vercel"
+description = "Cloud RuntimeBackend for Sandcrab on Vercel Sandbox: owned REST client, config and credentials, rate limiters, fake provider for tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+# Expose the fake provider (`sandcrab_backend_vercel::testing`) to downstream tests.
+test-util = []
+
+[dependencies]
+sandcrab-core.workspace = true
+sandcrab-protocol.workspace = true
+async-trait.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+toml.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
