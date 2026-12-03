@@ -92,7 +92,6 @@ async fn fake_llm_edits_a_host_dir_live_inside_a_libkrun_microvm() {
         }],
         network: Some(NetworkPolicy::Disabled),
         max_turns: 5,
-        transcript: Some(dir.path().join("s.jsonl")),
         prompt: Some("read seed.txt and write out.txt".into()),
         quiet: true,
         ..SessionOptions::default()

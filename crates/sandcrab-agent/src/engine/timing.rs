@@ -5,14 +5,14 @@
 
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub(crate) fn us(d: Duration) -> u64 {
     u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
 
 /// One tool call of a step.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolTiming {
     pub id: String,
     pub name: String,
@@ -34,7 +34,7 @@ impl ToolTiming {
 }
 
 /// One model request and the tool calls it asked for.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepTimings {
     pub step: u32,
     pub start_us: u64,
@@ -107,7 +107,7 @@ impl StepTimings {
     }
 
     /// Harness overhead: wall time minus model time, tool time and the wait for the sandbox.
-    /// What is left is ours: building the request, bookkeeping, events, the transcript.
+    /// What is left is ours: building the request, bookkeeping, events.
     #[must_use]
     pub fn overhead_us(&self) -> u64 {
         self.wall_us()
@@ -118,7 +118,7 @@ impl StepTimings {
 }
 
 /// The marks of one user turn.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnTimings {
     pub total_us: u64,
     pub steps: Vec<StepTimings>,

@@ -76,6 +76,9 @@ crabagent --template base --mount-host ~/code/myrepo:/workspace:rw --network dis
 # Several host directories: read-write ones to work in, read-only ones to read from.
 # They land at /work/app, /work/lib and /work/design-system; /work/app is the working directory.
 crabagent --backend libkrun --rw ~/code/app --rw ~/code/lib --ro ~/code/design-system
+
+# Pick up the last session of these mounts in a new sandbox (see "Sessions and resume")
+crabagent --backend libkrun --rw ~/code/app --rw ~/code/lib --ro ~/code/design-system --continue
 ```
 
 `SANDCRAB_BACKEND=<backend>` can replace the flag.
@@ -92,6 +95,7 @@ REPL commands: `/exit` (or Ctrl-D) quits, destroys the sandbox and keeps the wor
 `/reset` forgets the conversation and keeps the sandbox; `/ports` lists published ports;
 `/cost` shows token usage and estimated cost; `/help`. Ctrl-C interrupts the current turn
 (model call or running tools). REPL history is saved at `<state root>/crabagent_history`.
+Quitting does not lose the conversation: `--continue` or `--resume <id>` picks it up again.
 
 ### `--keep-alive SECS`
 
@@ -110,7 +114,7 @@ crabagent -w landing --port 5173 --network unrestricted --backend docker \
 | Flag | Default | |
 | --- | --- | --- |
 | `-w, --workspace <name>` | none | Persistent workspace, created if missing, mounted read-write at `--cwd` (default `/workspace`) |
-| `-t, --template <name>` | `ts-dev` | Sandbox template |
+| `-t, --template <name>` | `ts-dev`; on a resume, the session's | Sandbox template |
 | `-m, --mount <ws>:<path>[:rw\|ro]` | none | Mount an existing workspace (default `rw`). Repeatable |
 | `--mount-host <dir>:<path>[:ro\|rw]` | `ro` | Register a host directory as a workspace and mount it. Repeatable |
 | `--rw <dir>[:<path>]` | guest path `/work/<dir name>` | Mount a host directory read-write. Repeatable |
@@ -129,12 +133,16 @@ crabagent -w landing --port 5173 --network unrestricted --backend docker \
 | `--max-tokens <n>` | `64000` | Per model response |
 | `--max-turns <n>` | `100` | Model calls per user turn |
 | `--no-fallback` | off | Do not send the server-side refusal fallback |
-| `--transcript <path>` | `<state root>/transcripts/<session>.jsonl` | JSONL transcript |
+| `--resume <id>` | none | Continue the stored session `<id>` in a new sandbox with its mounts |
+| `--continue` | off | Continue the most recent session with the mounts given, or, with none given, the one started from the current directory |
+| `--override-mounts` | off | With `--resume` / `--continue`: accept mounts that differ from the stored ones |
 | `-p, --prompt <task>` | REPL | One task; `-` reads it from stdin |
 | `--keep-alive <secs>` | `0` | Requires `-p`; see above |
 | `--env-file <path>` | first `.env` from cwd up to the repo root | Where `ANTHROPIC_API_KEY` is read |
 | `--timings` | off | Print timing marks: start-up, sandbox spawn, and per turn the time to first token, each tool round trip and the harness overhead of every step |
 | `-v` / `-vv` | off | Debug logs to stderr |
+
+`crabagent sessions` lists the stored sessions (it takes `--state-dir`).
 
 ## Mounts
 
@@ -229,14 +237,100 @@ on the first run.
 | `ts-dev` (default) | Node.js 26 + pnpm + bun + TypeScript + vitest + biome, plus Debian `python3` (no pip/venv) | no |
 | `render` | Node + Playwright with bundled Chromium, ffmpeg, ImageMagick, Typst | **yes** |
 
-## Transcripts
+## Sessions and resume
 
-Every session writes JSONL to `--transcript`, default
-`<state root>/transcripts/<session>.jsonl`. Events: `session_start` (system prompt, tools,
-mounts, ports, model), `user`, `request` (new messages only), `response` (content, usage,
-timing), `tool` (input, output, timing), `turn` (outcome, usage and the timing marks of
-the turn), `interrupted`, `error`, `session_end` (last outcome, usage, cost). Transcripts
-contain everything the model saw and wrote: treat them as sensitive and scan before sharing.
+Every session is saved to a journal, `<state root>/agent/sessions/<session id>.jsonl`
+(directory `0700`, files `0600`). The banner and the last line of a run print the id.
+
+```sh
+crabagent sessions                                  # id, last activity, turns, template, directory, mounts
+crabagent --backend libkrun --continue              # the most recent session started from this directory
+crabagent --backend libkrun --rw ~/code/app --continue   # ... or the most recent one with these mounts
+crabagent --backend libkrun --resume 20261202-101500-ab12cd
+```
+
+A resume replays the journal into a **new sandbox with the mounts the session was started
+with**. The conversation continues where it stopped: the model receives the earlier messages
+exactly as they were (thinking blocks with their signatures included), the turn counter and
+the usage totals go on, and `/cost` covers the whole session. With the first prompt the
+model is told that the sandbox is new: processes started earlier and everything outside the
+mounts are gone, the mounted directories are as they were left.
+
+- **What comes from the session**: mounts (`-w`, `--mount`, `--mount-host`, `--rw`, `--ro`),
+  and, unless the command line gives them, `--template`, `--network`, `--cwd` and `--port`.
+  The backend, the model, `--env` values and `ANTHROPIC_API_KEY` always come from the
+  command line and the environment (`--env` values are not stored: they may be secrets).
+- **Mounts that differ are refused.** If the command line gives mounts and they are not the
+  stored ones (another directory, another guest path, `ro` instead of `rw`), the resume
+  stops before anything is spawned and prints both lists. `--override-mounts` says the new
+  mounts are meant; the session then keeps them.
+- **A mount that is gone is an error.** A stored host directory that no longer exists, or a
+  workspace that was removed, stops the resume with a message that names it.
+- `--continue` with mount flags picks the most recent session with exactly those mounts;
+  without them, the most recent session started from the current directory.
+- One process per session: a journal that another `crabagent` has open is refused.
+- `/reset` forgets the conversation in the journal too (a later resume starts empty).
+
+### What the journal holds
+
+One JSON object per line, each with a wall-clock `ts` (RFC 3339, UTC):
+
+| Record | Written | Contents |
+| --- | --- | --- |
+| `session` | first line | `v` (format version, 1), `id`, `model`, `system` (the system prompt), `spec`: `dir` (where the command was run), `template`, `backend`, `network`, `cwd`, `ports`, `mounts` (`kind` `primary` / `workspace` / `host`, `workspace` or `host`, `guest`, `read_only`) |
+| `turn` | once per user turn, when it ends | `turn`, `started`, `model`, `base`, `messages`, `outcome`, `in_flight` (a cancelled turn), `usage` (this turn), `totals` (the session, per model), `timings` (the marks of `--timings`, in microseconds) |
+| `reset` | `/reset` | |
+| `spec` | a resume with another spec (`--override-mounts`, another template or directory) | the new `spec` |
+| `end` | the session closes | `turns`, `totals` |
+
+`messages` are the exact API messages. `base` says how many messages of the history before
+the record stay: a plain turn appends (`base` is the previous length), a turn that changed
+earlier messages (old images replaced by placeholders, an image the API rejected, a rejected
+turn rolled back) has a smaller `base` and carries everything after it again. Replaying is
+"keep `base` messages, then append `messages`", record by record.
+
+The journal is written at the end of each turn, in one write followed by `fdatasync`. A
+crash in the middle of a turn loses that turn and nothing before it. A record cut short by a
+crash is dropped when the journal is loaded, and removed on the next resume. The file of a
+new session appears with its first finished turn.
+
+Journals contain everything the model saw and wrote, image bytes and file contents included:
+treat them as sensitive and scan before sharing. The older `--transcript` log is gone: the
+journal replaces it (per-request records and response ids are no longer written; the
+messages, usage and timing marks are).
+
+## Project instruction files
+
+When a session starts, crabagent reads `AGENTS.md` and `CLAUDE.md` from the root of every
+mounted host directory (`--rw`, `--ro`, `--mount-host`) and gives them to the model with the
+first prompt, each under its path in the sandbox (`/work/app/AGENTS.md`). The start-up output
+lists what was loaded:
+
+```text
+project instructions: /work/app/AGENTS.md (3.1 KiB)
+project instructions: /work/kit/CLAUDE.md (truncated: first 32.0 KiB of 51.4 KiB)
+```
+
+- **A mounted repository can steer the agent.** These files are read on the host and put
+  into the conversation, so whoever can write `AGENTS.md` or `CLAUDE.md` in a directory you
+  mount decides part of what the model is told, including in a read-only mount. The agent
+  also writes to read-write mounts, so a session can leave instructions for the next one.
+  The model is told the files are project content and do not override your requests; that
+  is a request to the model, not a guarantee. What bounds the damage is the sandbox: the
+  mounts, their modes and the network policy. Mount only directories you would run code from.
+- **Size cap.** At most 32 KiB per file and 96 KiB per session. A file that is cut is
+  followed by a note in the conversation saying how much is shown and that the rest can be
+  read with `file_read`; files past the session limit are not loaded and a warning says so.
+- **Only files inside the mount.** A regular file, or a link that resolves inside the
+  mounted directory (`CLAUDE.md` linked to `AGENTS.md` is loaded once). A link that leaves
+  the directory is not followed. `@file` imports inside these files are not expanded.
+- **Placement.** The files go into the first user message of the conversation, never the
+  system prompt, which stays the same bytes for the whole session, so the cached prefix
+  does not move. (A resume builds the system prompt again from the same facts; with
+  `--port` the host addresses in it are new.) The files are a snapshot: a resume replays the
+  stored message, and the files as they are now are used only for a conversation that
+  starts in that run (after `/reset`).
+- Workspaces mounted by name (`-w`, `--mount`) are not searched.
 
 ## How it works
 
@@ -247,6 +341,11 @@ contain everything the model saw and wrote: treat them as sensitive and scan bef
   finished, usage, turn finished with its timing marks, errors). The REPL and `-p` are one
   consumer of that stream; the tests are another, with a fake model and a fake tool
   executor. The engine has no terminal code.
+- **Session store.** The engine is the only writer of the session's journal. It tracks
+  which messages the journal already holds and, when a turn ends, writes the difference as
+  one record before it reports the turn as finished. Nothing is written during a turn: the
+  history is then not a state a session could resume from (a tool call waits for its
+  result, a rejected request may still be rolled back).
 - **Start-up.** Mounts are checked first, so their errors are immediate. The sandbox is
   then spawned while the session starts: the prompt is ready and the first model request
   leaves without waiting for it, and only the first tool call waits. The banner is printed
@@ -289,7 +388,7 @@ contain everything the model saw and wrote: treat them as sensitive and scan bef
 | overhead | Step wall time minus model time, tool time and the time the first tool call waited for the sandbox. What is left is the harness |
 | waited for sandbox | Shown on the step whose tool calls had to wait for the spawn |
 
-The same marks are in the `turn` record of the transcript, in microseconds.
+The same marks are in the `turn` record of the session's journal, in microseconds.
 
 ## What the live check found
 
@@ -315,6 +414,7 @@ From [bench/live-check.md](bench/live-check.md) (Docker on a 2-vCPU VPS, model
 
 ```sh
 cargo test -p sandcrab-agent                                  # unit tests, the engine on a fake model and a fake executor, the session on core's fake backend
+cargo test -p sandcrab-agent --test sessions                  # the session store: journal round trip, a journal cut by a crash, resume, mounts, instruction files
 cargo test -p sandcrab-agent --test engine harness_overhead -- --nocapture   # harness overhead numbers, no model and no sandbox
 cargo test -p sandcrab-agent --test docker_e2e -- --ignored   # fake LLM against a real Docker sandbox
 cargo test -p sandcrab-agent --test libkrun_e2e -- --ignored  # fake LLM in a libkrun microVM, host dir over virtio-fs

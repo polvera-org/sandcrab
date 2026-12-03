@@ -2,7 +2,8 @@
 //! → tool results → model … until `end_turn` or the turn limit.
 //!
 //! History is append-only, so cached prefixes and thinking blocks stay valid across
-//! requests, with three bounded exceptions, each of which keeps the history sendable:
+//! requests, with three bounded exceptions, each of which keeps the history sendable (and
+//! each of which the session store records, see [`Session::commit`]):
 //!
 //! - **image elision**: past [`media::MAX_IMAGES_IN_HISTORY`] image blocks, the oldest are
 //!   replaced by text placeholders (see [`Session::bound_images`]);
@@ -24,14 +25,16 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use super::exec::ToolExecutor;
-use super::history::{count_images, echo_content, replace_images, short, strip_thinking_from};
+use super::history::{
+    History, count_images, echo_content, replace_images, short, strip_thinking_from,
+};
 use super::timing::{Clock, StepTimings, ToolTiming, TurnTimings};
-use super::{Emitter, EngineConfig, EventKind, InFlight, Notice, TurnOutcome, outcome_json};
+use super::{Emitter, EngineConfig, EventKind, InFlight, Notice, TurnOutcome};
 use crate::cost::UsageTotals;
 use crate::llm::{LlmClient, LlmError, LlmEvent, Request, Response, Usage};
 use crate::media;
+use crate::store::{Record, SessionWriter, TurnRecord, now_ts};
 use crate::tools::ToolOutcome;
-use crate::transcript::Transcript;
 
 const MAX_TOKENS_TOOL: &str = "Your response hit the max_tokens limit while writing this tool \
     call, so it was not run. Split the work into smaller steps (for example, write a large file \
@@ -50,20 +53,18 @@ async fn cancelled(rx: &mut watch::Receiver<bool>) {
 
 /// The state one session task owns.
 pub(crate) struct Session {
-    session_id: String,
     llm: Arc<dyn LlmClient>,
     exec: Arc<dyn ToolExecutor>,
     system: String,
     tools: Vec<Value>,
-    messages: Vec<Value>,
-    logged: usize,
+    history: History,
     max_turns: u32,
     usage: UsageTotals,
-    transcript: Option<Transcript>,
-    session_meta: Value,
+    store: Option<SessionWriter>,
+    preamble: Option<String>,
+    prompt_note: Option<String>,
     out: Arc<Emitter>,
     turns: u64,
-    last_outcome: Option<TurnOutcome>,
 }
 
 /// What ended the model request of a step.
@@ -76,30 +77,85 @@ enum Reply {
 impl Session {
     pub(crate) fn new(cfg: EngineConfig, out: Arc<Emitter>) -> Self {
         Self {
-            session_id: cfg.session_id,
             llm: cfg.llm,
             exec: cfg.exec,
             system: cfg.system,
             tools: cfg.tools,
-            logged: cfg.history.len(),
-            messages: cfg.history,
+            // A resumed conversation is what the store holds already.
+            history: History::stored(cfg.history),
             max_turns: cfg.max_turns.max(1),
-            usage: UsageTotals::default(),
-            transcript: cfg.transcript,
-            session_meta: cfg.session_meta,
+            usage: cfg.usage,
+            store: cfg.store,
+            preamble: cfg.preamble.filter(|p| !p.is_empty()),
+            prompt_note: cfg.prompt_note.filter(|p| !p.is_empty()),
             out,
-            turns: 0,
-            last_outcome: None,
+            turns: cfg.turns,
         }
     }
 
     pub(crate) fn messages(&self) -> &[Value] {
-        &self.messages
+        self.history.as_slice()
     }
 
-    fn log(&mut self, kind: &str, fields: Value) {
-        if let Some(t) = &mut self.transcript {
-            t.log(kind, fields);
+    /// The journal could not be written: say so once and stop saving. The session goes on.
+    fn store_failed(&mut self, e: &crate::store::StoreError) {
+        self.store = None;
+        self.emit(EventKind::Error {
+            message: format!("this session is no longer saved: {e}"),
+        });
+    }
+
+    /// Append a record that does not borrow the history.
+    fn append(&mut self, record: &Record<'_>) {
+        let Some(store) = &mut self.store else {
+            return;
+        };
+        if let Err(e) = store.append(record) {
+            self.store_failed(&e);
+        }
+    }
+
+    /// Bring the journal up to date with the history, as one `turn` record.
+    ///
+    /// This is the only point where messages are persisted. During a turn the history is
+    /// not a resumable state (a `tool_use` waits for its result, a rejected request may
+    /// still be rolled back, an image may still be dropped), so nothing is written then;
+    /// at the end of the turn it is sendable again, and whatever the turn did to it
+    /// (appends, and the bounded rewrites of earlier messages) collapses into "keep `base`
+    /// messages, then these". A crash mid-turn loses that turn and nothing else.
+    fn commit(
+        &mut self,
+        turn: u64,
+        started: String,
+        outcome: &TurnOutcome,
+        in_flight: Option<&InFlight>,
+        usage: Usage,
+        timings: &TurnTimings,
+    ) {
+        // Detached from `self` so the record can borrow the messages while it is written.
+        let Some(mut store) = self.store.take() else {
+            return;
+        };
+        let (base, messages) = self.history.pending();
+        let res = store.append(&Record::Turn(TurnRecord {
+            ts: now_ts(),
+            started,
+            turn,
+            model: self.llm.model().to_owned(),
+            base,
+            messages: std::borrow::Cow::Borrowed(messages),
+            outcome: outcome.clone(),
+            in_flight: in_flight.cloned(),
+            usage,
+            totals: self.usage.clone(),
+            timings: timings.clone(),
+        }));
+        match res {
+            Ok(()) => {
+                self.store = Some(store);
+                self.history.mark_stored();
+            }
+            Err(e) => self.store_failed(&e),
         }
     }
 
@@ -111,44 +167,31 @@ impl Session {
         self.emit(EventKind::Notice(n));
     }
 
-    pub(crate) fn log_session_start(&mut self) {
-        if self.transcript.is_none() {
-            return;
+    /// The session is closing.
+    pub(crate) fn end(&mut self) {
+        // A session that never finished a turn has no journal, and gets none now.
+        if self.store.as_ref().is_some_and(SessionWriter::started) {
+            let record = Record::End {
+                ts: now_ts(),
+                turns: self.turns,
+                totals: self.usage.clone(),
+            };
+            self.append(&record);
         }
-        let mut fields = json!({
-            "session": self.session_id,
-            "model": self.llm.model(),
-            "system": self.system,
-            "tools": self.tools.iter().map(|t| t["name"].clone()).collect::<Vec<_>>(),
-            "resumed_messages": self.messages.len(),
-        });
-        if let (Some(o), Value::Object(meta)) = (fields.as_object_mut(), self.session_meta.take()) {
-            o.extend(meta);
-        }
-        self.log("session_start", fields);
-    }
-
-    pub(crate) fn log_session_end(&mut self) {
-        let fields = json!({
-            "outcome": self.last_outcome.as_ref().map(outcome_json),
-            "turns": self.turns,
-            "usage": self.usage.by_model,
-            "requests": self.usage.requests,
-            "cost_usd": self.usage.cost().0,
-        });
-        self.log("session_end", fields);
     }
 
     /// Forget the conversation (same sandbox, same workspace contents).
     pub(crate) fn reset(&mut self) {
-        self.messages.clear();
-        self.logged = 0;
-        self.log("reset", json!({}));
+        self.history.clear();
+        if self.store.as_ref().is_some_and(SessionWriter::started) {
+            self.append(&Record::Reset { ts: now_ts() });
+        }
     }
 
     /// Run one user turn to completion: `TurnStarted` … `TurnFinished`.
     pub(crate) async fn run_turn(&mut self, prompt: String, cancel: &mut watch::Receiver<bool>) {
         let clock = Clock::start();
+        let started = now_ts();
         self.turns += 1;
         let turn = self.turns;
         self.emit(EventKind::TurnStarted { turn });
@@ -157,16 +200,7 @@ impl Session {
         let (outcome, in_flight) = self.turn_loop(&prompt, cancel, &clock, &mut timings).await;
         timings.total_us = clock.now();
         let usage = usage_since(&self.usage.total(), &before);
-        self.log(
-            "turn",
-            json!({
-                "turn": turn,
-                "outcome": outcome_json(&outcome),
-                "usage": usage,
-                "timings": timings,
-            }),
-        );
-        self.last_outcome = Some(outcome.clone());
+        self.commit(turn, started, &outcome, in_flight.as_ref(), usage, &timings);
         self.emit(EventKind::TurnFinished {
             turn,
             outcome,
@@ -183,10 +217,26 @@ impl Session {
         clock: &Clock,
         timings: &mut TurnTimings,
     ) -> (TurnOutcome, Option<InFlight>) {
-        let turn_start = self.messages.len();
-        self.messages
-            .push(json!({"role": "user", "content": prompt}));
-        self.log("user", json!({ "text": prompt }));
+        let turn_start = self.history.len();
+        // What comes with the prompt goes in front of it as content blocks of the same
+        // message: the system prompt, and with it the cached prefix, never changes.
+        let mut blocks = Vec::new();
+        if self.history.is_empty()
+            && let Some(p) = &self.preamble
+        {
+            blocks.push(json!({"type": "text", "text": p}));
+        }
+        if let Some(note) = self.prompt_note.take() {
+            blocks.push(json!({"type": "text", "text": note}));
+        }
+        let content = if blocks.is_empty() {
+            json!(prompt)
+        } else {
+            blocks.push(json!({"type": "text", "text": prompt}));
+            json!(blocks)
+        };
+        self.history
+            .push(json!({"role": "user", "content": content}));
 
         for step in 1..=self.max_turns {
             timings.steps.push(StepTimings {
@@ -205,7 +255,6 @@ impl Session {
         self.notice(Notice::MaxTurns {
             max: self.max_turns,
         });
-        self.log("max_turns", json!({ "max_turns": self.max_turns }));
         (TurnOutcome::MaxTurns, None)
     }
 
@@ -219,19 +268,6 @@ impl Session {
         timings: &mut TurnTimings,
     ) -> (Option<TurnOutcome>, Option<InFlight>) {
         let model = self.llm.model().to_owned();
-        if self.transcript.is_some() {
-            let new_msgs = self.messages[self.logged..].to_vec();
-            let fields = json!({
-                "step": step,
-                "model": model,
-                "n_messages": self.messages.len(),
-                "new_messages": media::redact_images(&Value::Array(new_msgs)),
-            });
-            self.log("request", fields);
-        }
-        self.logged = self.messages.len();
-
-        let started = Instant::now();
         let mut block_stops: HashMap<String, u64> = HashMap::new();
         let mut retried = false;
         let reply = loop {
@@ -249,10 +285,8 @@ impl Session {
                 other => break other,
             }
         };
-        let ms = started.elapsed().as_millis() as u64;
         let resp = match reply {
             Reply::Cancelled { blocks } => {
-                self.log("interrupted", json!({ "step": step, "during": "model" }));
                 return (
                     Some(TurnOutcome::Interrupted),
                     Some(InFlight::Model { step, blocks }),
@@ -263,7 +297,6 @@ impl Session {
                 self.emit(EventKind::Error {
                     message: msg.clone(),
                 });
-                self.log("error", json!({ "step": step, "error": msg, "ms": ms }));
                 if e.is_request_rejection() {
                     self.rollback(turn_start, e.is_image_rejection());
                 }
@@ -279,22 +312,9 @@ impl Session {
         self.usage.add(&served, &resp.usage);
         self.emit(EventKind::Usage {
             step,
-            model: served.clone(),
+            model: served,
             usage: resp.usage,
         });
-        if self.transcript.is_some() {
-            let fields = json!({
-                "step": step,
-                "id": resp.id,
-                "model": served,
-                "stop_reason": resp.stop_reason,
-                "stop_details": resp.stop_details,
-                "usage": resp.usage,
-                "content": resp.content,
-                "ms": ms,
-            });
-            self.log("response", fields);
-        }
 
         let content = echo_content(&resp.content);
         let calls: Vec<Call> = content
@@ -309,10 +329,9 @@ impl Session {
             })
             .collect();
         if !content.is_empty() {
-            self.messages
+            self.history
                 .push(json!({"role": "assistant", "content": content}));
         }
-        self.logged = self.messages.len();
 
         match resp.stop_reason.as_deref().unwrap_or("end_turn") {
             "refusal" => {
@@ -338,7 +357,7 @@ impl Session {
             }
             "max_tokens" => {
                 self.notice(Notice::MaxTokensContinue);
-                self.messages
+                self.history
                     .push(json!({"role": "user", "content": MAX_TOKENS_CONTINUE}));
                 (None, None)
             }
@@ -357,7 +376,6 @@ impl Session {
                     .await;
                 self.push_results(&results);
                 if let Some(running) = running {
-                    self.log("interrupted", json!({ "step": step, "during": "tools" }));
                     return (
                         Some(TurnOutcome::Interrupted),
                         Some(InFlight::Tools { step, running }),
@@ -383,7 +401,7 @@ impl Session {
         let mut stream = self.llm.send(&Request {
             system: &self.system,
             tools: &self.tools,
-            messages: &self.messages,
+            messages: self.history.as_slice(),
         });
         let mut blocks = 0usize;
         let mut kinds: Vec<String> = Vec::new();
@@ -486,7 +504,7 @@ impl Session {
     /// All results of one assistant turn go back in a single user message, in call order.
     fn push_results(&mut self, results: &[Arc<ToolOutcome>]) {
         let blocks: Vec<Value> = results.iter().map(|o| o.result_block()).collect();
-        self.messages
+        self.history
             .push(json!({"role": "user", "content": blocks}));
         if results.iter().any(|r| r.image.is_some()) {
             self.bound_images();
@@ -505,21 +523,21 @@ impl Session {
     /// every request; eliding in a batch (8 → 4) pays it once per 5 new images, and the
     /// requests in between hit the cache as usual.
     fn bound_images(&mut self) {
-        if count_images(&self.messages) <= media::MAX_IMAGES_IN_HISTORY {
+        if count_images(self.history.as_slice()) <= media::MAX_IMAGES_IN_HISTORY {
             return;
         }
-        if let Some(first) = replace_images(
-            &mut self.messages,
-            0,
-            media::KEEP_IMAGES_AFTER_ELISION,
-            "elided to save context; download it again to look at it",
-        ) {
-            strip_thinking_from(&mut self.messages, first);
+        let edited = self.history.edit(|m| {
+            let first = replace_images(
+                m,
+                0,
+                media::KEEP_IMAGES_AFTER_ELISION,
+                "elided to save context; download it again to look at it",
+            )?;
+            strip_thinking_from(m, first);
+            Some(first)
+        });
+        if edited.is_some() {
             self.notice(Notice::ImagesElided);
-            self.log(
-                "images_elided",
-                json!({ "first_message": first, "kept": media::KEEP_IMAGES_AFTER_ELISION }),
-            );
         }
     }
 
@@ -530,37 +548,31 @@ impl Session {
             "removed: the API rejected it ({})",
             short(&e.to_string(), 160)
         );
-        let first = replace_images(&mut self.messages, turn_start, 0, &why)
-            .or_else(|| replace_images(&mut self.messages, 0, 0, &why));
-        let Some(first) = first else {
+        let edited = self.history.edit(|m| {
+            let first =
+                replace_images(m, turn_start, 0, &why).or_else(|| replace_images(m, 0, 0, &why))?;
+            strip_thinking_from(m, first);
+            Some(first)
+        });
+        if edited.is_none() {
             return false;
-        };
-        strip_thinking_from(&mut self.messages, first);
+        }
         self.notice(Notice::ImageRejected);
-        self.log(
-            "image_rejected",
-            json!({ "error": e.to_string(), "first_message": first }),
-        );
         true
     }
 
     /// Undo a turn the API rejected, so the next turn starts from a history that worked.
     /// After an image rejection, the images left in history go too.
     fn rollback(&mut self, turn_start: usize, image: bool) {
-        self.messages.truncate(turn_start);
-        self.logged = self.logged.min(turn_start);
-        if image
-            && let Some(first) = replace_images(
-                &mut self.messages,
-                0,
-                0,
-                "removed after the API rejected a request",
-            )
-        {
-            strip_thinking_from(&mut self.messages, first);
+        self.history.truncate(turn_start);
+        if image {
+            self.history.edit(|m| {
+                let first = replace_images(m, 0, 0, "removed after the API rejected a request")?;
+                strip_thinking_from(m, first);
+                Some(first)
+            });
         }
         self.notice(Notice::RolledBack);
-        self.log("rollback", json!({ "n_messages": self.messages.len() }));
     }
 
     /// Run every call of one response concurrently; results in call order. Also returns the
@@ -700,18 +712,6 @@ impl Session {
     }
 
     fn finish_tool(&mut self, o: &Arc<ToolOutcome>, timing: Option<ToolTiming>) {
-        if self.transcript.is_some() {
-            let fields = json!({
-                "id": o.id,
-                "name": o.name,
-                "input": o.input,
-                "output": o.output,
-                "is_error": o.is_error,
-                "image": o.image.as_ref().map(|i| json!({"media_type": i.media_type, "bytes": i.bytes})),
-                "ms": o.elapsed.as_millis() as u64,
-            });
-            self.log("tool", fields);
-        }
         self.emit(EventKind::ToolCallFinished {
             outcome: o.clone(),
             timing,
@@ -794,17 +794,17 @@ mod tests {
         let mut s = Session::new(cfg, out);
         let mut edits = 0;
         for i in 0..20 {
-            s.messages.push(assistant_with_thinking(&format!("t{i}")));
-            let before = s.messages.clone();
-            s.messages.push(image_result(&format!("t{i}"), "s.png"));
+            s.history.push(assistant_with_thinking(&format!("t{i}")));
+            let before = s.messages().to_vec();
+            s.history.push(image_result(&format!("t{i}"), "s.png"));
             s.bound_images();
-            assert!(count_images(&s.messages) <= media::MAX_IMAGES_IN_HISTORY);
-            if s.messages[..before.len()] != before[..] {
+            assert!(count_images(s.messages()) <= media::MAX_IMAGES_IN_HISTORY);
+            if s.messages()[..before.len()] != before[..] {
                 edits += 1;
             }
         }
         // 20 images: elide at the 9th, 14th and 19th → 3 cache-breaking edits, not 12.
         assert_eq!(edits, 3);
-        assert_eq!(count_images(&s.messages), 5);
+        assert_eq!(count_images(s.messages()), 5);
     }
 }
