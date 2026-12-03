@@ -1248,3 +1248,148 @@ fn sync_seal_makes_a_write_fail_with_erofs() {
     // The seal lived in that namespace only.
     fs::write(ro.join("after"), b"x").unwrap();
 }
+
+/// The config of a `crabd prepare` whose default cwd is the sync root `ro` itself: the case
+/// in which a `serve` started in its default cwd holds the directory through the seal.
+fn prepare_config_in(base: &Path, ro: &Path, user: Option<(u32, u32)>) -> PathBuf {
+    let token = AuthToken::from_bytes(&[0x55; AUTH_TOKEN_BYTES]);
+    fs::write(base.join("token"), token.expose()).unwrap();
+    let mut config = json!({
+        "listen": format!("127.0.0.1:{}", free_port()),
+        "auth_token_file": base.join("token"),
+        "default_cwd": ro,
+        "sync_roots": [ro],
+        "log_file": base.join("serve.log"),
+    });
+    if let Some((uid, gid)) = user {
+        config["user"] = json!({"uid": uid, "gid": gid});
+    }
+    let path = base.join("prepare.json");
+    fs::write(&path, config.to_string()).unwrap();
+    path
+}
+
+/// What both seal tests do first: `prepare`, an import's worth of content, then `seal`.
+/// Leaves `$PID` (killed at exit) and fails if `serve` holds the directory in any way.
+const PREPARE_THEN_SEAL: &str = r#"
+    set -u
+    "$CRABD" prepare --config "$CONFIG" > "$BASE/prepared" || { cat "$BASE/serve.log"; exit 80; }
+    PID=$(sed 's/.*"serve_pid":\([0-9]*\).*/\1/' "$BASE/prepared")
+    trap 'kill "$PID"' EXIT
+    echo data > "$RO/file"
+    "$CRABD" seal "$RO" || exit 90
+    echo "cwd=$(readlink "/proc/$PID/cwd")"
+    for fd in /proc/"$PID"/fd/*; do
+        case "$(readlink "$fd")" in "$RO"|"$RO"/*) echo "serve holds $fd -> $RO"; exit 94;; esac
+    done
+"#;
+
+/// Review M2. A bind mount covers a path, not the directory: a process that had its working
+/// directory there before the seal still reaches the writable directory, and
+/// `/proc/<pid>/cwd` hands it to every process of the same user. `crabd serve` is that
+/// process, so it must not start in the default cwd.
+#[test]
+fn sync_seal_is_not_undone_through_the_cwd_of_serve() {
+    let Some(ns) = mount_namespace() else {
+        eprintln!("skipped: needs root or unprivileged user namespaces (and `unshare`)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let ro = base.join("ro");
+    let config = prepare_config_in(&base, &ro, None);
+    let script = format!(
+        r#"{PREPARE_THEN_SEAL}
+        touch "/proc/$PID/cwd/via_cwd" 2>/dev/null
+        touch "/proc/$PID/cwd$RO/via_cwd_path" 2>/dev/null && {{ echo "written by path"; exit 91; }}
+        touch "/proc/$PID/root$RO/via_root" 2>/dev/null && {{ echo "written by root"; exit 92; }}
+        touch "$RO/direct" 2>/dev/null && {{ echo "written directly"; exit 93; }}
+        ls "$RO"
+    "#
+    );
+    let out = std::process::Command::new(ns[0])
+        .args(&ns[1..])
+        .args(["sh", "-c", &script])
+        .env("CRABD", CRABD)
+        .env("CONFIG", &config)
+        .env("BASE", &base)
+        .env("RO", &ro)
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{:?}\n{stdout}\n{stderr}", out.status);
+    assert!(
+        stdout.contains("cwd=/\n"),
+        "serve must start in /: {stdout}"
+    );
+    assert!(
+        stdout.ends_with("cwd=/\nfile\n"),
+        "only the imported file is in the sealed directory: {stdout}"
+    );
+    assert!(!ro.join("via_cwd").exists(), "written through serve's cwd");
+}
+
+/// Review M2 with a real second user, and the second way around a seal: moving the mount
+/// out of the way by renaming a directory above it. Needs root (it creates its own private
+/// mount namespace): build the test binary as usual, then run it with
+/// `sudo <binary> --ignored sync_seal_root`.
+#[test]
+#[ignore = "needs root: sudo <test binary> --ignored sync_seal_root"]
+fn sync_seal_root_holds_against_the_sandbox_user() {
+    if fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(1) != 0 {
+        eprintln!("skipped: needs root");
+        return;
+    }
+    let ns = mount_namespace().expect("unshare -m as root");
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+    let ro = base.join("ro");
+    let rw = base.join("rw");
+    fs::create_dir_all(rw.join("sub/ro")).unwrap();
+    fs::create_dir_all(rw.join("ro3")).unwrap();
+    let config = prepare_config_in(&base, &ro, Some((4242, 4242)));
+    // Where the sandbox user can execute it (a build directory under a home is often not).
+    let crabd = base.join("crabd");
+    fs::copy(CRABD, &crabd).unwrap();
+    let script = format!(
+        r#"{PREPARE_THEN_SEAL}
+        as() {{ setpriv --reuid 4242 --regid 4242 --clear-groups "$@"; }}
+        [ "$(stat -c %u "/proc/$PID")" = 4242 ] || {{ echo "serve is not the sandbox user"; exit 70; }}
+        # The first way: through the working directory of serve.
+        as touch "/proc/$PID/cwd/via_cwd" 2>/dev/null
+        as touch "/proc/$PID/cwd$RO/via_cwd_path" 2>/dev/null && exit 91
+        as touch "$RO/direct" 2>/dev/null && exit 93
+        as cat "$RO/file" > /dev/null || exit 95
+        # The second way: a read-only mount two levels into a tree the user owns.
+        chown -R 4242:4242 "$RW"
+        "$CRABD" seal "$RW/sub/ro" 2> "$BASE/refused" && {{ echo "sealed a movable mount"; exit 81; }}
+        grep -q "may rename" "$BASE/refused" || {{ cat "$BASE/refused"; exit 82; }}
+        # Directly in such a tree it holds: a mount point cannot be renamed or removed.
+        "$CRABD" seal "$RW/ro3" || exit 83
+        as touch "$RW/ro3/x" 2>/dev/null && exit 84
+        as mv "$RW/ro3" "$RW/moved" 2>/dev/null && exit 85
+        as rmdir "$RW/ro3" 2>/dev/null && exit 86
+        as touch "$RW/beside" || exit 87
+        ls "$RO"
+    "#
+    );
+    let out = std::process::Command::new(ns[0])
+        .args(&ns[1..])
+        .args(["sh", "-c", &script])
+        .env("CRABD", &crabd)
+        .env("CONFIG", &config)
+        .env("BASE", &base)
+        .env("RO", &ro)
+        .env("RW", &rw)
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{:?}\n{stdout}\n{stderr}", out.status);
+    assert!(stdout.ends_with("cwd=/\nfile\n"), "{stdout}");
+    assert!(!ro.join("via_cwd").exists(), "written through serve's cwd");
+}

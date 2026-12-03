@@ -74,7 +74,7 @@ spawn and synced back at teardown". Firecracker does that inside its backend (`w
 | Mount | Sync in (spawn) | Sync out | In the guest |
 | --- | --- | --- | --- |
 | `ReadWrite` | Whole tree, minus ignores | On demand, and at destroy | Writable |
-| `ReadOnly` | Whole tree, minus ignores | Never | Sealed: bind-remounted read-only after import; a write fails with `EROFS` |
+| `ReadOnly` | Whole tree, minus ignores | Never | Sealed: bind-remounted read-only after import; a write fails with `EROFS`. `crabd serve` runs in `/` and holds nothing of the tree from before the seal, and `seal` refuses a mount the sandbox user could move away by renaming a directory above it (review M2) |
 
 - **Multi-mount**: every mount syncs on its own, in the order given. No atomicity across mounts. The nesting
   and duplicate rules of `resolve_mounts` and `MountPolicy::resolve` are unchanged.

@@ -19,7 +19,8 @@
 //!    directory), and the default cwd when it is missing;
 //! 3. gives the token file to that user with mode `0600`;
 //! 4. starts `crabd serve --ws … --auth-token-file … --sync-root …` as that user, in its own
-//!    session, with a clean environment and its log in a file;
+//!    session, with a clean environment, its log in a file, and `/` as its working
+//!    directory (see "No handle from before the seal");
 //! 5. waits until `serve` reports that its listener is bound (one line on a pipe), prints one
 //!    JSON line ([`PrepareResult`]) and exits. `crabd serve` keeps running.
 //!
@@ -32,6 +33,23 @@
 //! for every user. Undoing it needs `CAP_SYS_ADMIN`, which the sandbox user does not have
 //! unless the image gives it `sudo`. Run it before the first tool call: until then no process
 //! of the sandbox user exists that could swap the directory. Linux only.
+//!
+//! # No handle from before the seal
+//!
+//! The seal covers a path, not the directory beneath it: a working directory or an open
+//! descriptor taken before the seal still reaches the writable directory, and
+//! `/proc/<pid>/cwd` hands it to every process of the same user. One process of the sandbox
+//! user exists before the seal, `crabd serve`. So:
+//!
+//! - `serve` is started in `/`, never in the default cwd (which may be, or lie in, a
+//!   directory that is sealed later). It needs no working directory of its own: every tool
+//!   call and every program is given its directory explicitly, after the seal.
+//! - `serve` keeps no descriptor of a sync root: an import opens what it writes and closes
+//!   it before it answers.
+//! - `seal` refuses a directory that the sandbox user could move out of the way, to build a
+//!   writable one at the same path: one with an ancestor (above its parent) that this user
+//!   may rename ([`movable_ancestor`]). The mount point itself cannot be renamed or removed
+//!   while the mount is there.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -39,7 +57,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     net::SocketAddr,
     os::unix::{
-        fs::{OpenOptionsExt, PermissionsExt, chown},
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -245,7 +263,9 @@ pub fn serve_command(exe: &Path, p: &Prepared, me: (u32, u32)) -> Command {
     for root in &p.sync_roots {
         cmd.arg("--sync-root").arg(root);
     }
-    cmd.current_dir(&p.default_cwd)
+    // Not the default cwd: `serve` lives through the seal, and a working directory taken
+    // before it would stay writable (see the module docs).
+    cmd.current_dir("/")
         .env_clear()
         .env("PATH", DEFAULT_PATH)
         .env(
@@ -388,11 +408,20 @@ pub fn seal(path: &Path) -> io::Result<()> {
         mount::{MountFlags, UnmountFlags, mount_bind, mount_remount, unmount},
     };
     let path = check_sync_root(path)?;
-    if !fs::symlink_metadata(&path)
-        .map_err(|e| ctx(e, format!("stat {}", path.display())))?
-        .is_dir()
-    {
+    let md = fs::symlink_metadata(&path).map_err(|e| ctx(e, format!("stat {}", path.display())))?;
+    if !md.is_dir() {
         return Err(invalid(format!("{} is not a directory", path.display())));
+    }
+    // `prepare` gave the directory to the sandbox user: its owner is who must not get around
+    // the seal.
+    if let Some(ancestor) = movable_ancestor(&path, md.uid(), md.gid())? {
+        return Err(invalid(format!(
+            "cannot seal {}: its owner (uid {}) may rename {} and put a writable directory in \
+             its place; mount it where every directory above its parent belongs to another user",
+            path.display(),
+            md.uid(),
+            ancestor.display()
+        )));
     }
     let mut flags = MountFlags::BIND | MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV;
     // A remount may not drop `noexec` (and a read-only tree should not gain exec either).
@@ -412,6 +441,39 @@ pub fn seal(path: &Path) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The topmost ancestor of `path`, above its parent, that the user `uid:gid` may rename:
+/// with it the user moves a sealed mount at `path` out of the way and builds a writable
+/// directory at the same path. `None` when there is none, and always for root.
+///
+/// A directory can be renamed by who may write its parent; in a sticky parent only by the
+/// owner of the directory or of the parent. The parent of `path` itself may be writable: a
+/// mount point cannot be renamed or removed. Symlinks in `path` are resolved first. Access
+/// lists and supplementary groups are not looked at (`crabd serve` runs with none).
+pub fn movable_ancestor(path: &Path, uid: u32, gid: u32) -> io::Result<Option<PathBuf>> {
+    if uid == 0 {
+        return Ok(None);
+    }
+    let real = fs::canonicalize(path).map_err(|e| ctx(e, format!("resolve {}", path.display())))?;
+    // `/`, then each directory down to the parent of `path`.
+    let mut chain: Vec<&Path> = real.ancestors().skip(1).collect();
+    chain.reverse();
+    for pair in chain.windows(2) {
+        let (dir, child) = (pair[0], pair[1]);
+        let d = fs::metadata(dir).map_err(|e| ctx(e, format!("stat {}", dir.display())))?;
+        let c =
+            fs::symlink_metadata(child).map_err(|e| ctx(e, format!("stat {}", child.display())))?;
+        let mode = d.mode();
+        let writable = (d.uid() == uid && mode & 0o200 != 0)
+            || (d.gid() == gid && mode & 0o020 != 0)
+            || mode & 0o002 != 0;
+        let sticky_allows = mode & 0o1000 == 0 || d.uid() == uid || c.uid() == uid;
+        if writable && sticky_allows {
+            return Ok(Some(child.to_path_buf()));
+        }
+    }
+    Ok(None)
 }
 
 /// Make the directory `path` read-only for every user. Linux only.
@@ -518,7 +580,8 @@ mod tests {
                 "/data/ro",
             ]
         );
-        assert_eq!(cmd.get_current_dir(), Some(Path::new("/workspace")));
+        // Never the default cwd: it may be sealed later (review M2).
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/")));
         let env: std::collections::BTreeMap<_, _> = cmd
             .get_envs()
             .map(|(k, v)| (k.to_owned(), v.map(OsStr::to_owned)))
@@ -528,6 +591,58 @@ mod tests {
         assert_eq!(get("USER"), Some(OsStr::new("dev")));
         assert_eq!(get("LANG"), Some(OsStr::new("C.UTF-8")));
         assert_eq!(get("PATH"), Some(OsStr::new("/opt/bin")), "config env wins");
+    }
+
+    /// Review M2, second way: a sealed mount can be moved out of the way by renaming a
+    /// directory above it, if the sandbox user may do that.
+    #[test]
+    fn sync_seal_finds_an_ancestor_the_user_may_rename() {
+        use std::os::unix::fs::MetadataExt;
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path().canonicalize().unwrap();
+        let mount = base.join("a/b/mount");
+        fs::create_dir_all(&mount).unwrap();
+        let md = fs::metadata(&base).unwrap();
+        let (me, my_gid) = (md.uid(), md.gid());
+        let chmod = |p: &Path, mode| fs::set_permissions(p, fs::Permissions::from_mode(mode));
+        for dir in [&base, &base.join("a"), &base.join("a/b")] {
+            chmod(dir, 0o755).unwrap();
+        }
+        // A user who owns nothing here and is in no group of these directories. (The
+        // directories above the temporary one are the host's: only ours are looked at.)
+        let (other, other_gid) = (me.wrapping_add(4242).max(1), my_gid.wrapping_add(4242));
+        let below_base = |found: Option<PathBuf>| found.filter(|p| p.starts_with(&base));
+        let find = |uid, gid| below_base(movable_ancestor(&mount, uid, gid).unwrap());
+
+        assert_eq!(find(other, other_gid), None);
+        assert_eq!(movable_ancestor(&mount, 0, 0).unwrap(), None, "root");
+        // The parent of the mount point may be writable: a mount point cannot be renamed.
+        chmod(&base.join("a/b"), 0o777).unwrap();
+        assert_eq!(find(other, other_gid), None);
+        // A writable directory above it: its child can be renamed.
+        chmod(&base.join("a"), 0o777).unwrap();
+        assert_eq!(find(other, other_gid), Some(base.join("a/b")));
+        // Sticky: only the owner of the child (or of the directory) may.
+        chmod(&base.join("a"), 0o1777).unwrap();
+        assert_eq!(find(other, other_gid), None);
+        // Group-writable counts for the user's group only.
+        chmod(&base.join("a"), 0o775).unwrap();
+        assert_eq!(find(other, other_gid), None);
+        assert_eq!(find(other, my_gid), Some(base.join("a/b")));
+        // The owner of the tree can rename anything in it (unless it is root's).
+        if me != 0 {
+            chmod(&base.join("a"), 0o755).unwrap();
+            let found = movable_ancestor(&mount, me, my_gid).unwrap().unwrap();
+            assert!(
+                base.starts_with(&found) || found.starts_with(&base),
+                "{found:?}"
+            );
+        }
+        // A symlink on the way is resolved, not trusted.
+        std::os::unix::fs::symlink(base.join("a"), base.join("link")).unwrap();
+        chmod(&base.join("a"), 0o777).unwrap();
+        let via = movable_ancestor(&base.join("link/b/mount"), other, other_gid).unwrap();
+        assert_eq!(below_base(via), Some(base.join("a/b")));
     }
 
     #[test]

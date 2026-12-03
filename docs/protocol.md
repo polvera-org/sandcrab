@@ -817,14 +817,27 @@ programs it runs that way.
 | `env?` | Environment of `serve` and the tools, over `PATH`, `HOME`, `USER`, `LOGNAME`. Nothing of the caller's environment is kept |
 | `log_file?` | Log of `serve`. Default `/tmp/crabd-serve.log`, mode `0600` |
 
-It starts `crabd serve` in its own session, waits until the listener is bound (at most 10 s),
-prints `{"serve_pid", "uid", "gid"}` on stdout and exits 0. Any failure exits 1 with the reason
+It starts `crabd serve` in its own session and with `/` as its working directory, waits
+until the listener is bound (at most 10 s), prints `{"serve_pid", "uid", "gid"}` on stdout
+and exits 0. Any failure exits 1 with the reason
 on stderr, including the end of the log when `serve` did not come up.
 
 `crabd seal <path>...` makes each directory read-only for every user: a bind mount over
 itself, remounted `ro,nosuid,nodev` (and `noexec` where it already was). A write then fails
 with `EROFS`. The backend runs it after the import of a read-only mount and before the first
 tool call. Undoing it needs `CAP_SYS_ADMIN`. Linux only.
+
+A bind mount covers a path, not the directory beneath it, so two things keep the seal whole:
+
+- No process of the sandbox user holds the directory from before the seal. The only such
+  process is `crabd serve`: it runs in `/`, not in `default_cwd` (which may be the sealed
+  directory or lie in it), and keeps no descriptor of a sync root after an import. Tools and
+  programs get their working directory per call, after the seal.
+- `seal` exits 1 for a directory with an ancestor, above its parent, that the directory's
+  owner may rename (a writable, non-sticky grandparent, for example a read-only mount two
+  levels into a read-write one): renaming it would move the sealed mount away and leave room
+  for a writable directory at the old path. The mount point itself cannot be renamed or
+  removed, so a read-only mount directly inside a read-write one is fine.
 
 ## `init.*` control contract (microVMs)
 
