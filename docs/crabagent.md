@@ -332,6 +332,178 @@ project instructions: /work/kit/CLAUDE.md (truncated: first 32.0 KiB of 51.4 KiB
   starts in that run (after `/reset`).
 - Workspaces mounted by name (`-w`, `--mount`) are not searched.
 
+## ACP mode
+
+`crabagent acp` is the same agent behind the [Agent Client Protocol](https://agentclientprotocol.com)
+(version 1): a host program (an editor, an orchestrator) starts the process and speaks
+newline-delimited JSON-RPC 2.0 on its stdin and stdout. Stdout carries protocol messages
+only; logs go to stderr. One process serves one client and any number of sessions; each
+session has its own sandbox, created when the session is opened and destroyed when it is
+closed, when stdin ends, or on SIGTERM / SIGINT / SIGHUP (exit code 128 + signal).
+
+### Launching it
+
+```sh
+crabagent --backend docker --template base acp
+```
+
+The backend is explicit, by `--backend` or `SANDCRAB_BACKEND`: without one the process
+exits with an error before it reads a message. It never picks one. Docker and libkrun can
+mount a session's directories; Firecracker cannot (block volumes only), and `session/new`
+says so.
+
+Everything can come from the environment, so a host that passes an exact environment and no
+secret on the command line needs only `crabagent acp`:
+
+| Variable | Meaning |
+| :--- | :--- |
+| `ANTHROPIC_API_KEY` | Required to open a session. Read from the environment only: ACP mode looks for no `.env` file |
+| `ANTHROPIC_BASE_URL` | Another API endpoint (a proxy, a test double) |
+| `SANDCRAB_BACKEND` | `docker` or `libkrun` |
+| `SANDCRAB_HOME` | State root (template pins, artifacts, journals). Default `~/.sandcrab` |
+| `CRABAGENT_SESSIONS_DIR` | Where session journals go, when they should not live under the state root (a per-run directory, say). Default `<state root>/agent/sessions` |
+| `CRABAGENT_MODEL` | The model a new session starts with |
+| `CRABAGENT_EFFORT` | Effort, as for the CLI |
+| `CRABAGENT_ACP_MODE` | The mode a session starts in: `ask` (default) or `auto` |
+| `CRABAGENT_PERMISSION_TIMEOUT_SECS` | How long the client has to answer a permission request (default 600) |
+| `SANDCRAB_CRABD` | Host path of the static `crabd` |
+| `RUST_LOG` | Log filter for stderr |
+
+`--template`, `--templates-dir`, `--network`, `--env`, `--max-turns`, `--max-tokens` and
+`--crabd` go before `acp` and mean what they mean for the CLI. The workspace, mount, port,
+prompt and resume flags are not used: sessions say what they need.
+
+### Sessions and their directories
+
+`session/new` takes `cwd`, `additionalDirectories`, `mcpServers` and an optional
+`systemPrompt` in `append` mode (its text is added after the agent's own system prompt).
+
+- Every directory must be absolute and exist. Paths are made canonical (symlinks resolved)
+  and mounted **at the same path** inside the sandbox, so a path means the same thing to the
+  client and to the model. `cwd` is the working directory.
+- All of them are read-write, except those listed in `_meta.sandcrab.readOnlyDirectories`
+  (a list of paths that are also in `additionalDirectories`). `cwd` cannot be read-only.
+- A directory inside another one of the session is covered by that mount when both have the
+  same mode. Different modes cannot nest: that request is refused, not quietly widened.
+- Nothing else of the host is visible, and the state root can never be mounted. At most 16
+  mounts.
+- `AGENTS.md` / `CLAUDE.md` of these directories are loaded as [project instruction
+  files](#project-instruction-files), as on the command line.
+- The sandbox starts in the background: `session/new` answers at once, and the first tool
+  call waits for it. A sandbox that cannot start fails the running prompt with an error
+  (`data.kind` = `sandbox_unavailable`), and every later one.
+
+Sessions are journaled like CLI sessions. `session/resume` continues one by id in a new
+sandbox, without output; `session/load` does the same and first replays the conversation as
+`user_message_chunk`, `agent_message_chunk`, `agent_thought_chunk` and tool call updates.
+Both take the same parameters as `session/new` plus `sessionId`; the directories given are
+the ones mounted (the stored ones are not consulted), and the system prompt is built again
+from them. One process at a time holds a session: a second one is refused.
+
+### Modes and permissions
+
+| Mode | Behaviour |
+| :--- | :--- |
+| `ask` (default) | Before a call that can change something, the client gets `session/request_permission` |
+| `auto` | Every call runs without asking |
+
+The mode is reported in `modes.currentModeId` of the session answers, set with
+`session/set_mode` (answered with `{}` after a `current_mode_update` notification, also when
+the mode did not change) or with the `mode` config option, and never changes by itself.
+
+In `ask`, these never ask: `file_read`, `list_dir`, `glob`, `grep`, `process_poll`,
+`process_list`, `download`. Everything else does: `bash`, `file_write`, `file_edit`,
+`file_delete`, `file_move`, `process_start`, `process_stdin`, `process_kill`, `upload`, and
+every MCP tool. The request names a call that was already announced (`tool_call`, status
+`pending`) and repeats its title, kind, locations, diff and raw input. The options are
+`allow_once`, `allow_always` (that tool, for the rest of the session) and `reject_once`.
+A rejection, a `cancelled` outcome, an error answer or no answer within the time limit
+all mean the call is not run: the model gets a `permission_denied` error result and the turn
+goes on. An allowed call moves to `in_progress`.
+
+Permissions decide what runs; the sandbox decides what a run can reach. `auto` inside a
+sandbox with one read-write directory is still confined to that directory.
+
+### Config options
+
+`session/set_config_option` with `configId` `model` switches the model from the next
+request on and answers with all `configOptions`, the new `currentValue` among them. Any
+well-formed model id is accepted (the list offered is a suggestion; the provider decides).
+`configId` `mode` is the same as `session/set_mode`.
+
+### What a prompt produces
+
+| Update | When |
+| :--- | :--- |
+| `agent_message_chunk`, `agent_thought_chunk` | Text and thinking as they stream, with a `messageId` per block |
+| `tool_call` | A call starts: `toolCallId`, `title`, `kind`, `status`, `locations`, `rawInput`, for edits a `diff` in `content`, the tool's name in `_meta.sandcrab.toolName` |
+| `tool_call_update` | `in_progress` after an approval; `completed` or `failed` with the output as text `content` and as `rawOutput` |
+| `usage_update` | After every model request: `used` (tokens in context), `size` (the window), `cost` |
+| `current_mode_update` | After `session/set_mode` |
+
+Kinds: `execute` (`bash`, `process_*`), `read` (`file_read`, `list_dir`, `download`), `edit`
+(`file_write`, `file_edit`, `upload`), `delete`, `move`, `search` (`glob`, `grep`), `other`
+(MCP tools). An edit's diff is the replaced fragment (`oldText` → `newText`), not the whole
+file; a new file has `oldText: null`. Long values are cut. Every call that starts ends
+exactly once, also when its turn is cancelled (`failed`).
+
+`cost.amount` (USD) is the cost of the **whole session**, earlier runs of a resumed session
+included; `_meta.sandcrab.runCostUsd` is the cost since this process started. A model
+without a known price gets no `cost`.
+
+The `session/prompt` answer carries `stopReason` and the turn's token `usage`:
+
+| Turn ends | Answer |
+| :--- | :--- |
+| The model finished | `end_turn` |
+| `--max-turns` model requests used up | `max_turn_requests` |
+| The model refused | `refusal` |
+| `session/cancel` | `cancelled` |
+| The API rejects the key | JSON-RPC error `-32000` (authentication required) |
+| Another model failure, or the sandbox is lost | JSON-RPC error `-32603`, `data.kind` = `model_error` / `sandbox_lost` |
+
+A prompt is text, embedded text resources and resource links. One prompt runs per session
+at a time; a second one is refused with `-32600`.
+
+### MCP servers
+
+`mcpServers` entries of type `http` (streamable HTTP) are connected when the session opens:
+`initialize`, then `tools/list`. Their tools are offered to the model as
+`mcp__<server>__<tool>` next to the sandbox tools, and run from the agent process, not from
+the sandbox (a sandbox without network still reaches them). A server that cannot be reached
+or refuses the credentials fails `session/new`. Results are text, cut at 64 KiB; images and
+other content are named, not passed on.
+
+The configured headers (a bearer token) are sent to that server and nowhere else: they are
+in no log line, error, update or journal, redirects are not followed, and a result that
+quotes a header value is scrubbed before the model or the client sees it.
+
+Not supported: stdio and legacy SSE servers (refused by name with `-32602`), server-initiated
+requests (sampling, elicitation, roots), the listening stream and so `tools/list_changed`,
+resuming a broken event stream, re-initializing after the server forgets the session (HTTP
+404), OAuth.
+
+### What is and is not implemented
+
+| Method | State |
+| :--- | :--- |
+| `initialize` | Yes. Protocol version 1; no `authMethods` (the key comes from the environment) |
+| `session/new`, `session/resume`, `session/load`, `session/close` | Yes |
+| `session/set_mode`, `session/set_config_option` | Yes (`mode`, `model`) |
+| `session/prompt`, `session/cancel`, `$/cancel_request` (for a prompt) | Yes |
+| `session/request_permission` (agent → client) | Yes |
+| `session/list`, `session/fork`, `session/delete` | No |
+| `authenticate` | No |
+| `fs/*`, `terminal/*` (agent → client) | Not used: files and commands live in the sandbox |
+| Image and audio prompts, `plan` and `available_commands_update` updates | No |
+
+Unknown methods get `-32601`, malformed lines `-32700`, anything before `initialize`
+`-32600`, an unknown session `-32002`; unknown notifications are ignored.
+
+Known limit: the sandbox is destroyed by this process. If it is killed with SIGKILL, a
+libkrun microVM ends with it (stdin lifeline), a Docker container does not and has to be
+removed by the operator (`sandcrab` lists it). Give the process a moment after SIGTERM.
+
 ## How it works
 
 - **Engine and front end.** The conversation lives in a session engine
@@ -416,6 +588,8 @@ From [bench/live-check.md](bench/live-check.md) (Docker on a 2-vCPU VPS, model
 cargo test -p sandcrab-agent                                  # unit tests, the engine on a fake model and a fake executor, the session on core's fake backend
 cargo test -p sandcrab-agent --test sessions                  # the session store: journal round trip, a journal cut by a crash, resume, mounts, instruction files
 cargo test -p sandcrab-agent --test engine harness_overhead -- --nocapture   # harness overhead numbers, no model and no sandbox
+cargo test -p sandcrab-agent --test acp                       # ACP mode: the built binary on pipes, a loopback model and MCP server, a scripted executor
+cargo test -p sandcrab-agent --test acp -- --ignored          # ACP mode on a real Docker sandbox
 cargo test -p sandcrab-agent --test docker_e2e -- --ignored   # fake LLM against a real Docker sandbox
 cargo test -p sandcrab-agent --test libkrun_e2e -- --ignored  # fake LLM in a libkrun microVM, host dir over virtio-fs
 ```
