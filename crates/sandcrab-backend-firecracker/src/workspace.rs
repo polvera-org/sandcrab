@@ -1,8 +1,9 @@
 //! Workspace drives (design §5): the host directory stays the source of truth.
 //!
 //! - **Attach** ([`build_image`]): pack the host tree into a `sandcrab-tar-v1`-style tar
-//!   ([`pack_dir`]: symlinks stored not followed, special files skipped, setuid/setgid
-//!   dropped, ownership normalised to the guest user) and `mke2fs -d` it into an ext4 image.
+//!   ([`pack_dir`], the shared packer of `sandcrab-archive`: symlinks stored not followed,
+//!   special files skipped, setuid/setgid dropped, ownership normalised to the guest user)
+//!   and `mke2fs -d` it into an ext4 image.
 //!   Read-only images are cached per (generation, tree fingerprint, owner)
 //!   ([`cached_ro_image`]) and shared by every sandbox that mounts that generation.
 //! - **Sync-back** ([`receive_export`] + [`commit`]): the guest streams the rw tree back over
@@ -19,7 +20,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use sandcrab_core::archive::{UnpackLimits, UnpackStats, unpack_safe};
+use sandcrab_core::archive::{
+    IgnoreSet, PackOptions, UnpackLimits, UnpackStats, pack_tree_with, unpack_safe,
+};
 use sandcrab_core::{Result, SandboxError, WorkspaceBacking};
 use sandcrab_protocol::init::archive::{DIR_PERMISSION_MASK, PERMISSION_MASK};
 use sha2::{Digest, Sha256};
@@ -48,92 +51,30 @@ impl PackStats {
     }
 }
 
-/// Pack the tree under `root` (not included itself) into a tar on `w`, with every entry
-/// owned by `owner`. Never follows symlinks; stays on `root`'s filesystem; deterministic
-/// (byte-ordered pre-order walk).
-pub fn pack_dir<W: Write>(root: &Path, owner: (u32, u32), w: W) -> io::Result<PackStats> {
-    let root_md = fs::symlink_metadata(root)?;
-    if !root_md.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} is not a directory", root.display()),
-        ));
-    }
-    let dev = root_md.dev();
-    let mut stats = PackStats::default();
-    let mut tar = tar::Builder::new(w);
-    tar.mode(tar::HeaderMode::Complete);
-    let mut stack: Vec<(PathBuf, PathBuf)> = Vec::new();
-    push_children(root, Path::new(""), &mut stack)?;
-    while let Some((rel, abs)) = stack.pop() {
-        let md = match fs::symlink_metadata(&abs) {
-            Ok(md) => md,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        if md.dev() != dev {
-            stats.skipped += 1;
-            continue;
-        }
-        let ft = md.file_type();
-        let mut h = tar::Header::new_gnu();
-        h.set_uid(u64::from(owner.0));
-        h.set_gid(u64::from(owner.1));
-        h.set_mtime(u64::try_from(md.mtime()).unwrap_or(0));
-        if ft.is_dir() {
-            h.set_entry_type(tar::EntryType::Directory);
-            h.set_mode(md.mode() & DIR_PERMISSION_MASK);
-            h.set_size(0);
-            tar.append_data(&mut h, &rel, io::empty())?;
-            stats.dirs += 1;
-            match push_children(&abs, &rel, &mut stack) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        } else if ft.is_symlink() {
-            let target = match fs::read_link(&abs) {
-                Ok(t) => t,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            h.set_entry_type(tar::EntryType::Symlink);
-            h.set_mode(0o777);
-            h.set_size(0);
-            tar.append_link(&mut h, &rel, &target)?;
-            stats.symlinks += 1;
-        } else if ft.is_file() {
-            let file = match File::open(&abs) {
-                Ok(f) => f,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            let size = md.len();
-            h.set_entry_type(tar::EntryType::Regular);
-            h.set_mode(md.mode() & PERMISSION_MASK);
-            h.set_size(size);
-            // Exactly `size` bytes even if the file changes underneath (zero-pad / truncate).
-            let reader = file.take(size).chain(io::repeat(0)).take(size);
-            tar.append_data(&mut h, &rel, reader)?;
-            stats.files += 1;
-            stats.bytes += size;
-        } else {
-            stats.skipped += 1;
+impl From<sandcrab_core::archive::PackStats> for PackStats {
+    fn from(s: sandcrab_core::archive::PackStats) -> Self {
+        Self {
+            dirs: s.dirs,
+            files: s.files,
+            symlinks: s.symlinks,
+            bytes: s.bytes,
+            skipped: s.skipped_special + s.skipped_other_fs,
         }
     }
-    tar.into_inner()?.flush()?;
-    Ok(stats)
 }
 
-fn push_children(abs: &Path, rel: &Path, stack: &mut Vec<(PathBuf, PathBuf)>) -> io::Result<()> {
-    let mut names: Vec<_> = fs::read_dir(abs)?
-        .map(|e| e.map(|e| e.file_name()))
-        .collect::<io::Result<_>>()?;
-    names.sort();
-    for name in names.into_iter().rev() {
-        stack.push((rel.join(&name), abs.join(&name)));
-    }
-    Ok(())
+/// Pack the tree under `root` (not included itself) into a tar on `w`, with every entry
+/// owned by `owner`. Never follows symlinks; stays on `root`'s filesystem; deterministic
+/// (byte-ordered pre-order walk). This is the shared packer (`sandcrab-archive`) with an
+/// owner; unlike a guest export it keeps a `lost+found` at the root, which on the host is
+/// ordinary content.
+pub fn pack_dir<W: Write>(root: &Path, owner: (u32, u32), w: W) -> io::Result<PackStats> {
+    let opts = PackOptions {
+        owner: Some(owner),
+        include_root_lost_found: true,
+        ..PackOptions::default()
+    };
+    pack_tree_with(root, &opts, w).map(Into::into)
 }
 
 /// Cheap change detector for a tree: entry count, total size, newest mtime/ctime (ns),
@@ -493,6 +434,22 @@ fn exchange(_a: &Path, _b: &Path) -> io::Result<()> {
 /// `lstat`, a symlink or file in the way of a directory is removed first, and recursion only
 /// enters real directories.
 pub fn mirror_apply(staging: &Path, target: &Path) -> io::Result<()> {
+    mirror_apply_ignoring(staging, target, &IgnoreSet::empty())
+}
+
+/// [`mirror_apply`] that leaves every path `ignore` matches (relative to `target`) exactly
+/// as it is on the host: it is not deleted when staging lacks it, and not written when
+/// staging has it. So a host `node_modules` that never went into the sandbox survives the
+/// way back, and a guest cannot place a file at an ignored path.
+///
+/// A host directory the guest deleted keeps the ignored paths beneath it (and so stays).
+/// A host directory the guest replaced by a file or symlink cannot keep them: that is an
+/// error, and the host directory is left in place.
+pub fn mirror_apply_ignoring(staging: &Path, target: &Path, ignore: &IgnoreSet) -> io::Result<()> {
+    mirror_level(staging, target, Path::new(""), ignore)
+}
+
+fn mirror_level(staging: &Path, target: &Path, rel: &Path, ignore: &IgnoreSet) -> io::Result<()> {
     let names: BTreeSet<_> = fs::read_dir(staging)?
         .map(|e| e.map(|e| e.file_name()))
         .collect::<io::Result<_>>()?;
@@ -500,15 +457,23 @@ pub fn mirror_apply(staging: &Path, target: &Path) -> io::Result<()> {
     for e in fs::read_dir(target)? {
         let e = e?;
         if !names.contains(&e.file_name()) {
-            remove_any(&e.path())?;
+            remove_unignored(&e.path(), &rel.join(e.file_name()), ignore)?;
         }
     }
     // 2. Add / replace.
     for name in &names {
         let s = staging.join(name);
         let t = target.join(name);
+        let child_rel = rel.join(name);
         let smd = fs::symlink_metadata(&s)?;
         let tmd = fs::symlink_metadata(&t).ok();
+        if ignore.matches(&child_rel, smd.is_dir())
+            || tmd
+                .as_ref()
+                .is_some_and(|md| ignore.matches(&child_rel, md.is_dir()))
+        {
+            continue;
+        }
         if smd.is_dir() {
             match tmd {
                 Some(md) if md.is_dir() => {}
@@ -518,14 +483,18 @@ pub fn mirror_apply(staging: &Path, target: &Path) -> io::Result<()> {
                 }
                 None => fs::create_dir(&t)?,
             }
-            mirror_apply(&s, &t)?;
+            mirror_level(&s, &t, &child_rel, ignore)?;
             fs::set_permissions(
                 &t,
                 fs::Permissions::from_mode(smd.mode() & DIR_PERMISSION_MASK),
             )?;
         } else {
-            if tmd.is_some_and(|md| md.is_dir()) {
-                fs::remove_dir_all(&t)?;
+            if tmd.is_some_and(|md| md.is_dir()) && !remove_unignored(&t, &child_rel, ignore)? {
+                return Err(io::Error::other(format!(
+                    "`{}` is no longer a directory in the sandbox, but the host directory \
+                     holds ignored paths",
+                    child_rel.display()
+                )));
             }
             match fs::rename(&s, &t) {
                 Ok(()) => {}
@@ -561,13 +530,30 @@ fn copy_entry(s: &Path, t: &Path, smd: &fs::Metadata) -> io::Result<()> {
     fs::rename(&tmp, t)
 }
 
-fn remove_any(p: &Path) -> io::Result<()> {
+/// Remove `p` (at `rel` beneath the mirror root) except what `ignore` matches; `false` when
+/// something was kept, and with it every directory above it. Never follows a symlink.
+fn remove_unignored(p: &Path, rel: &Path, ignore: &IgnoreSet) -> io::Result<bool> {
     let md = fs::symlink_metadata(p)?;
-    if md.is_dir() {
-        fs::remove_dir_all(p)
-    } else {
-        fs::remove_file(p)
+    if ignore.matches(rel, md.is_dir()) {
+        return Ok(false);
     }
+    if !md.is_dir() {
+        fs::remove_file(p)?;
+        return Ok(true);
+    }
+    if ignore.is_empty() {
+        fs::remove_dir_all(p)?;
+        return Ok(true);
+    }
+    let mut emptied = true;
+    for e in fs::read_dir(p)? {
+        let e = e?;
+        emptied &= remove_unignored(&e.path(), &rel.join(e.file_name()), ignore)?;
+    }
+    if emptied {
+        fs::remove_dir(p)?;
+    }
+    Ok(emptied)
 }
 
 pub(crate) fn create_private_dir_all(p: &Path) -> Result<()> {
@@ -957,6 +943,127 @@ mod tests {
             Path::new("../elsewhere")
         );
         assert!(!staging.exists());
+    }
+
+    fn ignore_tree(dir: &Path) -> (PathBuf, PathBuf) {
+        let target = dir.join("host");
+        let staging = dir.join("staging");
+        fs::create_dir_all(target.join("node_modules/pkg")).unwrap();
+        fs::write(target.join("node_modules/pkg/index.js"), "host dep").unwrap();
+        fs::create_dir_all(target.join("gone/node_modules")).unwrap();
+        fs::write(target.join("gone/node_modules/kept.js"), "kept").unwrap();
+        fs::write(target.join("gone/deleted.txt"), "x").unwrap();
+        fs::create_dir_all(target.join("gone/sub")).unwrap();
+        fs::write(target.join("gone/sub/deleted.txt"), "x").unwrap();
+        fs::create_dir_all(target.join("src")).unwrap();
+        fs::write(target.join("src/old.rs"), "old").unwrap();
+        fs::write(target.join("src/debug.log"), "host log").unwrap();
+        fs::write(target.join("stale.txt"), "x").unwrap();
+
+        fs::create_dir_all(staging.join("src")).unwrap();
+        fs::write(staging.join("src/new.rs"), "new").unwrap();
+        (staging, target)
+    }
+
+    #[test]
+    fn mirror_apply_leaves_ignored_host_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let (staging, target) = ignore_tree(dir.path());
+        let ignore = IgnoreSet::new(["**/node_modules/", "**/*.log"]).unwrap();
+        mirror_apply_ignoring(&staging, &target, &ignore).unwrap();
+        // Ignored host paths survive although the sandbox never had them.
+        assert_eq!(
+            fs::read_to_string(target.join("node_modules/pkg/index.js")).unwrap(),
+            "host dep"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("src/debug.log")).unwrap(),
+            "host log"
+        );
+        // Beneath a directory the sandbox deleted: the ignored part stays, the rest goes.
+        assert_eq!(
+            fs::read_to_string(target.join("gone/node_modules/kept.js")).unwrap(),
+            "kept"
+        );
+        assert!(!target.join("gone/deleted.txt").exists());
+        assert!(!target.join("gone/sub").exists());
+        // Everything else mirrors as before.
+        assert!(!target.join("stale.txt").exists());
+        assert!(!target.join("src/old.rs").exists());
+        assert_eq!(
+            fs::read_to_string(target.join("src/new.rs")).unwrap(),
+            "new"
+        );
+
+        // Without the ignore list the same apply deletes them: the default is unchanged.
+        let dir = tempfile::tempdir().unwrap();
+        let (staging, target) = ignore_tree(dir.path());
+        mirror_apply(&staging, &target).unwrap();
+        assert!(!target.join("node_modules").exists());
+        assert!(!target.join("gone").exists());
+        assert!(!target.join("src/debug.log").exists());
+    }
+
+    /// A guest that ignores the ignore list cannot write to an ignored host path.
+    #[test]
+    fn mirror_apply_does_not_write_ignored_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("host");
+        let staging = dir.path().join("staging");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(target.join("node_modules")).unwrap();
+        fs::write(target.join("node_modules/dep.js"), "host").unwrap();
+        fs::create_dir_all(target.join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        // The host has a symlink at an ignored name; the guest sends a directory there.
+        symlink(&outside, target.join("cache")).unwrap();
+
+        fs::create_dir_all(staging.join("node_modules")).unwrap();
+        fs::write(staging.join("node_modules/dep.js"), "guest").unwrap();
+        fs::write(staging.join("node_modules/evil.js"), "guest").unwrap();
+        fs::create_dir_all(staging.join("src")).unwrap();
+        fs::write(staging.join("src/app.log"), "guest log").unwrap();
+        fs::write(staging.join("src/ok.rs"), "ok").unwrap();
+        fs::create_dir_all(staging.join("cache")).unwrap();
+        fs::write(staging.join("cache/inside"), "guest").unwrap();
+
+        let ignore = IgnoreSet::new(["node_modules/", "**/*.log", "cache"]).unwrap();
+        mirror_apply_ignoring(&staging, &target, &ignore).unwrap();
+        assert_eq!(
+            fs::read_to_string(target.join("node_modules/dep.js")).unwrap(),
+            "host"
+        );
+        assert!(!target.join("node_modules/evil.js").exists());
+        assert!(!target.join("src/app.log").exists());
+        assert_eq!(fs::read_to_string(target.join("src/ok.rs")).unwrap(), "ok");
+        assert!(
+            fs::symlink_metadata(target.join("cache"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "ignored host symlink untouched"
+        );
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0, "not followed");
+    }
+
+    #[test]
+    fn mirror_apply_refuses_to_drop_ignored_paths_for_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("host");
+        let staging = dir.path().join("staging");
+        fs::create_dir_all(target.join("web/node_modules")).unwrap();
+        fs::write(target.join("web/node_modules/dep.js"), "host").unwrap();
+        fs::write(target.join("web/index.html"), "x").unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("web"), "now a file").unwrap();
+        let ignore = IgnoreSet::new(["**/node_modules/"]).unwrap();
+        let err = mirror_apply_ignoring(&staging, &target, &ignore).unwrap_err();
+        assert!(err.to_string().contains("holds ignored paths"), "{err}");
+        assert_eq!(
+            fs::read_to_string(target.join("web/node_modules/dep.js")).unwrap(),
+            "host"
+        );
+        assert!(target.join("web").is_dir());
     }
 
     #[test]
