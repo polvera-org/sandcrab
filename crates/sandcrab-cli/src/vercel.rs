@@ -88,11 +88,10 @@ fn crabd(config: &VercelConfig, bad: Status) -> Line {
         Err(e) => line(NAME, bad, e.to_string()),
         Ok(CrabdSource::Image) => line(
             NAME,
-            Status::Warn,
+            Status::Ok,
             format!(
-                "image mode: every image of [vercel.images] must carry crabd at {IMAGE_CRABD}. \
-                 Not verified against the provider yet; `crabd = \"upload\"` with crabd_path \
-                 and crabd_sha256 is the proven mode"
+                "image mode: every image of [vercel.images] must carry crabd from this build \
+                 at {IMAGE_CRABD} (templates/push-vercel.sh); its version is checked at spawn"
             ),
         ),
         Ok(CrabdSource::Upload { path, sha256 }) => match std::fs::read(&path) {
@@ -307,14 +306,11 @@ pub async fn doctor(g: &Global, r: &mut Report) {
     let env_token = std::env::var(TOKEN_ENV).ok();
     let lines = checks(&config, &templates, env_token.as_deref(), bad).await;
     // What stops a spawn of any template. A template without an image stops only its own
-    // spawns, and image mode is a warning about what is proven, not a blocker.
-    let image_mode = matches!(config.crabd_source(), Ok(CrabdSource::Image));
+    // spawns.
     let blockers: Vec<&str> = lines
         .iter()
         .filter(|(name, status, _)| {
-            !name.starts_with("vercel:image:")
-                && (*status == Status::Fail
-                    || (*status == bad && !(image_mode && name == "vercel:crabd")))
+            !name.starts_with("vercel:image:") && (*status == Status::Fail || *status == bad)
         })
         .map(|(name, _, _)| name.strip_prefix("vercel:").unwrap_or(name))
         .collect();

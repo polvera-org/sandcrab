@@ -198,11 +198,12 @@ impl fmt::Display for ImageRef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CrabdDelivery {
-    /// The image carries `crabd` at `/opt/sandcrab/crabd` (the pinned template image).
+    /// The image carries `crabd` at `/opt/sandcrab/crabd`: the pinned template image pushed
+    /// by `templates/push-vercel.sh` (verified against the provider on 2026-12-03).
     #[default]
     Image,
     /// Development only: a local `crabd`, checked against its SHA-256 pin, is uploaded into
-    /// every sandbox. As of 2026-12-02 the only mode proven against the provider (risk R13).
+    /// every sandbox, onto the provider's managed image. About 1.4 s more per spawn.
     Upload,
 }
 
