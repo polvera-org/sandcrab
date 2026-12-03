@@ -361,7 +361,8 @@ pub struct ListQuery {
     pub name_prefix: Option<String>,
     /// One `key:value` tag to match.
     pub tag: Option<(String, String)>,
-    /// Page size; the provider's default when `None`.
+    /// Page size, at most [`LIST_PAGE_MAX`] (a larger one is sent as that); the provider's
+    /// default when `None`.
     pub limit: Option<u32>,
 }
 
@@ -577,6 +578,9 @@ const MAX_BODY: usize = 8 * 1024 * 1024;
 const MAX_COMMAND_STREAM: usize = 4 * 1024 * 1024;
 /// A listing that needs more pages than this is not ours.
 const MAX_LIST_PAGES: usize = 1000;
+/// The largest page the provider serves: a `limit` above it is a `400` ("`limit` should be
+/// <= 50", recorded 2026-12-03).
+pub const LIST_PAGE_MAX: u32 = 50;
 /// A retry hint beyond this is treated as this.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
 
@@ -933,7 +937,8 @@ impl VercelClient {
             call = call.query("tags", format!("{key}:{value}"));
         }
         if let Some(limit) = query.limit {
-            call = call.query("limit", limit.to_string());
+            // Never more than the provider serves: a larger page is refused, not cut.
+            call = call.query("limit", limit.min(LIST_PAGE_MAX).to_string());
         }
         if let Some(cursor) = cursor {
             call = call.query("cursor", cursor);
@@ -951,7 +956,7 @@ impl VercelClient {
         let query = ListQuery {
             name_prefix: Some(prefix.to_owned()),
             tag: None,
-            limit: Some(100),
+            limit: Some(LIST_PAGE_MAX),
         };
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;

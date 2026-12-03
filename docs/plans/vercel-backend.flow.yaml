@@ -236,7 +236,14 @@ steps:
       Never on push. At most 5 sandboxes, 10 min each; cleanup by name prefix runs even on failure. Acceptance:
       green twice in a row; spawn without mounts under 2 s and warm call p50 under 30 ms from a host near the
       region; nothing left at the provider afterwards. Verify: SANDCRAB_VERCEL_E2E=1 cargo test
-      -p sandcrab-backend-vercel --test vercel_e2e -- --ignored
+      -p sandcrab-backend-vercel --test vercel_e2e -- --ignored --test-threads=1
+      Run on 2026-12-03 (upload mode on the managed image, Hobby plan): green twice in a row, warm call p50
+      19 to 22 ms, nothing left at the provider; one fix (list pages of at most 50). Still todo because the
+      spawn target is not met: 5.8 to 8.2 s measured through a relay, about 2.8 s in provider calls alone,
+      of which the crabd upload is 1.4 s. It needs image mode (template-image, R13) and a run without the
+      relay. Also open: the workflow has not run on GitHub yet (the vercel-e2e environment and its secrets
+      do not exist), and a crafted archive (`..` entries) cannot come from an honest crabd, so live the
+      attack is a hostile tree. Numbers in docs/ci.md.
 
   - id: ts-e2e
     phase: verify

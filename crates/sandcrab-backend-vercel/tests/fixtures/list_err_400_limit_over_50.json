@@ -1,0 +1,23 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v2/sandboxes?project=<PROJECT_ID>&namePrefix=sc-e2e0000000000000-&sortBy=name&limit=100&teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>"
+    },
+    "body": null
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-length": "86",
+      "content-type": "application/json; charset=utf-8"
+    },
+    "body": {
+      "error": {
+        "code": "bad_request",
+        "message": "Invalid request: `limit` should be <= 50."
+      }
+    }
+  }
+}

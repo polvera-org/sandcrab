@@ -752,8 +752,9 @@ during install (step 2), then notarize the installed binary.
 
 `--backend vercel` runs each sandbox in a microVM at the provider. Nothing runs on this host but
 `sandcrab` itself, so there is no host to harden for it; what it needs is a config file and a token. Design:
-[`design/cloud-backend-vercel.md`](design/cloud-backend-vercel.md). Status: built and tested against a fake
-provider only; the first live run is still to come.
+[`design/cloud-backend-vercel.md`](design/cloud-backend-vercel.md). Status: verified against real sandboxes
+on 2026-12-03 in upload mode on the provider's managed image (the on-demand suite in
+[ci.md](ci.md#live-vercel-e2e-e2e-vercelyml)); image mode is not.
 
 What differs from the local backends:
 
@@ -787,6 +788,8 @@ crabd_sha256 = "<64 hex digits, printed by scripts/build-crabd.sh x86_64>"
 
 [vercel.images]
 # Template name to an image in the provider's registry, pinned by digest (a tag is refused).
+# With crabd = "upload" this can be the provider's managed image: create accepts
+# `vercel/sandbox/universal@sha256:<digest>` and reports the same digest back.
 base = "<repository>@sha256:<64 hex digits>"
 ```
 

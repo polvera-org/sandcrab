@@ -397,6 +397,8 @@ What the real API answered on 2026-12-02 (Hobby plan), which the rows above must
 | Stop | Synchronous: answers `status: stopped` after about 1.5 s; a second stop is `200` again |
 | Delete | `200` with the sandbox; a second delete is `404`. A delete of a running sandbox is accepted and the session is `404` at once, but nothing shows the VM stopped, so destroy keeps stop first |
 | Stopped sandboxes | Stay listed (`status: stopped`) with their name taken until deleted: two from the first spike were still listed a day later. The explicit delete is required |
+| List page size | `limit` above 50 is `400 bad_request` ("`limit` should be <= 50."), without rate limit headers. Found by `e2e-live` on 2026-12-03: the reaper asked for 100 |
+| Image by digest | Create accepts `vercel/sandbox/universal@sha256:…` and reports the same digest (`e2e-live`, 2026-12-03) |
 
 ## 6. Connection lifecycle
 
