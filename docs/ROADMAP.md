@@ -6,14 +6,18 @@ This document captures the detailed technical blueprint for executing Sandcrab a
 
 ## Status
 
-State on branch `feat/sdk-milestone`: Phase 1 (V1) is done, Phase 2 is partly done (the
-libkrun backend, plus the Firecracker backend validated on real KVM), and the server and
-TypeScript SDK milestone, pulled ahead from Phase 3, is done. Execution flows:
+State on branch `feat/vercel-backend`: Phase 1 (V1) is done, Phase 2 is partly done (the
+libkrun backend, plus the Firecracker backend validated on real KVM), the server and
+TypeScript SDK milestone, pulled ahead from Phase 3, is done, and the first cloud backend
+(Vercel Sandbox, issue #3) is built and verified in upload mode.
+Execution flows:
 [`plans/phase-1-mvp.flow.yaml`](plans/phase-1-mvp.flow.yaml),
-[`plans/libkrun-backend.flow.yaml`](plans/libkrun-backend.flow.yaml) and
-[`plans/sdk-milestone.flow.yaml`](plans/sdk-milestone.flow.yaml). Decisions:
+[`plans/libkrun-backend.flow.yaml`](plans/libkrun-backend.flow.yaml),
+[`plans/sdk-milestone.flow.yaml`](plans/sdk-milestone.flow.yaml) and
+[`plans/vercel-backend.flow.yaml`](plans/vercel-backend.flow.yaml). Decisions:
 [ADR 0001](decisions/0001-phase-1-decisions.md), [ADR 0002](decisions/0002-server-and-sdk.md),
-[design/libkrun-backend.md](design/libkrun-backend.md), [design/server-and-sdk.md](design/server-and-sdk.md).
+[design/libkrun-backend.md](design/libkrun-backend.md), [design/server-and-sdk.md](design/server-and-sdk.md),
+[design/cloud-backend-vercel.md](design/cloud-backend-vercel.md).
 
 ### V1 (Phase 1): done
 
@@ -95,19 +99,59 @@ Review: [reviews/sdk-milestone-review.md](reviews/sdk-milestone-review.md).
   and `mac-m2` (server as a child); the adopter's conformance suite through a pilot adapter on
   both backends. Targets (forward 50 MB/s, warm Docker exec p50 30 ms) met on every host.
 
+### Cloud backend on Vercel Sandbox: done in upload mode, three steps open
+
+Guide: [cloud-vercel.md](cloud-vercel.md). Design with its as-built table:
+[design/cloud-backend-vercel.md](design/cloud-backend-vercel.md#as-built-what-changed-against-this-design).
+Review: [reviews/vercel-backend-review.md](reviews/vercel-backend-review.md). Every suite that
+ran on the integrated branch, and what was not verified:
+[reviews/vercel-backend-results.md](reviews/vercel-backend-results.md).
+
+- **`sandcrab-backend-vercel`**: one provider microVM per sandbox, driven by an owned REST
+  client; the same `crabd` protocol over a WebSocket on the sandbox's public port, guarded by a
+  256-bit token per sandbox; egress denied in the create call; `egress_restricted` enforced by
+  the provider's domain allowlist (Rust SDK only); orphans reaped by name prefix. Reports
+  `hardware_isolated = true` and `multi_tenant_safe = true`
+  ([what that rests on](hosting.md#what-multi_tenant_safe--true-rests-on)). Never a fallback.
+- **Workspace sync as a core concept**: a host folder is copied in at spawn and copied back on
+  demand and at destroy, by two native `crabd` verbs. One shared crate, `sandcrab-archive`,
+  packs and unpacks on both sides and treats both directions as hostile. Conflicts are
+  detected, ignored paths and git's control files are never written on the host.
+- **Protocol 0.4** between host and `crabd`: `workspace.import`, `workspace.export`, the
+  feature `workspace.sync`, a start id in `hello`; `crabd serve --ws`, `crabd prepare` and
+  `crabd seal`. A 0.4 host refuses a 0.3 `crabd`.
+- **A control connection that reconnects** (opt-in per backend, vercel only): calls in flight
+  fail with `CONNECTION_LOST` and are never sent again; a dead sandbox becomes `backend_exit`.
+- **Server API 1.1** (serves 1.0 clients): `delivery: "synced"` and `ignore` on a mount,
+  `sandbox.sync`, `sync` on destroy, `mounts_live` / `mounts_synced`, `SYNC_FAILED`,
+  `CONNECTION_LOST`, `mounts_lost`. The TypeScript SDK follows.
+- **Verified**: fmt, clippy and the unit tests of the workspace; the fake-provider suites of
+  the backend, the SDK, the server and the TypeScript SDK; the live e2e against real sandboxes
+  (upload mode, Hobby plan), green on three runs with nothing left at the provider, the last
+  on the integrated branch together with the Docker, Firecracker and libkrun e2e suites; warm
+  tool call p50 17 to 22 ms.
+- **Open** (flow steps not done): `template-image` (no image has been pushed to the provider's
+  registry; it needs a credential that can push, R13), `e2e-live` (a spawn takes 5.8 to 8.2 s
+  in upload mode against a 2 s target, and the manual workflow has never run on GitHub), and
+  `soak` (deferred: it needs a paid plan; nothing is measured at scale).
+
 ### Next
 
 Next milestone candidates, in order:
 
-1. **Python SDK** on the same server API.
-2. **The egress allowlist** and the secret-injection proxy (Phase 3), so `egress_restricted` and
-   `secrets` stop being refused.
-3. **Open items from the milestone's reports**: the review backlog below; `unrestricted` network
+1. **Python SDK** on the same server API (1.1).
+2. **Close the vercel flow**: `template-image`, then `e2e-live` in image mode without a relay,
+   the first run of `e2e-vercel.yml`, and the minimal soak described in the flow step.
+3. **The egress allowlist** and the secret-injection proxy (Phase 3), so `egress_restricted` and
+   `secrets` stop being refused on the local backends, and `egress_restricted` reaches the
+   server API and the TypeScript SDK.
+4. **Open items from the milestone's reports**: the review backlog below; `unrestricted` network
    and the macOS Docker `tcp` transport through the server end to end; a `sandbox.destroyed` with
    reason `backend_exit`; the default log level hides refused connections and sandbox events (F8);
    `doctor --server-config` runs every backend's checks (F9); `doctor --backend libkrun` exits 1
-   for unbuilt templates it does not need; a libkrun systemd unit on Linux; the libkrun netstack
-   e2e on a host whose libkrun has the `net` feature.
+   for unbuilt templates it does not need; a libkrun systemd unit on Linux. (The libkrun netstack
+   e2e did run on `kvm-dedicated` on 2026-12-03, with a libkrun rebuilt from the pinned source with
+   its `net` feature: [reviews/vercel-backend-results.md](reviews/vercel-backend-results.md#rust).)
 
 In progress (flow step `integrity-fixes`): the top three items of the review backlog below
 (R18, N2, N3).
@@ -177,6 +221,14 @@ what `review-fixes` left open:
   to a create like a lost one; a reap by prefix while the server runs, which must know the
   creates in flight so that it does not remove one.
 - **L1 / R13:** verify on a custom image that the default sandbox user has no `sudo`.
+- **Not in the review, found since:** the shipped templates' own resources are refused on
+  vercel (memory is 2048 MiB per vCPU), so every caller passes resources: decide between a
+  per-backend default and a clearer hint; `[vercel] default_vcpu` is read and validated but
+  never used, and is the natural place for that default (with memory following from it).
+  `crabagent` has no `--backend vercel`. The self-test
+  cannot run on vercel (it needs forwards). The risks the soak would have retired are open:
+  R1 (real drops), R5 (quotas, cost), R6 (a connection older than 40 minutes), R9 (a long
+  process and a network blip), R14 (a real `429` body).
 
 Also next:
 
@@ -197,7 +249,8 @@ Also next:
   macOS, Landlock + seccomp + per-sandbox uid on Linux); `tar.zst` transfers,
   `stream_event` output streaming; Tier 3 browser tools.
 - **Phase 3:** the egress allowlist and secret-injection proxy (`egress_restricted` and
-  `secrets` are refused at spawn time until then). `sandcrab-server` and the TypeScript SDK were
+  `secrets` are refused at spawn time until then, except `egress_restricted` on vercel through
+  the Rust SDK). `sandcrab-server` and the TypeScript SDK were
   pulled forward and are done; the Python SDK is next (see Phase 3).
 
 ---
