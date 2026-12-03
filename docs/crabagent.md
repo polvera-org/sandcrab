@@ -1140,7 +1140,8 @@ the watcher it left behind.
 | SIGTERM, SIGINT, SIGHUP or SIGQUIT | The same, exit code 128 + signal, at the latest 8 s after the signal. Also after stdin was closed |
 | `session/cancel` | The turn ends with `cancelled`. A running `bash` is stopped in the sandbox (SIGTERM, 500 ms, SIGKILL to its process tree), a pending permission request is no longer waited for (its call is not run), an MCP call is no longer waited for and its server is sent `notifications/cancelled`. The sandbox and the session stay |
 | SIGKILL (also of the whole process group) | The process destroys nothing. A libkrun microVM ends with it (stdin lifeline of its helper). A Docker container is removed by the orphan watcher, about a second later |
-| The machine loses power, or every process of the user or cgroup is killed at once | A Docker container stays until the next `crabagent acp` on the same state root starts |
+| SIGKILL, then SIGTERM (or SIGHUP, SIGINT, SIGQUIT) to every process of the user | The same: the watcher ignores these signals, removes the container and exits, at the latest 30 s after the agent is gone |
+| The machine loses power, or every process of the user or cgroup gets SIGKILL | A Docker container stays until the next `crabagent acp` on the same state root starts |
 
 **Every way out is bounded: 8 seconds.** The bound holds in every state: a backend that does
 not answer, a signal that arrives after stdin has ended, and a host that stopped reading
@@ -1166,17 +1167,32 @@ as `crabagent reap-on-exit`, in a session of its own (`setsid`), holding the rea
 pipe whose other end only the agent holds. When the agent is gone, however it went, the
 pipe ends, and the watcher removes the containers that carry the agent's pid and start time
 in their owner labels, then exits. A host sees it as a second `crabagent` process per agent
-that outlives the agent by about a second.
+that outlives the agent by about a second, and never by more than 30 seconds.
+
+The contract for a host that cleans up after an agent it killed: **a per-user SIGTERM sweep
+does not stop the cleanup; a per-user SIGKILL sweep does, and then the next start removes
+the container.**
 
 - It is one per agent process, not per session; it sleeps in a read and holds no key, no
   session and no Docker connection until it has work. It is started with a cleared
   environment: `PATH`, `HOME`, `TMPDIR`, `XDG_RUNTIME_DIR`, the `DOCKER_*` variables and
   `SANDCRAB_DOCKER_TRANSPORT`, nothing else.
-- Being in its own session, it survives a kill of the agent's process group. It does not
-  survive a kill of every process of the user or of the cgroup (a systemd unit stopped
-  with `KillMode=control-group`, the container the agent runs in being torn down), and it
-  gives up when Docker does not answer for half a minute. Then the sweep below is what is
-  left.
+- Being in its own session, it survives a kill of the agent's process group.
+- It ignores SIGTERM, SIGHUP, SIGINT and SIGQUIT for its whole life, from before the agent
+  starts its first sandbox. It has one job and ends by itself, so there is nothing these
+  signals could ask of it, and a host that sends SIGTERM to every process the user has
+  left, right after killing the agent, would otherwise stop it in the middle of that job.
+- Its life after the agent is bounded: **30 seconds**, as a hard deadline for the whole
+  process and not per try, also when Docker does not answer. Within it, it retries every
+  5 s. A host never has to kill it; one that waits for the user's processes to be gone
+  waits at most that long.
+- It holds nothing of the agent's that a host could be waiting for: it is not in the
+  agent's process group or session, its working directory is `/`, and it has none of the
+  agent's stdin, stdout or stderr.
+- It does not survive SIGKILL: a SIGKILL to every process of the user or of the cgroup (a
+  systemd unit stopped with `KillMode=control-group` once its stop timeout is over, the
+  container the agent runs in being torn down) ends it like any process. The same holds
+  when Docker does not answer within the 30 s. Then the sweep below is what is left.
 - If it cannot be started, a warning on stderr says so, once, and the agent runs.
 - Its stdout and stderr are not the agent's: a host that waits for the end of the agent's
   pipes does not wait for the watcher.
