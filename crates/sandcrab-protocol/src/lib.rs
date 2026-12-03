@@ -54,6 +54,7 @@ pub mod forward;
 mod framing;
 pub mod init;
 mod params;
+pub mod prepare;
 pub mod process;
 pub mod record;
 mod results;
@@ -76,6 +77,7 @@ pub use framing::{
     read_frame, read_message, write_frame,
 };
 pub use params::*;
+pub use prepare::{PrepareConfig, PrepareResult};
 pub use process::{
     ExecLimits, METHOD_PROCESS_CANCEL, METHOD_PROCESS_OPEN, OutputCap, Overflow,
     ProcessCancelParams, ProcessCancelResult, ProcessExit, ProcessOpenAck, ProcessOpenParams,
