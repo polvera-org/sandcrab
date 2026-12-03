@@ -17,6 +17,16 @@
           "description": "Whether the mount identity is checked again after start (design §6.3).",
           "type": "boolean"
         },
+        "mounts_live": {
+          "default": false,
+          "description": "Whether a mount with `delivery: \"live\"` (the default) is served: the folder is shared with the sandbox. Since 1.1. Absent from a 1.0 server, where `supports_host_dir_mounts` says it.",
+          "type": "boolean"
+        },
+        "mounts_synced": {
+          "default": false,
+          "description": "Whether a mount with `delivery: \"synced\"` is served: the folder is copied in at create and copied back by `sandbox.sync` and `sandbox.destroy`. Since 1.1.",
+          "type": "boolean"
+        },
         "multi_tenant_safe": {
           "type": "boolean"
         },
@@ -39,6 +49,7 @@
           "type": "boolean"
         },
         "supports_host_dir_mounts": {
+          "description": "Whether `mounts` on `sandbox.create` are served at all, live or synced. The exact answer is in `mounts_live` and `mounts_synced`.",
           "type": "boolean"
         },
         "tree_kill": {
@@ -71,6 +82,23 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "ConnectionLostData": {
+      "description": "`data` of `CONNECTION_LOST`.",
+      "properties": {
+        "detail": {
+          "type": "string"
+        },
+        "may_have_run": {
+          "description": "Always true: the call may have run. The server did not send it again.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "detail",
+        "may_have_run"
+      ],
       "type": "object"
     },
     "DestroyByLabelParams": {
@@ -149,8 +177,27 @@
         }
       ]
     },
+    "DestroySync": {
+      "description": "Whether `sandbox.destroy` copies the read-write synced mounts back first.",
+      "oneOf": [
+        {
+          "description": "Copy back first. When that fails the destroy fails with `SYNC_FAILED` and the sandbox stays until its TTL: it holds the only copy of the work.",
+          "enum": [
+            "required"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Destroy without copying back. What the sandbox changed is discarded.",
+          "enum": [
+            "skip"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "DetailData": {
-      "description": "`data` of `UNAVAILABLE`, `POLICY_UNENFORCEABLE` and `CONFLICT`.",
+      "description": "`data` of `UNAVAILABLE`, `POLICY_UNENFORCEABLE`, `CONFLICT` and `SYNC_FAILED`.",
       "properties": {
         "detail": {
           "type": "string"
@@ -386,6 +433,38 @@
       ],
       "type": "object"
     },
+    "LostMount": {
+      "description": "A read-write synced mount whose sandbox ended without a committed copy back. The host folder is intact and as old as the last committed sync.",
+      "properties": {
+        "path": {
+          "description": "The mount's `path`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "MountDelivery": {
+      "description": "How a host folder reaches the sandbox.",
+      "oneOf": [
+        {
+          "description": "Shared with the sandbox: host edits show up during the run.",
+          "enum": [
+            "live"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Copied in at create, copied back by `sandbox.sync` and at `sandbox.destroy`. Never chosen for the client.",
+          "enum": [
+            "synced"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "MountMode": {
       "description": "Read-only or read-write.",
       "enum": [
@@ -422,6 +501,17 @@
       "additionalProperties": false,
       "description": "A host folder in the sandbox, at the same absolute path (design §6).",
       "properties": {
+        "delivery": {
+          "$ref": "#/$defs/MountDelivery",
+          "description": "Absent: `live`, as in 1.0. `live` on a backend without live mounts, or `synced` on one without sync, is `POLICY_UNENFORCEABLE`. Since 1.1; send it only to a server with the feature `sync`."
+        },
+        "ignore": {
+          "description": "Glob patterns, relative to the mount root, of paths that are copied neither in nor back; a trailing `/` means the directory and everything in it. Only with `delivery: \"synced\"`. Since 1.1.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "mode": {
           "$ref": "#/$defs/MountMode"
         },
@@ -433,6 +523,48 @@
       "required": [
         "mode",
         "path"
+      ],
+      "type": "object"
+    },
+    "MountSyncResult": {
+      "description": "The copy back of one mount.",
+      "properties": {
+        "bytes": {
+          "description": "Bytes of file content copied back.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "entries": {
+          "description": "Directories, files and symlinks copied back.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "description": "Why, unless `synced`; else `null`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "files": {
+          "description": "Regular files copied back (0 unless `synced`).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "description": "The mount's `path`.",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/SyncStatus"
+        }
+      },
+      "required": [
+        "bytes",
+        "entries",
+        "files",
+        "path",
+        "status"
       ],
       "type": "object"
     },
@@ -449,6 +581,25 @@
           "description": "Loopback only; forwards are the way out.",
           "enum": [
             "disabled"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "OnConflict": {
+      "description": "What `sandbox.sync` does with a mount whose host folder changed since it was copied in.",
+      "oneOf": [
+        {
+          "description": "Refuse the copy back of that mount (status `conflict`).",
+          "enum": [
+            "refuse"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Copy back anyway: the sandbox's tree replaces the host's.",
+          "enum": [
+            "overwrite"
           ],
           "type": "string"
         }
@@ -817,6 +968,10 @@
       "properties": {
         "sandbox_id": {
           "type": "string"
+        },
+        "sync": {
+          "$ref": "#/$defs/DestroySync",
+          "description": "Absent: `required`. It changes nothing for a sandbox without synced mounts. Since 1.1; send it only to a server with the feature `sync`."
         }
       },
       "required": [
@@ -840,6 +995,13 @@
     "SandboxDestroyed": {
       "description": "`sandbox.destroyed` notification.",
       "properties": {
+        "mounts_lost": {
+          "description": "The synced mounts whose changes were lost with the sandbox. Absent: none. Since 1.1.",
+          "items": {
+            "$ref": "#/$defs/LostMount"
+          },
+          "type": "array"
+        },
         "reason": {
           "$ref": "#/$defs/DestroyReason"
         },
@@ -997,6 +1159,48 @@
         "destroying"
       ],
       "type": "string"
+    },
+    "SandboxSyncParams": {
+      "additionalProperties": false,
+      "description": "`sandbox.sync` params: copy the read-write synced mounts of a running sandbox back to the host. Since 1.1.",
+      "properties": {
+        "on_conflict": {
+          "$ref": "#/$defs/OnConflict",
+          "description": "Absent: `refuse`."
+        },
+        "paths": {
+          "description": "The mounts to copy back, by `path`. Absent: every read-write synced mount.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "sandbox_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sandbox_id"
+      ],
+      "type": "object"
+    },
+    "SandboxSyncResult": {
+      "description": "`sandbox.sync` result: one entry per mount, in mount order. Mounts are independent: one that failed does not undo another that was committed.",
+      "properties": {
+        "mounts": {
+          "items": {
+            "$ref": "#/$defs/MountSyncResult"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "mounts"
+      ],
+      "type": "object"
     },
     "SelftestLine": {
       "description": "One line of a self-test report.",
@@ -1171,7 +1375,7 @@
           "type": "string"
         },
         "backend": {
-          "description": "The backend this server runs: `docker`, `libkrun` or `firecracker`.",
+          "description": "The backend this server runs: `docker`, `libkrun`, `firecracker` or `vercel`.",
           "type": "string"
         },
         "features": {
@@ -1322,6 +1526,32 @@
         }
       ]
     },
+    "SyncStatus": {
+      "description": "How the copy back of one mount ended.",
+      "oneOf": [
+        {
+          "description": "Committed to the host folder.",
+          "enum": [
+            "synced"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Refused: the host folder changed since it was copied in. The host is untouched.",
+          "enum": [
+            "conflict"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Failed. The host is untouched; it can be tried again.",
+          "enum": [
+            "failed"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "TemplateErrorData": {
       "description": "`data` of `TEMPLATE_ERROR`.",
       "properties": {
@@ -1367,12 +1597,18 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2019-09/schema",
-  "api_version": "1.0",
+  "api_version": "1.1",
   "errors": {
     "CONFLICT": {
       "code": -32108,
       "data": {
         "$ref": "#/$defs/DetailData"
+      }
+    },
+    "CONNECTION_LOST": {
+      "code": -32110,
+      "data": {
+        "$ref": "#/$defs/ConnectionLostData"
       }
     },
     "LIMIT_EXCEEDED": {
@@ -1405,6 +1641,12 @@
         "$ref": "#/$defs/Empty"
       }
     },
+    "SYNC_FAILED": {
+      "code": -32109,
+      "data": {
+        "$ref": "#/$defs/DetailData"
+      }
+    },
     "TEMPLATE_ERROR": {
       "code": -32106,
       "data": {
@@ -1433,7 +1675,8 @@
   "features": [
     "forwards",
     "mounts",
-    "selftest"
+    "selftest",
+    "sync"
   ],
   "methods": {
     "forward.attach": {
@@ -1536,6 +1779,15 @@
       },
       "result": {
         "$ref": "#/$defs/SandboxInfo"
+      }
+    },
+    "sandbox.sync": {
+      "kind": "control",
+      "params": {
+        "$ref": "#/$defs/SandboxSyncParams"
+      },
+      "result": {
+        "$ref": "#/$defs/SandboxSyncResult"
       }
     },
     "server.capabilities": {

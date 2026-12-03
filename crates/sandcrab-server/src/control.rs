@@ -11,12 +11,13 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use sandcrab_sdk::protocol::api::{
-    self, ApiError, Capabilities, CapabilitiesParams, DestroyByLabelParams, DestroyByLabelResult,
-    DestroyReason, DetailData, Empty, ForwardInfo, ForwardRejectParams, ForwardServeParams,
-    ForwardServeResult, LimitExceededData, MountMode, MountNotAllowedData, MountSpec, NetworkMode,
-    SandboxCreate, SandboxDestroyParams, SandboxDestroyResult, SandboxDestroyed, SandboxGetParams,
-    SandboxInfo, SandboxListParams, SandboxNotFoundData, SandboxSetTtlParams, SandboxState,
-    ServerHelloParams, ServerHelloResult, TemplateErrorData, TemplateErrorKind, decode_params,
+    self, ApiError, Capabilities, CapabilitiesParams, ConnectionLostData, DestroyByLabelParams,
+    DestroyByLabelResult, DestroyReason, DetailData, Empty, ForwardInfo, ForwardRejectParams,
+    ForwardServeParams, ForwardServeResult, LimitExceededData, MountMode, MountNotAllowedData,
+    MountSpec, NetworkMode, SandboxCreate, SandboxDestroyParams, SandboxDestroyResult,
+    SandboxDestroyed, SandboxGetParams, SandboxInfo, SandboxListParams, SandboxNotFoundData,
+    SandboxSetTtlParams, SandboxState, ServerHelloParams, ServerHelloResult, TemplateErrorData,
+    TemplateErrorKind, decode_params,
 };
 use sandcrab_sdk::protocol::{
     ForwardRefused, ProcessCancelParams, ProtocolError, RpcMessage, RpcRequest, RpcResponse,
@@ -298,12 +299,14 @@ pub(crate) fn map_err(e: SandboxError, template: &str) -> ApiError {
         | SandboxError::TooLarge(_)
         | SandboxError::WorkspaceBusy(_) => invalid(e.to_string()),
         SandboxError::SyncConflict(_) => ApiError::Conflict(detail(&e)),
+        SandboxError::SyncFailed(_) => ApiError::SyncFailed(detail(&e)),
+        SandboxError::ConnectionLost(_) => ApiError::ConnectionLost(ConnectionLostData {
+            detail: e.to_string(),
+            may_have_run: true,
+        }),
         SandboxError::Backend { .. }
         | SandboxError::Unavailable(_)
         | SandboxError::Lost(_)
-        // Their own codes (`CONNECTION_LOST`, `SYNC_FAILED`) come with server API 1.1.
-        | SandboxError::ConnectionLost(_)
-        | SandboxError::SyncFailed(_)
         | SandboxError::Transport(_)
         | SandboxError::Timeout { .. }
         | SandboxError::Io(_) => ApiError::Unavailable(detail(&e)),
@@ -351,10 +354,7 @@ fn to_info(
         mounts: i
             .host_mounts
             .into_iter()
-            .map(|m| MountSpec {
-                path: m.path.display().to_string(),
-                mode: api_mode(m.mode),
-            })
+            .map(|m| MountSpec::new(m.path.display().to_string(), api_mode(m.mode)))
             .collect(),
         forwards: i
             .forwards
@@ -394,6 +394,9 @@ fn capabilities(shared: &Shared, peer: Peer, template: Option<&str>) -> Capabili
         hardware_isolated: caps.hardware_isolated,
         multi_tenant_safe: caps.multi_tenant_safe,
         supports_host_dir_mounts: caps.supports_host_mounts,
+        // Synced mounts are not served yet (no feature `sync`), so every mount is live.
+        mounts_live: caps.supports_host_mounts,
+        mounts_synced: false,
         supports_forwards: caps.supports_forwards,
         tree_kill: if fallback {
             "process_group"
@@ -676,10 +679,7 @@ fn gone(shared: &Shared, peer: Peer, id: SandboxId) {
     shared.hub.notify(
         Some(peer.uid),
         api::NOTIFY_SANDBOX_DESTROYED,
-        &SandboxDestroyed {
-            sandbox_id: id.to_string(),
-            reason: DestroyReason::Destroyed,
-        },
+        &SandboxDestroyed::new(id.to_string(), DestroyReason::Destroyed),
     );
 }
 

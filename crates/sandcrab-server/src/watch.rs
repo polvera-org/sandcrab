@@ -68,10 +68,7 @@ impl Expiries {
                 shared.hub.notify(
                     Some(uid),
                     api::NOTIFY_SANDBOX_DESTROYED,
-                    &SandboxDestroyed {
-                        sandbox_id: id.to_string(),
-                        reason: DestroyReason::Ttl,
-                    },
+                    &SandboxDestroyed::new(id.to_string(), DestroyReason::Ttl),
                 );
             }
         }

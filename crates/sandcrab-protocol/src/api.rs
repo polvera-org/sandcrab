@@ -37,7 +37,14 @@ use crate::{
 };
 
 /// Version of the server API, `"major.minor"`, reported by `server.hello`.
-pub const API_VERSION: &str = "1.0";
+///
+/// 1.1 adds to 1.0, and removes nothing: synced mounts ([`MountSpec::delivery`],
+/// [`MountSpec::ignore`]), [`METHOD_SANDBOX_SYNC`], [`SandboxDestroyParams::sync`],
+/// [`Capabilities::mounts_live`] and [`Capabilities::mounts_synced`], the feature
+/// [`features::SYNC`], the codes [`codes::SYNC_FAILED`] and [`codes::CONNECTION_LOST`], and
+/// [`SandboxDestroyed::mounts_lost`]. Every new field may be absent, and absent means what
+/// 1.0 did.
+pub const API_VERSION: &str = "1.1";
 
 /// Values of [`ServerHelloResult::features`]: optional abilities of the server.
 pub mod features {
@@ -47,8 +54,11 @@ pub mod features {
     pub const MOUNTS: &str = "mounts";
     /// `server.selftest` and the self-test summary in `server.capabilities`.
     pub const SELFTEST: &str = "selftest";
+    /// Synced mounts (`delivery: "synced"` and `ignore` on a mount), `sandbox.sync` and `sync`
+    /// on `sandbox.destroy`. Since 1.1.
+    pub const SYNC: &str = "sync";
     /// Every feature of [`super::API_VERSION`].
-    pub const ALL: &[&str] = &[FORWARDS, MOUNTS, SELFTEST];
+    pub const ALL: &[&str] = &[FORWARDS, MOUNTS, SELFTEST, SYNC];
 }
 
 // Methods on a control connection.
@@ -60,6 +70,8 @@ pub const METHOD_SANDBOX_GET: &str = "sandbox.get";
 pub const METHOD_SANDBOX_LIST: &str = "sandbox.list";
 pub const METHOD_SANDBOX_SET_TTL: &str = "sandbox.set_ttl";
 pub const METHOD_SANDBOX_DESTROY: &str = "sandbox.destroy";
+/// Since 1.1, with the feature [`features::SYNC`].
+pub const METHOD_SANDBOX_SYNC: &str = "sandbox.sync";
 pub const METHOD_SANDBOX_DESTROY_BY_LABEL: &str = "sandbox.destroy_by_label";
 pub const METHOD_PROCESS_CANCEL: &str = crate::METHOD_PROCESS_CANCEL;
 pub const METHOD_FORWARD_SERVE: &str = "forward.serve";
@@ -92,8 +104,15 @@ pub mod codes {
     pub const TEMPLATE_ERROR: i64 = -32106;
     /// The server no longer accepts this.
     pub const SHUTTING_DOWN: i64 = -32107;
-    /// A `process_id` used twice, a sandbox that is being destroyed.
+    /// A `process_id` used twice, a sandbox that is being destroyed, a second sync of a sandbox
+    /// while one runs.
     pub const CONFLICT: i64 = -32108;
+    /// A synced mount could not be copied in or back. The host folder is untouched. After a
+    /// `sandbox.destroy` the sandbox is still there: it holds the only copy. Since 1.1.
+    pub const SYNC_FAILED: i64 = -32109;
+    /// The connection to the sandbox dropped while the call was in flight. The call may have
+    /// run; the server did not send it again. Since 1.1.
+    pub const CONNECTION_LOST: i64 = -32110;
     /// `server.hello` with an `api_version` the server does not serve.
     pub const UNSUPPORTED_VERSION: i64 = crate::codes::UNSUPPORTED_VERSION;
     /// The peer's uid is not allowed. One frame, then close.
@@ -172,7 +191,7 @@ pub struct ServerHelloResult {
     pub api_version: String,
     /// Optional abilities ([`features`]).
     pub features: Vec<String>,
-    /// The backend this server runs: `docker`, `libkrun` or `firecracker`.
+    /// The backend this server runs: `docker`, `libkrun`, `firecracker` or `vercel`.
     pub backend: String,
     pub limits: ServerLimits,
 }
@@ -204,7 +223,18 @@ pub struct Capabilities {
     pub backend: String,
     pub hardware_isolated: bool,
     pub multi_tenant_safe: bool,
+    /// Whether `mounts` on `sandbox.create` are served at all, live or synced. The exact
+    /// answer is in `mounts_live` and `mounts_synced`.
     pub supports_host_dir_mounts: bool,
+    /// Whether a mount with `delivery: "live"` (the default) is served: the folder is shared
+    /// with the sandbox. Since 1.1. Absent from a 1.0 server, where
+    /// `supports_host_dir_mounts` says it.
+    #[serde(default)]
+    pub mounts_live: bool,
+    /// Whether a mount with `delivery: "synced"` is served: the folder is copied in at create
+    /// and copied back by `sandbox.sync` and `sandbox.destroy`. Since 1.1.
+    #[serde(default)]
+    pub mounts_synced: bool,
     pub supports_forwards: bool,
     /// `subreaper` or `process_group` (the named fallback).
     pub tree_kill: String,
@@ -281,6 +311,25 @@ pub enum MountMode {
     ReadWrite,
 }
 
+/// How a host folder reaches the sandbox.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MountDelivery {
+    /// Shared with the sandbox: host edits show up during the run.
+    #[default]
+    Live,
+    /// Copied in at create, copied back by `sandbox.sync` and at `sandbox.destroy`. Never
+    /// chosen for the client.
+    Synced,
+}
+
+impl MountDelivery {
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        *self == Self::Live
+    }
+}
+
 /// A host folder in the sandbox, at the same absolute path (design §6).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -289,6 +338,40 @@ pub struct MountSpec {
     /// guest path.
     pub path: String,
     pub mode: MountMode,
+    /// Absent: `live`, as in 1.0. `live` on a backend without live mounts, or `synced` on one
+    /// without sync, is `POLICY_UNENFORCEABLE`. Since 1.1; send it only to a server with the
+    /// feature `sync`.
+    #[serde(default, skip_serializing_if = "MountDelivery::is_live")]
+    pub delivery: MountDelivery,
+    /// Glob patterns, relative to the mount root, of paths that are copied neither in nor
+    /// back; a trailing `/` means the directory and everything in it. Only with
+    /// `delivery: "synced"`. Since 1.1.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore: Vec<String>,
+}
+
+impl MountSpec {
+    /// A live mount, as every mount of 1.0 is.
+    #[must_use]
+    pub fn new(path: impl Into<String>, mode: MountMode) -> Self {
+        Self {
+            path: path.into(),
+            mode,
+            delivery: MountDelivery::Live,
+            ignore: Vec::new(),
+        }
+    }
+
+    /// A synced mount with its ignore patterns.
+    #[must_use]
+    pub fn synced(path: impl Into<String>, mode: MountMode, ignore: Vec<String>) -> Self {
+        Self {
+            path: path.into(),
+            mode,
+            delivery: MountDelivery::Synced,
+            ignore,
+        }
+    }
 }
 
 /// The sandbox's network.
@@ -479,11 +562,112 @@ fn required_nullable_u64(_: &mut SchemaGenerator) -> Schema {
     .into()
 }
 
+/// Whether `sandbox.destroy` copies the read-write synced mounts back first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DestroySync {
+    /// Copy back first. When that fails the destroy fails with `SYNC_FAILED` and the sandbox
+    /// stays until its TTL: it holds the only copy of the work.
+    #[default]
+    Required,
+    /// Destroy without copying back. What the sandbox changed is discarded.
+    Skip,
+}
+
+impl DestroySync {
+    #[must_use]
+    pub fn is_required(&self) -> bool {
+        *self == Self::Required
+    }
+}
+
 /// `sandbox.destroy` params.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxDestroyParams {
     pub sandbox_id: String,
+    /// Absent: `required`. It changes nothing for a sandbox without synced mounts. Since 1.1;
+    /// send it only to a server with the feature `sync`.
+    #[serde(default, skip_serializing_if = "DestroySync::is_required")]
+    pub sync: DestroySync,
+}
+
+impl SandboxDestroyParams {
+    /// A destroy as in 1.0: synced mounts, if any, are copied back first.
+    #[must_use]
+    pub fn new(sandbox_id: impl Into<String>) -> Self {
+        Self {
+            sandbox_id: sandbox_id.into(),
+            sync: DestroySync::Required,
+        }
+    }
+}
+
+/// What `sandbox.sync` does with a mount whose host folder changed since it was copied in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OnConflict {
+    /// Refuse the copy back of that mount (status `conflict`).
+    #[default]
+    Refuse,
+    /// Copy back anyway: the sandbox's tree replaces the host's.
+    Overwrite,
+}
+
+impl OnConflict {
+    #[must_use]
+    pub fn is_refuse(&self) -> bool {
+        *self == Self::Refuse
+    }
+}
+
+/// `sandbox.sync` params: copy the read-write synced mounts of a running sandbox back to the
+/// host. Since 1.1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxSyncParams {
+    pub sandbox_id: String,
+    /// The mounts to copy back, by `path`. Absent: every read-write synced mount.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
+    /// Absent: `refuse`.
+    #[serde(default, skip_serializing_if = "OnConflict::is_refuse")]
+    pub on_conflict: OnConflict,
+}
+
+/// How the copy back of one mount ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncStatus {
+    /// Committed to the host folder.
+    Synced,
+    /// Refused: the host folder changed since it was copied in. The host is untouched.
+    Conflict,
+    /// Failed. The host is untouched; it can be tried again.
+    Failed,
+}
+
+/// The copy back of one mount.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MountSyncResult {
+    /// The mount's `path`.
+    pub path: String,
+    /// Regular files copied back (0 unless `synced`).
+    pub files: u64,
+    /// Directories, files and symlinks copied back.
+    pub entries: u64,
+    /// Bytes of file content copied back.
+    pub bytes: u64,
+    pub status: SyncStatus,
+    /// Why, unless `synced`; else `null`.
+    pub error: Option<String>,
+}
+
+/// `sandbox.sync` result: one entry per mount, in mount order. Mounts are independent: one
+/// that failed does not undo another that was committed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SandboxSyncResult {
+    pub mounts: Vec<MountSyncResult>,
 }
 
 /// `sandbox.destroy` result.
@@ -648,11 +832,34 @@ pub enum DestroyReason {
     BackendExit,
 }
 
+/// A read-write synced mount whose sandbox ended without a committed copy back. The host
+/// folder is intact and as old as the last committed sync.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct LostMount {
+    /// The mount's `path`.
+    pub path: String,
+}
+
 /// `sandbox.destroyed` notification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SandboxDestroyed {
     pub sandbox_id: String,
     pub reason: DestroyReason,
+    /// The synced mounts whose changes were lost with the sandbox. Absent: none. Since 1.1.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts_lost: Vec<LostMount>,
+}
+
+impl SandboxDestroyed {
+    /// A sandbox that ended with nothing lost.
+    #[must_use]
+    pub fn new(sandbox_id: impl Into<String>, reason: DestroyReason) -> Self {
+        Self {
+            sandbox_id: sandbox_id.into(),
+            reason,
+            mounts_lost: Vec::new(),
+        }
+    }
 }
 
 /// `server.shutdown` notification: the server stops; every sandbox will be destroyed.
@@ -665,10 +872,18 @@ pub struct ServerShutdown {
 // Errors
 // ---------------------------------------------------------------------------------------------
 
-/// `data` of `UNAVAILABLE`, `POLICY_UNENFORCEABLE` and `CONFLICT`.
+/// `data` of `UNAVAILABLE`, `POLICY_UNENFORCEABLE`, `CONFLICT` and `SYNC_FAILED`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DetailData {
     pub detail: String,
+}
+
+/// `data` of `CONNECTION_LOST`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConnectionLostData {
+    pub detail: String,
+    /// Always true: the call may have run. The server did not send it again.
+    pub may_have_run: bool,
 }
 
 /// `data` of `SANDBOX_NOT_FOUND`.
@@ -740,6 +955,10 @@ pub enum ApiError {
     ShuttingDown,
     #[error("conflict: {}", .0.detail)]
     Conflict(DetailData),
+    #[error("sync failed: {}", .0.detail)]
+    SyncFailed(DetailData),
+    #[error("connection to the sandbox lost, the call may have run: {}", .0.detail)]
+    ConnectionLost(ConnectionLostData),
     #[error(
         "unsupported API version: the server speaks {}, the client {}",
         .0.server,
@@ -765,6 +984,8 @@ impl ApiError {
             Self::TemplateError(_) => codes::TEMPLATE_ERROR,
             Self::ShuttingDown => codes::SHUTTING_DOWN,
             Self::Conflict(_) => codes::CONFLICT,
+            Self::SyncFailed(_) => codes::SYNC_FAILED,
+            Self::ConnectionLost(_) => codes::CONNECTION_LOST,
             Self::UnsupportedVersion(_) => codes::UNSUPPORTED_VERSION,
             Self::Unauthorized => codes::UNAUTHORIZED,
             Self::Protocol(e) => e.code(),
@@ -775,7 +996,11 @@ impl ApiError {
     #[must_use]
     pub fn to_rpc_error(&self) -> RpcError {
         let data = match self {
-            Self::Unavailable(d) | Self::PolicyUnenforceable(d) | Self::Conflict(d) => to_json(d),
+            Self::Unavailable(d)
+            | Self::PolicyUnenforceable(d)
+            | Self::Conflict(d)
+            | Self::SyncFailed(d) => to_json(d),
+            Self::ConnectionLost(d) => to_json(d),
             Self::SandboxNotFound(d) => to_json(d),
             Self::MountNotAllowed(d) => to_json(d),
             Self::LimitExceeded(d) => to_json(d),
@@ -807,6 +1032,8 @@ impl ApiError {
             codes::TEMPLATE_ERROR => data(&err).map(Self::TemplateError),
             codes::SHUTTING_DOWN => Some(Self::ShuttingDown),
             codes::CONFLICT => data(&err).map(Self::Conflict),
+            codes::SYNC_FAILED => data(&err).map(Self::SyncFailed),
+            codes::CONNECTION_LOST => data(&err).map(Self::ConnectionLost),
             codes::UNSUPPORTED_VERSION => data(&err).map(Self::UnsupportedVersion),
             codes::UNAUTHORIZED if err.data.as_ref().is_none_or(|d| d == &json!({})) => {
                 Some(Self::Unauthorized)
@@ -893,6 +1120,7 @@ pub fn server_api_schema() -> Value {
         METHOD_SANDBOX_LIST: m::<SandboxListParams, SandboxList>(&mut g, "control"),
         METHOD_SANDBOX_SET_TTL: m::<SandboxSetTtlParams, SandboxInfo>(&mut g, "control"),
         METHOD_SANDBOX_DESTROY: m::<SandboxDestroyParams, SandboxDestroyResult>(&mut g, "control"),
+        METHOD_SANDBOX_SYNC: m::<SandboxSyncParams, SandboxSyncResult>(&mut g, "control"),
         METHOD_SANDBOX_DESTROY_BY_LABEL:
             m::<DestroyByLabelParams, DestroyByLabelResult>(&mut g, "control"),
         METHOD_PROCESS_CANCEL: m::<ProcessCancelParams, ProcessCancelResult>(&mut g, "control"),
@@ -917,6 +1145,8 @@ pub fn server_api_schema() -> Value {
         "TEMPLATE_ERROR": {"code": codes::TEMPLATE_ERROR, "data": r::<TemplateErrorData>(&mut g)},
         "SHUTTING_DOWN": {"code": codes::SHUTTING_DOWN, "data": empty},
         "CONFLICT": {"code": codes::CONFLICT, "data": detail},
+        "SYNC_FAILED": {"code": codes::SYNC_FAILED, "data": detail},
+        "CONNECTION_LOST": {"code": codes::CONNECTION_LOST, "data": r::<ConnectionLostData>(&mut g)},
         "UNSUPPORTED_VERSION": {"code": codes::UNSUPPORTED_VERSION, "data": r::<UnsupportedVersionData>(&mut g)},
         "UNAUTHORIZED": {"code": codes::UNAUTHORIZED, "data": empty},
     });

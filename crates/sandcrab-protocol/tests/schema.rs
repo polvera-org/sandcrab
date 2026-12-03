@@ -107,6 +107,7 @@ fn server_api_schema_is_complete_and_resolvable() {
         (api::METHOD_SANDBOX_LIST, "control"),
         (api::METHOD_SANDBOX_SET_TTL, "control"),
         (api::METHOD_SANDBOX_DESTROY, "control"),
+        (api::METHOD_SANDBOX_SYNC, "control"),
         (api::METHOD_SANDBOX_DESTROY_BY_LABEL, "control"),
         (api::METHOD_PROCESS_CANCEL, "control"),
         (api::METHOD_FORWARD_SERVE, "control"),
@@ -124,8 +125,8 @@ fn server_api_schema_is_complete_and_resolvable() {
     }
     assert_eq!(
         methods.len(),
-        14,
-        "only the methods of design §5.3 and §5.4"
+        15,
+        "only the methods of design §5.3 and §5.4, and `sandbox.sync` of API 1.1"
     );
     for cut in ["file", "tool", "template", "pty", "signal", "workspace"] {
         assert!(
@@ -156,7 +157,7 @@ fn server_api_schema_is_complete_and_resolvable() {
             "{n}"
         );
     }
-    assert_eq!(doc["errors"].as_object().unwrap().len(), 10);
+    assert_eq!(doc["errors"].as_object().unwrap().len(), 12);
     assert_eq!(
         doc["errors"]["UNAVAILABLE"]["code"],
         api::codes::UNAVAILABLE
@@ -182,6 +183,52 @@ fn server_api_schema_is_complete_and_resolvable() {
     );
     assert_eq!(create["required"], serde_json::json!(["template"]));
     assert_eq!(doc["api_version"], api::API_VERSION);
+
+    // API 1.1 only adds: none of its fields is required, so a 1.0 frame still validates.
+    for (def, required, added) in [
+        (
+            "MountSpec",
+            vec!["mode", "path"],
+            vec!["delivery", "ignore"],
+        ),
+        ("SandboxDestroyParams", vec!["sandbox_id"], vec!["sync"]),
+        (
+            "SandboxSyncParams",
+            vec!["sandbox_id"],
+            vec!["paths", "on_conflict"],
+        ),
+        (
+            "SandboxDestroyed",
+            vec!["reason", "sandbox_id"],
+            vec!["mounts_lost"],
+        ),
+    ] {
+        assert_eq!(defs[def]["required"], serde_json::json!(required), "{def}");
+        for field in added {
+            assert!(
+                defs[def]["properties"].get(field).is_some(),
+                "{def}.{field}"
+            );
+        }
+    }
+    let caps = &defs["Capabilities"];
+    for field in ["mounts_live", "mounts_synced"] {
+        assert_eq!(caps["properties"][field]["type"], "boolean", "{field}");
+        assert!(
+            !caps["required"].as_array().unwrap().contains(&field.into()),
+            "{field} is absent from a 1.0 server"
+        );
+    }
+    assert_eq!(doc["errors"]["SYNC_FAILED"]["code"], -32109);
+    assert_eq!(doc["errors"]["CONNECTION_LOST"]["code"], -32110);
+    assert!(
+        doc["features"]
+            .as_array()
+            .unwrap()
+            .contains(&api::features::SYNC.into())
+    );
+    // Owner decision: `egress_restricted` is not in the server API.
+    assert!(!doc.to_string().contains("egress"));
 }
 
 fn check_snapshot(name: &str, actual: &str) {
