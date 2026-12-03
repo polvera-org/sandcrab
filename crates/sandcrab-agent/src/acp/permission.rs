@@ -100,14 +100,18 @@ pub const ALLOW_ONCE: &str = "allow_once";
 pub const ALLOW_ALWAYS: &str = "allow_always";
 pub const REJECT_ONCE: &str = "reject_once";
 
-/// The options of every permission request.
+/// The options of every permission request. `shown` names the tool for the user: the
+/// built-in tool's name, or `<server>: <tool>` of an MCP tool as its server lists it (not
+/// the name the model uses, which is a reduced form of it). The lasting option says what
+/// it covers: every later call of that tool, whatever its input (for `bash`, every
+/// command).
 #[must_use]
-pub fn permission_options(tool_title: &str) -> Value {
+pub fn permission_options(shown: &str) -> Value {
     json!([
         {"optionId": ALLOW_ONCE, "name": "Allow", "kind": "allow_once"},
         {
             "optionId": ALLOW_ALWAYS,
-            "name": format!("Always allow {tool_title} in this session"),
+            "name": format!("Always allow every call of {shown} in this session"),
             "kind": "allow_always",
         },
         {"optionId": REJECT_ONCE, "name": "Reject", "kind": "reject_once"},
@@ -204,7 +208,10 @@ impl Gate {
         let params = json!({
             "sessionId": self.session,
             "toolCall": call,
-            "options": permission_options(tool),
+            "options": permission_options(&match self.names.parts(tool) {
+                Some((server, name)) => format!("{server}: {name}"),
+                None => tool.to_owned(),
+            }),
         });
         let answer = self
             .conn

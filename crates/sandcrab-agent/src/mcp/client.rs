@@ -16,6 +16,11 @@ pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const BODY_MAX: usize = 8 * 1024 * 1024;
 /// Most `tools/list` pages followed.
 const MAX_PAGES: usize = 16;
+/// Longest JSON-RPC error message of a server that is kept: it goes into a tool result (the
+/// conversation, the journal) or into the error a client reads.
+pub const ERROR_MESSAGE_MAX: usize = 2 * 1024;
+/// How much of a refusal's body is read to see whether it is about the session.
+const REFUSAL_BODY_MAX: usize = 4 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a message nobody waits for may take to send: the answer to a request of the
 /// server, `notifications/cancelled`, the DELETE that ends a session.
@@ -129,7 +134,8 @@ impl SseReader {
     /// Bytes held for a line that has not ended yet.
     #[must_use]
     pub fn pending(&self) -> usize {
-        self.line.len() + self.data.iter().map(String::len).sum::<usize>()
+        // One byte per line on top of its text: an event of empty `data:` lines grows too.
+        self.line.len() + self.data.iter().map(|d| d.len() + 1).sum::<usize>()
     }
 }
 
@@ -207,11 +213,29 @@ pub fn sse_response(body: &str, id: u64) -> Option<Value> {
 }
 
 /// Does HTTP `status` on a request that named a session mean the server no longer knows
-/// that session? 404 is what the protocol says. 400 is what the TypeScript SDK's example
-/// server (and servers copied from it) answers for a session id it does not know.
+/// that session? 404 is what the protocol says. The TypeScript SDK's example server (and
+/// servers copied from it) answers 400 with a body that says so (`Bad Request: No valid
+/// session ID provided`), so a 400 counts only when its `body` names the session. Any
+/// other 400 is the server refusing this request: opening a new session and sending a
+/// `tools/call` again would run nothing new at best and something twice at worst.
 #[must_use]
-pub fn session_is_gone(status: u16, sent_session: bool) -> bool {
-    sent_session && (status == 404 || status == 400)
+pub fn session_is_gone(status: u16, sent_session: bool, body: &str) -> bool {
+    sent_session
+        && (status == 404 || (status == 400 && body.to_ascii_lowercase().contains("session")))
+}
+
+/// Is `version` shaped like a protocol revision (`2025-06-18`)? What the server answers is
+/// sent back as a header on every later request.
+#[must_use]
+pub fn valid_protocol_version(version: &str) -> bool {
+    version.len() == 10
+        && version.bytes().enumerate().all(|(i, b)| {
+            if i == 4 || i == 7 {
+                b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        })
 }
 
 /// Why one POST failed.
@@ -260,6 +284,11 @@ impl McpClient {
             .connect_timeout(CONNECT_TIMEOUT)
             // A redirect could carry the credentials somewhere else.
             .redirect(reqwest::redirect::Policy::none())
+            // Never through a proxy, whatever `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` say.
+            // The server is named by the host that started this process and is usually on
+            // loopback: a proxy meant for the model API would receive the request, with the
+            // bearer token of its `Authorization` header in clear over `http://`.
+            .no_proxy()
             // One connection per request. A session lives for hours and its server closes
             // idle connections when it likes (Node: after 5 s) or restarts: a kept
             // connection that died is a failed tool call. Calls are rare; a handshake is
@@ -348,6 +377,11 @@ impl McpClient {
         };
         let init = self.result_of(&answer)?;
         let version = init["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION);
+        if !valid_protocol_version(version) {
+            return Err(
+                self.protocol("the server answered with a protocol version that is not one")
+            );
+        }
         *self.protocol.lock().expect("lock") = Some(version.to_owned());
         let ready = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
         match self.post(&ready, None, false).await {
@@ -385,7 +419,10 @@ impl McpClient {
             return Err(McpError::Rpc {
                 server: self.server.name.clone(),
                 code: e["code"].as_i64().unwrap_or(0),
-                message: self.server.scrub(e["message"].as_str().unwrap_or("error")),
+                message: super::clip(
+                    &self.server.scrub(e["message"].as_str().unwrap_or("error")),
+                    ERROR_MESSAGE_MAX,
+                ),
             });
         }
         Ok(answer["result"].clone())
@@ -470,8 +507,20 @@ impl McpClient {
         let mut resp = req.send().await.map_err(|e| self.transport(&e))?;
         let status = resp.status();
         if !status.is_success() {
+            let mut body = String::new();
+            if sent_session.is_some() && status.as_u16() == 400 {
+                // Only to tell "I do not know this session" from any other refusal.
+                let mut bytes: Vec<u8> = Vec::new();
+                while bytes.len() < REFUSAL_BODY_MAX
+                    && let Ok(Some(chunk)) = resp.chunk().await
+                {
+                    let room = REFUSAL_BODY_MAX - bytes.len();
+                    bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                }
+                body = String::from_utf8_lossy(&bytes).into_owned();
+            }
             if let Some(session) = sent_session
-                && session_is_gone(status.as_u16(), true)
+                && session_is_gone(status.as_u16(), true, &body)
             {
                 return Err(PostError::SessionGone {
                     session,
@@ -641,7 +690,8 @@ impl McpClient {
                 .as_str()
                 .filter(|c| !c.is_empty())
                 .map(str::to_owned);
-            if cursor.is_none() {
+            // More than is taken anyway: the rest is not asked for.
+            if cursor.is_none() || out.len() > super::MAX_TOOLS_PER_SERVER {
                 break;
             }
         }
@@ -829,14 +879,40 @@ mod tests {
     #[test]
     fn a_forgotten_session_is_told_from_other_refusals() {
         // The protocol's answer, and the TypeScript SDK example's.
-        assert!(session_is_gone(404, true));
-        assert!(session_is_gone(400, true));
+        let sdk = r#"{"jsonrpc":"2.0","error":{"code":-32000,"message":"Bad Request: No valid session ID provided"},"id":null}"#;
+        assert!(session_is_gone(404, true, ""));
+        assert!(session_is_gone(400, true, sdk));
+        // A 400 that is about the request, not the session: the call is not sent again.
+        assert!(!session_is_gone(400, true, ""));
+        assert!(!session_is_gone(
+            400,
+            true,
+            r#"{"error":{"message":"invalid arguments: `to` is required"}}"#
+        ));
         // Without a session there is nothing to renew: these are plain failures.
-        assert!(!session_is_gone(404, false));
-        assert!(!session_is_gone(400, false));
+        assert!(!session_is_gone(404, false, ""));
+        assert!(!session_is_gone(400, false, sdk));
         for status in [401, 403, 405, 500, 502] {
-            assert!(!session_is_gone(status, true), "{status}");
+            assert!(!session_is_gone(status, true, sdk), "{status}");
         }
+    }
+
+    #[test]
+    fn a_protocol_version_is_a_date_and_an_event_of_empty_lines_counts() {
+        assert!(valid_protocol_version("2025-06-18"));
+        assert!(valid_protocol_version("2024-11-05"));
+        for bad in [
+            "",
+            "latest",
+            "2025-06-18\r\nX-Evil: 1",
+            "2025/06/18",
+            "20250618xx",
+        ] {
+            assert!(!valid_protocol_version(bad), "{bad:?}");
+        }
+        let mut r = SseReader::default();
+        assert!(r.push("data:\n".repeat(1000).as_bytes()).is_empty());
+        assert!(r.pending() >= 1000, "{}", r.pending());
     }
 
     #[test]
