@@ -1725,6 +1725,18 @@ mod docker {
     /// default one. Orphans are looked for per state root, so a
     /// test that leaves one, and the process that removes it, touch nobody else's sandboxes.
     pub fn agent(dirs: &Dirs, model_url: &str, state: Option<&std::path::Path>) -> Agent {
+        agent_with(dirs, model_url, state, &[])
+    }
+
+    /// [`agent`] with more flags of `acp`, as the leader of a process group of its own (so
+    /// a test can kill the group, as a host does).
+    pub fn agent_with(
+        dirs: &Dirs,
+        model_url: &str,
+        state: Option<&std::path::Path>,
+        flags: &[&str],
+    ) -> Agent {
+        use std::os::unix::process::CommandExt as _;
         let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let crabd = std::env::var_os("SANDCRAB_CRABD")
             .filter(|v| !v.is_empty())
@@ -1745,7 +1757,9 @@ mod docker {
             .arg(repo.join("templates"))
             .arg("--crabd")
             .arg(&crabd)
-            .args(["acp", "--mode", "auto"]);
+            .args(["acp", "--mode", "auto"])
+            .args(flags)
+            .process_group(0);
         // The default state root (the template pins live there) and the Docker socket.
         for k in [
             "HOME",
@@ -2042,6 +2056,75 @@ fn sigterm_then_sigkill_soon_after_still_removes_the_container() {
     );
 }
 
+/// M1 of the review. SIGKILL of the whole process group, as a host does it: the process can
+/// destroy nothing, and no other `crabagent` is started. Its sandbox, which mounts the
+/// session's directory read-write, is removed all the same, by the orphan watcher the
+/// process started; the sandbox of a process that is alive on the same state root stays.
+#[cfg(feature = "docker")]
+#[test]
+#[ignore = "needs Docker, template images and a musl crabd"]
+fn a_killed_process_does_not_leave_its_sandbox_running() {
+    let dirs = Dirs::new();
+    let work = dirs.path("work");
+    let _cleanup = docker::Cleanup(work.clone());
+    let model = docker::busy_model();
+    let state = dirs.root.join("state");
+    let mut killed = docker::agent(&dirs, &model.url, Some(&state));
+    docker::session_in_a_turn(&mut killed, &dirs);
+    assert_eq!(docker::containers_mounting(&work).len(), 1);
+
+    let other = Dirs::new();
+    let other_work = other.path("work");
+    let _other_cleanup = docker::Cleanup(other_work.clone());
+    let other_model = docker::busy_model();
+    let mut alive = docker::agent(&other, &other_model.url, Some(&state));
+    docker::session_in_a_turn(&mut alive, &other);
+    let survivor = docker::containers_mounting(&other_work);
+    assert_eq!(survivor.len(), 1, "{survivor:?}");
+
+    // What the watcher costs while it waits.
+    let pid = killed.child.id();
+    let watchers = Command::new("ps")
+        .args(["-eo", "pid=,ppid=,rss=,args="])
+        .output()
+        .unwrap();
+    let watchers = String::from_utf8_lossy(&watchers.stdout).into_owned();
+    let watcher: Vec<&str> = watchers
+        .lines()
+        .filter(|l| l.contains("reap-on-exit") && l.contains(&format!("--owner-pid {pid}")))
+        .collect();
+    assert_eq!(watcher.len(), 1, "one watcher per process: {watcher:?}");
+    eprintln!(
+        "the watcher (pid, ppid, rss in KiB, command): {}",
+        watcher[0].trim()
+    );
+
+    let t = Instant::now();
+    let sent = Command::new("kill")
+        .args(["-9", "--", &format!("-{pid}")])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    killed.child.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !docker::containers_mounting(&work).is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the sandbox of a killed process is still there"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!(
+        "kill -9 of the process group to container removed: {:?}",
+        t.elapsed()
+    );
+
+    assert_eq!(docker::containers_mounting(&other_work), survivor);
+    let (code, stderr, _) = alive.finish();
+    assert_eq!(code, 0, "{stderr}");
+    assert!(docker::containers_mounting(&other_work).is_empty());
+}
+
 /// SIGKILL: the process can destroy nothing, and its container stays. The next
 /// `crabagent acp` on the same state root removes it as it starts, before any session, and
 /// leaves the sandboxes of processes that are alive.
@@ -2054,7 +2137,8 @@ fn a_killed_process_leaves_a_sandbox_that_the_next_one_removes() {
     let _cleanup = docker::Cleanup(work.clone());
     let model = docker::busy_model();
     let state = dirs.root.join("state");
-    let mut killed = docker::agent(&dirs, &model.url, Some(&state));
+    // Without the orphan watcher: this is the second line, for when that one is gone too.
+    let mut killed = docker::agent_with(&dirs, &model.url, Some(&state), &["--no-orphan-watch"]);
     docker::session_in_a_turn(&mut killed, &dirs);
     let orphan = docker::containers_mounting(&work);
     assert_eq!(orphan.len(), 1, "{orphan:?}");
