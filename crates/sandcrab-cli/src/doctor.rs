@@ -425,6 +425,10 @@ fn server_config(
     if let Some(d) = &c.state_dir {
         g.state_dir = Some(d.clone());
     }
+    // The `[vercel]` table of the server config, unless `--vercel-config` names another file.
+    if g.vercel_config.is_none() && c.vercel.is_some() {
+        g.vercel_config = Some(path.to_path_buf());
+    }
     if !c.templates_dirs.is_empty() {
         g.templates_dirs.clone_from(&c.templates_dirs);
     } else if let Ok(state) = util::state_root(&g) {

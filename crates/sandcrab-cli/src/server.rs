@@ -16,7 +16,8 @@ use crate::util::{self, Interrupt};
 pub struct ServerArgs {
     /// TOML config file (keys: socket, socket_mode, socket_group, allow_uids, backend,
     /// state_dir, templates_dirs, default_template, allow_root_user, allow_sandbox_uids,
-    /// allow_sandbox_gids, selftest_on_start, [limits], [[mount_roots]]). `sandcrab doctor --server-config FILE` checks it.
+    /// allow_sandbox_gids, selftest_on_start, [limits], [[mount_roots]], [sync], and [vercel]
+    /// for `backend = "vercel"`). `sandcrab doctor --server-config FILE` checks it.
     #[arg(long)]
     pub config: Option<PathBuf>,
 
@@ -106,15 +107,12 @@ pub async fn server(g: &Global, a: &ServerArgs) -> anyhow::Result<u8> {
              picks one"
         ),
     };
-    #[cfg(feature = "vercel")]
-    if matches!(backend, crate::args::BackendArg::Vercel) {
-        anyhow::bail!(
-            "`sandcrab server` does not serve the vercel backend yet (`run`, `tool` and \
-             `doctor` do); it never picks another backend instead"
-        );
-    }
     let mut g = g.clone();
     g.backend = Some(backend);
+    // The `[vercel]` table of the server config, unless `--vercel-config` names another file.
+    if g.vercel_config.is_none() && c.vercel.is_some() {
+        g.vercel_config.clone_from(&a.config);
+    }
     if let Some(d) = &c.state_dir {
         g.state_dir = Some(d.clone());
     }

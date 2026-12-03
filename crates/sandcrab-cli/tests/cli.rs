@@ -305,14 +305,36 @@ fn vercel_needs_its_config_and_doctor_names_a_missing_token() {
     assert!(err.contains("vercel credentials"), "{err}");
     assert!(err.contains("SANDCRAB_VERCEL_TOKEN"), "{err}");
 
-    // `sandcrab server` does not serve it yet, and says so.
-    let out = vercel(&["--backend", "vercel", "--vercel-config", config, "server"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        stderr(&out).contains("does not serve the vercel backend yet"),
-        "{}",
-        stderr(&out)
-    );
+    // `sandcrab server` serves it, and stops at the credentials too: it never starts on
+    // another backend. The `[vercel]` table may also sit in the server config itself.
+    let socket = cli.state.path().join("sock/server.sock");
+    let socket = socket.to_str().unwrap();
+    let out = vercel(&[
+        "--backend",
+        "vercel",
+        "--vercel-config",
+        config,
+        "server",
+        "--socket",
+        socket,
+    ]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("cannot start the server"), "{err}");
+    assert!(err.contains("vercel credentials"), "{err}");
+    let server_config = cli.state.path().join("server.toml");
+    std::fs::write(
+        &server_config,
+        format!(
+            "socket = \"{socket}\"\nbackend = \"vercel\"\n\n[sync]\nmax_concurrent = 2\n\n{}",
+            std::fs::read_to_string(config).unwrap()
+        ),
+    )
+    .unwrap();
+    let out = vercel(&["server", "--config", server_config.to_str().unwrap()]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("vercel credentials"), "{err}");
 
     // doctor: the token is reported missing by name, as are the templates without an image;
     // the template with one passes. It exits 1.
