@@ -1680,6 +1680,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandcrab-backend-vercel"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "reqwest",
+ "sandcrab-core",
+ "sandcrab-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "sandcrab-bench"
 version = "0.1.0"
 dependencies = [

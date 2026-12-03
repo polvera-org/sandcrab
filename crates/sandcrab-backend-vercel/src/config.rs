@@ -1,0 +1,709 @@
+//! The `[vercel]` table of the server config, the provider token and image references
+//! (design §5.5, §5.6).
+//!
+//! ```toml
+//! [vercel]
+//! team_id = "team_…"
+//! project_id = "prj_…"
+//! token_file = "/etc/sandcrab/vercel-token"   # 0600; or SANDCRAB_VERCEL_TOKEN
+//! region = "iad1"
+//! crabd_port = 7070
+//! max_session_secs = 86400
+//! default_vcpu = 2
+//! # crabd = "upload"                          # development only, with crabd_path and crabd_sha256
+//!
+//! [vercel.images]
+//! base = "<repo>@sha256:<digest>"
+//! ```
+//!
+//! The token is never in the config file: an inline `token` key is an unknown field and
+//! refuses the whole table. It comes from `token_file` (which must not be readable by group
+//! or others) or, when no file is named, from the environment.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::Deserialize;
+
+use crate::error::{Result, VercelError};
+use crate::limits::Limits;
+
+/// The environment variable read when `token_file` is not set.
+pub const TOKEN_ENV: &str = "SANDCRAB_VERCEL_TOKEN";
+
+/// The provider's API.
+pub const DEFAULT_API_BASE: &str = "https://api.vercel.com";
+
+/// A token file larger than this is not a token.
+const TOKEN_FILE_MAX: u64 = 8 * 1024;
+
+/// The provider token. `Debug` is redacted, there is no `Display`, and the value leaves this
+/// type only inside the `Authorization` header.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Token(Arc<str>);
+
+impl Token {
+    /// Surrounding whitespace is dropped (a file ends in a newline). Refused: empty, or
+    /// anything that is not printable ASCII without spaces, which could not be a header value.
+    pub fn new(raw: &str) -> Result<Self> {
+        let token = raw.trim();
+        if token.is_empty() {
+            return Err(VercelError::Credentials("the token is empty".into()));
+        }
+        if !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(VercelError::Credentials(
+                "the token holds characters that cannot be in a header (expected printable ASCII, no spaces)"
+                    .into(),
+            ));
+        }
+        Ok(Self(Arc::from(token)))
+    }
+
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(<redacted>)")
+    }
+}
+
+/// Read the token from a file. Refused: not a regular file, readable or writable by group or
+/// others, empty, or too large. The mode is read from the open file, not from the path.
+pub fn read_token_file(path: &Path) -> Result<Token> {
+    let at =
+        |what: &str| VercelError::Credentials(format!("token file {}: {what}", path.display()));
+    let file = File::open(path).map_err(|e| at(&e.to_string()))?;
+    let meta = file.metadata().map_err(|e| at(&e.to_string()))?;
+    if !meta.is_file() {
+        return Err(at("not a regular file"));
+    }
+    let mode = meta.mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(at(&format!(
+            "mode {mode:04o} lets group or others in; it must be 0600 (chmod 600)"
+        )));
+    }
+    let mut raw = String::new();
+    file.take(TOKEN_FILE_MAX + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| at(&e.to_string()))?;
+    if raw.len() as u64 > TOKEN_FILE_MAX {
+        return Err(at("too large to be a token"));
+    }
+    Token::new(&raw).map_err(|e| match e {
+        VercelError::Credentials(m) => at(&m),
+        other => other,
+    })
+}
+
+/// An image in the provider's registry, pinned by content digest:
+/// `<repository>@sha256:<64 hex digits>`. A reference by tag is refused: a tag can move.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ImageRef {
+    reference: String,
+    at: usize,
+}
+
+impl ImageRef {
+    pub fn parse(reference: &str) -> Result<Self> {
+        let bad = |why: &str| {
+            VercelError::Config(format!(
+                "image `{reference}`: {why}; expected `<repository>@sha256:<64 hex digits>`"
+            ))
+        };
+        let Some((repository, digest)) = reference.split_once('@') else {
+            return Err(bad("no digest (a tag is not a pin)"));
+        };
+        if repository.is_empty()
+            || !repository
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/._:-".contains(&b))
+        {
+            return Err(bad("invalid repository"));
+        }
+        let Some(hex) = digest.strip_prefix("sha256:") else {
+            return Err(bad("the digest must be sha256"));
+        };
+        if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(bad("the digest is not 64 lowercase hex digits"));
+        }
+        Ok(Self {
+            reference: reference.to_owned(),
+            at: repository.len(),
+        })
+    }
+
+    /// The whole reference, as sent in the create call.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.reference
+    }
+
+    #[must_use]
+    pub fn repository(&self) -> &str {
+        &self.reference[..self.at]
+    }
+
+    /// `sha256:<hex>`.
+    #[must_use]
+    pub fn digest(&self) -> &str {
+        &self.reference[self.at + 1..]
+    }
+
+    /// Whether the image a sandbox reports (`<repository>@sha256:<hex>`) is this content.
+    #[must_use]
+    pub fn matches_reported(&self, reported: &str) -> bool {
+        reported
+            .rsplit_once('@')
+            .is_some_and(|(_, digest)| digest == self.digest())
+    }
+}
+
+impl TryFrom<String> for ImageRef {
+    type Error = VercelError;
+    fn try_from(s: String) -> Result<Self> {
+        Self::parse(&s)
+    }
+}
+
+impl fmt::Debug for ImageRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ImageRef({})", self.reference)
+    }
+}
+
+impl fmt::Display for ImageRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reference)
+    }
+}
+
+/// How `crabd` gets into a sandbox. Never chosen automatically, and never a fallback for
+/// the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CrabdDelivery {
+    /// The image carries `crabd` at `/opt/sandcrab/crabd` (the pinned template image).
+    #[default]
+    Image,
+    /// Development only: a local `crabd`, checked against its SHA-256 pin, is uploaded into
+    /// every sandbox. As of 2026-12-02 the only mode proven against the provider (risk R13).
+    Upload,
+}
+
+/// [`CrabdDelivery`] with what the mode needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrabdSource {
+    Image,
+    Upload {
+        /// A static `linux/amd64` `crabd` on this host.
+        path: PathBuf,
+        /// Its pinned SHA-256, 64 lowercase hex digits. The backend checks it before upload.
+        sha256: String,
+    },
+}
+
+/// The `[vercel]` table.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VercelConfig {
+    pub team_id: String,
+    pub project_id: String,
+    /// The file holding the token. Without it the token comes from [`TOKEN_ENV`].
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    #[serde(default = "default_region")]
+    pub region: String,
+    /// The guest port `crabd serve --ws` listens on, exposed as the sandbox's one port URL.
+    #[serde(default = "default_crabd_port")]
+    pub crabd_port: u16,
+    /// The plan's session limit; caps `limits.max_ttl_secs`.
+    #[serde(default = "default_max_session_secs")]
+    pub max_session_secs: u64,
+    #[serde(default = "default_vcpu")]
+    pub default_vcpu: u32,
+    #[serde(default)]
+    pub crabd: CrabdDelivery,
+    /// Only with `crabd = "upload"`.
+    #[serde(default)]
+    pub crabd_path: Option<PathBuf>,
+    /// Only with `crabd = "upload"`.
+    #[serde(default)]
+    pub crabd_sha256: Option<String>,
+    /// Template name to image reference.
+    #[serde(default)]
+    pub images: BTreeMap<String, ImageRef>,
+    /// Another API endpoint: `https://…`, or `http://` on loopback (the fake provider).
+    #[serde(default)]
+    pub api_base: Option<String>,
+    #[serde(default)]
+    pub limits: Limits,
+}
+
+fn default_region() -> String {
+    "iad1".into()
+}
+fn default_crabd_port() -> u16 {
+    7070
+}
+fn default_max_session_secs() -> u64 {
+    86_400
+}
+fn default_vcpu() -> u32 {
+    2
+}
+
+/// The provider's rule for `resources.vcpus`: 1, or an even number. The plan's maximum is
+/// the provider's to enforce.
+#[must_use]
+pub fn valid_vcpus(vcpus: u32) -> bool {
+    vcpus == 1 || (vcpus >= 2 && vcpus.is_multiple_of(2))
+}
+
+/// Check an API base and return it without a trailing slash. Plain HTTP is accepted on
+/// loopback only: anywhere else it would send the token in clear.
+pub fn check_api_base(base: &str) -> Result<String> {
+    let bad = |why: &str| VercelError::Config(format!("api_base `{base}`: {why}"));
+    let trimmed = base.trim_end_matches('/');
+    let (plain, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (false, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        (true, rest)
+    } else {
+        return Err(bad("must start with https://"));
+    };
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@']) || rest.contains(char::is_whitespace)
+    {
+        return Err(bad("must be a scheme and a host, with an optional port"));
+    }
+    if plain {
+        let host = match rest.strip_prefix('[') {
+            Some(v6) => v6.split(']').next().unwrap_or_default(),
+            None => rest.rsplit_once(':').map_or(rest, |(host, _)| host),
+        };
+        let loopback = host == "localhost"
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if !loopback {
+            return Err(bad("plain http is accepted on loopback only"));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+impl VercelConfig {
+    /// A config with the defaults of the table above.
+    #[must_use]
+    pub fn new(team_id: impl Into<String>, project_id: impl Into<String>) -> Self {
+        Self {
+            team_id: team_id.into(),
+            project_id: project_id.into(),
+            token_file: None,
+            region: default_region(),
+            crabd_port: default_crabd_port(),
+            max_session_secs: default_max_session_secs(),
+            default_vcpu: default_vcpu(),
+            crabd: CrabdDelivery::Image,
+            crabd_path: None,
+            crabd_sha256: None,
+            images: BTreeMap::new(),
+            api_base: None,
+            limits: Limits::default(),
+        }
+    }
+
+    /// Everything that can be checked without the token and without the network.
+    pub fn validate(&self) -> Result<()> {
+        let bad = |m: String| Err(VercelError::Config(m));
+        let id_ok = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic());
+        if !id_ok(&self.team_id) {
+            return bad("team_id is empty or not printable ASCII".into());
+        }
+        if !id_ok(&self.project_id) {
+            return bad("project_id is empty or not printable ASCII".into());
+        }
+        if !id_ok(&self.region) {
+            return bad("region is empty or not printable ASCII".into());
+        }
+        if self.crabd_port == 0 {
+            return bad("crabd_port must not be 0".into());
+        }
+        if self.max_session_secs == 0 {
+            return bad("max_session_secs must not be 0".into());
+        }
+        if !valid_vcpus(self.default_vcpu) {
+            return bad(format!(
+                "default_vcpu = {}: the provider takes 1 or an even number",
+                self.default_vcpu
+            ));
+        }
+        for template in self.images.keys() {
+            if template.is_empty() {
+                return bad("images: an empty template name".into());
+            }
+        }
+        self.api_base()?;
+        self.crabd_source()?;
+        self.limits.validate()
+    }
+
+    /// The API base to call, checked.
+    pub fn api_base(&self) -> Result<String> {
+        check_api_base(self.api_base.as_deref().unwrap_or(DEFAULT_API_BASE))
+    }
+
+    /// The delivery mode with its inputs. `crabd_path` and `crabd_sha256` are required with
+    /// `upload` and refused without it, so a leftover line cannot look like it is in effect.
+    pub fn crabd_source(&self) -> Result<CrabdSource> {
+        let bad = |m: &str| Err(VercelError::Config(m.into()));
+        match (self.crabd, &self.crabd_path, &self.crabd_sha256) {
+            (CrabdDelivery::Image, None, None) => Ok(CrabdSource::Image),
+            (CrabdDelivery::Image, _, _) => {
+                bad("crabd_path and crabd_sha256 are only read with crabd = \"upload\"")
+            }
+            (CrabdDelivery::Upload, Some(path), Some(sha256)) => {
+                if !path.is_absolute() {
+                    return bad("crabd_path must be absolute");
+                }
+                if sha256.len() != 64
+                    || !sha256
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    return bad("crabd_sha256 must be 64 lowercase hex digits");
+                }
+                Ok(CrabdSource::Upload {
+                    path: path.clone(),
+                    sha256: sha256.clone(),
+                })
+            }
+            (CrabdDelivery::Upload, _, _) => {
+                bad("crabd = \"upload\" needs crabd_path and crabd_sha256 (the pin of that file)")
+            }
+        }
+    }
+
+    /// The image for a template, or the refusal the design asks for (`TEMPLATE_ERROR`).
+    pub fn image(&self, template: &str) -> Result<&ImageRef> {
+        self.images.get(template).ok_or_else(|| {
+            VercelError::Config(format!(
+                "no image for template `{template}` in [vercel.images]"
+            ))
+        })
+    }
+
+    /// Load the token: from `token_file` when it is set (the environment is then not read),
+    /// else from [`TOKEN_ENV`].
+    pub fn load_token(&self) -> Result<Token> {
+        let env = std::env::var(TOKEN_ENV).ok();
+        self.load_token_with(env.as_deref())
+    }
+
+    /// [`Self::load_token`] with the environment's value passed in.
+    pub fn load_token_with(&self, env: Option<&str>) -> Result<Token> {
+        match (&self.token_file, env) {
+            (Some(path), _) => read_token_file(path),
+            (None, Some(value)) => Token::new(value).map_err(|_| {
+                VercelError::Credentials(format!("{TOKEN_ENV} is empty or not a token"))
+            }),
+            (None, None) => Err(VercelError::Credentials(format!(
+                "no token: set token_file (mode 0600) in [vercel], or {TOKEN_ENV}"
+            ))),
+        }
+    }
+
+    /// Validate, load the token, and return what the client needs.
+    pub fn client_config(&self) -> Result<ClientConfig> {
+        let env = std::env::var(TOKEN_ENV).ok();
+        self.client_config_with(env.as_deref())
+    }
+
+    /// [`Self::client_config`] with the environment's value passed in.
+    pub fn client_config_with(&self, env: Option<&str>) -> Result<ClientConfig> {
+        self.validate()?;
+        Ok(ClientConfig {
+            api_base: self.api_base()?,
+            team_id: self.team_id.clone(),
+            project_id: self.project_id.clone(),
+            token: self.load_token_with(env)?,
+            limits: self.limits,
+        })
+    }
+}
+
+/// What [`crate::VercelClient`] is built from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClientConfig {
+    /// See [`check_api_base`].
+    pub api_base: String,
+    pub team_id: String,
+    pub project_id: String,
+    pub token: Token,
+    pub limits: Limits,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn token_file(dir: &Path, content: &str, mode: u32) -> PathBuf {
+        let path = dir.join(format!("token-{mode:o}"));
+        std::fs::write(&path, content).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    #[test]
+    fn parses_the_documented_table() {
+        let cfg: VercelConfig = toml::from_str(&format!(
+            r#"
+            team_id = "team_abc"
+            project_id = "prj_abc"
+            token_file = "/etc/sandcrab/vercel-token"
+            region = "iad1"
+            crabd_port = 7070
+            max_session_secs = 86400
+            default_vcpu = 2
+
+            [images]
+            base = "team/sandcrab-base@{DIGEST}"
+            "#
+        ))
+        .unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.crabd, CrabdDelivery::Image);
+        assert_eq!(cfg.crabd_source().unwrap(), CrabdSource::Image);
+        let image = cfg.image("base").unwrap();
+        assert_eq!(image.repository(), "team/sandcrab-base");
+        assert_eq!(image.digest(), DIGEST);
+        assert_eq!(cfg.api_base().unwrap(), DEFAULT_API_BASE);
+        assert!(matches!(cfg.image("python"), Err(VercelError::Config(_))));
+
+        // Only the two ids are required.
+        let small: VercelConfig = toml::from_str("team_id = \"t\"\nproject_id = \"p\"").unwrap();
+        assert_eq!(small, VercelConfig::new("t", "p"));
+        small.validate().unwrap();
+    }
+
+    #[test]
+    fn an_inline_token_refuses_the_table() {
+        let err = toml::from_str::<VercelConfig>(
+            "team_id = \"t\"\nproject_id = \"p\"\ntoken = \"s3cr3t-inline\"",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown field `token`"), "{err}");
+    }
+
+    #[test]
+    fn an_image_without_a_digest_is_refused() {
+        for bad in [
+            "team/base",
+            "team/base:latest",
+            "team/base@sha256:abc",
+            "team/base@md5:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "team/base@sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+            "@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "team base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(
+                matches!(ImageRef::parse(bad), Err(VercelError::Config(_))),
+                "{bad}"
+            );
+        }
+        let err = toml::from_str::<VercelConfig>(
+            "team_id = \"t\"\nproject_id = \"p\"\n[images]\nbase = \"team/base:latest\"",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no digest"), "{err}");
+
+        let image = ImageRef::parse(&format!("registry.example:5000/team/base@{DIGEST}")).unwrap();
+        assert_eq!(image.repository(), "registry.example:5000/team/base");
+        assert!(image.matches_reported(&format!("other/name@{DIGEST}")));
+        assert!(!image.matches_reported("team/base:latest"));
+        assert!(!image.matches_reported(&format!("team/base@{}", DIGEST.replace('0', "1"))));
+    }
+
+    #[test]
+    fn a_token_file_open_to_group_or_others_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for mode in [0o640, 0o604, 0o660, 0o644, 0o620, 0o602] {
+            let path = token_file(dir.path(), "tok_s3cr3t\n", mode);
+            match read_token_file(&path) {
+                Err(VercelError::Credentials(m)) => {
+                    assert!(m.contains("0600"), "{m}");
+                    assert!(!m.contains("s3cr3t"), "{m}");
+                }
+                other => panic!("{mode:o}: {other:?}"),
+            }
+        }
+        for mode in [0o600, 0o400] {
+            let path = token_file(dir.path(), "  tok_s3cr3t\n", mode);
+            assert_eq!(read_token_file(&path).unwrap().expose(), "tok_s3cr3t");
+        }
+    }
+
+    #[test]
+    fn a_token_file_that_is_no_token_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope");
+        assert!(matches!(
+            read_token_file(&missing),
+            Err(VercelError::Credentials(_))
+        ));
+        assert!(matches!(
+            read_token_file(dir.path()),
+            Err(VercelError::Credentials(_))
+        ));
+        let empty = token_file(dir.path(), "\n", 0o600);
+        assert!(matches!(
+            read_token_file(&empty),
+            Err(VercelError::Credentials(_))
+        ));
+        let dir2 = tempfile::tempdir().unwrap();
+        let two_lines = token_file(dir2.path(), "tok_a\ntok_b\n", 0o600);
+        let err = read_token_file(&two_lines).unwrap_err().to_string();
+        assert!(!err.contains("tok_a"), "{err}");
+        let dir3 = tempfile::tempdir().unwrap();
+        let big = token_file(dir3.path(), &"a".repeat(9000), 0o600);
+        assert!(
+            read_token_file(&big)
+                .unwrap_err()
+                .to_string()
+                .contains("too large")
+        );
+    }
+
+    #[test]
+    fn the_token_comes_from_the_file_or_else_the_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = VercelConfig::new("t", "p");
+        assert!(matches!(
+            cfg.load_token_with(None),
+            Err(VercelError::Credentials(_))
+        ));
+        assert_eq!(
+            cfg.load_token_with(Some("tok_env\n")).unwrap().expose(),
+            "tok_env"
+        );
+        assert!(matches!(
+            cfg.load_token_with(Some("  ")),
+            Err(VercelError::Credentials(_))
+        ));
+        let err = cfg
+            .load_token_with(Some("tok with space"))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("tok with"), "{err}");
+
+        // A named file is the source; a bad file is not papered over by the environment.
+        cfg.token_file = Some(token_file(dir.path(), "tok_file", 0o600));
+        assert_eq!(
+            cfg.load_token_with(Some("tok_env")).unwrap().expose(),
+            "tok_file"
+        );
+        cfg.token_file = Some(token_file(dir.path(), "tok_file", 0o644));
+        assert!(cfg.load_token_with(Some("tok_env")).is_err());
+    }
+
+    #[test]
+    fn upload_mode_is_explicit_and_complete() {
+        let mut cfg = VercelConfig::new("t", "p");
+        cfg.crabd_path = Some("/opt/crabd".into());
+        assert!(cfg.validate().is_err(), "a path without upload mode");
+        cfg.crabd = CrabdDelivery::Upload;
+        assert!(cfg.validate().is_err(), "upload without the pin");
+        cfg.crabd_sha256 = Some("xyz".into());
+        assert!(cfg.validate().is_err(), "a pin that is no digest");
+        cfg.crabd_sha256 = Some(DIGEST.trim_start_matches("sha256:").into());
+        assert!(matches!(
+            cfg.crabd_source().unwrap(),
+            CrabdSource::Upload { .. }
+        ));
+        cfg.crabd_path = Some("relative/crabd".into());
+        assert!(cfg.validate().is_err());
+
+        let parsed: VercelConfig =
+            toml::from_str("team_id = \"t\"\nproject_id = \"p\"\ncrabd = \"upload\"").unwrap();
+        assert_eq!(parsed.crabd, CrabdDelivery::Upload);
+        assert!(
+            toml::from_str::<VercelConfig>("team_id = \"t\"\nproject_id = \"p\"\ncrabd = \"auto\"")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn validation_refuses_what_the_provider_would() {
+        let ok = VercelConfig::new("team_x", "prj_x");
+        ok.validate().unwrap();
+        type Change = Box<dyn Fn(&mut VercelConfig)>;
+        let cases: Vec<(&str, Change)> = vec![
+            ("team", Box::new(|c| c.team_id.clear())),
+            ("project", Box::new(|c| c.project_id = "a b".into())),
+            ("region", Box::new(|c| c.region.clear())),
+            ("port", Box::new(|c| c.crabd_port = 0)),
+            ("session", Box::new(|c| c.max_session_secs = 0)),
+            ("vcpu 3", Box::new(|c| c.default_vcpu = 3)),
+            ("vcpu 0", Box::new(|c| c.default_vcpu = 0)),
+            ("limits", Box::new(|c| c.limits.create_burst = 0)),
+            (
+                "base",
+                Box::new(|c| c.api_base = Some("http://api.example.com".into())),
+            ),
+        ];
+        for (name, change) in cases {
+            let mut cfg = ok.clone();
+            change(&mut cfg);
+            assert!(
+                matches!(cfg.validate(), Err(VercelError::Config(_))),
+                "{name}"
+            );
+        }
+        assert!(valid_vcpus(1) && valid_vcpus(2) && valid_vcpus(8));
+        assert!(!valid_vcpus(0) && !valid_vcpus(3) && !valid_vcpus(7));
+    }
+
+    #[test]
+    fn plain_http_is_for_loopback_only() {
+        for ok in [
+            "https://api.vercel.com",
+            "https://api.vercel.com/",
+            "http://127.0.0.1:8080",
+            "http://localhost:1",
+            "http://[::1]:9000",
+        ] {
+            assert!(check_api_base(ok).is_ok(), "{ok}");
+        }
+        assert_eq!(
+            check_api_base("https://api.vercel.com/").unwrap(),
+            DEFAULT_API_BASE
+        );
+        for bad in [
+            "api.vercel.com",
+            "ftp://api.vercel.com",
+            "http://api.vercel.com",
+            "http://10.0.0.1:80",
+            "http://127.0.0.1.example.com",
+            "https://api.vercel.com/v2",
+            "https://user@api.vercel.com",
+            "https://",
+            "https://api.vercel.com?x=1",
+        ] {
+            assert!(check_api_base(bad).is_err(), "{bad}");
+        }
+    }
+}
