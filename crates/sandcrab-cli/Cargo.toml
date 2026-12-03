@@ -24,9 +24,9 @@ firecracker = ["sandcrab-sdk/firecracker", "sandcrab-server/firecracker"]
 # elsewhere, like `firecracker`): Cargo default features cannot be target-specific, so the
 # SDK dependency is target-gated and the code is `cfg`-gated on the same targets.
 libkrun = ["sandcrab-sdk/libkrun", "sandcrab-server/libkrun"]
-# Vercel Sandbox cloud backend (`--backend vercel`, `--vercel-config`, doctor checks). On by
-# default, every target. `sandcrab server` does not serve it yet.
-vercel = ["sandcrab-sdk/vercel", "dep:toml", "dep:sha2"]
+# Vercel Sandbox cloud backend (`--backend vercel`, `--vercel-config`, doctor checks,
+# `sandcrab server` with `backend = "vercel"`). On by default, every target.
+vercel = ["sandcrab-sdk/vercel", "sandcrab-server/vercel", "dep:toml", "dep:sha2"]
 
 [dependencies]
 sandcrab-sdk = { workspace = true, default-features = false }

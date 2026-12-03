@@ -2,7 +2,7 @@
 //!
 //! Start: check the socket directory and a stale socket, build the mount policy with the
 //! server's own directories protected, build the backend, remove what a dead predecessor
-//! left (Docker: owned containers only), then bind. Stop: refuse new requests, destroy every
+//! left (Docker: owned containers only; vercel: provider sandboxes by name prefix), then bind. Stop: refuse new requests, destroy every
 //! sandbox, remove the socket.
 
 use std::future::Future;
@@ -59,7 +59,10 @@ pub(crate) async fn start(
         .collect();
     let policy = MountPolicy::new(roots, protected)?;
 
-    let mut builder = builder.state_dir(&state_dir).mount_policy(policy);
+    let mut builder = builder
+        .state_dir(&state_dir)
+        .mount_policy(policy)
+        .sync_config(config.sync.to_core());
     for d in &config.templates_dirs {
         builder = builder.templates_dir(d);
     }
@@ -73,6 +76,7 @@ pub(crate) async fn start(
         )));
     }
 
+    cap_ttl(&sandcrab, &mut config);
     remove_predecessor(&sandcrab).await?;
 
     let (listener, bound) = listener::bind(&socket, config.socket_mode, gid)?;
@@ -90,9 +94,34 @@ pub(crate) async fn start(
     })
 }
 
+/// The vercel backend ends a provider session at its limit, so no TTL may reach past it:
+/// `limits.max_ttl_secs` (and with it the default TTL) is capped by the backend's longest
+/// TTL, the session limit less the time kept for the copy back.
+#[allow(clippy::needless_pass_by_ref_mut)]
+fn cap_ttl(sandcrab: &sandcrab_sdk::Sandcrab, config: &mut ServerConfig) {
+    #[cfg(feature = "vercel")]
+    if let Some(vercel) = sandcrab.vercel_backend() {
+        let max = vercel.max_ttl().as_secs().max(1);
+        let limits = &mut config.limits;
+        if limits.max_ttl_secs > max {
+            tracing::info!(
+                configured = limits.max_ttl_secs,
+                capped = max,
+                "limits.max_ttl_secs is capped by the vercel session limit"
+            );
+            limits.max_ttl_secs = max;
+        }
+        limits.default_ttl_secs = limits.default_ttl_secs.min(max);
+    }
+    let _ = (sandcrab, config);
+}
+
 /// Docker: containers of a dead predecessor (same uid, same state directory, owning process
 /// gone) keep running with nothing in them. Remove them. libkrun's backend removes leftover
-/// run directories itself when it is built; its VMs died with their owner.
+/// run directories itself when it is built; its VMs died with their owner. Vercel: the
+/// provider sandboxes a predecessor with this state directory left (by name prefix) are
+/// stopped and deleted; a new server cannot reach them, the port URL and the token died
+/// with the old one.
 #[allow(clippy::unused_async)]
 async fn remove_predecessor(sandcrab: &sandcrab_sdk::Sandcrab) -> Result<(), ServerError> {
     #[cfg(feature = "docker")]
@@ -104,6 +133,17 @@ async fn remove_predecessor(sandcrab: &sandcrab_sdk::Sandcrab) -> Result<(), Ser
             tracing::info!(
                 containers = report.containers.len(),
                 "removed sandboxes a previous server left"
+            );
+        }
+    }
+    #[cfg(feature = "vercel")]
+    if sandcrab.vercel_backend().is_some() {
+        let report = sandcrab.reap_vercel_orphans().await?;
+        if !report.removed.is_empty() || !report.failed.is_empty() {
+            tracing::info!(
+                removed = report.removed.len(),
+                failed = report.failed.len(),
+                "removed provider sandboxes a previous server left"
             );
         }
     }

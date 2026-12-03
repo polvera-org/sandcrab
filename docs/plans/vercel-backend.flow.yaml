@@ -218,7 +218,7 @@ steps:
     title: "sandcrab-server: backend vercel and the [vercel] and [sync] config tables, synced mounts under the mount roots, sandbox.sync, destroy with sync, the new error codes, backend_exit with mounts_lost, capabilities, max_ttl capped by the session limit, no client uid rule on a synced backend"
     depends_on: [api-types-11, sdk-wiring]
     artifacts: [crates/sandcrab-server/src, crates/sandcrab-server/Cargo.toml, crates/sandcrab-cli/src]
-    status: todo
+    status: done
     notes: >-
       Acceptance, on the fake provider: a synced mount outside the mount roots is MOUNT_NOT_ALLOWED; a second
       sync at once is CONFLICT; another uid cannot sync a sandbox it does not own; the port URL and both tokens

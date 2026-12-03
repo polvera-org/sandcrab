@@ -120,9 +120,9 @@ pub use sandcrab_core::{
     LostMount, ManagerConfig, MountDelivery, MountMode, MountPolicy, MountRoot, MountSyncReport,
     NetworkConfig, NetworkPolicy, NprocScope, OnConflict, PinStatus, PinStore, PortSpec,
     PublishedPort, ResourceOverrides, Result, RuntimeBackend, SandboxConfig, SandboxError,
-    SandboxFilter, SandboxId, SandboxInfo, SyncOutOptions, SyncReport, SyncSpec, SyncStatus,
-    Template, TimingMarks, TimingReport, UserSpec, Workspace, WorkspaceBacking, WorkspaceId,
-    WorkspaceMount, WorkspaceRef,
+    SandboxFilter, SandboxId, SandboxInfo, SyncConfig, SyncOutOptions, SyncReport, SyncSpec,
+    SyncStatus, Template, TimingMarks, TimingReport, UserSpec, Workspace, WorkspaceBacking,
+    WorkspaceId, WorkspaceMount, WorkspaceRef,
 };
 pub use sandcrab_protocol::{
     BashParams, BashResult, DownloadParams, DownloadResult, ExecLimits, FileDeleteParams,
@@ -260,6 +260,7 @@ pub struct SandcrabBuilder {
     require_hardware_isolation: bool,
     ready_timeout: Option<Duration>,
     call_timeout: Option<Duration>,
+    sync: Option<SyncConfig>,
 }
 
 impl SandcrabBuilder {
@@ -386,6 +387,14 @@ impl SandcrabBuilder {
         self
     }
 
+    /// Limits, concurrency and retries of synced mounts ([`SyncConfig`]; the defaults: 2 GiB
+    /// and 200 000 entries per mount, 1 GiB per file, 8 syncs at once). Only used on a backend
+    /// that syncs ([`BackendCapabilities::supports_sync`]).
+    pub fn sync_config(mut self, config: SyncConfig) -> Self {
+        self.sync = Some(config);
+        self
+    }
+
     /// Validate the configuration, construct the backend and open the registries.
     pub fn build(self) -> Result<Sandcrab> {
         let backend_config = self.backend.ok_or_else(|| {
@@ -475,6 +484,7 @@ impl SandcrabBuilder {
                 call_timeout: self.call_timeout.unwrap_or(defaults.call_timeout),
                 template_pins: self.template_pins_dir.map(PinStore::open),
                 mount_policy: self.mount_policy,
+                sync: self.sync.unwrap_or_else(|| defaults.sync.clone()),
                 ..defaults
             },
         )?;
