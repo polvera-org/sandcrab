@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use super::conn::{Conn, RequestError};
-use super::map::{self, Mode};
+use super::map::{self, McpNames, Mode};
 use crate::engine::{CancelToken, ExecutorInfo, ToolCallRef, ToolExecutor};
 
 /// How long a call waits for its own `tool_call` update to be written before it asks
@@ -149,6 +149,7 @@ pub struct Gate {
     timeout: Duration,
     /// Tools the user allowed for the rest of the session.
     always: Mutex<HashSet<String>>,
+    names: McpNames,
 }
 
 impl Gate {
@@ -168,7 +169,15 @@ impl Gate {
             announced: Arc::default(),
             timeout,
             always: Mutex::default(),
+            names: McpNames::default(),
         }
+    }
+
+    /// The real names of the session's MCP tools, for the `toolCall` of a request.
+    #[must_use]
+    pub fn with_mcp_names(mut self, names: McpNames) -> Self {
+        self.names = names;
+        self
     }
 
     #[must_use]
@@ -190,7 +199,7 @@ impl Gate {
         }
         // The client is told about the call before it is asked about it.
         let _ = tokio::time::timeout(ANNOUNCE_WAIT, self.announced.wait(id)).await;
-        let call = map::tool_call_fields(id, tool, input, &self.cwd);
+        let call = map::tool_call_fields(id, tool, input, &self.cwd, &self.names);
         let title = call["title"].as_str().unwrap_or(tool).to_owned();
         let params = json!({
             "sessionId": self.session,

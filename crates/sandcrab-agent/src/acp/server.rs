@@ -19,7 +19,7 @@ use tokio::sync::watch;
 
 use super::conn::Conn;
 use super::llm::SwitchLlm;
-use super::map::{self, Mapper, Mode};
+use super::map::{self, Mapper, McpNames, Mode};
 use super::permission::{Gate, ModeCell, PermissionExecutor};
 use super::rpc::{self, Incoming, RpcError};
 use crate::cost::UsageTotals;
@@ -184,8 +184,11 @@ pub struct ServerOptions {
     pub permission_timeout: Duration,
     /// Model calls per prompt turn.
     pub max_turns: u32,
-    /// How long connecting to a session's MCP servers may take, per server.
+    /// How long connecting to a session's MCP servers may take (they are connected at the
+    /// same time): the longest `session/new` waits for them.
     pub mcp_connect_timeout: Duration,
+    /// How long one call of an MCP tool may take.
+    pub mcp_call_timeout: Duration,
     pub process_start: Option<Instant>,
 }
 
@@ -196,6 +199,7 @@ impl Default for ServerOptions {
             permission_timeout: Duration::from_secs(600),
             max_turns: 100,
             mcp_connect_timeout: mcp::CONNECT_TIMEOUT,
+            mcp_call_timeout: mcp::CALL_TIMEOUT,
             process_start: None,
         }
     }
@@ -547,9 +551,19 @@ impl Server {
         let mcp = McpTools::connect(&servers, self.opts.mcp_connect_timeout)
             .await
             .map_err(|e| {
-                RpcError::internal(e.to_string()).with_data(json!({"kind": "mcp_unavailable"}))
-            })?;
-        let opened = self.host.open(&id, &dirs).await?;
+                RpcError::internal(e.to_string())
+                    .with_data(json!({"kind": "mcp_unavailable", "server": e.server()}))
+            })?
+            .with_call_timeout(self.opts.mcp_call_timeout);
+        let opened = match self.host.open(&id, &dirs).await {
+            Ok(o) => o,
+            Err(e) => {
+                // No session: the MCP servers are told so.
+                tokio::spawn(async move { mcp.close().await });
+                return Err(e);
+            }
+        };
+        let mcp_names = McpNames::new(mcp.origins());
 
         let cwd = dirs.cwd.display().to_string();
         let mut tools = anthropic_tools(&opened.tools);
@@ -606,13 +620,16 @@ impl Server {
         }
 
         let mode = ModeCell::new(self.opts.default_mode);
-        let gate = Arc::new(Gate::new(
-            self.conn.clone(),
-            id.clone(),
-            cwd.clone(),
-            mode.clone(),
-            self.opts.permission_timeout,
-        ));
+        let gate = Arc::new(
+            Gate::new(
+                self.conn.clone(),
+                id.clone(),
+                cwd.clone(),
+                mode.clone(),
+                self.opts.permission_timeout,
+            )
+            .with_mcp_names(mcp_names.clone()),
+        );
         let routed: Arc<dyn ToolExecutor> = if mcp.is_empty() {
             opened.exec
         } else {
@@ -669,10 +686,10 @@ impl Server {
             turn: Mutex::default(),
             closed: closed_rx,
         });
-        let mapper = Mapper::new(cwd.clone(), prior);
+        let mapper = Mapper::new(cwd.clone(), prior).with_mcp_names(mcp_names.clone());
         // A load replays the conversation before it answers.
         let skip = |t: &str| t == RESUME_NOTE || t.starts_with("<project_instructions>");
-        for u in map::replay(&history, &cwd, &skip) {
+        for u in map::replay(&history, &cwd, &mcp_names, &skip) {
             self.conn.update(&id, u);
         }
         tokio::spawn(pump(

@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
@@ -87,10 +88,36 @@ pub fn asks_permission(mode: Mode, tool: &str) -> bool {
     mode == Mode::Ask && !READ_ONLY_TOOLS.contains(&tool)
 }
 
-/// `mcp__<server>__<tool>` → `(server, tool)`.
+/// `mcp__<server>__<tool>` → `(server, tool)`: the two parts as they are in the name the
+/// model uses, which is not always what the server and the tool are called ([`McpNames`]).
 #[must_use]
 pub fn mcp_parts(tool: &str) -> Option<(&str, &str)> {
     tool.strip_prefix("mcp__")?.split_once("__")
+}
+
+/// What the MCP tools of a session are really called: the name the model uses →
+/// `(server, tool)`, the server as the client named it in `mcpServers` and the tool as its
+/// server lists it. A model API takes fewer characters than MCP does, so `send.message` of
+/// `my app` reaches the model as `mcp__my_app__send_message`; a client that looks for its
+/// own tool needs the real names.
+#[derive(Debug, Clone, Default)]
+pub struct McpNames(Arc<HashMap<String, (String, String)>>);
+
+impl McpNames {
+    #[must_use]
+    pub fn new(origins: HashMap<String, (String, String)>) -> Self {
+        Self(Arc::new(origins))
+    }
+
+    /// `(server, tool)` of the tool the model calls `tool`. For a tool this session does
+    /// not have (a call in a stored conversation), the parts of the name itself.
+    #[must_use]
+    pub fn parts<'a>(&'a self, tool: &'a str) -> Option<(&'a str, &'a str)> {
+        match self.0.get(tool) {
+            Some((server, name)) => Some((server.as_str(), name.as_str())),
+            None => mcp_parts(tool),
+        }
+    }
 }
 
 /// The ACP tool kind of a tool.
@@ -277,9 +304,9 @@ pub fn finish_content(o: &ToolOutcome, cwd: &str) -> Vec<Value> {
     }
 }
 
-fn tool_meta(tool: &str) -> Value {
+fn tool_meta(tool: &str, names: &McpNames) -> Value {
     let mut m = json!({"toolName": tool});
-    if let Some((server, name)) = mcp_parts(tool) {
+    if let Some((server, name)) = names.parts(tool) {
         m["mcpServer"] = json!(server);
         m["mcpTool"] = json!(name);
     }
@@ -287,12 +314,23 @@ fn tool_meta(tool: &str) -> Value {
 }
 
 /// The fields that describe a call before it ran: for the `tool_call` update and for the
-/// `toolCall` of a permission request.
+/// `toolCall` of a permission request. An MCP tool is titled and marked (`_meta`) with its
+/// real names, as `names` knows them.
 #[must_use]
-pub fn tool_call_fields(id: &str, tool: &str, input: &Value, cwd: &str) -> Map<String, Value> {
+pub fn tool_call_fields(
+    id: &str,
+    tool: &str,
+    input: &Value,
+    cwd: &str,
+    names: &McpNames,
+) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("toolCallId".into(), json!(id));
-    m.insert("title".into(), json!(tool_title(tool, input)));
+    let title = match names.parts(tool) {
+        Some((server, name)) => format!("{server}: {name}"),
+        None => tool_title(tool, input),
+    };
+    m.insert("title".into(), json!(title));
     m.insert("kind".into(), json!(tool_kind(tool)));
     let locations = tool_locations(tool, input, cwd);
     if !locations.is_empty() {
@@ -303,7 +341,7 @@ pub fn tool_call_fields(id: &str, tool: &str, input: &Value, cwd: &str) -> Map<S
         m.insert("content".into(), Value::Array(diffs));
     }
     m.insert("rawInput".into(), clip_value(input, RAW_INPUT_STRING_MAX));
-    m.insert("_meta".into(), tool_meta(tool));
+    m.insert("_meta".into(), tool_meta(tool, names));
     m
 }
 
@@ -512,6 +550,7 @@ pub struct Mapper {
     session: UsageTotals,
     /// Usage since this process started.
     run: UsageTotals,
+    names: McpNames,
 }
 
 impl Mapper {
@@ -525,7 +564,15 @@ impl Mapper {
             block: 0,
             session: prior,
             run: UsageTotals::default(),
+            names: McpNames::default(),
         }
+    }
+
+    /// The real names of the session's MCP tools, for titles and `_meta`.
+    #[must_use]
+    pub fn with_mcp_names(mut self, names: McpNames) -> Self {
+        self.names = names;
+        self
     }
 
     /// The turn is over: calls that were announced and never finished (their turn was
@@ -561,7 +608,7 @@ impl Mapper {
             }
             EventKind::ToolCallStarted { id, name, input } => {
                 self.open.insert(id.clone());
-                let mut f = tool_call_fields(id, name, input, &self.cwd);
+                let mut f = tool_call_fields(id, name, input, &self.cwd, &self.names);
                 let status = if asks(name) { "pending" } else { "in_progress" };
                 f.insert("status".into(), json!(status));
                 vec![update("tool_call", f)]
@@ -573,7 +620,13 @@ impl Mapper {
                 }
                 // A call that was answered without being run (cut off by max_tokens, bad
                 // input, a refusal) was never announced: announce it with its end.
-                let mut f = tool_call_fields(&outcome.id, &outcome.name, &outcome.input, &self.cwd);
+                let mut f = tool_call_fields(
+                    &outcome.id,
+                    &outcome.name,
+                    &outcome.input,
+                    &self.cwd,
+                    &self.names,
+                );
                 f.extend(finish);
                 vec![update("tool_call", f)]
             }
@@ -616,7 +669,12 @@ fn text_blocks(content: &Value) -> Vec<&str> {
 /// Text the harness put in front of a prompt (project instructions, the resume note) is
 /// left out: `skip` says which text blocks are not the user's.
 #[must_use]
-pub fn replay(messages: &[Value], cwd: &str, skip: &dyn Fn(&str) -> bool) -> Vec<Value> {
+pub fn replay(
+    messages: &[Value],
+    cwd: &str,
+    names: &McpNames,
+    skip: &dyn Fn(&str) -> bool,
+) -> Vec<Value> {
     let mut out = Vec::new();
     let mut calls: HashMap<String, (String, Value)> = HashMap::new();
     for (n, msg) in messages.iter().enumerate() {
@@ -640,7 +698,7 @@ pub fn replay(messages: &[Value], cwd: &str, skip: &dyn Fn(&str) -> bool) -> Vec
                     Some("tool_use") => {
                         let call = b["id"].as_str().unwrap_or("").to_owned();
                         let name = b["name"].as_str().unwrap_or("").to_owned();
-                        let mut f = tool_call_fields(&call, &name, &b["input"], cwd);
+                        let mut f = tool_call_fields(&call, &name, &b["input"], cwd, names);
                         f.insert("status".into(), json!("pending"));
                         out.push(update("tool_call", f));
                         calls.insert(call, (name, b["input"].clone()));
@@ -923,6 +981,49 @@ mod tests {
         assert_eq!(u[0]["content"][0]["content"]["text"], "sent");
     }
 
+    /// A host recognises its own tool by the names it gave, not by the model's.
+    #[test]
+    fn mcp_calls_carry_the_real_names_of_server_and_tool() {
+        let names = McpNames::new(HashMap::from([(
+            "mcp__my_app__send_message_0a1b2c3d".to_owned(),
+            ("my app".to_owned(), "send.message".to_owned()),
+        )]));
+        let mut m = Mapper::new("/w", UsageTotals::default()).with_mcp_names(names.clone());
+        let u = m.updates(
+            &started(
+                "c1",
+                "mcp__my_app__send_message_0a1b2c3d",
+                json!({"to": "x"}),
+            ),
+            &never,
+        );
+        assert_eq!(u[0]["title"], "my app: send.message");
+        assert_eq!(
+            u[0]["_meta"]["sandcrab"],
+            json!({
+                "toolName": "mcp__my_app__send_message_0a1b2c3d",
+                "mcpServer": "my app",
+                "mcpTool": "send.message",
+            })
+        );
+        // The same fields in a permission request and in a replayed conversation.
+        let f = tool_call_fields(
+            "c1",
+            "mcp__my_app__send_message_0a1b2c3d",
+            &json!({}),
+            "/w",
+            &names,
+        );
+        assert_eq!(f["_meta"], u[0]["_meta"]);
+        // A tool the session does not have (a stored call): the parts of its name.
+        let f = tool_call_fields("c2", "mcp__gone__tool", &json!({}), "/w", &names);
+        assert_eq!(f["_meta"]["sandcrab"]["mcpServer"], "gone");
+        assert_eq!(f["title"], "gone: tool");
+        // Not an MCP tool: no MCP fields.
+        let f = tool_call_fields("c3", "bash", &json!({"command": "ls"}), "/w", &names);
+        assert_eq!(f["_meta"], json!({"sandcrab": {"toolName": "bash"}}));
+    }
+
     #[test]
     fn a_call_that_never_ran_is_announced_with_its_end() {
         let mut m = Mapper::new("/w", UsageTotals::default());
@@ -1149,7 +1250,7 @@ mod tests {
             json!({"role": "assistant", "content": [{"type": "text", "text": "One file."}]}),
             json!({"role": "user", "content": "thanks"}),
         ];
-        let u = replay(&messages, "/w", &|t| {
+        let u = replay(&messages, "/w", &McpNames::default(), &|t| {
             t.starts_with("<project_instructions>")
         });
         let kinds: Vec<&str> = u

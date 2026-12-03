@@ -78,9 +78,10 @@ pub async fn main(cli: Cli, args: AcpArgs, started: Instant) -> anyhow::Result<u
     let opts = ServerOptions {
         default_mode: Mode::parse(&args.mode).unwrap_or(Mode::Ask),
         permission_timeout: Duration::from_secs(args.permission_timeout_secs.max(1)),
+        mcp_connect_timeout: Duration::from_secs(args.mcp_connect_timeout_secs.max(1)),
+        mcp_call_timeout: Duration::from_secs(args.mcp_call_timeout_secs.max(1)),
         max_turns: cli.max_turns,
         process_start: Some(started),
-        ..ServerOptions::default()
     };
     let host = Arc::new(SandboxHost::new(cli, &args)?);
     // In the background: `initialize` does not wait for Docker. A session does.

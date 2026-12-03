@@ -2,13 +2,18 @@
 //! executor that puts a server's tools next to the sandbox tools.
 //!
 //! What it does: `initialize` (and `notifications/initialized`), `tools/list` (paged),
-//! `tools/call`; answers as plain JSON or as an SSE stream that carries the answer;
-//! the server's session id and protocol version on every later request.
+//! `tools/call`; answers as plain JSON or as an SSE stream that carries the answer; the
+//! server's session id and protocol version on every later request, with or without a
+//! session (stateless servers). A session the server forgot (HTTP 404, or 400 as the
+//! TypeScript SDK's example answers) is opened again and the request sent once more. A
+//! request of the server that arrives on the stream is answered (`ping`) or refused
+//! (method not found), notifications are read and dropped. A call that is cancelled or
+//! times out sends `notifications/cancelled`. Closing a session sends the HTTP DELETE.
 //!
-//! What it does not: the stdio and legacy SSE transports, the server's own requests
-//! (sampling, elicitation, roots), the listening GET stream (so no `tools/list_changed`),
-//! resuming a broken SSE stream (`Last-Event-ID`), opening a new session when the server
-//! forgets this one (HTTP 404), OAuth.
+//! What it does not: the stdio and legacy SSE transports, serving the server's requests
+//! (sampling, elicitation, roots), the listening GET stream (a changed tool list is only
+//! noticed when its notification arrives on an answer's stream, and is not applied),
+//! resuming a broken SSE stream (`Last-Event-ID`), OAuth.
 //!
 //! The headers a server is configured with (a bearer token) are sent and nothing else is
 //! done with them: they are in no `Debug` output, no error and no log line, and text that
@@ -17,14 +22,19 @@
 mod client;
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use sandcrab_sdk::ToolError;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
-pub use self::client::{McpClient, McpError, RemoteTool, sse_response};
+pub use self::client::{
+    McpClient, McpError, RemoteTool, ServerMessage, SseReader, answer_to_server, classify,
+    session_is_gone, sse_response,
+};
 use crate::engine::{CancelToken, ExecutorInfo, ToolExecutor};
 
 /// Longest tool result text given to the model.
@@ -33,13 +43,22 @@ pub const RESULT_TEXT_MAX: usize = 64 * 1024;
 pub const DESCRIPTION_MAX: usize = 4 * 1024;
 /// Most tools taken from one server.
 pub const MAX_TOOLS_PER_SERVER: usize = 128;
-/// Longest tool name the model API accepts.
-const TOOL_NAME_MAX: usize = 64;
+/// Longest tool name the model APIs accept (`[a-zA-Z0-9_-]{1,64}`).
+pub const TOOL_NAME_MAX: usize = 64;
+/// Longest server part of a tool name; a longer server name is cut and marked.
+const SERVER_PART_MAX: usize = 24;
+/// Longest note about a schema that was simplified, added to the tool's description.
+const SCHEMA_NOTE_MAX: usize = 2 * 1024;
 
-/// How long connecting to a server (`initialize` and `tools/list`) may take.
+/// How long connecting to a session's servers (`initialize` and `tools/list`) may take.
+/// The servers are connected at the same time, so this bounds the whole step.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long one `tools/call` may take.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Why a call was given up, as the server is told.
+const STOP_CANCELLED: &str = "the turn was cancelled";
+const STOP_TIMEOUT: &str = "no answer in time";
 
 /// An MCP server reached over streamable HTTP.
 #[derive(Clone, PartialEq, Eq)]
@@ -181,10 +200,126 @@ pub fn sanitize(s: &str) -> String {
     }
 }
 
-/// The name a server's tool has for the model: `mcp__<server>__<tool>`.
+/// The first 8 hex digits of the SHA-256 of `s`: what tells two names apart that look the
+/// same once sanitized or cut.
+fn mark(s: &str) -> String {
+    let digest = Sha256::digest(s.as_bytes());
+    let mut out = String::with_capacity(8);
+    for b in &digest[..4] {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// `clean` (already sanitized, so ASCII) cut to `max` bytes, the last 9 of them `_` and the
+/// mark of `original`.
+fn cut_and_mark(clean: &str, original: &str, max: usize) -> String {
+    let keep = max.saturating_sub(9).min(clean.len());
+    format!("{}_{}", clean[..keep].trim_end_matches('_'), mark(original))
+}
+
+/// The server part of a tool name: the sanitized name, cut and marked when it is longer
+/// than 24 characters.
+#[must_use]
+pub fn server_part(server: &str) -> String {
+    let clean = sanitize(server);
+    if clean.len() <= SERVER_PART_MAX {
+        clean
+    } else {
+        cut_and_mark(&clean, server, SERVER_PART_MAX)
+    }
+}
+
+/// The name a server's tool has for the model, `mcp__<server>__<tool>`, when nothing
+/// stands in the way: see [`exposed_names`] for the names of a whole server.
 #[must_use]
 pub fn exposed_name(server: &str, tool: &str) -> String {
-    format!("mcp__{}__{}", sanitize(server), sanitize(tool))
+    format!("mcp__{}__{}", server_part(server), sanitize(tool))
+}
+
+/// The names the tools of one server have for the model, in the order given:
+/// `mcp__<server>__<tool>`, each part reduced to `[A-Za-z0-9_-]` and the whole at most
+/// [`TOOL_NAME_MAX`] characters, which is what every model API takes.
+///
+/// A name does not depend on the order of the list or on what else a session has, so a
+/// stored conversation finds its tools again:
+/// - a tool whose name needed no change keeps it;
+/// - a tool whose name was changed and is then the same as another tool's (`send.message`
+///   next to `send_message`) gets `_` and 8 hex digits of the SHA-256 of its real name;
+/// - a name that is too long is cut and marked the same way.
+#[must_use]
+pub fn exposed_names(server: &str, tools: &[&str]) -> Vec<String> {
+    let prefix = format!("mcp__{}__", server_part(server));
+    let room = TOOL_NAME_MAX - prefix.len();
+    let clean: Vec<String> = tools.iter().map(|t| sanitize(t)).collect();
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    for c in &clean {
+        *count.entry(c.as_str()).or_default() += 1;
+    }
+    tools
+        .iter()
+        .zip(&clean)
+        .map(|(tool, clean)| {
+            let shared = count[clean.as_str()] > 1 && clean.as_str() != *tool;
+            if shared || clean.len() > room {
+                format!("{prefix}{}", cut_and_mark(clean, tool, room))
+            } else {
+                format!("{prefix}{clean}")
+            }
+        })
+        .collect()
+}
+
+/// A tool's `inputSchema` as a model API takes it, and what was taken out of it (to be
+/// said in the tool's description instead).
+///
+/// The schema is passed through as the server wrote it, with these exceptions, each of
+/// which makes at least one model API refuse the whole request, not just the tool:
+/// - the top level must be `"type": "object"`: anything else becomes an object without
+///   constraints;
+/// - `anyOf`, `oneOf`, `allOf`, `not` and `enum` at the top level are removed (Anthropic and
+///   OpenAI refuse them there); the properties of the variants are offered, none required;
+/// - `$schema` is removed (some OpenAI-compatible servers refuse unknown `$` keywords);
+/// - `properties` is always present (some require it).
+#[must_use]
+pub fn model_schema(schema: &Value) -> (Value, Option<String>) {
+    let open = || json!({"type": "object", "properties": {}});
+    let Some(input) = schema.as_object() else {
+        return (open(), None);
+    };
+    match input.get("type") {
+        None => {}
+        Some(Value::String(t)) if t == "object" => {}
+        Some(_) => return (open(), Some(format!("Input schema: {schema}"))),
+    }
+    let mut out = input.clone();
+    out.remove("$schema");
+    out.insert("type".into(), json!("object"));
+    let mut properties = match out.remove("properties") {
+        Some(Value::Object(p)) => p,
+        _ => Map::new(),
+    };
+    let mut removed = Map::new();
+    for key in ["anyOf", "oneOf", "allOf", "not", "enum"] {
+        let Some(v) = out.remove(key) else { continue };
+        for variant in v.as_array().map(Vec::as_slice).unwrap_or_default() {
+            for (name, p) in variant["properties"].as_object().into_iter().flatten() {
+                properties.entry(name.clone()).or_insert_with(|| p.clone());
+            }
+        }
+        removed.insert(key.into(), v);
+    }
+    let note = (!removed.is_empty()).then(|| {
+        // What every variant asked for can no longer be said by `required`.
+        out.remove("required");
+        out.remove("additionalProperties");
+        clip(
+            &format!("The input must also satisfy: {}", Value::Object(removed)),
+            SCHEMA_NOTE_MAX,
+        )
+    });
+    out.insert("properties".into(), Value::Object(properties));
+    (Value::Object(out), note)
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -260,6 +395,9 @@ pub fn tool_result(result: &Value) -> Value {
     json!({"content": text})
 }
 
+/// A server that answered `initialize` and `tools/list`, or why it did not.
+type Connected = Result<(McpClient, Vec<RemoteTool>), McpError>;
+
 struct Route {
     client: usize,
     /// The tool's name on its server.
@@ -294,63 +432,113 @@ impl McpTools {
         }
     }
 
-    /// Connect to every server and list its tools. Any server that cannot be reached fails
-    /// the whole set: a session that silently lacks the client's tools is worse than none.
+    /// Connect to every server and list its tools, all at the same time: `timeout` bounds
+    /// each server and so the whole step. Any server that cannot be reached fails the whole
+    /// set: a session that silently lacks the client's tools is worse than none.
     pub async fn connect(servers: &[HttpServer], timeout: Duration) -> Result<Self, McpError> {
         let mut me = Self::none();
         let mut seen: Vec<String> = Vec::new();
         for server in servers {
-            let prefix = sanitize(&server.name);
+            let prefix = server_part(&server.name);
             if seen.contains(&prefix) {
                 return Err(McpError::Protocol {
                     server: server.name.clone(),
-                    message: "another MCP server of this session has the same name".into(),
+                    message: format!(
+                        "another MCP server of this session has the same name (`{prefix}` in \
+                         tool names)"
+                    ),
                 });
             }
             seen.push(prefix);
-            let connected = tokio::time::timeout(timeout, async {
-                let client = McpClient::connect(server.clone()).await?;
-                let tools = client.list_tools().await?;
-                Ok::<_, McpError>((client, tools))
-            })
-            .await;
-            let (client, tools) = match connected {
-                Ok(r) => r?,
-                Err(_) => {
-                    return Err(McpError::Timeout {
-                        server: server.name.clone(),
-                        what: "connecting".into(),
+        }
+        let mut pending = tokio::task::JoinSet::new();
+        for (index, server) in servers.iter().cloned().enumerate() {
+            pending.spawn(async move {
+                let name = server.name.clone();
+                let connected = tokio::time::timeout(timeout, async {
+                    let client = McpClient::connect(server).await?;
+                    match client.list_tools().await {
+                        Ok(tools) => Ok((client, tools)),
+                        Err(e) => {
+                            client.close().await;
+                            Err(e)
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    Err(McpError::Timeout {
+                        server: name,
+                        what: format!("connecting ({} s)", timeout.as_secs()),
+                    })
+                });
+                (index, connected)
+            });
+        }
+        let mut connected: Vec<Option<Connected>> = servers.iter().map(|_| None).collect();
+        while let Some(done) = pending.join_next().await {
+            if let Ok((index, result)) = done {
+                connected[index] = Some(result);
+            }
+        }
+        let mut all = Vec::new();
+        let mut failed: Option<McpError> = None;
+        for (server, result) in servers.iter().zip(connected) {
+            match result {
+                Some(Ok(pair)) => all.push(pair),
+                Some(Err(e)) => failed = failed.or(Some(e)),
+                None => {
+                    failed = failed.or_else(|| {
+                        Some(McpError::Protocol {
+                            server: server.name.clone(),
+                            message: "connecting was interrupted".into(),
+                        })
                     });
                 }
-            };
-            let index = me.clients.len();
+            }
+        }
+        if let Some(e) = failed {
+            // No session: the servers that did answer are told so.
+            for (client, _) in all {
+                tokio::spawn(async move { client.close().await });
+            }
+            return Err(e);
+        }
+        for (index, (client, mut tools)) in all.into_iter().enumerate() {
+            let server = client.server().clone();
             me.clients.push(Arc::new(client));
-            for (n, t) in tools.into_iter().enumerate() {
-                let exposed = exposed_name(&server.name, &t.name);
-                if n >= MAX_TOOLS_PER_SERVER {
-                    tracing::warn!(
-                        server = %server.name,
-                        "MCP server lists more than {MAX_TOOLS_PER_SERVER} tools; the rest are left out"
-                    );
-                    break;
-                }
-                if exposed.len() > TOOL_NAME_MAX || me.routes.contains_key(&exposed) {
+            if tools.len() > MAX_TOOLS_PER_SERVER {
+                tracing::warn!(
+                    server = %server.name,
+                    "MCP server lists more than {MAX_TOOLS_PER_SERVER} tools; the rest are left out"
+                );
+                tools.truncate(MAX_TOOLS_PER_SERVER);
+            }
+            let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+            let exposed = exposed_names(&server.name, &names);
+            for (t, exposed) in tools.into_iter().zip(exposed) {
+                if me.routes.contains_key(&exposed) {
                     tracing::warn!(
                         server = %server.name,
                         tool = %exposed,
-                        "MCP tool left out: its name is too long or already taken"
+                        "MCP tool left out: the server lists this name twice"
                     );
                     continue;
                 }
-                let description = if t.description.is_empty() {
+                let mut description = if t.description.is_empty() {
                     format!("Tool `{}` of the MCP server `{}`.", t.name, server.name)
                 } else {
                     clip(&t.description, DESCRIPTION_MAX)
                 };
+                let (schema, note) = model_schema(&t.input_schema);
+                if let Some(note) = note {
+                    description.push('\n');
+                    description.push_str(&note);
+                }
                 me.definitions.push(json!({
                     "name": exposed,
-                    "description": description,
-                    "input_schema": t.input_schema,
+                    "description": server.scrub(&description),
+                    "input_schema": schema,
                 }));
                 me.routes.insert(
                     exposed,
@@ -395,14 +583,51 @@ impl McpTools {
         self.routes.contains_key(exposed)
     }
 
+    /// The name the model knows → `(server, tool)` as the client configured the server and
+    /// as the server lists the tool: what a host needs to recognise its own tool.
+    #[must_use]
+    pub fn origins(&self) -> HashMap<String, (String, String)> {
+        self.routes
+            .iter()
+            .map(|(exposed, r)| {
+                let server = self.clients[r.client].server().name.clone();
+                (exposed.clone(), (server, r.name.clone()))
+            })
+            .collect()
+    }
+
+    /// The connected servers, in the order given.
+    #[must_use]
+    pub fn clients(&self) -> &[Arc<McpClient>] {
+        &self.clients
+    }
+
     /// Call the tool the model knows as `exposed`. `None`: not an MCP tool. A failure is a
     /// rendered error the model can read; an MCP server never ends the session.
-    pub async fn call(&self, exposed: &str, input: Value) -> Option<Value> {
+    ///
+    /// When `cancel` fires, or after the call timeout, the answer is no longer waited for:
+    /// the server is sent `notifications/cancelled` for the request and this returns at
+    /// once (what the server does with the notification is up to it).
+    pub async fn call(&self, exposed: &str, input: Value, cancel: &CancelToken) -> Option<Value> {
         let route = self.routes.get(exposed)?;
         let client = &self.clients[route.client];
-        let called = tokio::time::timeout(self.call_timeout, client.call_tool(&route.name, input));
-        Some(match called.await {
-            Ok(Ok(result)) => {
+        let timeout = self.call_timeout;
+        let stop = async move {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => STOP_CANCELLED,
+                () = tokio::time::sleep(timeout) => STOP_TIMEOUT,
+            }
+        };
+        let called = client.call_tool(&route.name, input, stop).await;
+        if client.take_tools_changed() {
+            tracing::info!(
+                server = %client.server().name,
+                "the MCP server's tool list changed; this session keeps the tools it started with"
+            );
+        }
+        Some(match called {
+            Ok(result) => {
                 let mut v = tool_result(&result);
                 let field = if v.get("error").is_some() {
                     &mut v["error"]["message"]
@@ -414,8 +639,15 @@ impl McpTools {
                 }
                 v
             }
-            Ok(Err(e)) => json!({"error": {"code": e.code(), "message": e.to_string()}}),
-            Err(_) => json!({"error": {
+            Err(McpError::Stopped { reason, .. }) if reason == STOP_CANCELLED => json!({
+                "error": {
+                    "code": "cancelled",
+                    "message": "The turn was cancelled while the MCP server was working; its \
+                                answer was not waited for.",
+                },
+                "cancelled": true,
+            }),
+            Err(McpError::Stopped { .. }) => json!({"error": {
                 "code": "mcp_timeout",
                 "message": format!(
                     "MCP server `{}`: no answer to `{}` within {} s",
@@ -424,7 +656,18 @@ impl McpTools {
                     self.call_timeout.as_secs()
                 ),
             }}),
+            Err(e) => json!({"error": {"code": e.code(), "message": e.to_string()}}),
         })
+    }
+
+    /// End every server's session (HTTP DELETE), in bounded time.
+    pub async fn close(&self) {
+        let mut closing = tokio::task::JoinSet::new();
+        for client in &self.clients {
+            let client = client.clone();
+            closing.spawn(async move { client.close().await });
+        }
+        while closing.join_next().await.is_some() {}
     }
 }
 
@@ -455,36 +698,30 @@ impl ToolExecutor for RoutedExecutor {
         self.inner.ready().await
     }
 
-    /// A cancelled turn stops waiting for an MCP server: the HTTP request is dropped (the
-    /// server may still finish what it started; MCP has no way here to take it back).
+    /// A cancelled turn stops waiting for an MCP server: the server is told
+    /// (`notifications/cancelled`) and the call returns at once.
     async fn dispatch(
         &self,
         name: &str,
         input: Value,
         cancel: CancelToken,
     ) -> Result<Value, ToolError> {
-        let called = tokio::select! {
-            biased;
-            () = cancel.cancelled(), if self.mcp.has(name) => {
-                return Ok(json!({
-                    "error": {
-                        "code": "cancelled",
-                        "message": "The turn was cancelled while the MCP server was working; \
-                                    its answer was not waited for.",
-                    },
-                    "cancelled": true,
-                }));
-            }
-            r = self.mcp.call(name, input.clone()) => r,
-        };
-        match called {
+        if !self.mcp.has(name) {
+            return self.inner.dispatch(name, input, cancel).await;
+        }
+        match self.mcp.call(name, input, &cancel).await {
             Some(result) => Ok(result),
-            None => self.inner.dispatch(name, input, cancel).await,
+            None => Ok(json!({"error": {
+                "code": "unknown_tool",
+                "message": format!("no MCP tool `{name}` in this session"),
+            }})),
         }
     }
 
+    /// The MCP sessions are ended while the sandbox is destroyed, not before it.
     async fn close(&self) -> Result<Option<String>, String> {
-        self.inner.close().await
+        let ((), closed) = tokio::join!(self.mcp.close(), self.inner.close());
+        closed
     }
 }
 
@@ -543,6 +780,125 @@ mod tests {
         assert_eq!(
             crate::acp::map::mcp_parts(&exposed_name("a__b", "c__d")),
             Some(("a_b", "c_d"))
+        );
+    }
+
+    fn acceptable(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= TOOL_NAME_MAX
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    }
+
+    /// The tool names of the interop fixture (`tests/fixtures/mcp-server`): a dotted name
+    /// that is another tool's name once sanitized, a slash and a space, 85 characters.
+    #[test]
+    fn every_tool_of_a_server_gets_a_name_of_its_own_that_the_model_apis_take() {
+        let long = format!("long_{}", "n".repeat(80));
+        let tools = [
+            "echo",
+            "send.message",
+            "send_message",
+            "files/read all",
+            long.as_str(),
+            "send/message",
+        ];
+        let names = exposed_names("app", &tools);
+        assert_eq!(names[0], "mcp__app__echo");
+        // The name that needed no change keeps it; the ones that did are marked.
+        assert_eq!(names[2], "mcp__app__send_message");
+        assert_eq!(
+            names[1],
+            format!("mcp__app__send_message_{}", mark("send.message"))
+        );
+        assert_eq!(
+            names[5],
+            format!("mcp__app__send_message_{}", mark("send/message"))
+        );
+        assert_eq!(names[3], "mcp__app__files_read_all");
+        assert_eq!(names[4].len(), TOOL_NAME_MAX);
+        assert!(names[4].starts_with("mcp__app__long_nnnn") && names[4].ends_with(&mark(&long)));
+        let unique: std::collections::HashSet<&String> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "{names:?}");
+        for n in &names {
+            assert!(acceptable(n), "{n}");
+            // Still `mcp__<server>__<tool>` for whoever splits it.
+            let (server, tool) = crate::acp::map::mcp_parts(n).unwrap();
+            assert_eq!(server, "app");
+            assert!(!tool.is_empty() && !tool.contains("__"));
+        }
+        // The same names whatever the order: a stored conversation finds its tools again.
+        let mut reversed = tools;
+        reversed.reverse();
+        let mut again = exposed_names("app", &reversed);
+        again.reverse();
+        assert_eq!(names, again);
+
+        // A long server name leaves room for the tool.
+        let server = "the-application-with-a-very-long-name.example";
+        let names = exposed_names(server, &["echo", long.as_str()]);
+        assert!(names.iter().all(|n| acceptable(n)), "{names:?}");
+        assert_eq!(
+            names[0],
+            format!("mcp__the-application_{}__echo", mark(server))
+        );
+        assert_eq!(server_part(server).len(), SERVER_PART_MAX);
+        assert_eq!(server_part("app"), "app");
+    }
+
+    #[test]
+    fn schemas_are_passed_through_except_where_a_model_api_would_refuse_the_request() {
+        // As the server wrote it: nested keywords, `required`, `additionalProperties`.
+        let plain = json!({
+            "type": "object",
+            "properties": {"to": {"type": "string", "format": "email"}, "n": {"anyOf": [{"type": "integer"}, {"type": "null"}]}},
+            "required": ["to"],
+            "additionalProperties": false,
+        });
+        assert_eq!(model_schema(&plain), (plain.clone(), None));
+        // As zod emits an empty object: `$schema`, no properties.
+        let (s, note) = model_schema(&json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "additionalProperties": false,
+        }));
+        assert_eq!(
+            s,
+            json!({"type": "object", "properties": {}, "additionalProperties": false})
+        );
+        assert_eq!(note, None);
+        // A union at the top: the variants' properties, none required, and a note.
+        let (s, note) = model_schema(&json!({
+            "type": "object",
+            "anyOf": [
+                {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+                {"type": "object", "properties": {"b": {"type": "string"}}, "required": ["b"]},
+            ],
+        }));
+        assert_eq!(
+            s,
+            json!({"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "string"}}})
+        );
+        let note = note.unwrap();
+        assert!(
+            note.starts_with("The input must also satisfy: {\"anyOf\":["),
+            "{note}"
+        );
+        // Not an object at all.
+        for bad in [json!(null), json!(true), json!("x"), json!([])] {
+            assert_eq!(
+                model_schema(&bad).0,
+                json!({"type": "object", "properties": {}})
+            );
+        }
+        let (s, note) = model_schema(&json!({"type": "string"}));
+        assert_eq!(s, json!({"type": "object", "properties": {}}));
+        assert!(note.unwrap().contains("\"string\""));
+        // No `type`: it is an object.
+        assert_eq!(
+            model_schema(&json!({"properties": {"a": {}}})).0,
+            json!({"type": "object", "properties": {"a": {}}})
         );
     }
 
