@@ -5,7 +5,7 @@ import { test } from "node:test";
 
 import { connectClient, versionMismatch } from "../../src/client.ts";
 import { ConnectionError, errorName, InvalidSpecError, SandcrabError, ServerError } from "../../src/errors.ts";
-import { connect } from "../../src/index.ts";
+import { API_VERSION, connect } from "../../src/index.ts";
 import { FakeRpcError, FakeServer } from "../../src/testing/fake-server.ts";
 import { setup, sleep, until } from "./helpers.ts";
 
@@ -13,7 +13,7 @@ test("connect says hello and reports the server", async (t) => {
   const { server, client } = await setup(t, { client: { clientName: "unit" } });
   assert.equal(client.connected, true);
   assert.deepEqual(client.server, { version: "0.0.0-fake", apiVersion: "1.0", features: ["forwards", "mounts", "selftest"] });
-  assert.deepEqual(server.calls[0], { method: "server.hello", params: { client: "unit", api_version: "1.0" } });
+  assert.deepEqual(server.calls[0], { method: "server.hello", params: { client: "unit", api_version: API_VERSION } });
 });
 
 test("connect rejects when nothing listens, and when the peer is refused", async (t) => {
@@ -48,7 +48,7 @@ test("a server a major ahead refuses the hello: same outcome, the reason says to
   const { server, client } = await setup(t, { server: { apiVersion: "2.0" } });
   assert.equal(client.connected, false);
   assert.equal(client.server, null);
-  assert.equal(client.capabilitiesSnapshot("base").isolation.reason, "sandcrab server speaks API 2.0, this SDK speaks 1.0: upgrade the SDK");
+  assert.equal(client.capabilitiesSnapshot("base").isolation.reason, `sandcrab server speaks API 2.0, this SDK speaks ${API_VERSION}: upgrade the SDK`);
   assert.equal((await client.sandbox("x").spawn({ argv: ["true"], env: {} }).exit).unavailable, true);
   // The server is replaced by one that fits: the client finds it by itself.
   server.apiVersion = "1.0";

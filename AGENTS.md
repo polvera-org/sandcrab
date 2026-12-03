@@ -42,16 +42,18 @@ Before planning or writing code, read:
 | Crate | Role | Allowed Dependencies |
 | :--- | :--- | :--- |
 | `sandcrab-protocol` | Wire envelopes, `ToolCall`/`ToolResult`, JSON Schema export (`schemars`), protocol errors | Pure data/serde/schemars; **no** Docker, VMM, or Tokio runtime assumptions |
-| `sandcrab-guest` (`crabd`) | Static Linux binary running inside sandboxes; implements all agent tools | `sandcrab-protocol`, async runtime, Rust FS/search/PTY crates; keep binary small & `musl`-compatible |
-| `sandcrab-core` | `RuntimeBackend` trait, `Workspace` registry & mount model, `TemplateManifest`, `SandboxConfig`, `SandboxManager` | `sandcrab-protocol`, core async/IO crates; **no** backend-specific crates (`bollard`, Firecracker, etc.) |
+| `sandcrab-archive` | Workspace archives (`sandcrab-tar-v1`), shared by host and guest: the one packer (`pack_tree`, stat-only `scan_tree`, limits) and the one safe unpacker (`unpack_safe`: hostile input in both directions), ignore globs applied both ways, optional gzip, chunk framing with an end chunk. Blocking `std::io` only | `sandcrab-protocol` (format constants, and the one definition of the chunk framing and the ignore caps, re-exported), std, `tar`, `flate2`, `globset`, `rustix` (`fs`: `O_NOFOLLOW`). **No** Tokio, **no** other workspace crate, **no** `thiserror` |
+| `sandcrab-guest` (`crabd`) | Static Linux binary running inside sandboxes; implements all agent tools, the connection verbs (`process.open`, forwards, `workspace.import` / `workspace.export` beneath `--sync-root` paths, unpacking only through `sandcrab-archive`), and the lifecycle commands `crabd init` (PID 1 of our microVMs) and `crabd prepare` / `crabd seal` (cloud sandboxes) | `sandcrab-protocol`, `sandcrab-archive`, async runtime, Rust FS/search/PTY crates; keep binary small & `musl`-compatible |
+| `sandcrab-core` | `RuntimeBackend` trait, `Workspace` registry & mount model, `TemplateManifest`, `SandboxConfig`, `SandboxManager`; re-exports `sandcrab-archive` as `sandcrab_core::archive` | `sandcrab-protocol`, `sandcrab-archive`, core async/IO crates; **no** backend-specific crates (`bollard`, Firecracker, etc.) |
 | `sandcrab-backend-docker` | Officially supported `RuntimeBackend` via hardened Docker containers (`bollard`) running real `crabd`; shared kernel, for single-tenant / trusted-host workloads | `sandcrab-core`, `sandcrab-protocol`, `bollard` |
 | `sandcrab-rootfs` | Shared microVM rootfs pipeline (lib + `sandcrab-rootfs` bin): OCI image → `docker export` → augment (inject `crabd`, mountpoints) → rootless `mke2fs -d` → read-only ext4, content-addressed cache keyed by `sha256(image_id ‖ arch ‖ crabd_sha256 ‖ PIPELINE_VERSION)`, `--arch linux/amd64\|linux/arm64`, scratch drives, SHA-256 helpers, shared artifact `Error` | std, `tar`, `sha2`, `serde`/`serde_json`, `chrono`, `uuid`, `thiserror`; `clap`/`toml` for the bin. Drives the `docker` and `mke2fs`/`fakeroot` binaries. **No** VMM code, **no** Tokio, **no** `sandcrab-core` |
 | `sandcrab-backend-firecracker` | Linux KVM `RuntimeBackend`: owned HTTP-over-UDS Firecracker API client, vsock `CONNECT` transport, pinned kernel/binary (`sandcrab-fc-fetch` bin), block-volume workspaces, tap pool; re-exports `sandcrab-rootfs` as `rootfs` | `sandcrab-core`, `sandcrab-protocol`, `sandcrab-rootfs`, Tokio, `rustix`, `tar`/`flate2`, `sha2`; drives the `firecracker`, `mke2fs`, `docker` and `curl` binaries. **No** Firecracker/VMM SDK crates, **no** `bollard` |
 | `sandcrab-backend-libkrun` | macOS (Apple Silicon, Hypervisor.framework) + Linux KVM `RuntimeBackend` on libkrun: one signed `sandcrab-krun` helper process per sandbox (reads a validated `HelperConfig` from stdin, becomes the VMM, stdin lifeline), libkrun `dlopen`ed at runtime from SHA-256-pinned paths, ext4 block rootfs, live virtio-fs workspaces, TSI never implicit; `unrestricted` = pinned passt / gvproxy spawned by the helper behind its egress filter (`netstack.rs`); `entitlements.plist` + `scripts/sign-krun-helper.sh` | `sandcrab-core`, `sandcrab-protocol`, `sandcrab-rootfs`, Tokio, `rustix`, `sha2`, `nix` (`net`: `getifaddrs`), `libloading` (helper only). `unsafe_code = "deny"` with `src/ffi.rs` as the single `#[allow(unsafe_code)]` island. **No** link-time libkrun, bindgen or `krun-sys`, **no** `bollard`; builds and tests without libkrun installed |
-| `sandcrab-sdk` | Public ergonomic Rust SDK (`Sandcrab`, `Sandbox`, `WorkspaceClient`; explicit `.docker()` / `.firecracker()` / `.libkrun()`, never a fallback) | `sandcrab-core`, `sandcrab-protocol`; backends only behind feature flags (`docker` default; `firecracker` opt-in, Linux only; `libkrun` opt-in, macOS aarch64 + Linux, target-gated dependency) |
-| `sandcrab-server` | Host daemon behind `sandcrab server`: Unix-socket listener, peer-uid check (Tokio `peer_cred`), per-uid sandbox ownership and the sandbox user rule, JSON-RPC control connections, process and forward connections relaying records and bytes, allowed mount roots, limits sized from the fd limit, self-test as the peer, removal of a predecessor's sandboxes, graceful shutdown. One explicitly chosen backend, never a fallback. Server API types and schema live in `sandcrab-protocol` (`api.rs`) | `sandcrab-sdk` (backends only via its features: default `docker`, `firecracker`, `libkrun`), Tokio, `rustix`, `serde`/`serde_json`, `toml`, `tracing`, `thiserror`, `uuid`, `chrono`, `getrandom`. **No** backend crate directly, **no** `bollard`, **no** `nix`, **no** HTTP stack, **no** TCP listener |
-| `sandcrab-cli` (`sandcrab`) | Operator & developer CLI (`doctor`, `workspace`, `template`, `rootfs`, `libkrun install`, `run`, `tool`, `tools schema`, `server`, `selftest`; `--backend docker\|firecracker\|libkrun`, `--libkrun-tsi`) | `sandcrab-sdk` and `sandcrab-server` (backends via their features: default `docker`, `firecracker`, `libkrun`; the last two compile to nothing off their targets, since Cargo default features cannot be target-specific), `clap`, `anyhow`, `tokio` |
-| `sandcrab-agent` (`crabagent`) | Test harness: Claude coding agent (Anthropic Messages API) whose tools are exactly the Sandcrab tools | `sandcrab-sdk` (backends via its features, like `sandcrab-cli`: default `docker`, `firecracker`, `libkrun`; the last two compile to nothing off their targets), `reqwest`, `rustyline`, `clap`, `dotenvy`; never a backend crate directly |
+| `sandcrab-backend-vercel` | Cloud `RuntimeBackend` on Vercel Sandbox (one provider microVM per sandbox; `hardware_isolated`, `multi_tenant_safe`, synced mounts only, never a fallback). `[vercel]` config and credentials (token from a `0600` file or `SANDCRAB_VERCEL_TOKEN`, redacted `Debug`, images pinned by digest), the owned REST client (provider paths only in `api.rs`), create and delete limiters, error mapping by `error.code`; spawn = create (network policy and `persistent: false` in the body) → upload token, prepare config and SHA-256-pinned `crabd` → `sudo crabd prepare` → `WsConnector` (`ws.rs`: hand-written upgrade, rustls with the `ring` provider, pings, redacted port URL) to `crabd serve --ws` → `crabd seal` for read-only mounts; session status probe for reconnects, provider timeout = TTL + 120 s (`VercelBackend::set_ttl`), stop then delete, orphan reaping by name prefix and instance tag (`reap.rs`). Fake provider on loopback HTTP with an in-process real `crabd` behind a real WebSocket (`testing`, `testing::guest`, feature `test-util`) | `sandcrab-core`, `sandcrab-protocol`, Tokio, `reqwest` (rustls), `tokio-tungstenite` (no `handshake` feature), `tokio-rustls` (`ring`), `webpki-roots`, `httparse`, `sha1_smol`, `futures-util`, `async-trait`, `serde`/`serde_json`, `thiserror`, `tracing`, `sha2`, `flate2`/`tar`, `getrandom`, `base64`; `sandcrab-guest` only behind `test-util`. **No** provider SDK crate, **no** `bollard`, **no** VMM code, **no** `aws-lc-rs`. Builds and tests without credentials and without network |
+| `sandcrab-sdk` | Public ergonomic Rust SDK (`Sandcrab`, `Sandbox`, `WorkspaceClient`; explicit `.docker()` / `.firecracker()` / `.libkrun()` / `.vercel()`, never a fallback; `Sandbox::sync_out` and `destroy_with` for synced mounts; `set_ttl` is async and extends a vercel session before the TTL) | `sandcrab-core`, `sandcrab-protocol`; backends only behind feature flags (`docker` default; `firecracker` opt-in, Linux only; `libkrun` opt-in, macOS aarch64 + Linux, target-gated dependency; `vercel` opt-in, every target) |
+| `sandcrab-server` | Host daemon behind `sandcrab server`: Unix-socket listener, peer-uid check (Tokio `peer_cred`), per-uid sandbox ownership and the sandbox user rule, JSON-RPC control connections, process and forward connections relaying records and bytes, allowed mount roots, limits sized from the fd limit, self-test as the peer, removal of a predecessor's sandboxes, graceful shutdown; on a backend that syncs (vercel): synced mounts under the mount roots and only for the server's own uid, `sandbox.sync`, destroy with sync, `backend_exit` with `mounts_lost`, the `[sync]` and `[vercel]` config tables, the TTL ceiling from the provider session limit. One explicitly chosen backend, never a fallback. Server API types and schema live in `sandcrab-protocol` (`api.rs`) | `sandcrab-sdk` (backends only via its features: default `docker`; `firecracker`, `libkrun`, `vercel` opt-in), Tokio, `rustix`, `serde`/`serde_json`, `toml`, `tracing`, `thiserror`, `uuid`, `chrono`, `getrandom`. **No** backend crate directly, **no** `bollard`, **no** `nix`, **no** HTTP stack, **no** TCP listener |
+| `sandcrab-cli` (`sandcrab`) | Operator & developer CLI (`doctor`, `workspace`, `template`, `rootfs`, `libkrun install`, `run`, `tool`, `tools schema`, `server`, `selftest`; `--backend docker\|firecracker\|libkrun\|vercel`, `--libkrun-tsi`, `--vercel-config`) | `sandcrab-sdk` and `sandcrab-server` (backends via their features: default `docker`, `firecracker`, `libkrun`, `vercel`; `firecracker` and `libkrun` compile to nothing off their targets, since Cargo default features cannot be target-specific; `vercel` also turns on the server's feature, so `sandcrab server` serves `backend = "vercel"`), `clap`, `anyhow`, `tokio`, `toml` and `sha2` (the `[vercel]` file and the `crabd` pin check in `doctor`) |
+| `sandcrab-agent` (`crabagent`) | Test harness: Claude coding agent (Anthropic Messages API) whose tools are exactly the Sandcrab tools | `sandcrab-sdk` (backends via its features, like `sandcrab-cli`: default `docker`, `firecracker`, `libkrun`; the last two compile to nothing off their targets; `vercel` opt-in, passed through to the SDK, no `--backend vercel` yet), `reqwest`, `rustyline`, `clap`, `dotenvy`; never a backend crate directly |
 | `sandcrab-bench` | Backend benchmark runner (scenarios, cgroup/`/proc` sampling, macOS helper RSS for libkrun, JSON results + schema) | `sandcrab-sdk` (`docker`, `firecracker`, `libkrun` features), `clap`, `schemars`; `bollard` (optional, `docker` feature) for resource sampling only |
 
 Outside the Cargo workspace: **`sdk/typescript`** (`@sandcrab/sdk`), the TypeScript client for `sandcrab server`. Node 26+, ESM,
@@ -59,7 +61,7 @@ no runtime dependency, no native code. Its wire types are generated from `sdk/ty
 of the Rust snapshot `crates/sandcrab-protocol/tests/snapshots/server-api.schema.json` (`pnpm sync-schema && pnpm generate`; a unit
 test fails when stale). Commands: `pnpm test`, `pnpm test:e2e` (needs `SANDCRAB_BIN`), `pnpm build`.
 
-Future crates: the Python SDK (next milestone, on the same server API); `sandcrab-backend-cloud-hypervisor` (Phase 2 remainder, on hold).
+Future crates: the Python SDK (next milestone, on the same server API 1.1); `sandcrab-backend-cloud-hypervisor` (Phase 2 remainder, on hold).
 
 ---
 
@@ -126,37 +128,59 @@ build cache. Dev machines can run out of space mid-task, which breaks Docker and
 
 ## 5. Picking Up From Here (Agent Handoff)
 
-**Done.** Phase 1 (V1), the libkrun backend flow (Phase 2, partial) and the server and SDK milestone are complete on
-`feat/sdk-milestone`; see [`docs/ROADMAP.md`](docs/ROADMAP.md#status) and the flows
+**Done.** Phase 1 (V1), the libkrun backend flow (Phase 2, partial), the server and SDK milestone and the first cloud
+backend (flow `vercel-backend`, branch `feat/vercel-backend`) are complete; see
+[`docs/ROADMAP.md`](docs/ROADMAP.md#status) and the flows
 [`docs/plans/phase-1-mvp.flow.yaml`](docs/plans/phase-1-mvp.flow.yaml),
-[`docs/plans/libkrun-backend.flow.yaml`](docs/plans/libkrun-backend.flow.yaml) and
-[`docs/plans/sdk-milestone.flow.yaml`](docs/plans/sdk-milestone.flow.yaml). Three backends ship: Docker (Linux, and macOS
-over the `tcp` transport), Firecracker (Linux KVM; KVM e2e passes) and libkrun (Apple Silicon macOS and Linux KVM; e2e
-passes on both). `sandcrab server` serves Docker and libkrun to the TypeScript SDK over a Unix socket (server API 1.0,
-protocol 0.3 to `crabd`); operator guide [`docs/server.md`](docs/server.md), wire reference
-[`docs/protocol.md`](docs/protocol.md#server-api-client--sandcrab-server), design as built
-[`docs/design/server-and-sdk.md`](docs/design/server-and-sdk.md), results and the not-verified list
-[`docs/reviews/sdk-milestone-results.md`](docs/reviews/sdk-milestone-results.md). Host setup for every backend:
+[`docs/plans/libkrun-backend.flow.yaml`](docs/plans/libkrun-backend.flow.yaml),
+[`docs/plans/sdk-milestone.flow.yaml`](docs/plans/sdk-milestone.flow.yaml) and
+[`docs/plans/vercel-backend.flow.yaml`](docs/plans/vercel-backend.flow.yaml). Four backends ship: Docker (Linux, and macOS
+over the `tcp` transport), Firecracker (Linux KVM), libkrun (Apple Silicon macOS and Linux KVM) and Vercel Sandbox (cloud:
+one provider microVM per sandbox, synced mounts, verified in `crabd` upload mode only). `sandcrab server` serves Docker,
+libkrun and vercel to the TypeScript SDK over a Unix socket (**server API 1.1**, which still serves 1.0 clients;
+**protocol 0.4** to `crabd`, which refuses a 0.3 peer, so host and `crabd` always come from one build); operator guide
+[`docs/server.md`](docs/server.md), wire reference
+[`docs/protocol.md`](docs/protocol.md#server-api-client--sandcrab-server), designs as built
+[`docs/design/server-and-sdk.md`](docs/design/server-and-sdk.md) and
+[`docs/design/cloud-backend-vercel.md`](docs/design/cloud-backend-vercel.md). Cloud backend: operator guide
+[`docs/cloud-vercel.md`](docs/cloud-vercel.md), review [`docs/reviews/vercel-backend-review.md`](docs/reviews/vercel-backend-review.md),
+the combined verification run and the not-verified list
+[`docs/reviews/vercel-backend-results.md`](docs/reviews/vercel-backend-results.md). Host setup for every backend:
 [`docs/hosting.md`](docs/hosting.md).
 
 Known limits to keep in mind when touching the server: a program that kills its supervisor leaves its tree until the
-sandbox is destroyed (`crabd serve` is not a subreaper, review M1); `backend_exit` is never sent; libkrun x86_64 boots at
-most 4 mount devices; a server restart ends every run.
+sandbox is destroyed (`crabd serve` is not a subreaper, review M1); `backend_exit` is sent on vercel only (Docker and
+libkrun do not notice a container or VM that died); libkrun x86_64 boots at most 4 mount devices; a server restart ends
+every run; on vercel a synced mount is served only to the server's own uid (one server per user).
+
+Known limits of the vercel backend: only `crabd = "upload"` is verified (a spawn takes 5.8 to 8.2 s because of the
+upload; image mode needs flow step `template-image`); memory is fixed at 2048 MiB per vCPU, so callers pass resources
+(the templates' own are refused); no forwards, no published ports, no self-test; nothing was measured at scale (the
+soak is deferred). The live e2e (`vercel_e2e`, `e2e-vercel.yml`) spends money and holds secrets: never run it on a
+push, and never put a provider token, team id, project id or port URL in a fixture, a log or a commit.
 
 **Next**, roughly in this order:
-1. **Python SDK** on the same server API, mirroring the TypeScript SDK's outcomes and e2e.
-2. **The egress allowlist** and the secret-injection proxy (Phase 3).
-3. The server and SDK review backlog ([`docs/ROADMAP.md`](docs/ROADMAP.md#next): M1 subreaper in `crabd serve`, m3
-   `tree_kill` reported without evidence, m4 ownership race, m5 more protected mount roots, m6 cross-uid e2e, m9
-   self-test sandboxes not counted) and the open items of the live reports (`unrestricted` and macOS Docker `tcp`
-   through the server, `backend_exit`, log level, doctor noise).
-4. The libkrun review backlog: R18, N2, N3 (`integrity-fixes`), R10 (sign and notarize with a real Developer ID; note
+1. **Python SDK** on the same server API (1.1), mirroring the TypeScript SDK's outcomes and e2e.
+2. **Vercel backend, to close the flow**: `template-image` (needs a credential that can push to the provider's registry,
+   R13), then `e2e-live` again in image mode without a relay (spawn target 2 s), the first run of `e2e-vercel.yml` on
+   GitHub (environment `vercel-e2e` and its secrets do not exist yet), and the `soak` on a paid plan (its minimal scope
+   is in the flow step).
+3. **The egress allowlist** and the secret-injection proxy (Phase 3); with it `egress_restricted` in the server API and
+   the TypeScript SDK (the vercel backend already enforces it for the Rust SDK).
+4. The vercel review backlog ([`docs/ROADMAP.md`](docs/ROADMAP.md#next): H1 long term (host I/O as the client's uid and a
+   walk by descriptor, with L4), the rest of M1 (a real case-insensitive filesystem, Unicode variants), M2 on the
+   provider (live checks of the seal), L2 (drop guard around create, reap while running), L1 / R13 on a custom image).
+5. The server and SDK review backlog (M1 subreaper in `crabd serve`, m3 `tree_kill` reported without evidence, m4
+   ownership race, m5 more protected mount roots, m6 cross-uid e2e, m9 self-test sandboxes not counted) and the open
+   items of the live reports (`unrestricted` and macOS Docker `tcp` through the server, `backend_exit` on Docker and
+   libkrun, log level, doctor noise).
+6. The libkrun review backlog: R18, N2, N3 (`integrity-fixes`), R10 (sign and notarize with a real Developer ID; note
    that `sandcrab libkrun install` re-signs every helper), the `doctor` checks for swap and TSI precedence, I1, R9.
    Also drop the stale "e2e pending" note from the libkrun `doctor` summary.
-5. Benchmarks ([`docs/bench/README.md`](docs/bench/README.md#open-bench-todo)): Docker vs libkrun on mac-m2 in an idle
+7. Benchmarks ([`docs/bench/README.md`](docs/bench/README.md#open-bench-todo)): Docker vs libkrun on mac-m2 in an idle
    weekend window; one valid, interleaved `docker,firecracker,libkrun` run on an SSD/NVMe KVM host. Then regenerate
    `docs/site/bench-report.html` (`scripts/bench-report-data.py`).
-6. The older deferred review items: pack/commit workspaces through the verified root fd and have `crabd` re-check root
+8. The older deferred review items: pack/commit workspaces through the verified root fd and have `crabd` re-check root
    dev/ino after start; the cross-registry nesting race.
-7. Phase 2 remainder: Cloud Hypervisor backend, Firecracker `jailer` (then reconsider `multi_tenant_safe`), libkrun helper
+9. Phase 2 remainder: Cloud Hypervisor backend, Firecracker `jailer` (then reconsider `multi_tenant_safe`), libkrun helper
    confinement (Seatbelt / Landlock + seccomp), reproducible template content digests.

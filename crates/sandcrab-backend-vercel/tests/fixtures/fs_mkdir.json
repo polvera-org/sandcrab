@@ -1,0 +1,24 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v2/sandboxes/sessions/<SESSION_ID>/fs/mkdir?teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>",
+      "content-type": "application/json"
+    },
+    "body": {
+      "path": "/tmp/sc"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-length": "2",
+      "content-type": "application/json; charset=utf-8",
+      "x-ratelimit-limit": "1000",
+      "x-ratelimit-remaining": "<varies>",
+      "x-ratelimit-reset": "<varies>"
+    },
+    "body": {}
+  }
+}

@@ -1,0 +1,98 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v3/sandboxes?teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>",
+      "content-type": "application/json"
+    },
+    "body": {
+      "image": "sandcrab-base@sha256:<DIGEST>",
+      "name": "<SANDBOX_NAME>",
+      "networkPolicy": {
+        "mode": "deny-all"
+      },
+      "persistent": false,
+      "ports": [
+        7070
+      ],
+      "projectId": "<PROJECT_ID>",
+      "region": "iad1",
+      "resources": {
+        "vcpus": 1
+      },
+      "tags": {
+        "sandcrab": "1",
+        "sandcrab-instance": "e2e0808e9f144398"
+      },
+      "timeout": 420000
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json; charset=utf-8",
+      "x-ratelimit-limit": "20",
+      "x-ratelimit-remaining": "<varies>",
+      "x-ratelimit-reset": "<varies>"
+    },
+    "body": {
+      "sandbox": {
+        "name": "<SANDBOX_NAME>",
+        "currentSessionId": "<SESSION_ID>",
+        "status": "running",
+        "statusUpdatedAt": 1796300196411,
+        "persistent": false,
+        "workloadType": "sandbox",
+        "region": "iad1",
+        "failoverRegions": [],
+        "vcpus": 1,
+        "memory": 2048,
+        "runtime": "node22",
+        "architecture": "amd64",
+        "image": "<TEAM_SLUG>/<PROJECT_SLUG>/sandcrab-base@sha256:<DIGEST>",
+        "timeout": 420000,
+        "expiryNotificationLeadTime": 60000,
+        "networkPolicy": {
+          "mode": "deny-all"
+        },
+        "cwd": "/workspace",
+        "tags": {
+          "sandcrab": "1",
+          "sandcrab-instance": "e2e0808e9f144398"
+        },
+        "createdAt": 1796300196411,
+        "updatedAt": 1796300196411
+      },
+      "session": {
+        "id": "<SESSION_ID>",
+        "runtime": "node22",
+        "architecture": "amd64",
+        "requestedAt": 1796300196353,
+        "startedAt": 1796300196381,
+        "status": "running",
+        "vcpus": 1,
+        "memory": 2048,
+        "timeout": 420000,
+        "region": "iad1",
+        "cwd": "/workspace",
+        "workloadType": "sandbox",
+        "createdAt": 1796300196353,
+        "updatedAt": 1796300196387,
+        "interactivePort": 26661,
+        "networkPolicy": {
+          "mode": "deny-all"
+        },
+        "sourceSandboxName": "<SANDBOX_NAME>",
+        "projectId": "<PROJECT_ID>"
+      },
+      "routes": [
+        {
+          "url": "https://<PORT_HOST>",
+          "subdomain": "<PORT_SUBDOMAIN>",
+          "port": 7070
+        }
+      ]
+    }
+  }
+}

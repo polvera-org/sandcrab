@@ -61,10 +61,7 @@ fn info() -> SandboxInfo {
         created_at: "2026-11-26T10:00:00Z".into(),
         expires_at: None,
         backend: "docker".into(),
-        mounts: vec![MountSpec {
-            path: "/srv/app-data/run-1".into(),
-            mode: MountMode::ReadWrite,
-        }],
+        mounts: vec![MountSpec::new("/srv/app-data/run-1", MountMode::ReadWrite)],
         forwards: vec![ForwardInfo {
             guest_port: 5432,
             accepted: 3,
@@ -85,14 +82,13 @@ fn full_create() -> SandboxCreate {
         labels: labels(),
         ttl_secs: Some(Some(600)),
         mounts: vec![
-            MountSpec {
-                path: "/srv/a".into(),
-                mode: MountMode::ReadOnly,
-            },
-            MountSpec {
-                path: "/srv/b".into(),
-                mode: MountMode::ReadWrite,
-            },
+            MountSpec::new("/srv/a", MountMode::ReadOnly),
+            MountSpec::new("/srv/b", MountMode::ReadWrite),
+            MountSpec::synced(
+                "/srv/c",
+                MountMode::ReadWrite,
+                vec!["node_modules/".into(), "*.log".into()],
+            ),
         ],
         network: NetworkMode::Unrestricted,
         forwards: vec![
@@ -178,10 +174,28 @@ fn every_params_type_round_trips_and_rejects_unknown_fields() {
             },
         );
     }
+    params(METHOD_SANDBOX_DESTROY, &SandboxDestroyParams::new("sb-1"));
     params(
         METHOD_SANDBOX_DESTROY,
         &SandboxDestroyParams {
             sandbox_id: "sb-1".into(),
+            sync: DestroySync::Skip,
+        },
+    );
+    params(
+        METHOD_SANDBOX_SYNC,
+        &SandboxSyncParams {
+            sandbox_id: "sb-1".into(),
+            paths: None,
+            on_conflict: OnConflict::Refuse,
+        },
+    );
+    params(
+        METHOD_SANDBOX_SYNC,
+        &SandboxSyncParams {
+            sandbox_id: "sb-1".into(),
+            paths: Some(vec!["/srv/c".into()]),
+            on_conflict: OnConflict::Overwrite,
         },
     );
     params(
@@ -232,6 +246,8 @@ fn nested_params_types_reject_unknown_fields() {
         ("/forwards/0", json!({"guest_port": 1, "x": 1})),
         ("/resources", json!({"cpu": 1})),
         ("/mounts/0/mode", json!("readonly")),
+        ("/mounts/2/delivery", json!("copied")),
+        ("/mounts/2/ignore", json!("node_modules/")),
         ("/network", json!("bridge")),
     ] {
         let mut v = base.clone();
@@ -276,6 +292,8 @@ fn every_result_and_notification_round_trips_and_accepts_unknown_fields() {
             hardware_isolated: false,
             multi_tenant_safe: false,
             supports_host_dir_mounts: true,
+            mounts_live: true,
+            mounts_synced: false,
             supports_forwards: true,
             tree_kill: "subreaper".into(),
             nproc_scope: "host_uid".into(),
@@ -314,7 +332,44 @@ fn every_result_and_notification_round_trips_and_accepts_unknown_fields() {
     result(&info());
     result(&ttl);
     round_trip(&SandboxList(vec![info(), ttl]));
+    let mut synced = info();
+    synced.backend = "vercel".into();
+    synced.mounts = vec![MountSpec::synced(
+        "/srv/c",
+        MountMode::ReadWrite,
+        vec!["target/".into()],
+    )];
+    result(&synced);
     result(&SandboxDestroyResult { destroyed: true });
+    result(&SandboxSyncResult::default());
+    result(&SandboxSyncResult {
+        mounts: vec![
+            MountSyncResult {
+                path: "/srv/b".into(),
+                files: 3,
+                entries: 5,
+                bytes: 4096,
+                status: SyncStatus::Synced,
+                error: None,
+            },
+            MountSyncResult {
+                path: "/srv/c".into(),
+                files: 0,
+                entries: 0,
+                bytes: 0,
+                status: SyncStatus::Conflict,
+                error: Some("the host folder changed since it was copied in".into()),
+            },
+            MountSyncResult {
+                path: "/srv/d".into(),
+                files: 0,
+                entries: 0,
+                bytes: 0,
+                status: SyncStatus::Failed,
+                error: Some("the sync connection is gone".into()),
+            },
+        ],
+    });
     result(&DestroyByLabelResult {
         matched: 3,
         destroyed: 2,
@@ -342,11 +397,15 @@ fn every_result_and_notification_round_trips_and_accepts_unknown_fields() {
         DestroyReason::Ttl,
         DestroyReason::BackendExit,
     ] {
-        result(&SandboxDestroyed {
-            sandbox_id: "sb-1".into(),
-            reason,
-        });
+        result(&SandboxDestroyed::new("sb-1", reason));
     }
+    result(&SandboxDestroyed {
+        sandbox_id: "sb-1".into(),
+        reason: DestroyReason::BackendExit,
+        mounts_lost: vec![LostMount {
+            path: "/srv/c".into(),
+        }],
+    });
     result(&ServerShutdown { grace_ms: 5000 });
 }
 
@@ -395,6 +454,7 @@ fn create_defaults_and_the_ttl_tri_state() {
         json!({"template": "base", "labels": {}, "mounts": [], "network": "disabled",
                "forwards": [], "resources": {}, "tmp_exec": false})
     );
+    assert_eq!(API_VERSION, "1.1");
 
     // Absent: the server's default. null: no TTL. A number: that TTL.
     let no_ttl: SandboxCreate =
@@ -408,6 +468,180 @@ fn create_defaults_and_the_ttl_tri_state() {
         decode_params(Some(json!({"template": "base", "ttl_secs": 60}))).unwrap();
     assert_eq!(ttl.ttl_secs, Some(Some(60)));
     assert!(decode_params::<SandboxCreate>(Some(json!({}))).is_err());
+}
+
+/// Server API 1.1 only adds. What a 1.0 client sends still parses, to what it meant in 1.0;
+/// what a 1.0 server answers still parses; and a 1.1 value that asks for nothing new is the
+/// same bytes as in 1.0, so a 1.1 client does not trip a 1.0 server's unknown-field check.
+#[test]
+fn api_1_0_frames_still_parse_and_keep_their_meaning() {
+    // A 1.0 client's hello is served.
+    let hello: ServerHelloParams = decode_params(Some(
+        json!({"client": "@sandcrab/sdk/0.1.0", "api_version": "1.0"}),
+    ))
+    .unwrap();
+    hello.check_version().unwrap();
+
+    // A 1.0 create: a mount without `delivery` is live, with nothing ignored.
+    let create: SandboxCreate = decode_params(Some(json!({
+        "template": "base",
+        "mounts": [{"path": "/srv/a", "mode": "rw"}],
+    })))
+    .unwrap();
+    assert_eq!(
+        create.mounts,
+        [MountSpec::new("/srv/a", MountMode::ReadWrite)]
+    );
+    assert_eq!(create.mounts[0].delivery, MountDelivery::Live);
+    assert!(create.mounts[0].ignore.is_empty());
+    assert_eq!(MountDelivery::default(), MountDelivery::Live);
+    // And it goes out as it came in.
+    assert_eq!(
+        serde_json::to_value(&create.mounts[0]).unwrap(),
+        json!({"path": "/srv/a", "mode": "rw"})
+    );
+    // An explicit `live` is the same mount.
+    let explicit: MountSpec =
+        serde_json::from_value(json!({"path": "/srv/a", "mode": "rw", "delivery": "live"}))
+            .unwrap();
+    assert_eq!(explicit, create.mounts[0]);
+
+    // A 1.0 destroy syncs first, as `destroy` always did where there was something to sync.
+    let destroy: SandboxDestroyParams = decode_params(Some(json!({"sandbox_id": "sb-1"}))).unwrap();
+    assert_eq!(destroy, SandboxDestroyParams::new("sb-1"));
+    assert_eq!(destroy.sync, DestroySync::Required);
+    assert_eq!(
+        serde_json::to_value(&destroy).unwrap(),
+        json!({"sandbox_id": "sb-1"})
+    );
+
+    // `sandbox.sync` with only the sandbox: every mount, refuse on conflict.
+    let sync: SandboxSyncParams = decode_params(Some(json!({"sandbox_id": "sb-1"}))).unwrap();
+    assert_eq!(sync.paths, None);
+    assert_eq!(sync.on_conflict, OnConflict::Refuse);
+    assert_eq!(
+        serde_json::to_value(&sync).unwrap(),
+        json!({"sandbox_id": "sb-1"})
+    );
+
+    // A 1.0 server's capabilities: the two new fields are absent, and read as false.
+    let caps: Capabilities = serde_json::from_value(json!({
+        "backend": "docker", "hardware_isolated": false, "multi_tenant_safe": false,
+        "supports_host_dir_mounts": true, "supports_forwards": true, "tree_kill": "subreaper",
+        "nproc_scope": "host_uid", "mount_identity_checked": true, "max_mounts": 16,
+        "selftest": null,
+    }))
+    .unwrap();
+    assert!(caps.supports_host_dir_mounts);
+    assert!(!caps.mounts_live && !caps.mounts_synced);
+
+    // A 1.0 `sandbox.destroyed`: nothing lost. One with nothing lost is the 1.0 frame.
+    let gone: SandboxDestroyed =
+        serde_json::from_value(json!({"sandbox_id": "sb-1", "reason": "ttl"})).unwrap();
+    assert_eq!(gone, SandboxDestroyed::new("sb-1", DestroyReason::Ttl));
+    assert_eq!(
+        serde_json::to_value(&gone).unwrap(),
+        json!({"sandbox_id": "sb-1", "reason": "ttl"})
+    );
+}
+
+#[test]
+fn api_1_1_wire_names() {
+    let v = serde_json::to_value(MountSpec::synced(
+        "/srv/c",
+        MountMode::ReadWrite,
+        vec!["node_modules/".into()],
+    ))
+    .unwrap();
+    assert_eq!(
+        v,
+        json!({"path": "/srv/c", "mode": "rw", "delivery": "synced", "ignore": ["node_modules/"]})
+    );
+    assert_eq!(
+        serde_json::to_value(MountDelivery::Live).unwrap(),
+        json!("live")
+    );
+    assert_eq!(
+        serde_json::to_value(SandboxDestroyParams {
+            sandbox_id: "sb-1".into(),
+            sync: DestroySync::Skip,
+        })
+        .unwrap(),
+        json!({"sandbox_id": "sb-1", "sync": "skip"})
+    );
+    assert_eq!(
+        serde_json::to_value(DestroySync::Required).unwrap(),
+        json!("required")
+    );
+    assert_eq!(METHOD_SANDBOX_SYNC, "sandbox.sync");
+    assert_eq!(
+        serde_json::to_value(SandboxSyncParams {
+            sandbox_id: "sb-1".into(),
+            paths: Some(vec!["/srv/c".into()]),
+            on_conflict: OnConflict::Overwrite,
+        })
+        .unwrap(),
+        json!({"sandbox_id": "sb-1", "paths": ["/srv/c"], "on_conflict": "overwrite"})
+    );
+    assert_eq!(
+        serde_json::to_value(OnConflict::Refuse).unwrap(),
+        json!("refuse")
+    );
+    assert_eq!(
+        serde_json::to_value(MountSyncResult {
+            path: "/srv/c".into(),
+            files: 1,
+            entries: 2,
+            bytes: 3,
+            status: SyncStatus::Synced,
+            error: None,
+        })
+        .unwrap(),
+        json!({"path": "/srv/c", "files": 1, "entries": 2, "bytes": 3, "status": "synced",
+               "error": null})
+    );
+    for (status, name) in [
+        (SyncStatus::Synced, "synced"),
+        (SyncStatus::Conflict, "conflict"),
+        (SyncStatus::Failed, "failed"),
+    ] {
+        assert_eq!(serde_json::to_value(status).unwrap(), json!(name));
+    }
+    assert_eq!(
+        serde_json::to_value(SandboxDestroyed {
+            sandbox_id: "sb-1".into(),
+            reason: DestroyReason::BackendExit,
+            mounts_lost: vec![LostMount {
+                path: "/srv/c".into()
+            }],
+        })
+        .unwrap(),
+        json!({"sandbox_id": "sb-1", "reason": "backend_exit",
+               "mounts_lost": [{"path": "/srv/c"}]})
+    );
+    assert_eq!(features::SYNC, "sync");
+    assert!(features::ALL.contains(&features::SYNC));
+    assert_eq!(
+        (codes::SYNC_FAILED, codes::CONNECTION_LOST),
+        (-32109, -32110)
+    );
+    let lost = ApiError::ConnectionLost(ConnectionLostData {
+        detail: "reset".into(),
+        may_have_run: true,
+    })
+    .to_rpc_error();
+    assert_eq!(
+        lost.data,
+        Some(json!({"detail": "reset", "may_have_run": true}))
+    );
+    assert_eq!(
+        ApiError::SyncFailed(DetailData {
+            detail: "`/srv/c`: over the limit".into()
+        })
+        .to_rpc_error()
+        .data,
+        Some(json!({"detail": "`/srv/c`: over the limit"}))
+    );
 }
 
 #[test]
@@ -527,6 +761,14 @@ fn all_errors() -> Vec<(ApiError, i64)> {
         ),
         (ApiError::ShuttingDown, -32107),
         (ApiError::Conflict(detail()), -32108),
+        (ApiError::SyncFailed(detail()), -32109),
+        (
+            ApiError::ConnectionLost(ConnectionLostData {
+                detail: "the control connection dropped".into(),
+                may_have_run: true,
+            }),
+            -32110,
+        ),
         (
             ApiError::UnsupportedVersion(UnsupportedVersionData {
                 server: "1.0".into(),

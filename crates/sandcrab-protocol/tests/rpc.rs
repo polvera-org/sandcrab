@@ -358,7 +358,12 @@ fn hello_and_ping() {
             features::TREE_KILL_SUBREAPER.into(),
         ],
         forward_ports: vec![5432],
+        start_id: Some("6f1c2a43-8a51-4c43-9d3e-2b0a8e9c1f00".into()),
     });
+    assert_eq!(
+        reply.to_value()["start_id"],
+        "6f1c2a43-8a51-4c43-9d3e-2b0a8e9c1f00"
+    );
     assert_eq!(
         Reply::from_method_value("hello", reply.to_value()).unwrap(),
         reply
@@ -434,8 +439,9 @@ fn stream_event_round_trip() {
 }
 
 #[test]
-fn protocol_version_is_0_3() {
-    assert_eq!(PROTOCOL_VERSION, "0.3");
+fn protocol_version_is_0_4() {
+    assert_eq!(PROTOCOL_VERSION, "0.4");
+    assert_eq!(features::WORKSPACE_SYNC, "workspace.sync");
 }
 
 #[test]
@@ -448,9 +454,9 @@ fn hello_version_rule() {
     }
     .check_version()
     .unwrap();
-    // A 0.2 host is refused with UNSUPPORTED_VERSION naming both versions.
+    // A 0.3 host is refused with UNSUPPORTED_VERSION naming both versions.
     let err = HelloParams {
-        protocol_version: Some("0.2".into()),
+        protocol_version: Some("0.3".into()),
         client: Some("sandcrab-core/0.1.0".into()),
     }
     .check_version()
@@ -458,8 +464,8 @@ fn hello_version_rule() {
     assert_eq!(
         err,
         ProtocolError::UnsupportedVersion {
-            crabd: "0.3".into(),
-            host: "0.2".into()
+            crabd: "0.4".into(),
+            host: "0.3".into()
         }
     );
     assert_eq!(err.code(), codes::UNSUPPORTED_VERSION);
@@ -480,6 +486,39 @@ fn hello_from_a_0_2_crabd_still_parses() {
     };
     assert_eq!(h.protocol_version, "0.2");
     assert!(h.features.is_empty() && h.forward_ports.is_empty());
+    assert_eq!(h.start_id, None);
+}
+
+#[test]
+fn hello_from_a_0_3_crabd_still_parses() {
+    // No `start_id`, no `workspace.sync`: the host reads the version and refuses it cleanly.
+    let v = json!({
+        "crabd_version": "0.1.0",
+        "protocol_version": "0.3",
+        "tools": ["bash"],
+        "default_cwd": "/workspace",
+        "features": ["process.open", "forward", "tree_kill:subreaper"],
+        "forward_ports": [5432],
+    });
+    let Reply::Hello(h) = Reply::from_method_value("hello", v.clone()).unwrap() else {
+        panic!("hello")
+    };
+    assert_eq!(h.protocol_version, "0.3");
+    assert_eq!(h.start_id, None);
+    assert!(!h.features.iter().any(|f| f == features::WORKSPACE_SYNC));
+    assert_eq!(h.forward_ports, [5432]);
+    // Without a start id the field is not written, so the result is byte-compatible with 0.3.
+    assert_eq!(Reply::Hello(h).to_value(), v);
+
+    // A 0.3 host's hello params (no new field exists there) parse as before.
+    let Call::Hello(p) = Call::from_method_params(
+        "hello",
+        json!({"protocol_version": "0.3", "client": "sandcrab-core/0.1.0"}),
+    )
+    .unwrap() else {
+        panic!("hello")
+    };
+    assert_eq!(p.protocol_version.as_deref(), Some("0.3"));
 }
 
 #[test]

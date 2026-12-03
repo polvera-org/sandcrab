@@ -1,7 +1,9 @@
 # Host setup
 
-Sandcrab has three backends. Each runs the same templates, the same static `crabd` and the
-same protocol; they differ in what isolates the sandbox and in what host they need.
+Sandcrab has three backends that run on your own host. Each runs the same templates, the same
+static `crabd` and the same protocol; they differ in what isolates the sandbox and in what host
+they need. A fourth, Vercel Sandbox, runs sandboxes at a cloud provider and needs no host setup
+beyond a config file and a token: [6](#6-vercel-sandbox-cloud-backend).
 
 | Backend | Host | Isolation | Section |
 | --- | --- | --- | --- |
@@ -11,7 +13,7 @@ same protocol; they differ in what isolates the sandbox and in what host they ne
 
 The backend is always chosen explicitly (`--backend`, `SANDCRAB_BACKEND`, or the SDK builder).
 Sandcrab never falls back from one to another. Docker is for your own agents and trusted code.
-No backend reports `multi_tenant_safe = true` yet, so none of them is meant for hostile
+None of the three reports `multi_tenant_safe = true` yet, so none of them is meant for hostile
 multi-tenant code today; Firecracker is the one on the path to it (`jailer`).
 
 To run `sandcrab server` (the daemon behind the SDKs) on a prepared host, as a systemd service
@@ -745,3 +747,104 @@ the helper it installs (ad hoc unless `SANDCRAB_SIGN_IDENTITY` is set). A helper
 signed and notarized elsewhere loses that signature on install, and its notarization no
 longer matches. Until install can keep an existing signature, the Developer ID flow is: sign
 during install (step 2), then notarize the installed binary.
+
+## 6. Vercel Sandbox (cloud backend)
+
+`--backend vercel` runs each sandbox in a microVM at the provider. Nothing runs on this host but
+`sandcrab` itself, so there is no host to harden for it; what it needs is a config file and a token. Design:
+[`design/cloud-backend-vercel.md`](design/cloud-backend-vercel.md). The operator guide, with credentials, cost and the
+list of what is not verified, is [`cloud-vercel.md`](cloud-vercel.md); this section is the host side only. Status: verified against real sandboxes
+on 2026-12-03 in upload mode on the provider's managed image (the on-demand suite in
+[ci.md](ci.md#live-vercel-e2e-e2e-vercelyml)); image mode is not.
+
+What differs from the local backends:
+
+- **Mounts are synced, not live.** A workspace is copied into the sandbox at spawn and copied back at destroy
+  (and on demand through the SDK's `Sandbox::sync_out`). The host copy is stale in between.
+- **A sandbox needs a TTL** (`--ttl`, default 1800 s): the provider's session cannot be unbounded, so `--keep`
+  without `--ttl` is refused.
+- **Resources follow the provider's sizes**: 1 or an even number of vCPUs, and exactly 2048 MiB per vCPU. The
+  shipped templates ask for less memory, so pass `--vcpu` and `--memory-mb`.
+- **No published ports and no forwards** in this version; both are refused by name.
+- `sandcrab server` serves this backend to **one user per server**: see
+  [server.md](server.md#the-vercel-backend-synced-mounts).
+
+### What `multi_tenant_safe = true` rests on
+
+This is the only backend that reports `multi_tenant_safe = true`. It means: sandboxes of
+different tenants can run side by side. It rests on exactly four things, and on nothing else:
+
+1. **The provider's microVM boundary** between sandboxes. Sandcrab adds no shared host: no
+   two sandboxes share a kernel, a disk or a network that Sandcrab runs.
+2. **Egress denied by default**, sent in the create call (`deny-all`), so there is no window
+   in which a new sandbox can reach the network.
+3. **One 256-bit token per sandbox**, never reused, for the one public port. It is compared
+   in constant time and nothing is served before it.
+4. **The host treats everything from a sandbox as hostile.** The token is readable by the
+   sandbox user, so "the guest" means whoever answers on that port. Archives from it are
+   bounded before they are buffered, unpacked into a private staging folder under the
+   archive rules, and mirrored without touching ignored paths or git's control files.
+
+Where it stops:
+
+- It is a statement about **one server uid per tenant**. A server reads and writes synced
+  folders with its own rights, so it serves synced mounts only to its own user. Several
+  uids behind one root server are not supported, and the server refuses them
+  (`POLICY_UNENFORCEABLE`); see the ROADMAP backlog for what that would take.
+- Inside its sandbox a tenant is on its own: the provider's command user has `sudo`, and a
+  sandbox that runs as it (refused by default) is root in its microVM.
+- A tree that comes back from a sandbox is untrusted content. Sandcrab keeps it out of
+  ignored paths and of `.git/hooks` and `.git/config`; it does not make a `Makefile` safe to
+  run.
+- Nothing here has been checked against the provider's own isolation, its egress
+  enforcement or its TLS termination. Those are the provider's.
+
+### Config file
+
+`--vercel-config FILE` (or `SANDCRAB_VERCEL_CONFIG`), else `<state root>/vercel.toml`. Only the `[vercel]`
+table is read, and unknown fields in it are refused.
+
+```toml
+[vercel]
+team_id = "team_..."
+project_id = "prj_..."
+token_file = "/home/dev/.sandcrab/vercel-token"   # mode 0600; or leave out and set SANDCRAB_VERCEL_TOKEN
+region = "iad1"
+max_session_secs = 2700                           # the plan's session limit (Hobby: 45 min; default 86400)
+
+# How crabd gets in. "upload" is the only mode proven against the provider so far: a static
+# linux/amd64 crabd on this host, checked against its SHA-256, is uploaded into every sandbox.
+crabd = "upload"
+crabd_path = "/home/dev/sandcrab/target/x86_64-unknown-linux-musl/release/crabd"
+crabd_sha256 = "<64 hex digits, printed by scripts/build-crabd.sh x86_64>"
+
+[vercel.images]
+# Template name to an image in the provider's registry, pinned by digest (a tag is refused).
+# With crabd = "upload" this can be the provider's managed image: create accepts
+# `vercel/sandbox/universal@sha256:<digest>` and reports the same digest back.
+base = "<repository>@sha256:<64 hex digits>"
+```
+
+The token is never a flag and never in this file. A token file that group or others can read is refused.
+
+The default delivery, `crabd = "image"` (the images of `[vercel.images]` carry `crabd` at
+`/opt/sandcrab/crabd`), is compiled in but **not verified**: no image has been pushed to the provider's
+registry yet. `doctor` warns when it is selected.
+
+### Check and run
+
+```bash
+scripts/build-crabd.sh x86_64          # prints the path and the SHA-256 for the config
+sandcrab doctor --backend vercel --vercel-config vercel.toml
+sandcrab --backend vercel --vercel-config vercel.toml \
+  run -t base --vcpu 1 --memory-mb 2048 --ttl 600 -- 'uname -a'
+```
+
+`doctor` checks the file (`vercel:config`), the `crabd` pin (`vercel:crabd`), the token and the project with
+one list call to the provider (`vercel:token`, `vercel:project`), and that each template has an image
+(`vercel:image:<template>`). It creates no sandbox, so whether the provider has an image is first seen at a
+spawn.
+
+Sandboxes are named `sc-<instance id>-<sandbox id>`; the instance id is kept in the state root
+(`vercel-instance-id`). What a crashed run leaves behind is stopped by the provider at its session timeout
+(TTL plus 120 s) and stays listed, stopped, until it is deleted.

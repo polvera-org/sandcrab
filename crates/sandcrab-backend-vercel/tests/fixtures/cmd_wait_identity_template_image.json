@@ -1,0 +1,95 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v2/sandboxes/sessions/<SESSION_ID>/cmd?teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>",
+      "content-type": "application/json"
+    },
+    "body": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "id; echo home=$HOME cwd=$(pwd); command -v sudo || echo no-sudo; head -2 /etc/os-release; ls -ln /opt/sandcrab/crabd; /opt/sandcrab/crabd --version; ls -ldn /workspace /tmp /home/sandcrab; cat /proc/1/comm; getent passwd 1000 1001; env | sort | grep -v -i token | head -30"
+      ],
+      "wait": true,
+      "logs": true
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/x-ndjson",
+      "x-ratelimit-limit": "1000",
+      "x-ratelimit-remaining": "<varies>",
+      "x-ratelimit-reset": "<varies>"
+    },
+    "body": [
+      {
+        "command": {
+          "id": "cmd_<ID>",
+          "name": "sh",
+          "args": [
+            "-c",
+            "id; echo home=$HOME cwd=$(pwd); command -v sudo || echo no-sudo; head -2 /etc/os-release; ls -ln /opt/sandcrab/crabd; /opt/sandcrab/crabd --version; ls -ldn /workspace /tmp /home/sandcrab; cat /proc/1/comm; getent passwd 1000 1001; env | sort | grep -v -i token | head -30"
+          ],
+          "cwd": "/workspace",
+          "sessionId": "<SESSION_ID>",
+          "startedAt": 1796299803743,
+          "exitCode": null
+        }
+      },
+      {
+        "data": "uid=0(root) gid=0(root) groups=0(root)\n",
+        "stream": "stdout"
+      },
+      {
+        "data": "home=/home/sandcrab cwd=/workspace\nno-sudo\n",
+        "stream": "stdout"
+      },
+      {
+        "data": "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nNAME=\"Debian GNU/Linux\"\n",
+        "stream": "stdout"
+      },
+      {
+        "data": "-rwxr-xr-x 1 0 0 6621320 Dec  3 12:09 /opt/sandcrab/crabd\n",
+        "stream": "stdout"
+      },
+      {
+        "data": "crabd 0.1.0\n",
+        "stream": "stdout"
+      },
+      {
+        "data": "drwxrwxrwt 3 0 0 20 Dec  3 12:09 /home/sandcrab\ndrwxrwxrwt 2 0 0  6 Nov  4 21:23 /tmp\ndrwxrwxrwt 2 0 0  6 Dec  3 12:08 /workspace\n",
+        "stream": "stdout"
+      },
+      {
+        "data": "sandbox-init\n",
+        "stream": "stdout"
+      },
+      {
+        "data": "sandcrab:x:1000:1000::/home/sandcrab:/bin/bash\n",
+        "stream": "stdout"
+      },
+      {
+        "data": "AWS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt\nCARGO_HTTP_CAINFO=/etc/ssl/certs/ca-certificates.crt\nCURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt\nDEBIAN_FRONTEND=noninteractive\nGIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt\nGRPC_DEFAULT_SSL_ROOTS_FILE_PATH=/etc/ssl/certs/ca-certificates.crt\nHOME=/home/sandcrab\nLANG=C.UTF-8\nLC_ALL=C.UTF-8\nNODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt\nNODE_USE_SYSTEM_CA=1\nNPM_CONFIG_CAFILE=/etc/ssl/certs/ca-certificates.crt\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nPIP_CERT=/etc/ssl/certs/ca-certificates.crt\nPWD=/workspace\nREQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt\nSSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt\nXDG_CACHE_HOME=/home/sandcrab/.cache\nXDG_CONFIG_HOME=/home/sandcrab/.config\nXDG_DATA_HOME=/home/sandcrab/.local/share\n",
+        "stream": "stdout"
+      },
+      {
+        "command": {
+          "id": "cmd_<ID>",
+          "name": "sh",
+          "args": [
+            "-c",
+            "id; echo home=$HOME cwd=$(pwd); command -v sudo || echo no-sudo; head -2 /etc/os-release; ls -ln /opt/sandcrab/crabd; /opt/sandcrab/crabd --version; ls -ldn /workspace /tmp /home/sandcrab; cat /proc/1/comm; getent passwd 1000 1001; env | sort | grep -v -i token | head -30"
+          ],
+          "cwd": "/workspace",
+          "sessionId": "<SESSION_ID>",
+          "startedAt": 1796299803743,
+          "exitCode": 0,
+          "durationMs": 43
+        }
+      }
+    ]
+  }
+}

@@ -1,12 +1,16 @@
 //! `crabd` — Sandcrab guest daemon.
 //!
 //! ```text
-//! crabd serve (--unix <path> | --tcp <addr> | --vsock <port>) [--default-cwd /workspace]
+//! crabd serve (--unix <path> | --tcp <addr> | --vsock <port> | --ws <addr>)
+//!             [--default-cwd /workspace]
 //!             [--auth-token-file <path>] [--forward-port <port>]... [--max-forward-conns N]
+//!             [--sync-root <path>]...
 //! crabd relay --tcp <addr> --unix <path>   # TCP -> Unix socket pump (Docker TCP transport)
 //! crabd init        # PID 1 of a microVM (also selected automatically when PID == 1)
 //! crabd supervise   # started by `serve` for each `process.open`; not for humans
 //! crabd probe       # the self-test's in-sandbox half
+//! crabd prepare --config <file>   # root, cloud sandboxes: sync roots, then `serve --ws` as the user
+//! crabd seal <path>...            # root: bind-remount a synced read-only mount read-only
 //! crabd net-deny    # Docker backend helper: unreachable routes for link-local, then exit
 //! ```
 //!
@@ -39,7 +43,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Serve tool calls over a Unix socket, TCP or vsock.
+    /// Serve tool calls over a Unix socket, TCP, vsock or WebSocket.
     Serve(ServeArgs),
     /// Relay TCP connections to a `crabd serve --unix` socket (no auth of its own).
     Relay(RelayArgs),
@@ -90,6 +94,17 @@ struct ServeArgs {
     /// file (64 hex digits). The file is deleted after it is read, when possible.
     #[arg(long, value_name = "PATH")]
     auth_token_file: Option<PathBuf>,
+
+    /// Serve `workspace.import` / `workspace.export` for this directory and everything
+    /// beneath it. Repeatable; absolute. Without it no path can be synced.
+    #[arg(long = "sync-root", value_name = "PATH")]
+    sync_roots: Vec<PathBuf>,
+
+    /// Run as a daemon started by `crabd prepare`: leave the caller's session (`setsid`),
+    /// and once the listener is bound write `ready` on stdout, then point stdout at
+    /// /dev/null.
+    #[arg(long, hide = true)]
+    detach: bool,
 }
 
 #[derive(Debug, Args)]
@@ -123,15 +138,21 @@ struct ListenArgs {
     /// Listen on a virtio-vsock port, any CID (Firecracker; Linux only).
     #[arg(long, value_name = "PORT")]
     vsock: Option<u32>,
+
+    /// Listen for WebSocket connections on a TCP address, path /crabd, e.g. 0.0.0.0:7070
+    /// (cloud sandboxes). No TLS: a proxy in front ends it. Needs --auth-token-file.
+    #[arg(long, value_name = "ADDR")]
+    ws: Option<String>,
 }
 
 impl ListenArgs {
     fn addr(self) -> ListenAddr {
-        match (self.unix, self.tcp, self.vsock) {
-            (Some(p), _, _) => ListenAddr::Unix(p),
-            (_, Some(a), _) => ListenAddr::Tcp(a),
-            (_, _, Some(port)) => ListenAddr::Vsock(port),
-            (None, None, None) => unreachable!("clap requires exactly one transport"),
+        match (self.unix, self.tcp, self.vsock, self.ws) {
+            (Some(p), _, _, _) => ListenAddr::Unix(p),
+            (_, Some(a), _, _) => ListenAddr::Tcp(a),
+            (_, _, Some(port), _) => ListenAddr::Vsock(port),
+            (_, _, _, Some(a)) => ListenAddr::Ws(a),
+            (None, None, None, None) => unreachable!("clap requires exactly one transport"),
         }
     }
 }
@@ -148,6 +169,10 @@ fn main() -> ExitCode {
     match args.get(1).and_then(|a| a.to_str()) {
         Some("supervise") => return sandcrab_guest::supervise::main(),
         Some("probe") => return sandcrab_guest::probe::main(&args[2..]),
+        // Both run as root and keep their privileges: `prepare` starts `serve`, which sets
+        // `no_new_privs` on itself.
+        Some("prepare") => return sandcrab_guest::prepare::main(&args[2..]),
+        Some("seal") => return sandcrab_guest::prepare::seal_main(&args[2..]),
         Some("net-deny") => return net_deny(),
         _ => {}
     }
@@ -209,17 +234,30 @@ async fn cli_main() -> ExitCode {
 }
 
 async fn serve(args: ServeArgs) -> std::io::Result<()> {
+    if args.detach {
+        rustix::process::setsid()?;
+    }
+    let detach = args.detach;
     let ctx = Arc::new(ToolContext::new(args.default_cwd));
     if !ctx.default_cwd.is_dir() {
         warn!(default_cwd = %ctx.default_cwd.display(), "default cwd is not an existing directory");
     }
-    let mut config = ServerConfig::new(args.listen.addr());
+    let listen = args.listen.addr();
+    // Before the token file is read (and deleted): a public port without a token never starts.
+    if matches!(listen, ListenAddr::Ws(_)) && args.auth_token_file.is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--ws needs --auth-token-file: the WebSocket port is reachable from the internet",
+        ));
+    }
+    let mut config = ServerConfig::new(listen);
     config.max_connections = args.max_connections as usize;
     config.max_inflight_per_connection = args.max_inflight as usize;
     config.tunnels.max_tunnels = args.max_tunnels as usize;
     config.supervisor.max_processes = args.max_processes as usize;
     config.forwards.ports = args.forward_ports;
     config.forwards.max_conns = args.max_forward_conns as usize;
+    config.sync.roots = args.sync_roots;
     config.shutdown_grace = Duration::from_millis(args.shutdown_grace_ms);
     if let Some(path) = &args.auth_token_file {
         config.auth = Some(AuthConfig::new(sandcrab_guest::auth::load_token_file(
@@ -235,6 +273,15 @@ async fn serve(args: ServeArgs) -> std::io::Result<()> {
         endpoint = %server.endpoint(),
         "crabd listening"
     );
+    if detach {
+        // `crabd prepare` waits for this line, and for nothing after it.
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        out.write_all(sandcrab_guest::prepare::READY_LINE.as_bytes())?;
+        out.flush()?;
+        let null = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+        rustix::stdio::dup2_stdout(&null)?;
+    }
     server.run(shutdown).await
 }
 

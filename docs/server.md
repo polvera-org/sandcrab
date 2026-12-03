@@ -4,10 +4,17 @@
 backend you name. The API is in [design/server-and-sdk.md](design/server-and-sdk.md) §5; this
 page is for the operator. Host prerequisites per backend are in [hosting.md](hosting.md).
 
+Versions: the server speaks **server API 1.1** to its clients and still serves 1.0 clients
+(1.1 only adds: synced mounts, `sandbox.sync`, `sync` on destroy;
+[protocol.md](protocol.md#server-api-client--sandcrab-server)). To `crabd` it speaks
+**protocol 0.4**, and both sides refuse another version: after an upgrade, install the
+`crabd` of the same build (`scripts/build-crabd.sh`) before you start the server.
+
 | Host | How it runs |
 | --- | --- |
 | Linux | A root service under systemd, socket in `/run/sandcrab-server/` ([below](#linux-a-root-service)) |
 | macOS | A child process of its client, on libkrun ([below](#macos-a-child-of-the-client)) |
+| Any, sandboxes in the cloud | `backend = "vercel"`: mounts are copied in and back, never shared ([below](#the-vercel-backend-synced-mounts)) |
 
 ## Linux: a root service
 
@@ -75,7 +82,7 @@ program in the sandbox sees its connection closed).
 | `socket_mode` | `"0600"` | Socket mode, octal |
 | `socket_group` | none | Socket group (name or gid), for a client in another uid with `0660` |
 | `allow_uids` | the server's own uid | Peer uids admitted, checked on every connection. A root server must list the client's uid |
-| `backend` | (required) | `docker`, `libkrun` or `firecracker`. Never a fallback |
+| `backend` | (required) | `docker`, `libkrun`, `firecracker` or `vercel`. Never a fallback |
 | `state_dir` | `$SANDCRAB_HOME`, else `~/.sandcrab` | The backend's state |
 | `templates_dirs` | `./templates`, `<state>/templates` | Template directories, first wins |
 | `default_template` | none | Used when a create names no template |
@@ -85,14 +92,21 @@ program in the sandbox sees its connection closed).
 | `allow_sandbox_gids` | none | The same for the sandbox's gid besides the client's own gid |
 | `[limits] max_sandboxes` | `64` | Sandboxes alive at once, all clients together. Raise it for many concurrent runs |
 | `[limits] default_ttl_secs` | `1800` | TTL of a sandbox created without one |
-| `[limits] max_ttl_secs` | `86400` | Longest TTL a client may ask for |
+| `[limits] max_ttl_secs` | `86400` | Longest TTL a client may ask for. On vercel it is capped by the provider session limit ([below](#the-vercel-backend-synced-mounts)) |
 | `[limits] max_disk_mb` | `32768` | Largest `resources.disk_mb` a client may ask for (the scratch drive on libkrun and Firecracker; Docker does not enforce `disk_mb`) |
-| `[[mount_roots]] path`, `mode` | none | Host directories clients may mount (`rw`: ro and rw; `ro`: ro only). No roots: every mount is refused |
+| `[[mount_roots]] path`, `mode` | none | Host directories clients may mount (`rw`: ro and rw; `ro`: ro only). No roots: every mount is refused. Synced mounts need them too |
+| `[sync] max_bytes` | `2147483648` | Bytes of file content in one synced mount, uncompressed (2 GiB) |
+| `[sync] max_entries` | `200000` | Directories, files and symlinks in one synced mount |
+| `[sync] max_file_bytes` | `1073741824` | Bytes of one file in a synced mount (1 GiB) |
+| `[sync] max_concurrent` | `8` | Syncs at once, for the whole server; one more waits |
+| `[sync] allow_git_control_writes` | `false` | May a copy back write git's control files on the host. See [what a copy back never writes](#what-a-copy-back-never-writes) |
+| `[vercel]`, `[vercel.images]` | none | The vercel backend's table: required with `backend = "vercel"`, ignored otherwise. Keys in [design/cloud-backend-vercel.md](design/cloud-backend-vercel.md) §5.6; unknown keys are refused |
 
 Flags of `sandcrab server`: `--config`, `--socket`, `--socket-mode`, `--socket-group`,
 `--allow-uid` (repeatable), `--mount-root PATH[:ro|:rw]` (repeatable), `--default-template`,
 `--max-sandboxes`, `--allow-root-user`, `--lifeline-stdin`. The global flags `--backend`,
-`--state-dir` and `--templates-dir` apply too.
+`--state-dir`, `--templates-dir` and `--vercel-config` (another file for the `[vercel]` table)
+apply too.
 
 Limits that are not config keys:
 
@@ -126,6 +140,9 @@ can leave a setuid or setgid file in a read-write mount, and the host honours it
 (Docker cannot mount a bind mount `nosuid`). Allow only ranges of throwaway users that own
 nothing and are in no privileged group, and keep the mount roots on a filesystem mounted
 `nosuid` where you can. A root client may name any user.
+
+This rule is for live mounts. On a backend that only copies mounts (vercel) it does not apply:
+see [below](#the-vercel-backend-synced-mounts).
 
 ### A client in a container
 
@@ -228,6 +245,138 @@ for (let i = 0; !client; i++) {
 Mount paths under `/tmp` arrive in the sandbox as `/private/tmp/...`; use the SDK's
 `resolvedPath` for `cwd` and env.
 
+## The vercel backend: synced mounts
+
+With `backend = "vercel"` every sandbox is a microVM at the provider (Vercel Sandbox), on any
+host that can reach it: no Docker, no KVM. The server keeps the provider token, the port URL
+and the `crabd` token of each sandbox to itself; clients see none of them, in no answer and
+in no log line. The backend's own setup (credentials, how `crabd` gets in, limits, cost, and
+what is not verified) is in the operator guide [cloud-vercel.md](cloud-vercel.md); the design
+is [design/cloud-backend-vercel.md](design/cloud-backend-vercel.md). This section is what
+changes for the operator and the client of a server.
+
+```toml
+socket = "/run/sandcrab-server/server.sock"
+backend = "vercel"
+state_dir = "/var/lib/sandcrab"
+
+[[mount_roots]]
+path = "/srv/sandcrab"
+mode = "rw"
+
+[sync]
+max_bytes = 2147483648
+max_entries = 200000
+max_concurrent = 8
+
+[vercel]
+team_id = "team_..."
+project_id = "prj_..."
+token_file = "/etc/sandcrab/vercel-token"   # 0600; or SANDCRAB_VERCEL_TOKEN
+max_session_secs = 86400                    # the plan's session limit
+
+[vercel.images]
+base = "<repo>@sha256:<digest>"
+```
+
+This example is image mode, which is **not verified** yet. The mode that is verified adds
+`crabd = "upload"`, `crabd_path` and `crabd_sha256` to `[vercel]`, with the provider's managed
+image under `[vercel.images]`: [cloud-vercel.md](cloud-vercel.md#config). On the Hobby plan
+`max_session_secs` is 2700.
+
+The `[vercel]` table sits in the server config (`sandcrab server --config FILE`); with
+`--vercel-config OTHER` it is read from that file instead. The token is never in a config
+file. Calls to the provider's API honour `HTTPS_PROXY` when it is set in the server's
+environment: the request is TLS end to end (`CONNECT`), so the proxy sees the provider's
+host name and no token. The connection to a sandbox's port uses no proxy. `sandcrab doctor --server-config FILE` runs the vercel checks with that table.
+
+**One server per user.** On this backend the server process itself reads the host folder of
+a mount and writes it back, with the rights of the user it runs as. The uid of the client
+plays no part, and the kernel checks nothing for it (on a live mount the sandbox runs as the
+client, and the kernel does). So a synced mount, and `sandbox.sync`, are served only to a
+client whose uid **is** the server's effective uid; any other client gets
+`POLICY_UNENFORCEABLE`, whatever `allow_uids` and the mount roots say. Do not run this
+backend as the root service described above for several users: run `sandcrab server` as each
+user who needs it (a user unit, or the launchd agent on macOS), with that user's own socket,
+state directory and token file. Sandboxes without mounts are still served to every allowed
+uid, and each uid still sees only its own sandboxes.
+
+**Mounts are copied, never shared.** Nothing in the cloud can see a host folder, so:
+
+| | |
+| --- | --- |
+| A mount must say `delivery: "synced"` | A mount without it asks for a live mount and is refused with `POLICY_UNENFORCEABLE`; the server never turns one into the other. `server.capabilities` says `mounts_live: false`, `mounts_synced: true` |
+| Copied in at create | The whole folder, minus the mount's `ignore` patterns. A folder over a `[sync]` limit fails the create (`-32602`, naming the mount and the limit) before anything is created |
+| Copied back by `sandbox.sync` and by `sandbox.destroy` | Read-write mounts only; a `ro` mount is sealed in the sandbox and never copied back. Host edits during the run do not reach the sandbox |
+| The mount roots apply | A synced mount reads and writes the host folder, so it must lie under a `[[mount_roots]]` entry at a sufficient mode, exactly like a live one (`MOUNT_NOT_ALLOWED`) |
+| Files copied back | Belong to the server's user (which is the client's: see above), with setuid, setgid and sticky bits removed |
+| A host folder that changed since the copy in | That mount's status is `conflict` and nothing is written; `on_conflict: "overwrite"` forces it. At a destroy it counts as a failed copy back |
+| A destroy that cannot copy back | Answers `SYNC_FAILED` and **the sandbox stays** until its TTL, because it holds the only copy. Try again, look at `sandbox.sync` for the mount that fails, or destroy with `sync: "skip"` to discard the changes. `sandbox.destroy_by_label` leaves such a sandbox in `remaining` |
+| At the TTL | One more attempt, then the sandbox is destroyed; what could not be copied is named in `mounts_lost` of `sandbox.destroyed` |
+
+### What a copy back never writes
+
+Everything that comes back from a sandbox was written by the code it ran. The server unpacks
+it into a private staging folder first and then mirrors it over the host folder, with three
+rules that hold whatever the sandbox sends:
+
+- **Ignored paths.** A path the mount's `ignore` patterns match is left as it is on the
+  host: not written, not deleted. Patterns match by bytes, but a filesystem that folds
+  letter case or normalises Unicode (APFS on macOS by default) sees `.GIT` and `.git` as
+  one name. So a name from the sandbox that is another spelling of an existing host entry
+  fails that mount's copy back (status `failed`, the error names both spellings), and on
+  macOS so does a name that matches an ignore pattern only when case is ignored. What was
+  mirrored before the offending name stays mirrored: the mirror is not atomic.
+- **Git's control files.** In every `.git` directory of the tree (and its `modules/` and
+  `worktrees/`), `hooks/`, `config`, `config.worktree` and `commondir` are kept as they are
+  on the host, whether or not `.git/` is ignored: a sandbox that could write them would run
+  code on the host at your next `git commit`. They are still copied **in**, so `git` works in
+  the sandbox, and commits made there come back (objects, refs, `HEAD`, the index). What
+  does not come back is a change to the repository's configuration, for example a new
+  remote or the upstream of a new branch; the server logs a warning when the sandbox changed
+  one of these files. `[sync] allow_git_control_writes = true` turns the rule off. It does
+  not apply to a managed workspace without ignore patterns, which is swapped in as a whole.
+- **Limits.** More entries or bytes than `[sync]` allows, counting what the ignore patterns
+  drop, fail the copy back before the host folder is touched.
+
+Symlinks come back as they are: a link from the sandbox with an absolute target or one with
+`..` is stored verbatim and never followed by Sandcrab, as on a live mount. A host tool that
+follows links in a synced folder (an archiver, an editor) is on its own.
+
+This is a narrow guard. The rest of the tree (build scripts, `package.json`, editor task
+files, a `Makefile`) is what the sandbox made of it, exactly as with a live mount: review it
+like any change from an untrusted author before you run it.
+
+What else differs from a local backend:
+
+- **TTL.** A provider session cannot be unbounded: `ttl_secs: null` is `POLICY_UNENFORCEABLE`.
+  `[limits] max_ttl_secs` (and the default TTL with it) is capped at start to
+  `[vercel] max_session_secs` less 120 s, the time kept for the copy back at the TTL;
+  `server.hello` reports the capped values. A longer `sandbox.set_ttl` extends the provider
+  session first.
+- **The sandbox user.** The rule "a sandbox runs as its client's uid" does not apply: no host
+  file is ever written as the sandbox user. Without `user` a sandbox runs as
+  `[vercel] sandbox_user` (default `1001:1001`); a `user` needs no `allow_sandbox_uids`
+  range. Uid or gid 0 still needs `allow_root_user`. The uid the provider runs commands as
+  (`[vercel] command_user_uid`: by default root in image mode, `1000` in upload mode) is
+  refused with `POLICY_UNENFORCEABLE`, as a `user` and as `sandbox_user`: it is root or has
+  password-less `sudo`, so tools would be root in the sandbox and could undo the seal of a
+  read-only mount. `[vercel] allow_command_user = true`
+  allows it.
+- **Not served.** Forwards (`POLICY_UNENFORCEABLE`), `resources` the provider does not offer
+  (`vcpu` 1 or an even number, 2048 MiB per vCPU), and the self-test: it needs forwards, so
+  its report is "isolation not proven" and `selftest_on_start` only logs that.
+- **A sandbox that dies** (the provider ended the session, or stopped it from outside) is
+  noticed: `sandbox.destroyed` with reason `backend_exit` and the read-write mounts in
+  `mounts_lost`. The host folders are intact and as old as the last sync. See
+  [Notifications](#notifications).
+- **A restart ends every cloud run.** The port URLs and tokens live only in the server's
+  memory. A stop destroys every sandbox (copying back first, once more on a failure); a new
+  server with the same `state_dir` stops and deletes what a crashed one left at the provider
+  before it listens. If that list call fails (bad token, provider down) the server does not
+  start.
+- **Cost.** A sandbox bills for as long as it runs. Prefer short TTLs.
+
 ## Processes that outlive their supervisor
 
 Each process runs under its own supervisor in the sandbox, which kills the whole tree on exit,
@@ -270,8 +419,19 @@ a specific refusal; a timeout is `inconclusive`, never a pass.
 
 The server sends `sandbox.destroyed` with reason `destroyed` on a destroy and `ttl` when the TTL
 reaper ended a sandbox (noticed within about a second), to the owner uid's control connections.
-`backend_exit` is not sent: a sandbox whose container or VM died stays listed until it is
-destroyed. `server.shutdown {grace_ms}` goes to every control connection when the server stops.
+`server.shutdown {grace_ms}` goes to every control connection when the server stops.
+
+`backend_exit` is sent on the vercel backend only, when the provider no longer runs the
+sandbox: the server then removes it and the notification carries `mounts_lost`, the read-write
+synced mounts whose changes went with it. The server learns of it from a call into the
+sandbox that fails: a `sandbox.destroy`, a `process.cancel`, or the one call it makes itself,
+at most every 30 s, into a sandbox whose control connection is down (a connection is kept
+alive by pings, so it is known to be down within 45 s). Reconnecting takes up to 30 s before
+the provider is asked, so count on a minute or so, not a second. A `sandbox.destroy` that
+finds the sandbox dead answers `{destroyed: true}` and announces `backend_exit`, not
+`destroyed`. `mounts_lost` also comes with `ttl`, when the copy back at the TTL failed.
+On Docker and libkrun `backend_exit` is not sent: a sandbox whose container or VM died stays
+listed until it is destroyed.
 
 ## Many concurrent execs
 
@@ -288,7 +448,10 @@ against 5 to 10 ms for a warm exec, so keep sandboxes warm and reuse them.
 | Limit | Detail |
 | --- | --- |
 | A program can kill its supervisor | Its tree then lives until the sandbox is destroyed (above) |
-| A backend object that dies by itself | No notification (`backend_exit` is never sent). The sandbox stays listed until a destroy, its TTL or a server stop; calls into it fail |
+| A backend object that dies by itself | Docker and libkrun: no notification (`backend_exit` is not sent). The sandbox stays listed until a destroy, its TTL or a server stop; calls into it fail. Vercel: `backend_exit`, see [Notifications](#notifications) |
+| Vercel: a dead sandbox is noticed late | Up to about a minute after the provider ended it, unless a destroy finds it first. Until then it is listed, `process.spawn` answers `UNAVAILABLE` and `sandbox.sync` reports each mount `failed` |
+| Vercel: no forwards, no self-test | Forwards are refused by name; the self-test reports "isolation not proven" |
+| Vercel: a server restart ends every run | Sandboxes are not picked up again; what a crashed server left at the provider is removed at the next start with the same `state_dir` |
 | A restart ends every run | See [Upgrade and restart](#upgrade-and-restart) |
 | libkrun on Linux x86_64: at most 4 devices for mounts | Directory mounts, block-volume workspaces and a NIC share four devices, so 4 mounts with network `disabled`, 3 with `unrestricted`. A fifth is refused before boot with `MOUNT_NOT_ALLOWED {cap}`. `max_mounts` reports it. Apple Silicon is not limited this way (64 measured); the cap there is 16 |
 | libkrun on Linux: host deletes show late | A file the guest already looked up still shows in the guest for about 5 s after the host deletes it (virtio-fs caching, measured on `kvm-dedicated`). On macOS the lag is 4 to 5 ms |
@@ -314,6 +477,8 @@ against 5 to 10 ms for a warm exec, so keep sandboxes warm and reuse them.
 | Self-test `fs-outside-mounts` fails on a service | The socket is in `/run/sandcrab` (every sandbox has its own there), or an old build made the scratch with the unit's umask. Move the socket to `/run/sandcrab-server` and update |
 | Self-test reason "isolation not proven: ... could not run" | No `rw` mount root, a root that is not in `ReadWritePaths=`, a missing or unpinned template. The reason names it |
 | `TEMPLATE_ERROR {kind: "pin_mismatch"}` | The image under the tag changed since the pin was made (often: someone rebuilt the template as another user). Repin with the service's `SANDCRAB_HOME` |
+| `POLICY_UNENFORCEABLE` on a create with mounts, on vercel | A mount without `delivery: "synced"` asks for a live mount, which a cloud backend cannot serve. Ask for `synced` (the SDK: `delivery: "synced"`) |
+| `SYNC_FAILED` on `sandbox.destroy` | A read-write synced mount could not be copied back (the host folder changed, a limit, the sandbox unreachable). The sandbox is still there. `sandbox.sync` names the mount and the reason; `sync: "skip"` destroys without copying back |
 | `POLICY_UNENFORCEABLE` on create naming `user` | The requested uid or gid is not the client's own and not in `allow_sandbox_uids` / `allow_sandbox_gids`, or it is 0 without `allow_root_user` |
 | `MOUNT_NOT_ALLOWED` | The path is not under a `[[mount_roots]]` entry, has a symlink in it (send the resolved path; the SDK does), nests with another mount, is over the cap, or touches the server's own directories. `data.reason` says which |
 | A forward connection closes at once in the sandbox | No control connection serves the sandbox's forwards (the client disconnected; it calls `forward.serve` again after reconnecting), the client's target refused, or a cap. `sandbox.get` shows the per-forward `refused` counters |

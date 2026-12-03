@@ -66,7 +66,7 @@ pub struct FileIdentity {
 pub struct FsIdentityResult(pub Vec<FileIdentity>);
 
 impl HelloParams {
-    /// The 0.3 version rule: a `hello` that names another protocol version is refused with
+    /// The version rule (since 0.3): a `hello` that names another protocol version is refused with
     /// [`ProtocolError::UnsupportedVersion`]; a `hello` without a version is answered.
     pub fn check_version(&self) -> Result<(), ProtocolError> {
         match self.protocol_version.as_deref() {

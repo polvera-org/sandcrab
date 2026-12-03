@@ -1,0 +1,26 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v2/sandboxes/sc-contract-missing?projectId=<PROJECT_ID>&teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>"
+    },
+    "body": null
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-length": "106",
+      "content-type": "application/json; charset=utf-8",
+      "x-ratelimit-limit": "1000",
+      "x-ratelimit-remaining": "<varies>",
+      "x-ratelimit-reset": "<varies>"
+    },
+    "body": {
+      "error": {
+        "code": "not_found",
+        "message": "Named sandbox 'sc-contract-missing' not found for this project."
+      }
+    }
+  }
+}

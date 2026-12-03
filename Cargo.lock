@@ -1608,6 +1608,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandcrab-archive"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "globset",
+ "rustix",
+ "sandcrab-protocol",
+ "tar",
+ "tempfile",
+]
+
+[[package]]
 name = "sandcrab-backend-docker"
 version = "0.1.0"
 dependencies = [
@@ -1668,6 +1680,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandcrab-backend-vercel"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "flate2",
+ "futures-util",
+ "getrandom 0.4.3",
+ "httparse",
+ "reqwest",
+ "sandcrab-backend-vercel",
+ "sandcrab-core",
+ "sandcrab-guest",
+ "sandcrab-protocol",
+ "serde",
+ "serde_json",
+ "sha1_smol",
+ "sha2",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "webpki-roots",
+]
+
+[[package]]
 name = "sandcrab-bench"
 version = "0.1.0"
 dependencies = [
@@ -1694,12 +1737,15 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "sandcrab-backend-vercel",
  "sandcrab-sdk",
  "sandcrab-server",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
 ]
@@ -1712,6 +1758,7 @@ dependencies = [
  "chrono",
  "getrandom 0.4.3",
  "rustix",
+ "sandcrab-archive",
  "sandcrab-guest",
  "sandcrab-protocol",
  "serde",
@@ -1731,20 +1778,25 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
+ "futures-util",
  "globset",
  "grep-matcher",
  "grep-regex",
  "grep-searcher",
+ "httparse",
  "ignore",
  "pty-process",
  "rustix",
+ "sandcrab-archive",
  "sandcrab-protocol",
  "serde",
  "serde_json",
+ "sha1_smol",
  "similar",
  "tar",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "tokio-vsock",
  "tracing",
  "tracing-subscriber",
@@ -1787,10 +1839,12 @@ dependencies = [
  "sandcrab-backend-docker",
  "sandcrab-backend-firecracker",
  "sandcrab-backend-libkrun",
+ "sandcrab-backend-vercel",
  "sandcrab-core",
  "sandcrab-protocol",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1805,10 +1859,13 @@ dependencies = [
  "chrono",
  "getrandom 0.4.3",
  "rustix",
+ "sandcrab-backend-vercel",
  "sandcrab-core",
  "sandcrab-sdk",
+ "sandcrab-server",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -2195,6 +2252,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
+dependencies = [
+ "futures-util",
+ "log",
+ "tokio",
+ "tungstenite",
+]
+
+[[package]]
 name = "tokio-util"
 version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2373,6 +2442,18 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
+name = "tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e48ac77174b19c110a50ab2128b24215ac9cb40e0e12e093fb602d175c569d22"
+dependencies = [
+ "bytes",
+ "log",
+ "rand",
+ "thiserror",
+]
 
 [[package]]
 name = "typenum"

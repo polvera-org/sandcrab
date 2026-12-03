@@ -6,6 +6,10 @@
 //! The mock also serves protocol 0.3's process and forward connections from scripts
 //! ([`MockProcesses`], [`MockForwards`]), so the server and SDK can be tested without a real
 //! guest.
+//!
+//! For the control reconnect: [`CutProxy`] is a connector whose connections can be cut and
+//! refused, and a [`FakeBackend`] with [`FakeBackend::reconnect`] set hands out handles that
+//! opt in, with a status probe that answers [`FakeBackend::status`].
 
 mod streams;
 
@@ -29,9 +33,37 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::client::{BoxedStream, Connector};
 use crate::{
-    BackendCapabilities, BackendKind, LifecycleTimings, NetworkConfig, NetworkPolicy, NprocScope,
-    PublishedPort, ResolvedSpec, Result, RuntimeBackend, SandboxError, SandboxHandle, SandboxId,
+    BackendCapabilities, BackendKind, BackendStatus, LifecycleTimings, NetworkConfig,
+    NetworkPolicy, NprocScope, PublishedPort, Reconnect, ReconnectPolicy, ResolvedSpec, Result,
+    RuntimeBackend, SandboxError, SandboxHandle, SandboxId, StatusProbe,
 };
+
+/// Prefix of the `hello.features` entry in which a [`MockCrabd`] reports its start id.
+const MOCK_START_ID: &str = "mock.start_id=";
+
+/// The start id a [`MockCrabd`] reports ([`MockCrabd::set_start_id`]).
+#[must_use]
+pub fn mock_start_id(hello: &HelloResult) -> Option<String> {
+    hello
+        .features
+        .iter()
+        .find_map(|f| f.strip_prefix(MOCK_START_ID))
+        .map(str::to_owned)
+}
+
+/// A [`ReconnectPolicy`] that reads the start id as a [`MockCrabd`] reports it
+/// ([`mock_start_id`]), so a restarted daemon can be played before `hello` carries the field.
+#[must_use]
+pub fn mock_reconnect_policy(
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    budget: Duration,
+) -> ReconnectPolicy {
+    ReconnectPolicy {
+        start_id: mock_start_id,
+        ..ReconnectPolicy::new(initial_backoff, max_backoff, budget)
+    }
+}
 
 /// `bash` call with defaults.
 #[must_use]
@@ -91,6 +123,8 @@ pub struct MockCrabd {
     pub processes: Arc<MockProcesses>,
     /// Forward ports of this mock "sandbox" (none by default).
     pub forwards: Arc<MockForwards>,
+    /// The start id reported in `hello` (none by default); shared by every clone.
+    pub start_id: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for MockCrabd {
@@ -111,11 +145,17 @@ impl Default for MockCrabd {
             first_frame_delay_ms: Arc::new(AtomicU64::new(0)),
             processes: Arc::new(MockProcesses::default()),
             forwards: Arc::new(MockForwards::new(&[])),
+            start_id: Arc::default(),
         }
     }
 }
 
 impl MockCrabd {
+    /// Report `id` as the start id from now on. A changed id plays a `crabd` that restarted.
+    pub fn set_start_id(&self, id: &str) {
+        *self.start_id.lock().unwrap_or_else(PoisonError::into_inner) = Some(id.to_owned());
+    }
+
     /// Serve one connection until EOF.
     pub async fn serve<S>(self, stream: S)
     where
@@ -250,6 +290,10 @@ impl MockCrabd {
                         Err(ProtocolError::Internal("not ready yet".into())),
                     );
                 }
+                let mut features = self.features.clone();
+                if let Some(id) = &*self.start_id.lock().unwrap_or_else(PoisonError::into_inner) {
+                    features.push(format!("{MOCK_START_ID}{id}"));
+                }
                 (
                     Duration::ZERO,
                     Ok(Reply::Hello(HelloResult {
@@ -257,8 +301,9 @@ impl MockCrabd {
                         protocol_version: self.protocol_version.clone(),
                         tools: TOOL_NAMES.iter().map(|s| (*s).to_owned()).collect(),
                         default_cwd: self.default_cwd.clone(),
-                        features: self.features.clone(),
+                        features,
                         forward_ports: self.forwards.ports().to_vec(),
+                        start_id: None,
                     })),
                 )
             }
@@ -354,6 +399,73 @@ impl Connector for MockConnector {
     }
 }
 
+/// A [`Connector`] in front of another one whose connections can be cut: every stream it
+/// hands out is relayed to a stream of `inner`, and [`Self::cut`] drops both ends of every
+/// relay, as a network that loses the connection does. [`Self::refuse`] makes new connects
+/// fail (the guest is unreachable).
+#[derive(Debug, Clone)]
+pub struct CutProxy {
+    inner: Arc<dyn Connector>,
+    relays: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+    refusing: Arc<AtomicBool>,
+    connects: Arc<AtomicU32>,
+}
+
+impl CutProxy {
+    #[must_use]
+    pub fn new(inner: Arc<dyn Connector>) -> Self {
+        Self {
+            inner,
+            relays: Arc::default(),
+            refusing: Arc::default(),
+            connects: Arc::default(),
+        }
+    }
+
+    /// Cut every open connection. New connects still work.
+    pub fn cut(&self) {
+        let relays =
+            std::mem::take(&mut *self.relays.lock().unwrap_or_else(PoisonError::into_inner));
+        for relay in relays {
+            relay.abort();
+        }
+    }
+
+    /// Refuse (`true`) or accept (`false`) new connects. Open connections are untouched.
+    pub fn refuse(&self, refuse: bool) {
+        self.refusing.store(refuse, Ordering::SeqCst);
+    }
+
+    /// Connect attempts so far, refused ones included.
+    #[must_use]
+    pub fn connects(&self) -> u32 {
+        self.connects.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Connector for CutProxy {
+    async fn connect(&self) -> io::Result<BoxedStream> {
+        self.connects.fetch_add(1, Ordering::SeqCst);
+        if self.refusing.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "the proxy refuses connections",
+            ));
+        }
+        let mut upstream = self.inner.connect().await?;
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let relay = tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut far, &mut upstream).await;
+        });
+        self.relays
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(relay.abort_handle());
+        Ok(Box::new(near))
+    }
+}
+
 /// What a [`FakeBackend`] observed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FakeEvent {
@@ -375,10 +487,19 @@ pub struct FakeBackend {
     pub fail_destroy: Arc<AtomicBool>,
     /// Milliseconds each `destroy` sleeps before completing (slow teardown).
     pub destroy_delay_ms: Arc<AtomicU64>,
+    /// `Some`: handles opt in to the control reconnect with this policy, and each sandbox
+    /// is reached through a [`CutProxy`] ([`Self::proxy_of`]). `None` (default): they do not,
+    /// like Docker, Firecracker and libkrun.
+    pub reconnect: Option<ReconnectPolicy>,
+    /// What the status probe of every handle answers (default: `Running`).
+    pub status: Arc<Mutex<BackendStatus>>,
+    /// How often a status probe was asked.
+    pub status_probes: Arc<AtomicU32>,
     events: Arc<Mutex<Vec<FakeEvent>>>,
     last_spec: Arc<Mutex<Option<ResolvedSpec>>>,
     /// Each sandbox's own mock (shared counters, its own processes and forwards).
     mocks: Arc<Mutex<HashMap<SandboxId, MockCrabd>>>,
+    proxies: Arc<Mutex<HashMap<SandboxId, CutProxy>>>,
 }
 
 impl FakeBackend {
@@ -400,16 +521,36 @@ impl FakeBackend {
                 supports_process_limits: true,
                 mount_identity_checked: false,
                 nproc_scope: NprocScope::Sandbox,
+                supports_sync: false,
             },
             enforced: vec![NetworkPolicy::Disabled],
             mock: MockCrabd::default(),
             connect_failures: Arc::new(AtomicU32::new(0)),
             fail_destroy: Arc::new(AtomicBool::new(false)),
             destroy_delay_ms: Arc::new(AtomicU64::new(0)),
+            reconnect: None,
+            status: Arc::new(Mutex::new(BackendStatus::Running)),
+            status_probes: Arc::default(),
             events: Arc::default(),
             last_spec: Arc::default(),
             mocks: Arc::default(),
+            proxies: Arc::default(),
         }
+    }
+
+    /// The proxy in front of sandbox `id`'s `crabd`; only with [`Self::reconnect`] set.
+    #[must_use]
+    pub fn proxy_of(&self, id: SandboxId) -> Option<CutProxy> {
+        self.proxies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .cloned()
+    }
+
+    /// Set what the status probes answer from now on.
+    pub fn set_status(&self, status: BackendStatus) {
+        *self.status.lock().unwrap_or_else(PoisonError::into_inner) = status;
     }
 
     /// Shared-kernel (Docker-like) fake enforcing `disabled` and `unrestricted`.
@@ -517,11 +658,21 @@ impl RuntimeBackend for FakeBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(spec.id, mock.clone());
+        let connector: Arc<dyn Connector> =
+            Arc::new(MockConnector::new(mock).failing_first(Arc::clone(&self.connect_failures)));
+        let connector: Arc<dyn Connector> = if self.reconnect.is_some() {
+            let proxy = CutProxy::new(connector);
+            self.proxies
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(spec.id, proxy.clone());
+            Arc::new(proxy)
+        } else {
+            connector
+        };
         Ok(Box::new(FakeHandle {
             id: spec.id,
-            connector: Arc::new(
-                MockConnector::new(mock).failing_first(Arc::clone(&self.connect_failures)),
-            ),
+            connector,
             ports: published,
             timings: spec.timings.clone(),
             backend: self.clone(),
@@ -529,9 +680,24 @@ impl RuntimeBackend for FakeBackend {
     }
 }
 
+/// Answers what [`FakeBackend::status`] holds.
+#[derive(Debug)]
+struct FakeProbe {
+    status: Arc<Mutex<BackendStatus>>,
+    asked: Arc<AtomicU32>,
+}
+
+#[async_trait]
+impl StatusProbe for FakeProbe {
+    async fn status(&self) -> Result<BackendStatus> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        Ok(*self.status.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
 struct FakeHandle {
     id: SandboxId,
-    connector: Arc<MockConnector>,
+    connector: Arc<dyn Connector>,
     ports: Vec<PublishedPort>,
     timings: LifecycleTimings,
     backend: FakeBackend,
@@ -553,6 +719,17 @@ impl SandboxHandle for FakeHandle {
 
     fn timings(&self) -> LifecycleTimings {
         self.timings.clone()
+    }
+
+    fn reconnect(&self) -> Option<Reconnect> {
+        let policy = self.backend.reconnect?;
+        Some(Reconnect {
+            policy,
+            probe: Arc::new(FakeProbe {
+                status: Arc::clone(&self.backend.status),
+                asked: Arc::clone(&self.backend.status_probes),
+            }),
+        })
     }
 
     async fn destroy(self: Box<Self>) -> Result<()> {

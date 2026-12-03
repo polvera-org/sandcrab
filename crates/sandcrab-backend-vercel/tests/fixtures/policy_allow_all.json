@@ -1,0 +1,47 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v2/sandboxes/sessions/<SESSION_ID>/network-policy?teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>",
+      "content-type": "application/json"
+    },
+    "body": {
+      "mode": "allow-all"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-length": "470",
+      "content-type": "application/json; charset=utf-8",
+      "x-ratelimit-limit": "1000",
+      "x-ratelimit-remaining": "<varies>",
+      "x-ratelimit-reset": "<varies>"
+    },
+    "body": {
+      "session": {
+        "id": "<SESSION_ID>",
+        "runtime": "node22",
+        "architecture": "amd64",
+        "requestedAt": 1796262654142,
+        "startedAt": 1796262654169,
+        "status": "running",
+        "vcpus": 1,
+        "memory": 2048,
+        "timeout": 900000,
+        "region": "iad1",
+        "cwd": "/vercel/sandbox",
+        "workloadType": "sandbox",
+        "createdAt": 1796262654142,
+        "updatedAt": 1796262654176,
+        "interactivePort": 26661,
+        "networkPolicy": {
+          "mode": "allow-all"
+        },
+        "sourceSandboxName": "<SANDBOX_NAME>",
+        "projectId": "<PROJECT_ID>"
+      }
+    }
+  }
+}

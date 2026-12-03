@@ -2,6 +2,18 @@ import { InvalidSpecError, NOT_CONNECTED, SandcrabError } from "./errors.ts";
 import type { ClientImpl } from "./client.ts";
 import type { Capabilities, SelftestReport } from "./generated/api.ts";
 
+/**
+ * `server.capabilities`, plus the two mount answers resolved for every server version:
+ * a 1.0 server sends neither, so `mountsLive` is its `supports_host_dir_mounts` and
+ * `mountsSynced` is false.
+ */
+export type ServerCapabilities = Capabilities & {
+  /** A mount with `delivery: "live"` (the default) is served: the folder is shared with the sandbox. */
+  readonly mountsLive: boolean;
+  /** A mount with `delivery: "synced"` is served: copied in at create, copied back by `sync()` and `destroy()`. */
+  readonly mountsSynced: boolean;
+};
+
 export interface CapabilitiesSnapshot {
   backend: string | null;
   /** `ok` only when the last self-test of this template passed every required line. */
@@ -36,7 +48,7 @@ export class CapabilityCache {
     this.#client = client;
   }
 
-  async capabilities(template?: string): Promise<Capabilities> {
+  async capabilities(template?: string): Promise<ServerCapabilities> {
     if (template !== undefined) checkTemplate(template);
     const caps = await this.#client._request("server.capabilities", template === undefined ? {} : { template }, { idempotent: true });
     if (template !== undefined) {
@@ -50,7 +62,7 @@ export class CapabilityCache {
         fetchedAt: now,
       });
     }
-    return caps;
+    return { ...caps, mountsLive: caps.mounts_live ?? caps.supports_host_dir_mounts, mountsSynced: caps.mounts_synced ?? false };
   }
 
   async selftest(template: string, o: { maxAgeMs?: number } = {}): Promise<SelftestReport> {

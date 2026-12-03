@@ -1,0 +1,33 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v2/sandboxes/sessions/<SESSION_ID>/cmd?teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>",
+      "content-type": "application/json"
+    },
+    "body": {
+      "command": "true",
+      "args": [],
+      "wait": true
+    }
+  },
+  "response": {
+    "status": 410,
+    "headers": {
+      "content-length": "105",
+      "content-type": "application/json; charset=utf-8",
+      "x-ratelimit-limit": "1000",
+      "x-ratelimit-remaining": "<varies>",
+      "x-ratelimit-reset": "<varies>"
+    },
+    "body": [
+      {
+        "error": {
+          "code": "sandbox_stopped",
+          "message": "Sandbox has stopped execution and is no longer available"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v2/sandboxes?project=<PROJECT_ID>&namePrefix=sc-contract-&sortBy=name&limit=10&teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>"
+    },
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-length": "53",
+      "content-type": "application/json; charset=utf-8",
+      "x-ratelimit-limit": "1000",
+      "x-ratelimit-remaining": "<varies>",
+      "x-ratelimit-reset": "<varies>"
+    },
+    "body": {
+      "sandboxes": [],
+      "pagination": {
+        "count": 0,
+        "next": null
+      }
+    }
+  }
+}

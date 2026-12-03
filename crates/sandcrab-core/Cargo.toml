@@ -25,13 +25,15 @@ tracing.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 uuid.workspace = true
 getrandom.workspace = true
-# workspace archive (sync-back) unpacking
-tar = { version = "0.4", default-features = false }
+# workspace archives: the shared packer and safe unpacker
+sandcrab-archive.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 # archive round-trip tests use the guest packer
 sandcrab-guest = { path = "../sandcrab-guest" }
+# hostile archives for the sync tests, written entry by entry
+tar.workspace = true
 
 [lints]
 workspace = true

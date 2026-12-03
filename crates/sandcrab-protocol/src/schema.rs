@@ -24,16 +24,16 @@ pub struct ToolDefinition {
 
 /// JSON Schemas of a `crabd` method that is not a tool: the methods on a tool connection,
 /// the connection-level verbs (except `auth`, whose token type has no schema), their
-/// notifications and the `EXIT` record payload.
+/// notifications, the `EXIT` record payload and the final frames of the sync verbs.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MethodSchema {
-    /// Method name (or `record:EXIT` for the record payload).
+    /// Method name (`record:EXIT` for the record payload, `<verb>:done` for a final frame).
     pub method: &'static str,
-    /// How it is used: `call`, `connection`, `notification` or `record`.
+    /// How it is used: `call`, `connection`, `notification`, `record` or `final`.
     pub kind: &'static str,
     /// JSON Schema of the params object (or the payload).
     pub params: Value,
-    /// JSON Schema of the result; `None` for notifications and records.
+    /// JSON Schema of the result; `None` for notifications, records and final frames.
     pub result: Option<Value>,
 }
 
@@ -72,6 +72,10 @@ pub fn method_schemas() -> Vec<MethodSchema> {
         one_way::<ForwardIncoming>(METHOD_FORWARD_INCOMING, "notification"),
         one_way::<ForwardRejectParams>(METHOD_FORWARD_REJECT, "notification"),
         one_way::<ProcessExit>("record:EXIT", "record"),
+        method::<WorkspaceImportParams, WorkspaceImportAck>(METHOD_WORKSPACE_IMPORT, "connection"),
+        method::<WorkspaceExportParams, WorkspaceExportAck>(METHOD_WORKSPACE_EXPORT, "connection"),
+        one_way::<WorkspaceImportDone>("workspace.import:done", "final"),
+        one_way::<WorkspaceExportDone>("workspace.export:done", "final"),
     ]
 }
 

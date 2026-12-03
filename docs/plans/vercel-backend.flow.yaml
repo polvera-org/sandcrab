@@ -1,0 +1,360 @@
+# ministack execution flow: vercel-backend. Source of truth; design in docs/design/cloud-backend-vercel.md.
+# Parallelism is the ABSENCE of a dependency edge. Each step's `notes` carries its acceptance and its
+# verification command. Cargo commands run on dev-vps or in CI, not on mac-m2 (disk).
+# Validate with: node <ministack>/scripts/validate-flow.mjs docs/plans/vercel-backend.flow.yaml
+
+slug: vercel-backend
+name: "Vercel Sandbox: the first cloud backend"
+summary: >-
+  Sandcrab scales past one host: sandboxes run as provider microVMs (Vercel Sandbox), driven by the same crabd
+  protocol as every other backend. Host directories cannot be mounted in the cloud, so workspace sync becomes a
+  core concept (in at spawn, out on demand and at destroy) with native crabd verbs and one shared archive crate.
+  crabd gains a WebSocket listener; a new crate sandcrab-backend-vercel owns a small REST client and a WebSocket
+  connector; the control connection reconnects; the server API goes to 1.1 and the crabd protocol to 0.4. A spike
+  measured about 19 ms per call and a 15 MiB workspace synced in 3.1 s. Issue #3.
+phases: [plan, implement, verify, document]
+
+steps:
+  - id: vb-spike
+    phase: plan
+    agent: nova
+    title: "Spike: unchanged crabd in a provider sandbox behind a WebSocket bridge; a WsConnector on core's Connector trait; latency, sync in and out, network policy (branch spike/vercel-backend, spikes/vercel-ws/RESULTS.md)"
+    depends_on: []
+    status: done
+
+  - id: vb-design
+    phase: plan
+    agent: turing
+    title: "Design: workspace sync in core, crabd serve --ws, sandcrab-backend-vercel, reconnect, network mapping, tests, risks; provider facts checked against its documentation"
+    depends_on: [vb-spike]
+    artifacts: [docs/design/cloud-backend-vercel.md, docs/plans/vercel-backend.flow.yaml, docs/plans/vercel-backend.plan.mdx]
+    status: done
+
+  - id: vb-approve
+    phase: plan
+    agent: nova
+    title: "Owner approval of the design and answers to its five open questions (multi_tenant_safe, explicit synced delivery, destroy on failed sync, egress_restricted in the server API, server restart)"
+    depends_on: [vb-design]
+    status: done
+    notes: >-
+      Acceptance: each open question has an answer recorded in the design; the design is revised where an answer
+      differs from the recommendation. Verify: the "Open questions" section is replaced by "Decisions of the owner".
+
+  # ---- frontier 1 (five steps, no edges between them: parallel)
+  - id: provider-contract
+    phase: implement
+    agent: nova
+    title: "Second spike against the real provider: push a template image with crabd to its registry and boot it by digest; root command on an image without sudo; create at /v2 and /v3; the error bodies for 429, 402 and image_not_ready; a WebSocket idle for 2 h with pings; record sanitized responses as fixtures"
+    depends_on: [vb-approve]
+    artifacts: [crates/sandcrab-backend-vercel/tests/fixtures/, docs/design/cloud-backend-vercel.md]
+    status: done
+    notes: >-
+      Retires R2, R4, R6, R10. On demand, needs provider credentials; at most 5 sandboxes. Acceptance: every
+      "not verified" line of design §12 is answered or moved to a named risk; fixtures hold no token, team id,
+      project id or URL. Verify: grep -rEn 'team_|prj_|Bearer|vercel\.run' crates/sandcrab-backend-vercel/tests/fixtures/
+      prints nothing.
+
+  - id: archive-crate
+    phase: implement
+    agent: ada
+    title: "New crate sandcrab-archive: unpack_safe and limits from core, pack_tree / scan_tree from the guest, pack_dir from the Firecracker backend, as one packer and one unpacker; ignore globs both ways; gzip; the chunk codec; core re-exports its old paths"
+    depends_on: [vb-approve]
+    artifacts: [crates/sandcrab-archive/, crates/sandcrab-core/src/archive.rs, crates/sandcrab-guest/src/init/export.rs, crates/sandcrab-backend-firecracker/src/workspace.rs, Cargo.toml]
+    status: done
+    notes: >-
+      Acceptance: the existing archive, export and Firecracker workspace tests pass unchanged against the moved
+      code; new tests cover ignore (also: an ignored host path survives a mirror apply), gzip round trip, and a
+      truncated chunk stream; no Tokio in the crate. Verify: cargo test -p sandcrab-archive -p sandcrab-core
+      -p sandcrab-guest -p sandcrab-backend-firecracker && cargo clippy --workspace --all-targets -- -D warnings
+
+  - id: protocol-04
+    phase: implement
+    agent: ada
+    title: "sandcrab-protocol 0.4: workspace.import and workspace.export params, acks and final frames; hello feature workspace.sync and the crabd start id; schema snapshots; docs/protocol.md"
+    depends_on: [vb-approve]
+    artifacts: [crates/sandcrab-protocol/src, crates/sandcrab-protocol/tests/snapshots, docs/protocol.md]
+    status: done
+    notes: >-
+      Acceptance: PROTOCOL_VERSION is 0.4; a 0.3 hello without the new fields still parses; snapshots updated
+      and reviewed. Verify: cargo test -p sandcrab-protocol
+
+  - id: guest-ws
+    phase: implement
+    agent: ada
+    title: "crabd serve --ws: ListenAddr::Ws, upgrade on /crabd only, binary messages as a byte stream behind AsyncRead + AsyncWrite, ping every 15 s and close after 45 s of silence, no start without a token file, counted in the pre-auth budget; tokio-tungstenite without TLS"
+    depends_on: [vb-approve]
+    artifacts: [crates/sandcrab-guest/src/ws.rs, crates/sandcrab-guest/src/server.rs, crates/sandcrab-guest/src/main.rs, crates/sandcrab-guest/Cargo.toml, .github/workflows/ci.yml]
+    status: done
+    notes: >-
+      Retires R12. Acceptance: the auth, tool, process.open and tunnel tests of the guest also pass over the
+      WebSocket transport; a text message, an oversized message, a wrong path and a silent peer are each closed
+      as designed; the static crabd grows by at most 400 KiB on both musl targets and CI prints its size.
+      Verify: cargo test -p sandcrab-guest ws && scripts/build-crabd.sh x86_64 && scripts/build-crabd.sh aarch64
+
+  - id: core-reconnect
+    phase: implement
+    agent: ada
+    title: "sandcrab-core: a control client that reconnects (backoff 100 ms to 5 s, 30 s budget), opt-in per backend handle; calls in flight fail with ConnectionLost and are never retried; the start id detects a restarted crabd; a status probe on the handle turns a dead backend into backend_exit"
+    depends_on: [vb-approve]
+    artifacts: [crates/sandcrab-core/src/client.rs, crates/sandcrab-core/src/manager.rs, crates/sandcrab-core/src/backend.rs, crates/sandcrab-core/src/error.rs, crates/sandcrab-core/src/testing.rs]
+    status: done
+    notes: >-
+      Retires R1 (first half). Until protocol-04 merges, the start id check is behind an Option. Acceptance: with
+      a proxy that cuts the connection, the call in flight fails with ConnectionLost, the next call succeeds on
+      a new connection, a background process survives, and no call runs twice (a counter file in the sandbox
+      proves it); Docker, Firecracker and libkrun handles do not opt in. Verify: cargo test -p sandcrab-core reconnect
+
+  # ---- frontier 2
+  - id: guest-sync
+    phase: implement
+    agent: ada
+    title: "crabd: the workspace.import and workspace.export verbs on the shared archive crate, beneath --sync-root paths only; crabd prepare (root: make mount roots, start serve as the sandbox user) and crabd seal (read-only bind remount)"
+    depends_on: [archive-crate, protocol-04, guest-ws]
+    artifacts: [crates/sandcrab-guest/src/sync.rs, crates/sandcrab-guest/src/prepare.rs, crates/sandcrab-guest/src/server.rs, crates/sandcrab-guest/src/main.rs]
+    status: done
+    notes: >-
+      Retires R7 (guest half). Depends on guest-ws only because both edit server.rs and main.rs. Acceptance:
+      import refuses a path outside the sync roots, a non-empty target, and every hostile archive of the unpack
+      rule matrix; export honours ignore and limits and refuses a tree over the limit before the ack; a write
+      to a sealed mount fails with EROFS (Linux test, skipped without root). Verify: cargo test -p sandcrab-guest sync
+
+  - id: vercel-client
+    phase: implement
+    agent: ada
+    title: "Crate sandcrab-backend-vercel, first half: config and credentials (token file mode check, redacted Debug), the owned REST client on reqwest for the calls of design §5.2, create and delete limiters, error mapping, and the fake provider used by every later test"
+    depends_on: [provider-contract]
+    artifacts: [crates/sandcrab-backend-vercel/Cargo.toml, crates/sandcrab-backend-vercel/src/api.rs, crates/sandcrab-backend-vercel/src/config.rs, crates/sandcrab-backend-vercel/src/limits.rs, crates/sandcrab-backend-vercel/src/error.rs, crates/sandcrab-backend-vercel/src/testing.rs, Cargo.toml]
+    status: done
+    notes: >-
+      Acceptance: every call round-trips against the recorded fixtures; 429, 402, 403, 5xx and image_not_ready
+      map to the errors of design §5.7; the token appears in no Debug, Display or log output (a test formats
+      every type); a reference without a digest and a group-readable token file are refused; builds without
+      credentials. Verify: cargo test -p sandcrab-backend-vercel --lib
+
+  - id: template-image
+    phase: implement
+    agent: ada
+    title: "templates/push-vercel.sh: a one-layer image on the pinned template image that adds the pinned static crabd, pushed to the provider's registry, reference printed with its digest; how to put it in the server config"
+    depends_on: [provider-contract]
+    artifacts: [templates/push-vercel.sh, docs/template-pins.md]
+    status: done
+    notes: >-
+      Deferred by the owner (2026-12-02): the registry push is unproven (risk R13); the first version ships
+      with crabd upload mode only, and this step follows once a credential that can push exists.
+      Retires R2 (second half). Acceptance: the script refuses an unpinned template image and a crabd whose
+      SHA-256 does not match; a sandbox created from the printed reference answers hello with the expected
+      crabd version. Verify: bash -n templates/push-vercel.sh && shellcheck templates/push-vercel.sh; the live
+      check runs in e2e-live.
+
+      Done 2026-12-03 (feat/vb-template-image), with Docker on mac-m2 logged in by the owner through
+      `vercel vcr login docker`. Registry path vcr.vercel.com/<team-slug>/<project>/<name> (the documented
+      form; a 1 KB scratch probe first). The script refused an unpinned image, a pin mismatch, a missing or
+      wrong crabd SHA-256 and a non-x86_64 crabd; it pushed base (75 MB) in 8 s and printed the reference by
+      digest. Live, image mode: create accepted `sandcrab-base@sha256:…`, commands run as root (no USER; with
+      USER 1000 as uid 1000), WORKDIR and ENV honoured, no sudo, so one fix (prepare and seal without
+      sudo: true when the command user is root; command_user_uid defaults to 0 in image mode). Then the live
+      suite in image mode green (5 of 5) and its spawn test once more green; hello reported this tree's crabd
+      version. image_not_ready was never reached (R13 keeps it). 6 sandbox starts, about 1.5
+      sandbox-minutes, nothing left at the provider.
+
+  - id: core-sync
+    phase: implement
+    agent: ada
+    title: "sandcrab-core: the sync module (sync in at spawn, sync out on demand and at destroy) over any Connector; staging, commit, mirror apply and fingerprint moved from the Firecracker backend; limits, the server-wide semaphore, deadlines; SyncSpec and MountDelivery on mounts; supports_sync; BackendKind::Vercel; the partial-failure and conflict rules; struct literals fixed in every backend and the bench"
+    depends_on: [guest-sync, core-reconnect]
+    artifacts: [crates/sandcrab-core/src/sync.rs, crates/sandcrab-core/src/manager.rs, crates/sandcrab-core/src/backend.rs, crates/sandcrab-core/src/hostmount.rs, crates/sandcrab-core/src/workspace.rs, crates/sandcrab-backend-firecracker/src/workspace.rs, crates/sandcrab-backend-docker/src, crates/sandcrab-backend-libkrun/src, crates/sandcrab-bench/src]
+    status: done
+    notes: >-
+      Retires R7 (host half). Depends on core-reconnect because both edit manager.rs. Acceptance: against an
+      in-process crabd, a rw mount round-trips (modes, symlinks, empty directories), a ro mount is never written
+      back, each row of the design §3.5 table has a test, a guest archive with `..`, a hard link and a symlinked
+      parent leaves the host untouched, a synced ad-hoc mount without `delivery: synced` is refused, and the
+      Firecracker tests still pass. Verify: cargo test -p sandcrab-core sync && cargo test -p sandcrab-backend-firecracker
+      && cargo check --workspace --all-targets
+
+  # ---- frontier 3
+  - id: vercel-backend
+    phase: implement
+    agent: ada
+    title: "sandcrab-backend-vercel, second half: RuntimeBackend and SandboxHandle (the spawn sequence of design §5.3, destroy with stop and delete), WsConnector with keep-alive, capabilities, resource rules, the three network modes in the create call, timeout = TTL + 120 s and extend, reap by name prefix"
+    depends_on: [vercel-client, core-sync]
+    artifacts: [crates/sandcrab-backend-vercel/src/backend.rs, crates/sandcrab-backend-vercel/src/ws.rs, crates/sandcrab-backend-vercel/src/reap.rs, crates/sandcrab-backend-vercel/src/lib.rs, crates/sandcrab-backend-vercel/tests/fake_provider.rs]
+    status: done
+    notes: >-
+      Acceptance, all against the fake provider: spawn, tool call, process, sync both ways and destroy; a failed
+      step of the spawn sequence leaves no sandbox at the provider; a dropped socket reconnects; a stopped
+      session becomes backend_exit; forwards, ports, tmp options, process limits, a null TTL and an odd memory
+      size are each refused by name; a restarted backend reaps its predecessor's sandboxes and no one else's;
+      the create body always carries a network policy and persistent false. Verify: cargo test -p sandcrab-backend-vercel
+
+  - id: api-types-11
+    phase: implement
+    agent: ada
+    title: "Server API 1.1 types and schema in sandcrab-protocol: MountSpec delivery and ignore, sandbox.sync, destroy sync, mounts_live / mounts_synced, feature sync, SYNC_FAILED and CONNECTION_LOST, mounts_lost on sandbox.destroyed; schema snapshot copied to the TypeScript SDK"
+    depends_on: [protocol-04, core-sync]
+    artifacts: [crates/sandcrab-protocol/src/api.rs, crates/sandcrab-protocol/tests/snapshots/server-api.schema.json, sdk/typescript/schema/server-api.schema.json]
+    status: done
+    notes: >-
+      Depends on core-sync only to settle names. Acceptance: a 1.0 client's hello is accepted and a 1.0 create
+      (no delivery) parses to live; snapshot reviewed. Verify: cargo test -p sandcrab-protocol && (cd sdk/typescript
+      && pnpm sync-schema && pnpm generate && pnpm test)
+
+  # ---- frontier 4
+  - id: sdk-wiring
+    phase: implement
+    agent: ada
+    title: "sandcrab-sdk feature vercel and .vercel(config), Sandbox::sync_out and destroy_with; CLI --backend vercel, doctor checks (token, project, images); crabagent passes the feature through"
+    depends_on: [vercel-backend]
+    artifacts: [crates/sandcrab-sdk/src, crates/sandcrab-sdk/Cargo.toml, crates/sandcrab-cli/src, crates/sandcrab-cli/Cargo.toml, crates/sandcrab-agent/Cargo.toml]
+    status: done
+    notes: >-
+      Acceptance: the SDK's backend-neutral suite passes on the fake provider; no code path picks a backend the
+      caller did not name; doctor reports a missing token and a missing image by name. Verify: cargo test
+      -p sandcrab-sdk --features vercel && cargo test -p sandcrab-cli
+
+  - id: ts-sdk
+    phase: implement
+    agent: ada
+    title: "TypeScript SDK on API 1.1: synced mounts with ignore, sandbox.sync, destroy with sync, mountsLive / mountsSynced, SyncFailedError and ConnectionLostError, the sync feature check"
+    depends_on: [api-types-11]
+    artifacts: [sdk/typescript/src, sdk/typescript/test]
+    status: done
+    notes: >-
+      Acceptance: a synced mount is not sent to a server without the sync feature; unit tests cover the new
+      errors and the 1.0 server case. Verify: cd sdk/typescript && pnpm test && pnpm build
+
+  - id: server-sync
+    phase: implement
+    agent: ada
+    title: "sandcrab-server: backend vercel and the [vercel] and [sync] config tables, synced mounts under the mount roots, sandbox.sync, destroy with sync, the new error codes, backend_exit with mounts_lost, capabilities, max_ttl capped by the session limit, no client uid rule on a synced backend"
+    depends_on: [api-types-11, sdk-wiring]
+    artifacts: [crates/sandcrab-server/src, crates/sandcrab-server/Cargo.toml, crates/sandcrab-cli/src]
+    status: done
+    notes: >-
+      Acceptance, on the fake provider: a synced mount outside the mount roots is MOUNT_NOT_ALLOWED; a second
+      sync at once is CONFLICT; another uid cannot sync a sandbox it does not own; the port URL and both tokens
+      appear in no log line at debug level (a test greps the captured log). Verify: cargo test -p sandcrab-server
+
+  # ---- verify
+  - id: e2e-live
+    phase: verify
+    agent: nova
+    title: "On-demand e2e against real sandboxes: spawn from the pinned image, tools, a process, sync both ways including an attack archive from the guest, sealed read-only mount, the three network modes, link-local unreachable, TTL extension, reap by prefix; a workflow_dispatch workflow in an approval-gated environment"
+    depends_on: [sdk-wiring]
+    artifacts: [crates/sandcrab-backend-vercel/tests/vercel_e2e.rs, .github/workflows/e2e-vercel.yml, docs/ci.md]
+    status: todo
+    notes: >-
+      Never on push. At most 5 sandboxes, 10 min each; cleanup by name prefix runs even on failure. Acceptance:
+      green twice in a row; spawn without mounts under 2 s and warm call p50 under 30 ms from a host near the
+      region; nothing left at the provider afterwards. Verify: SANDCRAB_VERCEL_E2E=1 cargo test
+      -p sandcrab-backend-vercel --test vercel_e2e -- --ignored --test-threads=1
+      Run on 2026-12-03 (upload mode on the managed image, Hobby plan): green twice in a row, warm call p50
+      19 to 22 ms, nothing left at the provider; one fix (list pages of at most 50). Still todo because the
+      spawn target is not met: 5.8 to 8.2 s measured through a relay, about 2.8 s in provider calls alone,
+      of which the crabd upload is 1.4 s. It needs image mode (template-image, R13) and a run without the
+      relay. Also open: the workflow has not run on GitHub yet (the vercel-e2e environment and its secrets
+      do not exist), and a crafted archive (`..` entries) cannot come from an honest crabd, so live the
+      attack is a hostile tree. Numbers in docs/ci.md.
+
+      Third run on 2026-12-03, on the integrated branch after review-fixes (feat/vb-final): green, spawn 7.5
+      to 7.7 s, warm call p50 17 to 18 ms, nothing left at the provider; sandcrab doctor and sandcrab run
+      were run live too (docs/reviews/vercel-backend-results.md). The status stays todo for the same two
+      reasons: the spawn target, and the workflow that has never run.
+
+      Image mode on 2026-12-03 (with template-image): the suite green once, core_tools_process_ttl green
+      once more (so not "twice in a row" for the whole suite in this mode); spawn without mounts 2.6 to
+      3.8 s through the relay, about 0.7 s of it the relay, so about 1.9 s estimated without it (3.1 s
+      with a 2.0 s create, seen in two creates of six); warm call p50 18 to 20 ms; nothing left at the
+      provider. Still todo: the 2 s target needs a run without the relay from a host near the region,
+      and the workflow has never run.
+
+  - id: ts-e2e
+    phase: verify
+    agent: ada
+    title: "TypeScript e2e through sandcrab server on the fake provider in CI (create with synced mounts, edit in the sandbox, sync, destroy, connection loss), and the same file on demand against the real provider"
+    depends_on: [server-sync, ts-sdk]
+    artifacts: [sdk/typescript/test, .github/workflows/ci.yml, .github/workflows/e2e-vercel.yml]
+    status: done
+    notes: >-
+      Acceptance: the existing Docker and libkrun e2e still pass (API 1.1 server, unchanged tests); the new
+      suite passes on the fake provider. Verify: cd sdk/typescript && SANDCRAB_BIN=<path> pnpm test:e2e
+      Done 2026-12-03 on kvm-dedicated: 58 tests, 56 pass, 2 skipped (as before), 0 fail on Docker plus the
+      vercel file on the fake provider (fake-vercel-provider, an example of sandcrab-backend-vercel, with a
+      guest root so copies are real). One existing case changed: the version case of server-contract named
+      1.0 and 1.1 literally and failed against the 1.1 server; it now follows API_VERSION. Not run: the
+      libkrun e2e against the 1.1 server (no libkrun on that host), the vercel file against the real
+      provider (env-gated, also the input `typescript` of e2e-vercel.yml), and the new CI job on a hosted
+      runner.
+
+      Added 2026-12-03 (feat/vb-final): the libkrun e2e against the 1.1 server ran on kvm-dedicated, 52 pass,
+      2 skipped, 0 fail, after one fix in the test (it looked for libkrun helpers with pgrep -x, which finds
+      none on Linux). Still not run: the vercel file against the real provider, the CI job on a hosted runner.
+
+  - id: soak
+    phase: verify
+    agent: nova
+    title: "Soak on the real provider, once, by hand: 200 sandboxes for 30 min through one server, a connection idle for 2 h, forced drops, a create burst into the quota, a mass destroy through the delete limiter; connection drops, error rates and cost recorded"
+    depends_on: [e2e-live, server-sync]
+    artifacts: [docs/reviews/vercel-backend-results.md]
+    status: blocked
+    notes: >-
+      Retires R1, R5, R6, R9. Needs the owner's OK for the spend and a plan that allows 200 concurrent sandboxes.
+      Acceptance: no sandbox left at the provider; every drop ended in a reconnect or a clean backend_exit; the
+      results name the drop rate that would justify re-attachable processes. Verify: the results file lists each
+      target with its measured value.
+
+      Deferred (2026-12-03), not run: the flow ran on the Hobby plan, which allows 10 concurrent sandboxes and
+      sessions of 45 minutes, so 200 sandboxes and a connection idle for 2 h cannot exist there. No results
+      file was written. R1 (second half), R5, R6 (lifetime past 40 minutes), R9 and R14 stay open and are
+      listed as not verified in docs/cloud-vercel.md. A minimal soak on a paid plan should cover, through one
+      sandcrab server: (1) one connection idle for 2 h with the default 15 s pings, and one busy for 2 h;
+      (2) 50 sandboxes alive for 30 minutes with a tool call each every few seconds, counting dropped control
+      connections, reconnects and backend_exit events; (3) forced drops (crabd silenced, the server's network
+      cut for 10 s and for 60 s) with a background process and a process connection each time; (4) a create
+      burst past the allocation rate until a real 429, its body and Retry-After recorded as a fixture; (5) a
+      destroy of all of them at once through the delete limiter, with no 429 on delete; (6) a server kill
+      with sandboxes alive, then the reap at the next start; (7) the provider list for the name prefix empty
+      at the end, and the bill for the run. Scale to 200 only if (2) is clean.
+
+  - id: review
+    phase: verify
+    agent: nebula
+    title: "QA and security review, MVP posture (fix medium and up, backlog the rest): the public port and the token, unpack in both directions, sync roots, the sealed read-only mount, credentials and URL in logs, quota and payment errors, leaked sandboxes, no backend fallback, capabilities reported honestly"
+    depends_on: [e2e-live, ts-e2e]
+    artifacts: [docs/reviews/vercel-backend-review.md]
+    status: done
+    notes: >-
+      Retires R8. Acceptance: findings ranked; fmt, clippy, unit and fake-provider suites green. Verify: cargo fmt
+      --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+
+  - id: review-fixes
+    phase: verify
+    agent: ada
+    title: "Fix every finding of medium severity and up; file the rest in the ROADMAP backlog"
+    depends_on: [review]
+    status: done
+    notes: >-
+      Acceptance: each fixed finding has a test; the review file marks it closed. Verify: cargo test --workspace
+      && SANDCRAB_VERCEL_E2E=1 cargo test -p sandcrab-backend-vercel --test vercel_e2e -- --ignored
+
+      Done on feat/vb-review-fixes: H1 d531bc2, H2 and L3 b2965c8, M1 a076c6a, M2 86499b1, L1 9859196; L2 verified
+      and documented (7752444), L4 commented; the rest is in the ROADMAP backlog. The live e2e was not run in this
+      step (no provider calls); M2 is shown in a private mount namespace as root, not on the provider.
+
+  # ---- document
+  - id: docs
+    phase: document
+    agent: rosetta
+    title: "docs/cloud-vercel.md (operator guide: credentials, image push, limits, cost), server.md and protocol.md (API 1.1, protocol 0.4), sdk-typescript.md, hosting.md, the design marked implemented with its as-built table, AGENTS.md crate map (sandcrab-archive, sandcrab-backend-vercel) and handoff, ROADMAP, README, CHANGELOG"
+    depends_on: [review-fixes]
+    artifacts: [docs/cloud-vercel.md, docs/server.md, docs/protocol.md, docs/sdk-typescript.md, docs/hosting.md, docs/design/cloud-backend-vercel.md, AGENTS.md, docs/ROADMAP.md, README.md, CHANGELOG.md]
+    status: done
+    notes: >-
+      Acceptance: no private host name, user name, path or adopter name in any file; every command in the guide
+      was run; host names are only the placeholders dev-vps, kvm-dedicated and mac-m2. Verify: cargo test
+      --workspace (doc tests and schema snapshots) && git diff --stat main -- docs AGENTS.md README.md CHANGELOG.md
+
+      Done 2026-12-03 on feat/vb-final, together with the first combined run of the integrated branch (every
+      suite, its command and its result: docs/reviews/vercel-backend-results.md). The edge from soak is
+      removed: the soak is deferred, and what it would have measured is listed as not verified in the guide.
+      Each command of the guide names where it was run; the ones that were not are marked.

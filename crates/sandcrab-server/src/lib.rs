@@ -14,13 +14,14 @@
 //! process.rs    a process connection (`process.spawn`), the process table, `process.cancel`
 //! forwards.rs   control connections and forwards: `forward.incoming`, `forward.attach`
 //! selftest.rs   `server.selftest`: one run at a time per template, the last report kept
-//! watch.rs      `sandbox.destroyed` for sandboxes the TTL reaper destroyed
+//! watch.rs      `sandbox.destroyed` for sandboxes that expired or whose backend was gone
 //! wire.rs       async frames
 //! ```
 //!
 //! Sandboxes belong to the peer uid that created it: a uid sees and touches only its own.
 //! They outlive client connections; a server stop destroys them, and a server start removes
-//! what a dead predecessor left (Docker, owned containers only).
+//! what a dead predecessor left (Docker: owned containers only; vercel, cargo feature
+//! `vercel`: provider sandboxes by name prefix).
 
 pub mod config;
 mod control;
@@ -42,7 +43,9 @@ use sandcrab_sdk::protocol::api::ServerLimits;
 use sandcrab_sdk::{SandboxError, SandboxId, Sandcrab};
 use tokio::net::UnixListener;
 
-pub use config::{BackendName, LimitsConfig, MountRootConfig, ServerConfig};
+pub use config::{
+    BackendName, LimitsConfig, MountRootConfig, ServerConfig, SyncLimitsConfig, VercelTable,
+};
 pub use lifecycle::{lifeline, stdin_lifeline};
 pub use peer::Peer;
 
@@ -215,6 +218,10 @@ pub(crate) struct Shared {
     pub selftests: selftest::Selftests,
     /// Last seen expiry of each sandbox, to tell a TTL reap from a destroy.
     pub expiries: watch::Expiries,
+    /// The uid whose rights apply when the server itself reads or writes a host folder (a
+    /// synced mount): the server's effective uid. Only a client with this uid may have a
+    /// synced mount.
+    pub host_io_uid: u32,
 }
 
 impl Shared {
@@ -247,6 +254,7 @@ impl Shared {
             processes: process::Processes::default(),
             selftests: selftest::Selftests::default(),
             expiries: watch::Expiries::default(),
+            host_io_uid: rustix::process::geteuid().as_raw(),
         }
     }
 

@@ -16,9 +16,11 @@
 //! `method` is a tool name ([`TOOL_NAMES`]), [`METHOD_HELLO`] / [`METHOD_PING`], or one of
 //! the non-tool methods [`METHOD_PROCESS_CANCEL`], [`METHOD_FS_IDENTITY`] and
 //! [`METHOD_FORWARD_STATS`]. The connection-level verbs [`METHOD_AUTH`] ([`auth`]),
-//! [`METHOD_TUNNEL_OPEN`] ([`tunnel`]), [`METHOD_PROCESS_OPEN`] ([`process`]) and
-//! [`METHOD_FORWARD_LISTEN`] / [`METHOD_FORWARD_ACCEPT`] ([`forward`]) may only open a
-//! connection. Process and forward connections then carry [`record`]s.
+//! [`METHOD_TUNNEL_OPEN`] ([`tunnel`]), [`METHOD_PROCESS_OPEN`] ([`process`]),
+//! [`METHOD_FORWARD_LISTEN`] / [`METHOD_FORWARD_ACCEPT`] ([`forward`]) and
+//! [`METHOD_WORKSPACE_IMPORT`] / [`METHOD_WORKSPACE_EXPORT`] ([`sync`]) may only open a
+//! connection. Process and forward connections then carry [`record`]s; sync connections
+//! carry archive chunks.
 //! Typed layers: [`Call`] / [`Reply`] (all methods), [`ToolCall`] / [`ToolResult`] (tools).
 //!
 //! The [`api`] module holds the client ↔ server API of `sandcrab-server` and its JSON Schema
@@ -52,11 +54,13 @@ pub mod forward;
 mod framing;
 pub mod init;
 mod params;
+pub mod prepare;
 pub mod process;
 pub mod record;
 mod results;
 mod rpc;
 mod schema;
+pub mod sync;
 mod tools;
 pub mod tunnel;
 
@@ -73,6 +77,7 @@ pub use framing::{
     read_frame, read_message, write_frame,
 };
 pub use params::*;
+pub use prepare::{PrepareConfig, PrepareResult};
 pub use process::{
     ExecLimits, METHOD_PROCESS_CANCEL, METHOD_PROCESS_OPEN, OutputCap, Overflow,
     ProcessCancelParams, ProcessCancelResult, ProcessExit, ProcessOpenAck, ProcessOpenParams,
@@ -89,6 +94,11 @@ pub use rpc::{
     ResponsePayload, RpcMessage, RpcNotification, RpcRequest, RpcResponse, StreamEvent,
 };
 pub use schema::{MethodSchema, ToolDefinition, input_schema, method_schemas, output_schema};
+pub use sync::{
+    METHOD_WORKSPACE_EXPORT, METHOD_WORKSPACE_IMPORT, SyncCompression, SyncLimits, SyncMode,
+    SyncOwner, WorkspaceExportAck, WorkspaceExportDone, WorkspaceExportParams, WorkspaceImportAck,
+    WorkspaceImportDone, WorkspaceImportParams,
+};
 pub use tools::{TOOL_NAMES, ToolCall, ToolResult, tool_definitions};
 pub use tunnel::{METHOD_TUNNEL_OPEN, TunnelOpenAck, TunnelOpenParams};
 
@@ -98,8 +108,10 @@ pub use tunnel::{METHOD_TUNNEL_OPEN, TunnelOpenAck, TunnelOpenParams};
 /// `UNAUTHORIZED` (`-32008`) error code; `0.3` adds `process.open` / `process.cancel`,
 /// forwards, `fs.identity`, `hello` `features` and `forward_ports`, the error codes `-32009`
 /// to `-32012`, and refuses a `hello` that names another version
-/// ([`HelloParams::check_version`]).
-pub const PROTOCOL_VERSION: &str = "0.3";
+/// ([`HelloParams::check_version`]); `0.4` adds the connection-level verbs
+/// [`METHOD_WORKSPACE_IMPORT`] / [`METHOD_WORKSPACE_EXPORT`] ([`sync`]), the feature
+/// [`features::WORKSPACE_SYNC`] and `hello` `start_id`. Nothing is removed.
+pub const PROTOCOL_VERSION: &str = "0.4";
 
 /// Values of `hello` [`HelloResult::features`].
 pub mod features {
@@ -111,6 +123,8 @@ pub mod features {
     pub const TREE_KILL_SUBREAPER: &str = "tree_kill:subreaper";
     /// Fallback: tree kill reaches the process group only; a `setsid` escapes it.
     pub const TREE_KILL_PROCESS_GROUP: &str = "tree_kill:process_group";
+    /// `workspace.import` and `workspace.export` are served ([`crate::sync`]).
+    pub const WORKSPACE_SYNC: &str = "workspace.sync";
 }
 
 /// Default limits referenced by tool descriptions. `crabd` enforces them.

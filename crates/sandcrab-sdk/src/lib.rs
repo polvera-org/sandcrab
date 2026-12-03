@@ -53,7 +53,9 @@
 //! `docker`, on by default), `SandcrabBuilder::firecracker` (feature `firecracker`, off by
 //! default, Linux only; hardware isolated, needs `/dev/kvm`), `SandcrabBuilder::libkrun`
 //! (feature `libkrun`, off by default, Apple Silicon macOS + Linux; hardware isolated, needs a
-//! signed `sandcrab-krun` helper and the pinned libkrun artifacts) or
+//! signed `sandcrab-krun` helper and the pinned libkrun artifacts), `SandcrabBuilder::vercel`
+//! (feature `vercel`, off by default; one provider microVM per sandbox, mounts are copied in
+//! and back instead of shared, needs a provider token) or
 //! [`SandcrabBuilder::backend`] for any [`RuntimeBackend`]. A backend that cannot start (e.g. no `/dev/kvm`) is an error,
 //! never a reason to pick another one.
 //! Docker is an officially supported backend: fast, hardened containers on the shared host
@@ -74,6 +76,10 @@
 //!   roots of [`SandcrabBuilder::mount_policy`]. Without a policy every host mount is refused.
 //! - [`SandboxConfig::label`] labels a sandbox; [`Sandcrab::list`] and
 //!   [`Sandcrab::destroy_by_label`] select by label. [`Sandbox::set_ttl`] renews a TTL.
+//! - On a backend that copies mounts instead of sharing them ([`BackendCapabilities::supports_sync`]),
+//!   [`Sandbox::sync_out`] copies the read-write mounts back while the sandbox runs, and
+//!   [`Sandbox::destroy_with`] chooses whether a destroy does. A host mount there needs
+//!   [`MountDelivery::Synced`]; it is never turned into a copy for you.
 //! - [`selftest::run`] proves a template's isolation on this host by probing two real sandboxes.
 //!
 //! A backend that cannot do one of these refuses the spawn with an explicit error
@@ -109,12 +115,14 @@ pub use sandbox::Sandbox;
 pub use workspace::{TemplateClient, WorkspaceClient};
 
 pub use sandcrab_core::{
-    AsyncStream, BackendCapabilities, BackendKind, BoxedStream, DestroyByLabel, FileEntry,
-    FileKind, ForwardSpec, ForwardTarget, HostMount, LifecyclePhase, ManagerConfig, MountMode,
-    MountPolicy, MountRoot, NetworkConfig, NetworkPolicy, NprocScope, PinStatus, PinStore,
-    PortSpec, PublishedPort, ResourceOverrides, Result, RuntimeBackend, SandboxConfig,
-    SandboxError, SandboxFilter, SandboxId, SandboxInfo, Template, TimingMarks, TimingReport,
-    UserSpec, Workspace, WorkspaceBacking, WorkspaceId, WorkspaceMount, WorkspaceRef,
+    AsyncStream, BackendCapabilities, BackendKind, BoxedStream, DestroyByLabel, DestroyOptions,
+    DestroySync, FileEntry, FileKind, ForwardSpec, ForwardTarget, HostMount, LifecyclePhase,
+    LostMount, ManagerConfig, MountDelivery, MountMode, MountPolicy, MountRoot, MountSyncReport,
+    NetworkConfig, NetworkPolicy, NprocScope, OnConflict, PinStatus, PinStore, PortSpec,
+    PublishedPort, ResourceOverrides, Result, RuntimeBackend, SandboxConfig, SandboxError,
+    SandboxFilter, SandboxId, SandboxInfo, SyncConfig, SyncOutOptions, SyncReport, SyncSpec,
+    SyncStatus, Template, TimingMarks, TimingReport, UserSpec, Workspace, WorkspaceBacking,
+    WorkspaceId, WorkspaceMount, WorkspaceRef,
 };
 pub use sandcrab_protocol::{
     BashParams, BashResult, DownloadParams, DownloadResult, ExecLimits, FileDeleteParams,
@@ -155,6 +163,12 @@ pub use sandcrab_backend_firecracker::{
     any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
 ))]
 pub use sandcrab_backend_libkrun::{self as libkrun, KrunLibs, LibkrunBackend, LibkrunConfig};
+
+/// The Vercel Sandbox backend crate (the `[vercel]` config table, the provider client, orphan
+/// reaping by name prefix). Its reap report is `vercel::ReapReport` (not re-exported at the
+/// root, where `ReapReport` is Docker's).
+#[cfg(feature = "vercel")]
+pub use sandcrab_backend_vercel::{self as vercel, VercelBackend, VercelConfig};
 
 /// Resolve the pinned libkrun + libkrunfw for `config` (`config.lib_dir`, else
 /// `<SANDCRAB_HOME>/artifacts/libkrun/<version>/`; never a system or Homebrew path) and verify
@@ -203,6 +217,11 @@ pub enum BackendConfig {
         any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
     ))]
     Libkrun(Box<LibkrunConfig>),
+    /// Vercel Sandbox: one provider microVM per sandbox, hardware isolated; mounts are copied
+    /// in and back, never shared. Construction fails without a provider token or with an
+    /// invalid `[vercel]` table; there is no fallback.
+    #[cfg(feature = "vercel")]
+    Vercel(Box<VercelConfig>),
     /// Any [`RuntimeBackend`], used exactly as given.
     Custom { backend: Arc<dyn RuntimeBackend> },
 }
@@ -219,6 +238,8 @@ impl std::fmt::Debug for BackendConfig {
                 any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
             ))]
             Self::Libkrun(c) => f.debug_tuple("Libkrun").field(c).finish(),
+            #[cfg(feature = "vercel")]
+            Self::Vercel(c) => f.debug_tuple("Vercel").field(c).finish(),
             Self::Custom { backend } => f
                 .debug_struct("Custom")
                 .field("kind", &backend.kind())
@@ -239,6 +260,7 @@ pub struct SandcrabBuilder {
     require_hardware_isolation: bool,
     ready_timeout: Option<Duration>,
     call_timeout: Option<Duration>,
+    sync: Option<SyncConfig>,
 }
 
 impl SandcrabBuilder {
@@ -271,6 +293,25 @@ impl SandcrabBuilder {
     ))]
     pub fn libkrun(mut self, config: LibkrunConfig) -> Self {
         self.backend = Some(BackendConfig::Libkrun(Box::new(config)));
+        self
+    }
+
+    /// Use the Vercel Sandbox cloud backend: one provider microVM per sandbox (hardware
+    /// isolated), driven through the provider's REST API, with `crabd` reached over a
+    /// WebSocket. Mounts are synced (copied in at spawn, copied back by
+    /// [`Sandbox::sync_out`] and at destroy), never live; a sandbox needs a TTL.
+    ///
+    /// [`Self::build`] validates `config`, loads the provider token (`token_file`, mode
+    /// `0600`, else `SANDCRAB_VERCEL_TOKEN`) and keeps the instance id of
+    /// [`Self::state_dir`]; it makes no call to the provider. It fails when the token or a
+    /// part of the config is missing. Never a fallback to another backend, and no other
+    /// backend falls back to it.
+    ///
+    /// By default `crabd` is carried by the images of `[vercel.images]`
+    /// (`templates/push-vercel.sh`); `crabd = "upload"` sends a local one at every spawn.
+    #[cfg(feature = "vercel")]
+    pub fn vercel(mut self, config: VercelConfig) -> Self {
+        self.backend = Some(BackendConfig::Vercel(Box::new(config)));
         self
     }
 
@@ -346,12 +387,21 @@ impl SandcrabBuilder {
         self
     }
 
+    /// Limits, concurrency and retries of synced mounts ([`SyncConfig`]; the defaults: 2 GiB
+    /// and 200 000 entries per mount, 1 GiB per file, 8 syncs at once). Only used on a backend
+    /// that syncs ([`BackendCapabilities::supports_sync`]).
+    pub fn sync_config(mut self, config: SyncConfig) -> Self {
+        self.sync = Some(config);
+        self
+    }
+
     /// Validate the configuration, construct the backend and open the registries.
     pub fn build(self) -> Result<Sandcrab> {
         let backend_config = self.backend.ok_or_else(|| {
             SandboxError::InvalidConfig(
                 "no runtime backend configured: call .docker(..), .firecracker(..), \
-                 .libkrun(..) or .backend(..) explicitly (Sandcrab never picks or falls back to a backend)"
+                 .libkrun(..), .vercel(..) or .backend(..) explicitly (Sandcrab never picks or \
+                 falls back to a backend)"
                     .into(),
             )
         })?;
@@ -378,6 +428,8 @@ impl SandcrabBuilder {
             any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
         ))]
         let mut libkrun = None;
+        #[cfg(feature = "vercel")]
+        let mut vercel = None;
         let backend: Arc<dyn RuntimeBackend> = match backend_config {
             #[cfg(feature = "docker")]
             BackendConfig::Docker(mut config) => {
@@ -404,6 +456,12 @@ impl SandcrabBuilder {
                 libkrun = Some(b.clone());
                 Arc::new(b)
             }
+            #[cfg(feature = "vercel")]
+            BackendConfig::Vercel(config) => {
+                let b = VercelBackend::new(*config, &state_dir)?;
+                vercel = Some(b.clone());
+                Arc::new(b)
+            }
             BackendConfig::Custom { backend } => backend,
         };
 
@@ -426,6 +484,7 @@ impl SandcrabBuilder {
                 call_timeout: self.call_timeout.unwrap_or(defaults.call_timeout),
                 template_pins: self.template_pins_dir.map(PinStore::open),
                 mount_policy: self.mount_policy,
+                sync: self.sync.unwrap_or_else(|| defaults.sync.clone()),
                 ..defaults
             },
         )?;
@@ -441,6 +500,8 @@ impl SandcrabBuilder {
                 any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
             ))]
             libkrun,
+            #[cfg(feature = "vercel")]
+            vercel,
         })
     }
 }
@@ -460,6 +521,8 @@ pub struct Sandcrab {
         any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
     ))]
     libkrun: Option<LibkrunBackend>,
+    #[cfg(feature = "vercel")]
+    vercel: Option<VercelBackend>,
 }
 
 impl std::fmt::Debug for Sandcrab {
@@ -513,7 +576,15 @@ impl Sandcrab {
     /// Spawn a sandbox and wait until its `crabd` answers.
     pub async fn spawn(&self, mut config: SandboxConfig) -> Result<Sandbox> {
         config.require_hardware_isolation |= self.require_hardware_isolation;
-        Ok(Sandbox::new(self.manager.spawn(config).await?))
+        Ok(Sandbox::new(self.manager.spawn(config).await?).with_hooks(self.hooks()))
+    }
+
+    /// What the selected backend must hear from a [`Sandbox`] handle.
+    fn hooks(&self) -> sandbox::BackendHooks {
+        sandbox::BackendHooks {
+            #[cfg(feature = "vercel")]
+            vercel: self.vercel.clone(),
+        }
     }
 
     /// Live sandboxes tracked by this instance, oldest first.
@@ -532,7 +603,7 @@ impl Sandcrab {
     /// A handle to the live sandbox `id`, e.g. one found with [`Self::list`]. Unlike the
     /// handle [`Self::spawn`] returns, dropping this one does not destroy the sandbox.
     pub fn sandbox(&self, id: SandboxId) -> Result<Sandbox> {
-        Ok(Sandbox::borrowed(self.manager.get(id)?))
+        Ok(Sandbox::borrowed(self.manager.get(id)?).with_hooks(self.hooks()))
     }
 
     /// Destroy every sandbox that carries all of `labels` (at least one), which stops
@@ -545,9 +616,11 @@ impl Sandcrab {
         self.manager.destroy_by_label(labels).await
     }
 
-    /// Change the TTL of sandbox `id` ([`Sandbox::set_ttl`]).
-    pub fn set_ttl(&self, id: SandboxId, ttl: Option<Duration>) -> Result<()> {
-        self.manager.set_ttl(id, ttl)
+    /// Change the TTL of sandbox `id` ([`Sandbox::set_ttl`]): on the vercel backend the
+    /// provider session is extended first, so go through here (or the handle) rather than
+    /// through [`Self::manager`].
+    pub async fn set_ttl(&self, id: SandboxId, ttl: Option<Duration>) -> Result<()> {
+        self.hooks().set_ttl(&self.manager.get(id)?, ttl).await
     }
 
     /// Destroy every live sandbox (returns the first error, after trying all).
@@ -579,6 +652,29 @@ impl Sandcrab {
     #[must_use]
     pub fn libkrun_backend(&self) -> Option<&LibkrunBackend> {
         self.libkrun.as_ref()
+    }
+
+    /// The vercel backend, when that is the selected backend (selected with
+    /// [`SandcrabBuilder::vercel`]): its config, its session limits
+    /// ([`VercelBackend::max_session`], [`VercelBackend::max_ttl`]) and its provider client.
+    #[cfg(feature = "vercel")]
+    #[must_use]
+    pub fn vercel_backend(&self) -> Option<&VercelBackend> {
+        self.vercel.as_ref()
+    }
+
+    /// Stop and delete what a predecessor on this state directory left at the provider:
+    /// every sandbox named with this state directory's instance id that this instance does
+    /// not track. A long-running owner of the state directory (a server) calls it once at
+    /// start. **Not** for a second process on the same state directory: the sandboxes of the
+    /// first one carry the same instance id and would be removed.
+    #[cfg(feature = "vercel")]
+    pub async fn reap_vercel_orphans(&self) -> Result<vercel::ReapReport> {
+        let vercel = self
+            .vercel
+            .as_ref()
+            .ok_or_else(|| SandboxError::InvalidConfig("this needs the vercel backend".into()))?;
+        vercel.reap_orphans().await
     }
 
     /// Check the template image present on the backend against its host-local pin
@@ -1024,18 +1120,18 @@ mod tests {
             .await
             .unwrap();
         assert!(sb.info().expires_in.unwrap() <= Duration::from_secs(60));
-        sb.set_ttl(Some(Duration::from_secs(3600))).unwrap();
+        sb.set_ttl(Some(Duration::from_secs(3600))).await.unwrap();
         assert!(sb.info().expires_in.unwrap() > Duration::from_secs(3000));
-        sc.set_ttl(sb.id(), None).unwrap();
+        sc.set_ttl(sb.id(), None).await.unwrap();
         assert_eq!(sb.info().expires_in, None);
         assert!(matches!(
-            sb.set_ttl(Some(Duration::ZERO)),
+            sb.set_ttl(Some(Duration::ZERO)).await,
             Err(SandboxError::InvalidConfig(_))
         ));
         let id = sb.id();
         sb.destroy().await.unwrap();
         assert!(matches!(
-            sc.set_ttl(id, Some(Duration::from_secs(1))),
+            sc.set_ttl(id, Some(Duration::from_secs(1))).await,
             Err(SandboxError::NotFound { .. })
         ));
     }

@@ -1,5 +1,7 @@
 # CI for the Rust workspace: fmt, clippy + unit tests on Linux x86_64 / Linux arm64 / macOS arm64,
-# and the static musl `crabd` build. GitHub-hosted runners only (free for public repos).
+# the static musl `crabd` build, and the TypeScript SDK (unit tests, and its e2e through a real
+# `sandcrab server` on the vercel backend against the fake provider: no credentials, no Docker).
+# GitHub-hosted runners only (free for public repos).
 #
 # `cargo test` here runs the non-ignored tests only. The `#[ignore]`d e2e tests need Docker images,
 # a static crabd, KVM or libkrun and belong in a separate e2e workflow.
@@ -157,6 +159,15 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: scripts/build-crabd.sh "$ARCH"
+      # The static binary is uploaded into every sandbox or baked into its image, so its size
+      # is a budget (the WebSocket transport was allowed 400 KiB). Recorded per run.
+      - name: Record crabd size
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          size="$(stat -c %s "target/$ARCH-unknown-linux-musl/release/crabd")"
+          echo "crabd $ARCH-unknown-linux-musl: $size bytes ($((size / 1024)) KiB)"
+          echo "crabd \`$ARCH-unknown-linux-musl\`: $size bytes ($((size / 1024)) KiB)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: crabd-${{ matrix.arch }}-linux-musl
@@ -166,11 +177,60 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
+  # The TypeScript SDK: typecheck and unit tests, then `test/e2e/vercel.test.ts` through the real
+  # `sandcrab server` binary. The provider is `fake-vercel-provider` (an example of
+  # sandcrab-backend-vercel: test code, loopback only), so the job holds no secret. The Docker
+  # and libkrun files of test/e2e need template images or a hypervisor and are not run here.
+  sdk-typescript:
+    name: TypeScript SDK (unit, vercel e2e on the fake provider)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: rustup toolchain install && rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: sdk-typescript
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      # The version `packageManager` in sdk/typescript/package.json names.
+      - name: Install pnpm
+        run: npm install --global pnpm@10.30.3
+      - name: Install SDK dependencies
+        working-directory: sdk/typescript
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck and unit tests
+        working-directory: sdk/typescript
+        run: pnpm typecheck && pnpm test
+      # `crabd` for this host (not the static one): the fake's sandboxes run it in-process and
+      # use the binary as the supervisor of their processes.
+      - name: Build sandcrab, crabd and the fake provider
+        run: |
+          cargo build --locked -p sandcrab-cli --bin sandcrab
+          cargo build --locked -p sandcrab-guest --bin crabd
+          cargo build --locked -p sandcrab-backend-vercel --example fake-vercel-provider
+      - name: Vercel e2e on the fake provider
+        working-directory: sdk/typescript
+        env:
+          SANDCRAB_BIN: ${{ github.workspace }}/target/debug/sandcrab
+          SANDCRAB_VERCEL_FAKE: ${{ github.workspace }}/target/debug/examples/fake-vercel-provider
+          SANDCRAB_VERCEL_FAKE_CRABD: ${{ github.workspace }}/target/debug/crabd
+          # A suite that would skip (a missing binary) fails instead.
+          SANDCRAB_VERCEL_REQUIRED: "1"
+        run: pnpm test:e2e:vercel
+
   # branch protection: require only `ci-ok`.
   # Always reports; skipped jobs (docs-only PRs) count as success, failed or cancelled ones do not.
   ci-ok:
     name: ci-ok
-    needs: [changes, fmt, check, crabd-musl]
+    needs: [changes, fmt, check, crabd-musl, sdk-typescript]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

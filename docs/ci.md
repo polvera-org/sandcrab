@@ -1,6 +1,6 @@
 # CI and releases
 
-Three GitHub Actions workflows live in [`.github/workflows/`](../.github/workflows/). All of
+Four GitHub Actions workflows live in [`.github/workflows/`](../.github/workflows/). All of
 them run on GitHub-hosted runners only.
 
 | Workflow | File | Runs on | What it does |
@@ -8,6 +8,7 @@ them run on GitHub-hosted runners only.
 | CI | `ci.yml` | every PR, push to `main`, manual | fmt, clippy, unit tests, static `crabd` build |
 | release | `release.yml` | `v*` tag push, manual | per-target tarballs and a **draft** GitHub release |
 | E2E | `e2e.yml` | nightly 03:17 UTC, manual | Docker and Firecracker end-to-end suites |
+| E2E Vercel (live) | `e2e-vercel.yml` | manual only, after an approval | The Vercel backend against real provider sandboxes |
 
 ## CI (`ci.yml`)
 
@@ -26,7 +27,15 @@ Jobs:
    fake-VMM tests run instead of skipping. Only non-ignored tests run here.
 4. **`crabd-musl`**: `scripts/build-crabd.sh` for x86_64 and aarch64; the static `crabd` and its
    `.sha256` are uploaded as workflow artifacts (kept 3 days).
-5. **`ci-ok`** always reports. It fails if any job above failed or was cancelled; skipped jobs
+5. **`sdk-typescript`** (`ubuntu-24.04`, Node 26): `pnpm typecheck` and `pnpm test` in
+   `sdk/typescript`, then `pnpm test:e2e:vercel`: the SDK's synced-mount cases
+   (`test/e2e/vercel.test.ts`) through the real `sandcrab server` binary on the vercel backend.
+   The provider is `fake-vercel-provider`, an example of `sandcrab-backend-vercel` (test code,
+   loopback only, in no release), whose sandboxes are a real `crabd` each with its own
+   directory tree. No secret, no Docker. `SANDCRAB_VERCEL_REQUIRED=1` turns a skipped suite
+   into a failure. The SDK's Docker and libkrun e2e files need template images or a
+   hypervisor and stay a local run (`sdk/typescript/test/e2e/README.md`).
+6. **`ci-ok`** always reports. It fails if any job above failed or was cancelled; skipped jobs
    (docs-only PRs) count as success.
 
 **Branch protection: require only `ci-ok`.** It reports on every PR, including docs-only ones,
@@ -124,6 +133,110 @@ On a Linux KVM host, see [hosting.md §3.4](hosting.md#34-libkrun-on-linux).
 
 GitHub disables scheduled workflows after 60 days without repository activity. If the nightly
 run stops, re-enable it from the Actions tab.
+
+## Live Vercel e2e (`e2e-vercel.yml`)
+
+The only workflow that holds secrets and the only one that spends money: it creates real
+sandboxes at the provider. So it never runs on a push, a pull request or a schedule.
+
+- **Trigger**: `workflow_dispatch` only. Inputs: `crabd_delivery` (`upload`, the default, or
+  `image`), `image` (another image by digest; empty means the managed image pinned in the
+  test; required in image mode: the reference `templates/push-vercel.sh base` printed, pushed
+  with a `crabd` from the same commit), `max_session_secs` (the plan's session limit,
+  default 2700 for Hobby) and `typescript` (off by default: also run the TypeScript SDK's
+  `test/e2e/vercel.test.ts` through `sandcrab server` against the provider; three more
+  sandboxes, one at a time. **Not run yet** as of 2026-12-03: CI runs the same file on the
+  fake provider only).
+- **Approval**: the job runs in the GitHub environment `vercel-e2e`. A run waits there until a
+  reviewer approves it, and sees no secret before that.
+- **One run at a time** (a fixed concurrency group): two runs against one project would remove
+  each other's sandboxes in the cleanup.
+- **No Rust cache**, for the reason given under releases: a restored cache would run in a job
+  that holds secrets.
+
+One-time setup, in the repository settings:
+
+1. Create the environment `vercel-e2e` and add **required reviewers**. Without them the
+   approval gate does not exist.
+2. Add three **environment** secrets (not repository secrets): `VERCEL_TOKEN`, `VERCEL_TEAM_ID`
+   and `VERCEL_PROJECT_ID`. Use a project that holds nothing else.
+
+The secrets are passed to the steps that talk to the provider (the live e2e, the cleanup and,
+with `typescript`, the SDK's e2e) and to no other step.
+
+What a run does:
+
+1. Builds the static `crabd` (`scripts/build-crabd.sh x86_64`) and the test binary.
+2. Runs `sandcrab-backend-vercel --test vercel_e2e` with `--test-threads=1`. By default `crabd`
+   goes in by upload onto the provider's managed image, pinned by digest; with
+   `crabd_delivery: image` the sandboxes boot the given template image, which carries it.
+3. Runs `zz_cleanup_by_prefix` whatever happened before: it stops and deletes every sandbox
+   named `sc-e2e0…` and fails if one is still listed.
+
+| Test | Sandbox | Checks |
+| --- | --- | --- |
+| `doctor_token_and_project` | none | The list call `sandcrab doctor` makes; the `crabd` pin |
+| `core_tools_process_ttl` | no mounts, network `disabled` | Spawn time, the image digest the provider reports, native tools, a `bash` timeout, a process, no DNS and no connection, link-local, warm call latency, TTL extension, destroy |
+| `mounts_sync_and_seal` | three synced mounts, network `unrestricted` | Sync in (modes, symlinks, owner), the sealed read-only mount (`EROFS` for the sandbox user, no `sudo`, no remount), a hostile tree from the guest, sync out on demand and at destroy, a conflict on an ad-hoc mount, HTTPS and HTTP out, link-local |
+| `egress_reconnect_reap` | no mounts, network `egress_restricted` | The domain allowlist, link-local, reconnect after `crabd` was silent for 12 s, reap by name prefix, the backend exit that follows |
+
+Cost of one run: 3 sandboxes of 1 vCPU, one at a time, each with a session of at most 7 minutes
+that the test ends after 15 to 35 seconds; about 1 sandbox-minute and 40 control-plane calls in
+all. Each test also removes what it created under its own name prefix, pass or fail.
+
+The run prints its numbers as `E2E-METRIC name=value` lines. Read the spawn times with the
+upload in mind: in upload mode every spawn sends a 3.4 MB archive to the provider first.
+
+**Run it by hand** with the same variables (the test file's header lists them all):
+
+```sh
+scripts/build-crabd.sh x86_64
+export SANDCRAB_VERCEL_E2E=1
+export SANDCRAB_VERCEL_TOKEN=... SANDCRAB_VERCEL_TEAM_ID=team_... SANDCRAB_VERCEL_PROJECT_ID=prj_...
+export SANDCRAB_VERCEL_CRABD="$PWD/target/x86_64-unknown-linux-musl/release/crabd"
+cargo test -p sandcrab-backend-vercel --test vercel_e2e -- --ignored --test-threads=1 --nocapture
+```
+
+Without `SANDCRAB_VERCEL_E2E=1` every test in the file returns at once, also under `--ignored`.
+
+First live runs, 2026-12-03 (Hobby plan, region `iad1`, test host `kvm-dedicated`): green twice
+in a row, nothing left at the provider. A third run, on the integrated branch after the review
+fixes, was green with the same numbers:
+[reviews/vercel-backend-results.md](reviews/vercel-backend-results.md#live-run).
+
+| Measured | Value | Note |
+| --- | --- | --- |
+| Warm tool call, p50 | 19 to 22 ms (`bash true`), 18 to 21 ms (`file_read`) | 50 calls each, three runs; p95 22 to 50 ms, and 119 ms once for `file_read`. The target is under 30 ms |
+| Spawn without mounts | 5.8 to 8.2 s | Seven spawns. Upload mode, and the control-plane calls of these runs went through a relay on a second host, which the 3.4 MB upload paid for most (3.9 to 6.3 s) |
+| The same, provider calls only | about 2.8 s | Medians as the relay saw them: create 0.64 s, file write 1.44 s, `crabd prepare` 0.30 s; then connect, `auth` and `hello` 0.3 to 0.5 s |
+| Spawn with three mounts | 6.7 to 7.1 s | Same caveat; sync in and the seal are under 1 s of it |
+| Sync out, two small mounts | 0.2 to 0.4 s | |
+| Destroy | 2.0 to 2.3 s | Stop is synchronous at the provider (1.3 s) |
+| Silent connection noticed | 6.0 s | With the test's 2 s ping and 6 s idle limit; 45 s with the defaults |
+
+The design's target of a spawn under 2 s is **not met in upload mode**.
+
+**Image mode**, 2026-12-03 (flow step `template-image`): the `base` template image pushed by
+`templates/push-vercel.sh`, same plan, region and test host, the control-plane calls again
+through a relay (the token stays on another host). One full run green, then
+`core_tools_process_ttl` once more, green; nothing left at the provider. Run by hand as above,
+plus:
+
+```sh
+export SANDCRAB_VERCEL_CRABD_DELIVERY=image SANDCRAB_VERCEL_IMAGE='sandcrab-base@sha256:<digest>'
+```
+
+| Measured | Value | Note |
+| --- | --- | --- |
+| Spawn without mounts | 2.6 to 3.8 s | Three spawns (two `disabled`, one `egress_restricted`); 3.8 s is the one with a 2.0 s create |
+| The same, provider calls only | about 1.5 s | Create 0.9 s (2.0 s once), bootstrap files (under 1 KB) 0.3 s, `crabd prepare` 0.3 s, as the relay saw them; then connect, `auth` and `hello` 0.4 to 0.6 s, direct |
+| Spawn with three mounts | 3.5 s | |
+| Warm tool call, p50 | 19.2 to 19.5 ms (`bash true`), 18.1 ms (`file_read`) | p95 21 to 24 ms |
+| Destroy | 2.0 s | |
+
+So the relay costs about 0.7 s of each spawn here: without it the same spawns would take about
+1.9 s (3.1 s with the slow create). That run was not made, so the 2 s target is **still not
+shown**, and a create of 2 s, seen twice in six, would miss it on its own.
 
 ## Runners and cost
 

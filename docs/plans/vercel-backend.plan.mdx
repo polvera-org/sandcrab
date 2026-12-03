@@ -1,0 +1,95 @@
+---
+slug: vercel-backend
+name: "Vercel Sandbox: the first cloud backend"
+---
+
+import { ExecutionFlowchart, TodoList, PhaseTimeline } from "ministack/components";
+
+# Vercel Sandbox, the first cloud backend: execution plan
+
+Sandcrab scales past one host. A sandbox becomes a provider microVM (Vercel Sandbox), and the host talks to
+the same `crabd` over a WebSocket on the sandbox's port URL. Host directories cannot be mounted in the cloud,
+so workspace sync becomes a core concept: in at spawn, out on demand and at destroy. Issue #3.
+
+Full design: [`docs/design/cloud-backend-vercel.md`](../design/cloud-backend-vercel.md).
+
+**Spike (2026-12-01, branch `spike/vercel-backend`):**
+- the unchanged `crabd` protocol runs over a WebSocket at about 19 ms per call (p50);
+- a 2000-file, 15 MiB workspace syncs in within 3.1 s and out within 1.05 s;
+- a sandbox is created in about 0.7 s;
+- `deny-all` can be set while the port URL keeps answering.
+
+<PhaseTimeline src="./vercel-backend.flow.yaml" />
+
+## Flow
+
+Steps side by side run in parallel. Arrows are real dependencies. Each step's acceptance and verification
+command are in its `notes` in the [flow file](./vercel-backend.flow.yaml).
+
+<ExecutionFlowchart src="./vercel-backend.flow.yaml" />
+
+The work runs in waves:
+
+1. **Five steps at once** after approval: `provider-contract` (a second, small spike on the real provider),
+   `archive-crate`, `protocol-04`, `guest-ws`, `core-reconnect`. They touch different crates.
+2. `guest-sync`, and beside it `vercel-client` and `template-image` (both wait only for `provider-contract`).
+3. `core-sync`. It follows `core-reconnect` because both edit the manager.
+4. `vercel-backend` and `api-types-11` at once.
+5. `sdk-wiring`, then `server-sync`; `ts-sdk` runs beside them.
+6. Verify: `e2e-live` and `ts-e2e` at once, then `soak` and `review`, then `review-fixes`.
+7. `docs`.
+
+Builds do not run on `mac-m2` (disk). Implement steps build and test on `dev-vps` or in CI, with one shared
+`CARGO_TARGET_DIR`, and at most two build agents at a time on any one host.
+
+## Work
+
+<TodoList src="./vercel-backend.flow.yaml" />
+
+## Decisions
+
+- **One guest protocol.** Tools, processes and files go through `crabd`. The provider's exec API starts
+  `crabd` (`crabd prepare`, `crabd seal`) and nothing else.
+- **Sync is core, not a backend trick.** The engine lives in `sandcrab-core`; packing and safe unpacking move
+  to one new crate, `sandcrab-archive`, used by the host and the guest. Three packers in the tree become one.
+- **Native verbs, not `tar` in a shell.** `workspace.import` and `workspace.export`, protocol 0.4.
+- **Honest capabilities.** `supports_host_dir_mounts = false`. Forwards, published ports, `/tmp` options and
+  process limits are refused by name on this backend. Never a fallback to another backend.
+- **Explicit copy semantics for ad-hoc mounts.** A server API mount is live unless it says
+  `delivery: "synced"`. Registered workspaces sync without opt-in, as on Firecracker.
+- **A failed sync never touches the host.** Unpack goes to staging, then commits.
+- **Owned HTTP client** on `reqwest`; no provider SDK crate.
+- **`crabd` comes from a pinned image**, referenced by digest. Upload per sandbox is an explicit development
+  mode.
+- **The network policy is in the create call.** `disabled` is `deny-all`; the provider's default never runs.
+- **Reconnect without retry.** A call in flight when the connection drops fails as "may have run".
+- **Server API 1.1, protocol 0.4.** Both additive; a 1.0 client keeps working.
+- **Real sandboxes only on demand.** CI uses a fake provider that starts a real `crabd` behind a real
+  WebSocket.
+
+## Decisions needed at `vb-approve`
+
+1. **`multi_tenant_safe` on this backend.** *Recommended: `true`*, since the boundary is the provider's
+   microVM and Sandcrab adds no shared host.
+2. **Ad-hoc mounts need `delivery: "synced"` to be copied.** *Recommended: yes.*
+3. **A destroy whose sync-out fails keeps the sandbox until its TTL.** *Recommended: yes*, with
+   `sync: "skip"` as the way out.
+4. **`egress_restricted` in the server API in this milestone.** *Recommended: no*; the backend enforces it
+   for the Rust SDK now, the server API follows with the egress allowlist.
+5. **A server restart ends every cloud run.** *Recommended: keep the rule*, measure in the soak, make
+   re-adoption a follow-up.
+
+## Risks
+
+- **Reconnect is untested** and the provider says WebSockets can close. `core-reconnect` tests it with a
+  proxy that cuts connections; `soak` measures real drops.
+- **No custom image has been booted yet.** `provider-contract` pushes one by digest before any backend code
+  depends on it.
+- **Root without `sudo` in the image** may not be possible through the provider's exec. If not, the image
+  keeps `sudo` for root only, and a read-only mount is sealed against the sandbox user, not against root.
+- **The port URL is public.** The `crabd` token is the only guard; the review looks at it again.
+- **Long processes die on a network blip.** Measured in the soak; re-attachable processes are the follow-up.
+- **Provider limits not in its documentation**: WebSocket idle time and lifetime, upload size, error bodies.
+  Listed in the design (§12) and settled by `provider-contract`.
+- **Cost.** An idle sandbox bills its memory. The soak needs the owner's OK for the spend and a plan that
+  allows 200 concurrent sandboxes.

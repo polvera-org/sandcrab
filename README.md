@@ -13,10 +13,11 @@ AI coding and computer-use agents need to run untrusted commands, edit files, in
 - **Ephemeral Compute, Durable Workspaces**: Spin up fresh sandboxes per turn, mount one or more persistent workspaces (`rw` or `ro`) with a chosen `default_cwd`, tear down immediately, and mutate workspace files from the host between turns (e.g., adding user attachments or handing output from `python-dev` to `render`).
 - **Built-In Computer-Use Tools**: Native Rust guest daemon (`crabd`) providing `bash`, `file_read`, `file_write`, `file_edit`, `file_delete`, `file_move`, `list_dir`, `glob`, `grep`, and managed background `process_*` — all with auto-generated JSON Schemas for LLM tool-calling.
 - **Curated OCI Templates**: Standard `Dockerfile` + `sandcrab.toml` templates (`base`, `python-dev`, `ts-dev`, `render`) with SHA-256 artifact pinning, ready for a future template marketplace.
-- **Explicit Isolation Backends**: Pluggable `RuntimeBackend` supporting hardened Docker containers (shared kernel, for trusted single-tenant workloads; Linux Docker Engine or Docker Desktop on macOS), Firecracker (Linux KVM microVMs) and libkrun (microVMs on Apple Silicon macOS and Linux KVM, with live `virtio-fs` workspaces). Cloud Hypervisor is planned. Never silently falls back to weaker isolation.
+- **Explicit Isolation Backends**: Pluggable `RuntimeBackend` supporting hardened Docker containers (shared kernel, for trusted single-tenant workloads; Linux Docker Engine or Docker Desktop on macOS), Firecracker (Linux KVM microVMs) libkrun (microVMs on Apple Silicon macOS and Linux KVM, with live `virtio-fs` workspaces) and Vercel Sandbox (provider microVMs in the cloud, with synced workspaces). Cloud Hypervisor is planned. Never silently falls back to weaker isolation.
 
-> Sandcrab ships the Docker, Firecracker and libkrun backends. Cloud Hypervisor, snapshots
-> and the egress proxy are on the roadmap. See [Status](#status).
+> Sandcrab ships the Docker, Firecracker and libkrun backends and a first cloud backend, Vercel
+> Sandbox (verified in upload mode only). Cloud Hypervisor, snapshots and the egress proxy are
+> on the roadmap. See [Status](#status).
 
 ## What it is
 
@@ -24,7 +25,8 @@ A Rust library, CLI and guest daemon that give an AI agent a fresh, disposable L
 sandbox per task, with the files it works on kept in **persistent workspaces** outside the
 sandbox. Every backend runs the same static guest daemon, `crabd`, and speaks the same
 length-prefixed JSON-RPC protocol, so a tool call behaves identically on a laptop
-(Docker or libkrun) and on a KVM server (Firecracker or libkrun).
+(Docker or libkrun), on a KVM server (Firecracker or libkrun) and in a provider's microVM
+(Vercel Sandbox).
 
 ## Install
 
@@ -42,16 +44,18 @@ Host setup for each backend: [docs/hosting.md](docs/hosting.md).
 
 ## Status
 
-V1 (Phase 1), the libkrun backend flow and the server and SDK milestone, on branch
-`feat/sdk-milestone`. What the milestone verified, per host, and what it did not:
-[docs/reviews/sdk-milestone-results.md](docs/reviews/sdk-milestone-results.md). Backlog in
-[docs/ROADMAP.md](docs/ROADMAP.md#next).
+V1 (Phase 1), the libkrun backend flow, the server and SDK milestone and the first cloud
+backend. What the server and SDK milestone verified, per host, and what it did not:
+[docs/reviews/sdk-milestone-results.md](docs/reviews/sdk-milestone-results.md); the same for
+the cloud backend: [docs/reviews/vercel-backend-results.md](docs/reviews/vercel-backend-results.md).
+Backlog in [docs/ROADMAP.md](docs/ROADMAP.md#next).
 
 | Backend | Hosts | `hardware_isolated` | `multi_tenant_safe` | Workspaces | State |
 | --- | --- | --- | --- | --- | --- |
 | **Docker** | Linux (Docker Engine); macOS (Docker Desktop, over a token-authenticated loopback TCP relay) | no: shared host kernel, hardened | no | Live bind mount | **Officially supported** for single-tenant and trusted-host workloads. e2e suites pass on both transports |
 | **Firecracker** | Linux x86_64 + KVM | yes | no, until `jailer` confinement lands | Block drive, copied in at spawn and synced back at teardown | Real-KVM e2e suite passes. Published ports over vsock tunnels; `unrestricted` network through a tap pool and nftables |
 | **libkrun** | macOS Apple Silicon (Hypervisor.framework); Linux x86_64 + KVM | yes | no: the device model runs in-process as the host user | **Live virtio-fs** | e2e suites pass on both platforms. `unrestricted` network through a pinned userspace netstack (gvproxy / passt) behind the helper's egress filter. Release signing with a Developer ID is documented but not yet validated |
+| **Vercel Sandbox** (cloud) | Any host that reaches the provider; sandboxes are `linux/amd64` microVMs there | yes: the provider's microVM | yes, for one server uid per tenant ([what it rests on](docs/hosting.md#what-multi_tenant_safe--true-rests-on)) | **Synced**: copied in at spawn, copied back on demand and at destroy | Live e2e passes against real sandboxes in `crabd` upload mode (spawn 5.8 to 8.2 s). Image mode, a run at scale and the soak are **not verified**. No forwards or published ports. [Guide](docs/cloud-vercel.md) |
 | Cloud Hypervisor | Linux KVM | | | | Phase 2 |
 
 | Feature | State |
@@ -59,11 +63,12 @@ V1 (Phase 1), the libkrun backend flow and the server and SDK milestone, on bran
 | 16 native tools in `crabd` (`bash`, `file_*`, `list_dir`, `glob`, `grep`, `process_*`, `upload`, `download`) | Done |
 | Persistent workspaces: managed or registered host dir, multi-mount `rw`/`ro`, host mutation between turns | Done |
 | Templates `base`, `python-dev`, `ts-dev`, `render` (amd64 and arm64) with host-local image pins | Done; reproducible content digests are a follow-up |
-| Network policy `disabled` / `unrestricted`, published ports | Done on every backend |
+| Network policy `disabled` / `unrestricted`, published ports | Done on Docker, Firecracker and libkrun. Vercel: both policies, no published ports |
 | Guest hardening in microVMs (dropped capabilities, `no_new_privs`, pids cap, hardening sysctls, read-only `/proc/sys` and `/sys`; fails closed) | Done; a guest seccomp profile is deferred |
 | Connection auth (protocol 0.2: per-sandbox token on every `crabd` connection) | Done on Docker |
-| Egress allowlist (`egress_restricted`), secret injection | **Not enforced:** refused at spawn time (Phase 3 proxy) |
-| `sandcrab server` (Unix socket, Docker or libkrun) and the TypeScript SDK | Done |
+| Egress allowlist (`egress_restricted`), secret injection | **Not enforced** on the local backends: refused at spawn time (Phase 3 proxy). Vercel enforces `egress_restricted` with the provider's domain allowlist (Rust SDK only); secrets are refused there too |
+| Synced mounts (copy in, copy back, conflicts, ignore globs) through `crabd` (protocol 0.4) | Done on Vercel |
+| `sandcrab server` (Unix socket; Docker, libkrun or Vercel; server API 1.1) and the TypeScript SDK | Done |
 | Python SDK | Next |
 | Snapshots / fork, browser tools | Later |
 
@@ -91,9 +96,11 @@ builder); Sandcrab never falls back from one to another.
 | Your own agents, trusted code, single-tenant hosts | **Docker**: hardened containers, shared host kernel |
 | A separate guest kernel on a developer Mac or a Linux KVM host, with live host-dir workspaces | **libkrun**: microVMs; the VMM runs as your user, so not for hostile multi-tenant code |
 | Code from strangers on a Linux KVM server | **Firecracker**: KVM microVMs. Hardware isolated, but `multi_tenant_safe = false` until `jailer` confinement lands |
+| More sandboxes than one host holds, or no KVM host at all; you accept a provider, its bill and copied (not shared) folders | **Vercel Sandbox**: one provider microVM per sandbox. Verified in upload mode only; read [docs/cloud-vercel.md](docs/cloud-vercel.md) first |
 | Planned (Phase 2) | Cloud Hypervisor |
 
-No backend reports `multi_tenant_safe = true` yet. Setup per host: [docs/hosting.md](docs/hosting.md).
+Only the Vercel backend reports `multi_tenant_safe = true`, and for one server uid per tenant
+([what it rests on](docs/hosting.md#what-multi_tenant_safe--true-rests-on)); no local backend does. Setup per host: [docs/hosting.md](docs/hosting.md).
 
 ## Install
 
@@ -225,7 +232,7 @@ tools schema`) to the model as its tool list. More in the crate docs
 
 ## Server and TypeScript SDK
 
-`sandcrab server` owns one backend (Docker or libkrun) and serves local clients on a Unix
+`sandcrab server` owns one backend (Docker, libkrun or Vercel) and serves local clients on a Unix
 socket: sandboxes with labels and TTLs, processes with an exact argv and environment that
 are killed with their whole tree, host folders mounted at the same path, and forwards from a
 loopback port in the sandbox to a target inside the client. Who may connect is decided by the
@@ -243,7 +250,9 @@ await sandbox.destroy();
 ```
 
 Operator guide: [docs/server.md](docs/server.md). SDK: [sdk/typescript/README.md](sdk/typescript/README.md).
-Firecracker is not served (it refuses forwards and mounts).
+Firecracker is not served (it refuses forwards and mounts). On Vercel, mounts are synced
+(`delivery: "synced"`), forwards are refused and one server serves one user:
+[docs/cloud-vercel.md](docs/cloud-vercel.md).
 
 ## crabagent
 
@@ -265,22 +274,24 @@ Guide: [docs/crabagent.md](docs/crabagent.md).
 ```mermaid
 flowchart TB
     Callers["sandcrab-sdk / sandcrab CLI / crabagent / sandcrab-bench"] --> Core["sandcrab-core (SandboxManager, WorkspaceRegistry, TemplateRegistry)"]
-    Core --> Backends["RuntimeBackend: Docker | Firecracker | libkrun"]
-    Backends -- "u32-framed JSON-RPC 2.0 over UDS / TCP relay / vsock" --> Guest["crabd (static Rust guest daemon)"]
+    Core --> Backends["RuntimeBackend: Docker | Firecracker | libkrun | Vercel"]
+    Backends -- "u32-framed JSON-RPC 2.0 over UDS / TCP relay / vsock / WebSocket" --> Guest["crabd (static Rust guest daemon)"]
     Guest --> Tools["bash, process_*, file_*, list_dir, glob, grep, upload, download"]
-    Core -. "bind mount (Docker) / ext4 block volume (Firecracker) / virtio-fs (libkrun), rw or ro" .-> WS["Persistent workspaces"]
+    Core -. "bind mount (Docker) / ext4 block volume (Firecracker) / virtio-fs (libkrun) / synced copy (Vercel), rw or ro" .-> WS["Persistent workspaces"]
     Tools --> WS
 ```
 
 | Crate | Role |
 | --- | --- |
 | [`sandcrab-protocol`](crates/sandcrab-protocol/) | Framing, JSON-RPC envelope, typed tool params / results, JSON Schemas |
-| [`sandcrab-guest`](crates/sandcrab-guest/) (`crabd`) | Guest daemon: the tools, `--unix` / `--tcp` / `--vsock`, PID 1 mode and guest hardening for microVMs, `crabd relay` |
-| [`sandcrab-core`](crates/sandcrab-core/) | `RuntimeBackend`, `SandboxManager`, `WorkspaceRegistry`, `TemplateRegistry`, crabd client |
+| [`sandcrab-guest`](crates/sandcrab-guest/) (`crabd`) | Guest daemon: the tools, `--unix` / `--tcp` / `--vsock` / `--ws`, PID 1 mode and guest hardening for microVMs, `crabd relay` |
+| [`sandcrab-archive`](crates/sandcrab-archive/) | Workspace archives for synced mounts: one packer, one safe unpacker, shared by host and guest |
+| [`sandcrab-core`](crates/sandcrab-core/) | `RuntimeBackend`, `SandboxManager`, `WorkspaceRegistry`, `TemplateRegistry`, crabd client (reconnecting where a backend asks), workspace sync |
 | [`sandcrab-backend-docker`](crates/sandcrab-backend-docker/) | Docker backend (hardened containers, shared kernel) |
 | [`sandcrab-rootfs`](crates/sandcrab-rootfs/) | Shared microVM rootfs pipeline (OCI image → read-only ext4 with `crabd`), arch-aware, stamped cache |
 | [`sandcrab-backend-firecracker`](crates/sandcrab-backend-firecracker/) | Firecracker backend, pinned kernel and binary, tap pool |
 | [`sandcrab-backend-libkrun`](crates/sandcrab-backend-libkrun/) | libkrun backend and its `sandcrab-krun` helper (the VMM), runtime-loaded pinned libkrun, userspace netstack |
+| [`sandcrab-backend-vercel`](crates/sandcrab-backend-vercel/) | Vercel Sandbox backend: owned REST client, WebSocket connector to `crabd`, orphan reaping |
 | [`sandcrab-sdk`](crates/sandcrab-sdk/) | Public Rust SDK (`Sandcrab`, `Sandbox`, `WorkspaceClient`) |
 | [`sandcrab-cli`](crates/sandcrab-cli/) (`sandcrab`) | Operator CLI |
 | [`sandcrab-agent`](crates/sandcrab-agent/) (`crabagent`) | Claude coding-agent harness |
@@ -299,7 +310,7 @@ ffmpeg + ImageMagick + Typst).
   symlink escapes.
 - **No silent downgrades.** There is no default backend and no fallback. Each backend
   reports `BackendCapabilities` (`hardware_isolated`, `multi_tenant_safe`,
-  `supports_snapshots`, `supports_host_dir_mounts`). To refuse any backend without
+  `supports_snapshots`, `supports_host_dir_mounts`, `supports_sync`). To refuse any backend without
   hardware isolation, set `require_hardware_isolation` (SDK builder or `SandboxConfig`);
   spawning then fails with `HardwareIsolationRequired`.
 - **Docker is hardened, but shares the host kernel.** All capabilities dropped,
@@ -339,11 +350,16 @@ ffmpeg + ImageMagick + Typst).
 | [docs/protocol.md](docs/protocol.md) | Wire protocol, error codes, every tool's params, results and limits; the client ↔ server API |
 | [docs/server.md](docs/server.md) | Running `sandcrab server`: config, limits, upgrades, known limits, troubleshooting |
 | [sdk/typescript/README.md](sdk/typescript/README.md) | TypeScript SDK |
+| [docs/sdk-typescript.md](docs/sdk-typescript.md) | TypeScript SDK on server API 1.1: what changed, synced mounts, errors, tests |
+| [docs/cloud-vercel.md](docs/cloud-vercel.md) | Vercel Sandbox backend: credentials, config, `crabd` delivery, limits, cost, what is not verified |
+| [docs/design/cloud-backend-vercel.md](docs/design/cloud-backend-vercel.md) | Cloud backend design, with its as-built table |
+| [docs/reviews/vercel-backend-review.md](docs/reviews/vercel-backend-review.md) | Cloud backend QA and security review, and what became of each finding |
+| [docs/reviews/vercel-backend-results.md](docs/reviews/vercel-backend-results.md) | Cloud backend: every suite run on the integrated branch, the live run, what was not verified |
 | [docs/design/server-and-sdk.md](docs/design/server-and-sdk.md) | Server and SDK design, as built |
 | [docs/reviews/sdk-milestone-results.md](docs/reviews/sdk-milestone-results.md) | Server and SDK milestone: what was verified where, numbers, what was not |
 | [docs/cli.md](docs/cli.md) | `sandcrab` commands, flags, env vars, exit codes |
 | [docs/crabagent.md](docs/crabagent.md) | crabagent setup, flags, mounts, ports, caches, images |
-| [docs/hosting.md](docs/hosting.md) | Docker host (hardening), macOS (libkrun, Docker Desktop), Linux KVM host (Firecracker, libkrun), release signing |
+| [docs/hosting.md](docs/hosting.md) | Docker host (hardening), macOS (libkrun, Docker Desktop), Linux KVM host (Firecracker, libkrun), release signing, the cloud backend's host side |
 | [docs/ci.md](docs/ci.md) | CI, release and e2e workflows; cutting a release; runners; platform notes |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Phases, status, what is next |
 | [docs/design/firecracker-backend.md](docs/design/firecracker-backend.md) | Firecracker backend design |

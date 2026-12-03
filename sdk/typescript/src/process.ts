@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import net from "node:net";
 
-import { CODE_CANCELLED, CODE_SPAWN_FAILED, CODE_UNAVAILABLE, errorName, InvalidSpecError, isRpcError } from "./errors.ts";
+import { CODE_CANCELLED, CODE_CONNECTION_LOST, CODE_SPAWN_FAILED, CODE_UNAVAILABLE, errorName, InvalidSpecError, isRpcError } from "./errors.ts";
 import type { RpcErrorObject } from "./errors.ts";
 import { encodeFrame, encodeRecord, FrameDecoder, FramingError, MAX_RECORD_DATA_LEN, RECORD_EXIT, RECORD_STDERR, RECORD_STDIN, RECORD_STDIN_EOF, RECORD_STDOUT, RecordDecoder } from "./framing.ts";
 import type { ClientImpl } from "./client.ts";
@@ -57,7 +57,7 @@ export interface ProcessExit {
   rejected: { code: string; message: string } | null;
   /** Nothing ran: the request was never written, or the server said so. Trying again may work. */
   unavailable: boolean;
-  /** The connection dropped after the request was written: the program may have run. Do not retry as if nothing ran. */
+  /** The connection dropped after the request was written, or the server lost the sandbox: the program may have run. Do not retry as if nothing ran. */
   lost: boolean;
   timedOut: boolean;
   cancelled: boolean;
@@ -178,6 +178,8 @@ export function spawnProcess(client: ClientImpl, sandboxId: string, spec: SpawnO
 function exitFromError(e: RpcErrorObject): ProcessExit {
   if (e.code === CODE_UNAVAILABLE) return { ...BASE_EXIT, unavailable: true };
   if (e.code === CODE_CANCELLED) return { ...BASE_EXIT, cancelled: true };
+  // The server lost the sandbox after it sent the request on: the program may have run.
+  if (e.code === CODE_CONNECTION_LOST) return { ...BASE_EXIT, lost: true, treeClean: false };
   if (e.code === CODE_SPAWN_FAILED) {
     const d = (e.data ?? {}) as { errno?: unknown; what?: unknown };
     return { ...BASE_EXIT, spawnError: { errno: typeof d.errno === "string" ? d.errno : "UNKNOWN", what: d.what === "cwd" ? "cwd" : "program", message: String(e.message) } };

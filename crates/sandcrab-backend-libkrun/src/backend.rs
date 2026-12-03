@@ -43,6 +43,7 @@ use crate::workspace::{self, MountPlan};
 ///   in the guest. The helper checks each share's identity itself, right before it adds it.
 /// - `nproc_scope: Sandbox`: the guest has its own kernel, so `RLIMIT_NPROC` counts only the
 ///   sandbox's processes.
+/// - `supports_sync: false`: mounts are live shares; `crabd` is started without sync roots.
 pub const CAPABILITIES: BackendCapabilities = BackendCapabilities {
     hardware_isolated: true,
     multi_tenant_safe: false,
@@ -54,6 +55,7 @@ pub const CAPABILITIES: BackendCapabilities = BackendCapabilities {
     supports_process_limits: true,
     mount_identity_checked: false,
     nproc_scope: NprocScope::Sandbox,
+    supports_sync: false,
 };
 
 /// Nameservers written to the guest's `/etc/resolv.conf` under the TSI opt-in (TSI proxies
@@ -954,6 +956,7 @@ image = "sandcrab/base:0.1.0"
                 mode: MountMode::ReadWrite,
                 generation: 1,
                 root_identity: None,
+                sync: None,
             }],
             default_cwd: PathBuf::from("/workspace"),
             env: BTreeMap::from([("A".to_owned(), "1".to_owned())]),

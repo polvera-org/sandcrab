@@ -1,0 +1,42 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v2/sandboxes?teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>",
+      "content-type": "application/json"
+    },
+    "body": {
+      "projectId": "<PROJECT_ID>",
+      "name": "sc-contract-a",
+      "ports": [
+        8080
+      ],
+      "timeout": 300000,
+      "resources": {
+        "vcpus": 1
+      },
+      "region": "iad1",
+      "networkPolicy": {
+        "mode": "deny-all"
+      },
+      "persistent": false,
+      "tags": [
+        "sandcrab"
+      ]
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-length": "86",
+      "content-type": "application/json; charset=utf-8"
+    },
+    "body": {
+      "error": {
+        "code": "bad_request",
+        "message": "Invalid request: `tags` should be object."
+      }
+    }
+  }
+}

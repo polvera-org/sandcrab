@@ -1,0 +1,32 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v2/sandboxes?teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>",
+      "content-type": "application/json"
+    },
+    "body": {
+      "projectId": "<PROJECT_ID>",
+      "image": "sc-contract-no-such-repo:latest",
+      "timeout": 60000,
+      "resources": {
+        "vcpus": 1
+      },
+      "persistent": false
+    }
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-length": "59",
+      "content-type": "application/json; charset=utf-8"
+    },
+    "body": {
+      "error": {
+        "code": "not_found",
+        "message": "Image not found."
+      }
+    }
+  }
+}

@@ -1,0 +1,137 @@
+# Live end-to-end tests of the Vercel backend against real provider sandboxes
+# (`sandcrab-backend-vercel --test vercel_e2e`, and on request the TypeScript SDK's
+# `test/e2e/vercel.test.ts` through `sandcrab server`). They cost money and quota, so:
+#
+# - Manual only (`workflow_dispatch`). Never on a push, a pull request or a schedule.
+# - The job runs in the `vercel-e2e` environment, which must have required reviewers: a run
+#   waits for an approval before it sees a secret. The three secrets live in that environment,
+#   not in the repository.
+# - The secrets are in the environment of the steps that talk to the provider and of no
+#   other step. No Rust cache: a restored cache would run in a job that holds secrets.
+# - One run at a time. Three sandboxes per run, 1 vCPU each, sessions of at most 7 minutes that
+#   the tests end after about one. The cleanup step removes whatever is named `sc-e2e0…`,
+#   also after a failure or a cancelled run. With the input `typescript`: three more
+#   sandboxes, one at a time, named `sc-e2e0…` too, with a TTL of 15 minutes.
+#
+# Setup and what the run measures: docs/ci.md.
+name: E2E Vercel (live)
+
+on:
+  workflow_dispatch:
+    inputs:
+      crabd_delivery:
+        description: How crabd gets in (upload = onto the managed image; image = the template image given in `image`)
+        type: choice
+        options: [upload, image]
+        default: upload
+      image:
+        description: Image by digest (empty = the managed image pinned in the test; required with crabd_delivery image)
+        type: string
+        default: ""
+      max_session_secs:
+        description: The plan's session limit in seconds (Hobby 2700)
+        type: string
+        default: "2700"
+      typescript:
+        description: Also run the TypeScript SDK e2e (sdk/typescript/test/e2e/vercel.test.ts) against the provider
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-vercel-live
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  vercel-e2e:
+    name: Vercel live e2e (linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: vercel-e2e
+    env:
+      SANDCRAB_VERCEL_CRABD: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/crabd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install && rustc --version
+          rustup target add x86_64-unknown-linux-musl
+      - name: Install system tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      # Upload mode: this binary is uploaded into every sandbox, checked against this digest.
+      - name: Build static crabd
+        id: crabd
+        run: |
+          scripts/build-crabd.sh x86_64
+          echo "SANDCRAB_VERCEL_CRABD_SHA256=$(cut -d' ' -f1 "$SANDCRAB_VERCEL_CRABD.sha256")" >> "$GITHUB_ENV"
+      - name: Build the test
+        id: build
+        run: cargo test --locked -p sandcrab-backend-vercel --test vercel_e2e --no-run
+
+      - name: Live e2e
+        if: ${{ steps.crabd.outcome == 'success' && steps.build.outcome == 'success' }}
+        timeout-minutes: 25
+        env:
+          SANDCRAB_VERCEL_E2E: "1"
+          SANDCRAB_VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          SANDCRAB_VERCEL_TEAM_ID: ${{ secrets.VERCEL_TEAM_ID }}
+          SANDCRAB_VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          SANDCRAB_VERCEL_IMAGE: ${{ inputs.image }}
+          SANDCRAB_VERCEL_CRABD_DELIVERY: ${{ inputs.crabd_delivery }}
+          SANDCRAB_VERCEL_MAX_SESSION_SECS: ${{ inputs.max_session_secs }}
+        run: >-
+          cargo test --locked -p sandcrab-backend-vercel --test vercel_e2e --
+          --ignored --test-threads=1 --nocapture --skip zz_cleanup_by_prefix
+
+      # The same cases CI runs on the fake provider, through `sandcrab server` and the SDK.
+      # Only after a green run above, and before the cleanup, which also removes what this
+      # may leave. The SDK's two dev dependencies (the compiler and Node's types) are installed
+      # from the lockfile; the tests load neither.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: ${{ inputs.typescript }}
+        with:
+          node-version: 26
+      - name: Build sandcrab and install the SDK's dependencies
+        if: ${{ inputs.typescript }}
+        run: |
+          cargo build --locked -p sandcrab-cli --bin sandcrab
+          npm install --global pnpm@10.30.3
+          cd sdk/typescript && pnpm install --frozen-lockfile
+      - name: TypeScript SDK live e2e
+        if: ${{ inputs.typescript }}
+        timeout-minutes: 20
+        working-directory: sdk/typescript
+        env:
+          SANDCRAB_BIN: ${{ github.workspace }}/target/debug/sandcrab
+          SANDCRAB_VERCEL_REQUIRED: "1"
+          SANDCRAB_VERCEL_E2E: "1"
+          SANDCRAB_VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          SANDCRAB_VERCEL_TEAM_ID: ${{ secrets.VERCEL_TEAM_ID }}
+          SANDCRAB_VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          SANDCRAB_VERCEL_IMAGE: ${{ inputs.image }}
+          SANDCRAB_VERCEL_MAX_SESSION_SECS: ${{ inputs.max_session_secs }}
+        run: pnpm test:e2e:vercel
+
+      # Whatever happened above. It needs the test binary, not crabd.
+      - name: Cleanup by name prefix
+        if: ${{ always() && steps.build.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          SANDCRAB_VERCEL_E2E: "1"
+          SANDCRAB_VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          SANDCRAB_VERCEL_TEAM_ID: ${{ secrets.VERCEL_TEAM_ID }}
+          SANDCRAB_VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: >-
+          cargo test --locked -p sandcrab-backend-vercel --test vercel_e2e --
+          --ignored --exact zz_cleanup_by_prefix --nocapture

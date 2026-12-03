@@ -1,0 +1,24 @@
+[package]
+name = "sandcrab-archive"
+description = "The one packer and one safe unpacker of Sandcrab workspace archives (sandcrab-tar-v1), shared by host and guest: ignore globs, gzip, chunk framing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+# Format constants (`init::archive`) and the chunk framing and ignore caps (`sync`).
+sandcrab-protocol.workspace = true
+flate2.workspace = true
+globset = "0.4"
+tar = { version = "0.4", default-features = false }
+# O_NOFOLLOW when the packer opens a file.
+rustix = { workspace = true, features = ["fs"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

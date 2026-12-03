@@ -1,0 +1,38 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v2/sandboxes/sessions/<SESSION_ID>/cmd?teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>",
+      "content-type": "application/json"
+    },
+    "body": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "id"
+      ],
+      "wait": true,
+      "logs": true,
+      "sudo": true
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-length": "113",
+      "content-type": "application/json; charset=utf-8",
+      "x-ratelimit-limit": "1000",
+      "x-ratelimit-remaining": "<varies>",
+      "x-ratelimit-reset": "<varies>"
+    },
+    "body": [
+      {
+        "error": {
+          "code": "executable_not_found",
+          "message": "[invalid_argument] executable file not found in $PATH: sudo"
+        }
+      }
+    ]
+  }
+}

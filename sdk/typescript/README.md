@@ -2,7 +2,8 @@
 
 TypeScript client for `sandcrab server`: sandboxes, processes with an exact argv and
 environment, host folders at the same path, and forwards whose targets stay in your process.
-Node 26 or later, ESM only, no native code, no runtime dependency. Server API version `1.0`.
+Node 26 or later, ESM only, no native code, no runtime dependency. Server API version `1.1`;
+a `1.0` server is served too, without [synced mounts](#synced-mounts-a-copy-in-a-copy-back).
 
 Running the server: [docs/server.md](../../docs/server.md). Wire reference:
 [docs/protocol.md](../../docs/protocol.md#server-api-client--sandcrab-server).
@@ -89,7 +90,7 @@ starts nothing (`aborted: true`); an abort during the run cancels it with `killG
 | Could not start | `spawnError {errno, what, message}` | The sandbox works, this program does not start (`ENOENT`, `EACCES`, `ENOEXEC`; `what` is `"program"` or `"cwd"`) | Fix the argv, `PATH` or `cwd`. Retrying will not help |
 | Rejected | `rejected {code, message}` | The server refused the request: `SANDBOX_NOT_FOUND`, `LIMIT_EXCEEDED`, `CONFLICT`, `INVALID_PARAMS`, `SHUTTING_DOWN`, ... With `exec`, also `INPUT_FAILED` / `OUTPUT_FAILED` when your stream broke | Read `code`. Usually a bug or a limit; retrying unchanged will not help |
 | Unavailable | `unavailable: true` | Nothing ran: the request was never written (not connected, server version does not fit, client closed), or the server could not reach the sandbox | Safe to retry, perhaps after a reconnect |
-| Lost | `lost: true`, `treeClean: false` | The connection dropped after the request was written: the server went away mid-run, or the program killed its supervisor. **The program may have run** | Do not retry as if nothing ran. Treat it as failed, and destroy the sandbox before running anything else there |
+| Lost | `lost: true`, `treeClean: false` | The connection dropped after the request was written: the server went away mid-run, the server lost the sandbox, or the program killed its supervisor. **The program may have run** | Do not retry as if nothing ran. Treat it as failed, and destroy the sandbox before running anything else there |
 
 `cancelled: true` without `code` means the cancel came before the program started; nothing ran.
 
@@ -113,6 +114,56 @@ resolves symlinks first and sends the resolved path, so use `resolvedPath` for `
 macOS `/tmp/x` becomes `/private/tmp/x`). At most `max_mounts` mounts (in `capabilities()`): 16,
 or 4 on libkrun x86_64. Changes from either side are live. A refusal rejects `createSandbox` with
 a `ServerError` of code `MOUNT_NOT_ALLOWED`, whose `data` has `path`, `reason` and `cap`.
+
+## Synced mounts: a copy in, a copy back
+
+A backend whose sandboxes do not run on this host (a cloud backend) cannot share a folder. It
+serves **synced** mounts instead: the folder is copied into the sandbox at create and copied
+back when you say so. You ask for it by name; the server never turns a live mount into a synced
+one, or the other way round (`POLICY_UNENFORCEABLE`).
+
+```ts
+const caps = await client.capabilities();
+// caps.mountsLive, caps.mountsSynced: which `delivery` this server's backend serves
+
+const sandbox = await client.createSandbox({
+  template: "ts-dev",
+  mounts: [{ path: "/srv/sandcrab/run-42", mode: "rw", delivery: "synced", ignore: ["node_modules/", "*.log"] }],
+});
+await sandbox.exec({ argv: ["make"], env: {}, cwd: sandbox.mounts[0].resolvedPath, timeoutMs: 60_000 });
+
+const report = await sandbox.sync(); // copy back now, the sandbox keeps running
+if (!report.ok) console.error(report.mounts.filter((m) => m.status !== "synced"));
+
+await sandbox.destroy(); // copies back first; see below when that fails
+```
+
+- `delivery` is `"live"` (the default, as before) or `"synced"`. `ignore` (only with `"synced"`)
+  lists glob patterns relative to the mount root that are copied neither in nor back; a trailing
+  `/` means the directory and everything in it.
+- While the sandbox runs, the host folder of a `"rw"` synced mount is as old as the last copy
+  back, and host edits do not reach the sandbox. A `"ro"` synced mount is never copied back.
+- `sandbox.sync({ paths?, onConflict? })` resolves with `{ ok, mounts }`, one entry per mount:
+  `path`, `resolvedPath`, `status`, `error`, `files`, `entries`, `bytes`. A mount that could not
+  be copied is a status, not a rejection, and does not undo the others: `"conflict"` means the
+  host folder changed since it was copied in and nothing was written (`onConflict: "overwrite"`
+  lets the sandbox's copy win); `"failed"` means nothing was written, try again. `paths` picks
+  mounts by their path, as asked or as resolved; without it every read-write synced mount is
+  copied. One sync per sandbox at a time: a second rejects with `ServerError` `CONFLICT`.
+- `sandbox.destroy()` copies the read-write synced mounts back first. **When that fails it
+  rejects with `SyncFailedError` and the sandbox is not destroyed**: it holds the only copy of
+  the work and stays until its TTL. Call `destroy()` again, look at `sync()`, or give the
+  changes up with `sandbox.destroy({ sync: "skip" })`.
+- A sandbox that dies on its own (the provider stopped it) takes its changes with it:
+  `sandboxDestroyed` then has `reason: "backend_exit"` and `mountsLost`, the resolved paths of
+  the read-write synced mounts. Each host folder is intact and as old as its last copy back.
+- A synced mount and `sync()` need a server that names the feature `sync` (API 1.1, see
+  `client.server.features`). On any other server they reject with `SandcrabError`
+  `UNSUPPORTED_FEATURE` and **nothing is sent**. `destroy({ sync: "skip" })` on such a server is
+  a plain destroy: it has no synced mounts to skip.
+- `capabilities()` adds `mountsLive` and `mountsSynced` to the server's answer. They are always
+  set: a 1.0 server, which sends neither `mounts_live` nor `mounts_synced`, gives
+  `mountsLive = supports_host_dir_mounts` and `mountsSynced = false`.
 
 ## Forwards: a loopback port in the sandbox, a target in your process
 
@@ -157,7 +208,7 @@ await sandbox.setTtl(null); // no TTL
 await sandbox.destroy(); // false: it was already gone
 
 client.on("shutdown", ({ graceMs }) => drain(graceMs));
-client.on("sandboxDestroyed", ({ sandboxId, reason }) => forget(sandboxId, reason));
+client.on("sandboxDestroyed", ({ sandboxId, reason, mountsLost }) => forget(sandboxId, reason, mountsLost));
 client.on("disconnect", () => {});
 client.on("connect", () => {});
 ```
@@ -170,11 +221,13 @@ client.on("connect", () => {});
 - `destroyByLabel` answers `empty: true` only when every destroy succeeded and a second look
   found nothing.
 - `shutdown`: the server is stopping and will destroy every sandbox after `graceMs`.
-  `sandboxDestroyed` (`reason` `"destroyed"` or `"ttl"`; `"backend_exit"` exists in the types
-  but the server does not send it yet). Events arrive only while the control connection is up;
-  after a reconnect, `listSandboxes()` tells what is left.
+  `sandboxDestroyed`: `reason` is `"destroyed"`, `"ttl"` or, from a 1.1 server whose backend
+  lost the sandbox, `"backend_exit"`; `mountsLost` is absent unless synced mounts lost changes.
+  Events arrive only while the control connection is up; after a reconnect, `listSandboxes()`
+  tells what is left.
 - `sandbox.info()`, `listSandboxes()`, `capabilities()` and `selftest()` return the server's own
   types, with the wire's snake_case field names (`sandbox_id`, `forwards[].refused`, ...).
+  `capabilities()` adds `mountsLive` and `mountsSynced`.
 
 ## Capabilities and the self-test
 
@@ -199,9 +252,18 @@ isolation as not ok while not connected, when the self-test never ran for that t
 | --- | --- | --- |
 | `InvalidSpecError` | `INVALID_SPEC` | A malformed spec, before anything is sent |
 | `ServerError` | the server's name (`MOUNT_NOT_ALLOWED`, `TEMPLATE_ERROR`, ...), plus `rpcCode` and `data` | The server answered an error |
+| `SyncFailedError` (a `ServerError`) | `SYNC_FAILED`, plus `detail` | The copy back of a synced mount failed. From `destroy()`: the sandbox was **not** destroyed |
+| `ConnectionLostError` (a `ServerError`) | `SANDBOX_CONNECTION_LOST`, plus `detail` and `mayHaveRun: true` | The server lost its link to the sandbox while it served the call. **The call may have run**; neither the server nor the SDK sends it again |
 | `ConnectionError` | `NOT_CONNECTED`, `CONNECTION_LOST`, `CLOSED`, `UNSUPPORTED_VERSION` | No usable connection. `CONNECTION_LOST`: the request was sent and its answer is unknown |
-| `SandcrabError` | `UNSUPPORTED_FEATURE` | The server does not offer `mounts`, `forwards` or `selftest` |
+| `SandcrabError` | `UNSUPPORTED_FEATURE` | The server does not offer `mounts`, `forwards`, `selftest` or `sync`. Nothing was sent |
 | `AbortedError` | `ABORTED` | The call's `AbortSignal` fired |
+
+Two different things are called "connection lost", so they are two classes with two codes.
+`ConnectionError` with `code: "CONNECTION_LOST"` is about **your connection to the server**: the
+request was sent and its answer is unknown. `ConnectionLostError` is the server's answer
+`CONNECTION_LOST` (`rpcCode` -32110) about **its link to the sandbox**; it is not a
+`ConnectionError`, your connection is fine, and its `code` is `"SANDBOX_CONNECTION_LOST"` (so is
+`errorName(-32110)`). Test with `instanceof`. A spawn answered that way ends as `lost: true`.
 
 Two codes are both named `LIMIT_EXCEEDED`: the server's (`rpcCode` -32104) and the guest's
 process limit (-32011). Compare `rpcCode` when the difference matters.
@@ -223,6 +285,12 @@ server.onSpawn(async (p) => {
 });
 const client = await connect({ socketPath: server.socketPath });
 ```
+
+The fake plays a 1.0 server by default, and rejects the 1.1 fields as one does.
+`FakeServer.start({ apiVersion: "1.1" })` names the feature `sync` and serves synced mounts,
+`sandbox.sync` and `sync` on destroy: `server.syncResults.set(path, { status: "failed" })`
+scripts the copy back of a mount, `server.mountsLive = false` plays a backend with synced
+mounts only, and `server.lose(sandboxId)` a sandbox that died (`backend_exit` with `mounts_lost`).
 
 ## Developing
 
@@ -258,3 +326,7 @@ For libkrun set `SANDCRAB_E2E_BACKEND=libkrun` and `SANDCRAB_E2E_HOME` to a prep
 [test/e2e/README.md](test/e2e/README.md). Results at release: 52 pass and 2 skipped on Docker and
 on libkrun (Linux KVM and Apple Silicon). The skipped cases are the cross-uid case (it needs a
 second local user) and whichever of the two mount-cap cases does not apply to the platform.
+
+Synced mounts have their own file, `test/e2e/vercel.test.ts`, on a server with the vercel
+backend: against a fake provider in CI (`pnpm test:e2e:vercel`, no credentials, no Docker) and,
+on demand, against the real one. How to run both: [test/e2e/README.md](test/e2e/README.md#the-vercel-backend-verceltestts).

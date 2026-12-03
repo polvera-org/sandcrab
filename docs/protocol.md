@@ -1,12 +1,14 @@
 # Sandcrab protocol and tool reference
 
-Protocol version **`0.3`** (`sandcrab_protocol::PROTOCOL_VERSION`; `0.2` added the
+Protocol version **`0.4`** (`sandcrab_protocol::PROTOCOL_VERSION`; `0.2` added the
 [`auth`](#authentication-auth) frame and the `UNAUTHORIZED` error code; `0.3` added
 [`process.open`](#processes-processopen-and-processcancel), [forwards](#forwards-forwardlisten-forwardaccept-forwardstats),
-[`fs.identity`](#fsidentity), `hello` `features` and [version refusal](#versions)). This page describes the
+[`fs.identity`](#fsidentity), `hello` `features` and [version refusal](#versions); `0.4` added
+[`workspace.import` and `workspace.export`](#workspace-sync-workspaceimport-and-workspaceexport), the feature
+`workspace.sync` and `hello` `start_id`, and removed nothing). This page describes the
 wire contract between a host (`sandcrab-core`, the SDK, the CLI) and `crabd`, the guest
-daemon inside every sandbox. Every backend speaks it, so Docker, libkrun and Firecracker
-behave the same way. The last section describes the second protocol, between a client (the
+daemon inside every sandbox. Every backend speaks it, so Docker, libkrun, Firecracker and the
+cloud backend (Vercel Sandbox, over [`--ws`](#transports)) behave the same way. The last section describes the second protocol, between a client (the
 TypeScript SDK) and `sandcrab server`: [Server API](#server-api-client--sandcrab-server).
 
 Source of truth: [`crates/sandcrab-protocol/src/`](../crates/sandcrab-protocol/src/) for
@@ -26,6 +28,8 @@ behaviour. `sandcrab tools schema` prints the JSON Schema of every tool's input 
 - [Processes: `process.open` and `process.cancel`](#processes-processopen-and-processcancel)
 - [Forwards: `forward.listen`, `forward.accept`, `forward.stats`](#forwards-forwardlisten-forwardaccept-forwardstats)
 - [`fs.identity`](#fsidentity)
+- [Workspace sync: `workspace.import` and `workspace.export`](#workspace-sync-workspaceimport-and-workspaceexport)
+- [`crabd prepare` and `crabd seal`](#crabd-prepare-and-crabd-seal)
 - [`init.*` control contract (microVMs)](#init-control-contract-microvms)
 - [Archive format `sandcrab-tar-v1`](#archive-format-sandcrab-tar-v1)
 - [Server API (client ↔ `sandcrab server`)](#server-api-client--sandcrab-server)
@@ -73,7 +77,7 @@ Every message is one frame:
 - **Relative paths** in any tool resolve against the sandbox's default working directory
   (`default_cwd`, reported by `hello`).
 - **Connection-level verbs** (`auth`, `tunnel.open`, `process.open`, `forward.listen`,
-  `forward.accept`) may only be the first frame of a connection (after `auth` where a token
+  `forward.accept`, `workspace.import`, `workspace.export`) may only be the first frame of a connection (after `auth` where a token
   is set). They are not tools, not in `TOOL_NAMES` and not part of `Call`.
 
 ## Authentication: `auth`
@@ -114,7 +118,7 @@ It is not in `TOOL_NAMES` and not part of `Call`.
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `hello` | `protocol_version?: string`, `client?: string` (both optional) | `crabd_version`, `protocol_version` (`"0.3"`), `tools: string[]`, `default_cwd`, `features: string[]`, `forward_ports: u16[]` |
+| `hello` | `protocol_version?: string`, `client?: string` (both optional) | `crabd_version`, `protocol_version` (`"0.4"`), `tools: string[]`, `default_cwd`, `features: string[]`, `forward_ports: u16[]`, `start_id?: string` |
 | `ping` | `{}` | `{}` |
 
 The host calls `hello` once after connecting; `sandcrab-core` treats the sandbox as ready
@@ -127,6 +131,17 @@ escapes it). `forward_ports` are the ports this `crabd` forwards. A `crabd` befo
 neither; both then read as empty. Check `features` before using a 0.3 method: a `crabd` that
 does not list a feature answers its methods `-32601`.
 
+Since 0.4, `"workspace.sync"` in `features` says that this `crabd` serves
+[`workspace.import` and `workspace.export`](#workspace-sync-workspaceimport-and-workspaceexport). A host
+needs it only when a sandbox has synced mounts. `crabd` 0.4 always lists it; which paths it
+serves is set by `--sync-root` (none by default, so every path is refused until one is given).
+
+`start_id` (0.4) identifies one run of the daemon: 128 random bits in hex, chosen once when
+`crabd serve` starts and the same on every connection. A host that reconnects compares it with
+the value of its first `hello`; a different one means the daemon restarted, so its background
+processes and state are gone. It is not a secret. A `crabd` before 0.4 does not send it
+(`HelloResult::start_id` is then `None`), and a result without it parses as before.
+
 ### Versions
 
 Both sides refuse a peer of another version, so a host and a `crabd` that differ never run a
@@ -134,12 +149,15 @@ call:
 
 - **Host:** `sandcrab-core` refuses a `crabd` whose `hello` reports another
   `protocol_version` and closes the connection.
-- **`crabd` (0.3):** a `hello` whose `protocol_version` differs is answered with
+- **`crabd` (since 0.3):** a `hello` whose `protocol_version` differs is answered with
   `-32009 UNSUPPORTED_VERSION`, `data: {crabd, host}` (`HelloParams::check_version`). A
   `hello` without a version is still answered.
 
 In practice the two cannot differ: Docker bind-mounts the host's `crabd` into every
-container, and the microVM rootfs cache key includes the `crabd` digest.
+container, the microVM rootfs cache key includes the `crabd` digest, and the vercel backend
+uploads a `crabd` it has checked against its SHA-256 pin (or, in image mode, compares
+`hello.crabd_version` with its own and destroys the sandbox on a mismatch). After an upgrade
+from 0.3, rebuild `crabd` (`scripts/build-crabd.sh`): a 0.4 host refuses the old one.
 
 ## Errors
 
@@ -415,11 +433,13 @@ The same frames run over every transport.
 | TCP via `crabd relay` | Docker (`tcp` transport, macOS / Docker Desktop default) | `crabd serve --unix /opt/sandcrab/sock/crabd.sock --auth-token-file /run/sandcrab/auth-token` in the sandbox; the socket lives in a per-sandbox tmpfs volume. A relay container runs `crabd relay --tcp 0.0.0.0:7070 --unix /opt/sandcrab/sock/crabd.sock`, published on host `127.0.0.1` with an ephemeral port. The relay copies bytes and does no auth; `crabd` authenticates every relayed connection. The relay reads only `crabd`'s first frame on each connection: until it arrives the connection waits in a 16-place pending queue (oldest evicted, 4 s deadline), and unless it is a success the relay forwards it and closes the connection, so only authenticated connections take one of its 256 slots. The relay sits on its own ICC-off `sandcrab-relay` bridge, never the default one (see [hosting](hosting.md)). |
 | TCP | local testing | `crabd serve --tcp 127.0.0.1:5000`. Without `--auth-token-file` it is **unauthenticated** (logged as a warning): bind to loopback or a private network only. |
 | vsock | Firecracker | `crabd serve --vsock 1024` (any CID). The host side uses Firecracker's vsock-over-UDS: connect to the VM's vsock Unix socket, write `CONNECT <port>\n`, read one line `OK <host_port>\n`; after that the stream carries frames. Any other reply, or EOF (no guest listener yet), means retry. |
+| WebSocket | cloud sandboxes behind a provider's port URL (no host-side connector yet) | `crabd serve --ws 0.0.0.0:7070 --auth-token-file <path>`; it does not start without the token file. HTTP/1.1 upgrade on path `/crabd` only (anything else is `404`), request head at most 8 KiB, 5 s to complete; no subprotocol, no extension, no TLS (the provider's proxy ends it). After the upgrade, **binary messages are chunks of the same byte stream**: message boundaries mean nothing, and the first bytes are the `auth` frame, so the token is never in the URL or a header. The upgrade runs inside the connection's pending place (16, oldest evicted), and a connection that never authenticates is dropped without a closing handshake. A text message closes with 1003, a message over 1 MiB with 1009 (`crabd` sends messages of at most 64 KiB). `crabd` pings every 15 s and closes (1008) after 45 s without any message. There is no half-close: the end of the stream is the close frame (1000), sent after every byte before it, and a tunnel ends on the target's EOF as on vsock. A connection that ends without a close frame was lost. |
 
 `crabd serve` flags: `--default-cwd` (default `/workspace`), `--max-connections` (64),
 `--max-inflight` (64), `--max-tunnels` (64), `--max-processes` (64, protocol 0.3),
 `--forward-port <p>` (repeatable, protocol 0.3), `--max-forward-conns` (256, protocol 0.3),
-`--shutdown-grace-ms` (10 000),
+`--sync-root <path>` (repeatable, protocol 0.4: the directories `workspace.import` and
+`workspace.export` may touch), `--shutdown-grace-ms` (10 000),
 `--auth-token-file` (none). On SIGTERM / SIGINT it stops
 accepting, lets in-flight requests finish within the grace period, kills background
 process groups and removes the Unix socket. Logs go to stderr (`RUST_LOG`, default `info`).
@@ -689,6 +709,139 @@ A method on a tool connection, not an LLM tool: `{paths: string[]}` (absolute, n
 `[{dev, ino}]`, one per path in order, as `stat` reports them. The host uses it to check that
 a bind-mounted folder is the one it resolved (`(dev, ino)` match).
 
+## Workspace sync: `workspace.import` and `workspace.export`
+
+Protocol 0.4. Two connection-level verbs that copy one directory tree into or out of a
+sandbox as a [`sandcrab-tar-v1`](#archive-format-sandcrab-tar-v1) archive. They serve
+backends that cannot share a host directory with the guest. Like `process.open`, each runs on
+its own fresh connection (after [`auth`](#authentication-auth) where a token is set), is not
+in `TOOL_NAMES`, not in `hello.tools` and not part of `Call`. Types and constants:
+`sandcrab_protocol::sync`. Check for `"workspace.sync"` in `hello.features` first; a `crabd`
+without it answers `-32601`.
+
+```text
+import (host to guest)
+-> {"jsonrpc":"2.0","id":1,"method":"workspace.import","params":{"guest_path":"/workspace","mode":"rw"}}
+<- {"jsonrpc":"2.0","id":1,"result":{"format":"sandcrab-tar-v1"}}
+-> chunk, chunk, ..., end chunk
+<- {"jsonrpc":"2.0","id":1,"result":{"entries":12,"bytes":3456}}      (or an error)
+
+export (guest to host)
+-> {"jsonrpc":"2.0","id":1,"method":"workspace.export","params":{"guest_path":"/workspace","ignore":["node_modules/"]}}
+<- {"jsonrpc":"2.0","id":1,"result":{"format":"sandcrab-tar-v1","entries":12,"bytes":3456}}
+<- chunk, chunk, ..., end chunk
+<- {"jsonrpc":"2.0","id":1,"result":{"entries":12,"bytes":3456}}
+```
+
+| Verb | Params | Ack (`result` of the first response) | Final frame (`result`) |
+| --- | --- | --- | --- |
+| `workspace.import` | `WorkspaceImportParams`: `guest_path`, `mode?`, `owner?`, `compression?`, `limits?` | `WorkspaceImportAck`: `{format}`. The guest is ready for chunks | `WorkspaceImportDone`: `{entries, bytes}`, what was unpacked |
+| `workspace.export` | `WorkspaceExportParams`: `guest_path`, `ignore?`, `compression?`, `limits?` | `WorkspaceExportAck`: `{format, entries, bytes}`, the counts of a stat-only pre-check; sent only when the tree fits the limits | `WorkspaceExportDone`: `{entries, bytes}`, what was packed |
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `guest_path` | string | required | Absolute, no NUL, no `.` or `..` component, not `/`. It must be a sync root the daemon was started with (`crabd serve --sync-root`), or lie beneath one; no component beneath the root may be a symlink. For an import it must be absent (it is then created) or an empty directory; for an export it must be a directory |
+| `mode` | `"rw"` or `"ro"` | `"rw"` | Import only. `ro` marks a tree the backend seals read-only after the import, in a separate privileged step; the import itself writes the tree either way |
+| `owner` | `{uid, gid}` | the daemon's user | Import only. Numeric owner of everything created, the target included. Another user than the daemon's needs a daemon that may `chown` (root); otherwise the import fails and is undone |
+| `compression` | `"none"` or `"gzip"` | `"none"` | How the chunks carry the archive: the tar stream as is, or one gzip stream of it |
+| `ignore` | string[] | `[]` | Export only. Glob patterns matched against the path relative to `guest_path`; a trailing `/` means the directory and everything in it. At most 256 patterns of at most 1024 bytes (`sync::MAX_IGNORE_PATTERNS`, `sync::MAX_IGNORE_PATTERN_LEN`), relative (no leading `/`) |
+| `limits` | `{max_bytes?, max_entries?, max_file_bytes?}` | 2 GiB, 200 000, 1 GiB | Bounds on the uncompressed tree: bytes of file content, entries, bytes of one file. Each at least 1. The sender checks them before the first byte and the receiver checks them again |
+
+Unknown params fields are rejected (`-32602`); acks and final frames accept unknown fields.
+`format` is always `"sandcrab-tar-v1"`. `bytes` counts file content, uncompressed.
+
+**Chunks.** After the ack the archive travels as chunks, not frames: a `u32` big-endian
+length, then that many bytes, at most 256 KiB (`sync::MAX_CHUNK_LEN`). Length 0 ends the
+archive (`sync::END_CHUNK`); the end is in the stream because a WebSocket transport has no
+half-close. Chunk boundaries mean nothing. A header over the limit is a protocol error: the
+receiver fails the sync and closes the connection (`crabd` sends its error final frame
+first). `sandcrab-archive` re-exports these constants and functions; there is one definition.
+
+**Final frame.** One ordinary [frame](#framing) after the end chunk: a second response to
+the `id` of the opening request, carrying a `result` or an `error`. The connection carries
+nothing after it; `crabd` closes it. On an import the guest may send an error final frame
+before the end chunk (it refused the archive): the host must be ready to read a frame while
+it still sends, and stops sending. `crabd` then reads and drops what still arrives for up to
+2 s, so the frame is not lost to a reset, and closes.
+
+**Failure.** A sender that fails mid-way closes the connection. A receiver treats a missing
+end chunk or a missing final frame as a failed sync, whatever arrived before. Nothing is
+resumed: a new sync starts on a new connection. So an export whose packing fails after the
+ack ends without a final frame, and an import whose connection ends, or carries no byte for
+120 s, is dropped without one.
+
+**What `crabd` guarantees.**
+
+- An import goes through `sandcrab_archive::unpack_safe` only (the rules of
+  [`sandcrab-tar-v1`](#archive-format-sandcrab-tar-v1) consumers), then checks the gzip
+  trailer and the end chunk. Modes are kept as sent (permission bits only); setuid and setgid
+  bits reject the archive.
+- A refused or interrupted import leaves the target as it was: emptied, and removed when the
+  import created it. It can be tried again.
+- An export packs what the stat-only pre-check counted: ignored paths, sockets, FIFOs,
+  devices and other filesystems are in neither. Symlinks are stored, never followed.
+- At most 8 sync connections at once; they do not count against `--max-connections`. Two
+  syncs never overlap on a path: a second one of the same directory, of one above it or of
+  one beneath it is refused while the first runs.
+- `mode: "ro"` changes nothing in the import. The backend seals the tree afterwards with
+  [`crabd seal`](#crabd-prepare-and-crabd-seal).
+
+**Errors.** Before the ack, one error frame and the connection closes:
+
+| Code | When |
+| --- | --- |
+| `-32602 INVALID_PARAMS` | Bad or unknown params, a bad `ignore` pattern |
+| `-32003 PATH_NOT_ALLOWED` | `guest_path` is not at or beneath a sync root, or passes through a symlink |
+| `-32004 NOT_FOUND` | Export: `guest_path` does not exist |
+| `-32006 TOO_LARGE` (`{size, limit}`) | Export: the tree, or its largest file, is over a byte limit |
+| `-32011 LIMIT_EXCEEDED` (`{what, limit}`) | Export: more entries than `max_entries` (`what: "entries"`). Either verb: too many syncs at once (`what: "syncs"`) |
+| `-32001 EXECUTION_FAILED` | Import: the target is not empty or not a directory. Either verb: a sync of an overlapping path is in progress, an I/O error |
+| `-32600 INVALID_REQUEST` | The verb was not the first frame of its connection |
+
+After the ack of an import, the final frame is `-32001 EXECUTION_FAILED` for every refused
+archive: a rule of the unpacker, a limit (the receiver's check has no structured code), a
+bad chunk header, a gzip error, data after the archive, or an owner that cannot be set.
+
+## `crabd prepare` and `crabd seal`
+
+Two commands of the `crabd` binary, not frames. A backend whose provider starts no program of
+ours (a cloud sandbox) runs them through the provider's exec API, as root. They are the only
+programs it runs that way.
+
+`crabd prepare --config <file>` reads a `PrepareConfig` (JSON, `sandcrab_protocol::prepare`):
+
+| Field | Meaning |
+| --- | --- |
+| `user?` | `{uid, gid, home?, name?}`: who `crabd serve` and every tool process run as. Default: the caller of `sudo` (`SUDO_UID`, `SUDO_GID`), else the user `prepare` runs as |
+| `listen` | `<ip>:<port>` for `crabd serve --ws` |
+| `auth_token_file` | The token file. Given to the user with mode `0600`; `serve` deletes it after reading |
+| `default_cwd` | `--default-cwd`; created for the user when missing |
+| `sync_roots?` | One `--sync-root` each. Created owned by the user; one that exists must be an empty directory |
+| `env?` | Environment of `serve` and the tools, over `PATH`, `HOME`, `USER`, `LOGNAME`. Nothing of the caller's environment is kept |
+| `log_file?` | Log of `serve`. Default `/tmp/crabd-serve.log`, mode `0600` |
+
+It starts `crabd serve` in its own session and with `/` as its working directory, waits
+until the listener is bound (at most 10 s), prints `{"serve_pid", "uid", "gid"}` on stdout
+and exits 0. Any failure exits 1 with the reason
+on stderr, including the end of the log when `serve` did not come up.
+
+`crabd seal <path>...` makes each directory read-only for every user: a bind mount over
+itself, remounted `ro,nosuid,nodev` (and `noexec` where it already was). A write then fails
+with `EROFS`. The backend runs it after the import of a read-only mount and before the first
+tool call. Undoing it needs `CAP_SYS_ADMIN`. Linux only.
+
+A bind mount covers a path, not the directory beneath it, so two things keep the seal whole:
+
+- No process of the sandbox user holds the directory from before the seal. The only such
+  process is `crabd serve`: it runs in `/`, not in `default_cwd` (which may be the sealed
+  directory or lie in it), and keeps no descriptor of a sync root after an import. Tools and
+  programs get their working directory per call, after the seal.
+- `seal` exits 1 for a directory with an ancestor, above its parent, that the directory's
+  owner may rename (a writable, non-sticky grandparent, for example a read-only mount two
+  levels into a read-write one): renaming it would move the sealed mount away and leave room
+  for a writable directory at the old path. The mount point itself cannot be renamed or
+  removed, so a read-only mount directly inside a read-write one is fine.
+
 ## `init.*` control contract (microVMs)
 
 In a Firecracker VM, `crabd` is PID 1 (`crabd init`, also selected automatically when its
@@ -734,8 +887,9 @@ Full design: [design/firecracker-backend.md](design/firecracker-backend.md).
 
 ## Archive format `sandcrab-tar-v1`
 
-Used to copy a workspace out of a guest (`init.export`) and by any backend that moves a
-workspace in or out. A POSIX/GNU tar stream (GNU long-name / long-link allowed) with the
+Used to copy a workspace out of a guest (`init.export`), by
+[`workspace.import` and `workspace.export`](#workspace-sync-workspaceimport-and-workspaceexport), and by any
+backend that moves a workspace in or out. A POSIX/GNU tar stream (GNU long-name / long-link allowed) with the
 standard end-of-archive marker.
 
 Producers (`crabd`):
@@ -749,7 +903,7 @@ Producers (`crabd`):
   setgid dropped; mtime kept; uid/gid informational only;
 - one filesystem only (nested mounts skipped); `lost+found` at the root is skipped.
 
-Consumers (`sandcrab_core::archive::unpack_safe`) reject absolute or `..` paths, hard
+Consumers (`sandcrab_archive::unpack_safe`, on the host and in `crabd`) reject absolute or `..` paths, hard
 links, devices / FIFOs, setuid / setgid bits, writes through a symlink, duplicate entries,
 a missing end-of-archive marker, and archives over the size or entry limits.
 
@@ -757,7 +911,8 @@ a missing end-of-archive marker, and archives over the size or entry limits.
 
 `sandcrab server` owns one backend and serves clients on a Unix stream socket. This is the
 protocol between a client (the TypeScript SDK in `sdk/typescript`) and the server. Operator
-guide: [server.md](server.md). Design and reasons:
+guide: [server.md](server.md); for a server on the cloud backend also
+[cloud-vercel.md](cloud-vercel.md); what 1.1 means for the SDK: [sdk-typescript.md](sdk-typescript.md). Design and reasons:
 [design/server-and-sdk.md](design/server-and-sdk.md) §5.
 
 Source of truth: [`crates/sandcrab-protocol/src/api.rs`](../crates/sandcrab-protocol/src/api.rs).
@@ -767,7 +922,31 @@ and copied byte for byte to `sdk/typescript/schema/`, from which the SDK generat
 `methods` table names each method's kind (`control` or `connection`), params and result; it also
 has `notifications`, `errors` and `records` tables.
 
-API version **`1.0`** (`API_VERSION`). Features: `forwards`, `mounts`, `selftest`.
+API version **`1.1`** (`API_VERSION`). Features: `forwards`, `mounts`, `selftest`, `sync`.
+
+**1.1 only adds to 1.0** (design: [design/cloud-backend-vercel.md](design/cloud-backend-vercel.md) §3.6).
+A 1.1 server serves 1.0 clients, and every new field may be absent, which means what 1.0 did:
+
+| Added in 1.1 | Absent means |
+| --- | --- |
+| `delivery` and `ignore` on a mount of `sandbox.create` | `delivery: "live"`, nothing ignored |
+| Method `sandbox.sync` | |
+| `sync` on `sandbox.destroy` | `"required"` |
+| `mounts_live`, `mounts_synced` in `server.capabilities` | A 1.0 server: read `supports_host_dir_mounts` as `mounts_live`, and no synced mounts |
+| Feature `sync` in `server.hello` | No synced mounts, no `sandbox.sync`, no `sync` on destroy |
+| Error codes `SYNC_FAILED` (-32109) and `CONNECTION_LOST` (-32110) | |
+| `mounts_lost` on `sandbox.destroyed` | Nothing lost |
+| `backend` may be `vercel` | |
+
+A 1.0 server rejects fields it does not know, so a client sends `delivery`, `ignore`, `sync` and
+`sandbox.sync` only to a server whose `features` name `sync`. The types leave each of them off the
+wire at its default, so a 1.1 request that asks for nothing new is the 1.0 request, byte for byte.
+
+Every 1.1 server names the feature `sync`, on any backend: it means the server knows the fields
+above. Whether a synced mount is delivered is the backend's: `mounts_synced` in
+`server.capabilities` (today `true` on `vercel` only, where `mounts_live` is `false`). On a
+backend with live mounts a `synced` mount is `POLICY_UNENFORCEABLE`, `sandbox.sync` answers
+`{mounts: []}` and `sync` on a destroy changes nothing.
 
 ### Wire
 
@@ -807,7 +986,7 @@ sandboxes.
 
 | Params | Result |
 | --- | --- |
-| `client: string` (free form), `api_version: "major.minor"` | `server_version`, `api_version`, `features: string[]`, `backend` (`docker`, `libkrun` or `firecracker`), `limits` |
+| `client: string` (free form), `api_version: "major.minor"` | `server_version`, `api_version`, `features: string[]`, `backend` (`docker`, `libkrun`, `firecracker` or `vercel`), `limits` |
 
 `limits`: `max_connections`, `max_requests_in_flight`, `max_sandboxes`,
 `max_processes_per_sandbox`, `max_mounts`, `max_vcpu`, `max_memory_mb`, `max_pids`,
@@ -817,9 +996,10 @@ depends on the server's fd limit). `max_mounts` is the backend's real room: 4 on
 
 **Versions.** A server at `M.N` serves clients of major `M` and minor `N - 1` or later. Another
 major, an older minor or a malformed version is `-32009 UNSUPPORTED_VERSION {server, client}`,
-then close. A stopping server answers `SHUTTING_DOWN`. The TypeScript SDK also refuses a server
+then close. So a 1.1 server serves clients at 1.0 and later, and a 1.0 server serves a 1.1 client
+(which then uses only what `features` names). A stopping server answers `SHUTTING_DOWN`. The TypeScript SDK also refuses a server
 older than its own minimum and checks `features` before it uses mounts, forwards or the
-self-test.
+self-test, and `sync` before it sends a synced mount, `sandbox.sync` or `sync` on a destroy.
 
 A second `server.hello` on a control connection is `-32600`.
 
@@ -827,13 +1007,14 @@ A second `server.hello` on a control connection is `-32600`.
 
 | Method | Params | Result | Notes |
 | --- | --- | --- | --- |
-| `server.capabilities` | `template?` | `backend`, `hardware_isolated`, `multi_tenant_safe`, `supports_host_dir_mounts`, `supports_forwards`, `tree_kill` (`subreaper` \| `process_group`), `nproc_scope` (`host_uid` \| `sandbox`), `mount_identity_checked`, `max_mounts`, `selftest` | `selftest` is `{template, ok, reason, age_secs}` for the last self-test of that template **as the caller's uid:gid**, or `null`: no template named, or never run for this user. Read `null` as "isolation not proven". `tree_kill` says `subreaper` unless a live sandbox reported the fallback |
+| `server.capabilities` | `template?` | `backend`, `hardware_isolated`, `multi_tenant_safe`, `supports_host_dir_mounts`, `mounts_live`, `mounts_synced`, `supports_forwards`, `tree_kill` (`subreaper` \| `process_group`), `nproc_scope` (`host_uid` \| `sandbox`), `mount_identity_checked`, `max_mounts`, `selftest` | `selftest` is `{template, ok, reason, age_secs}` for the last self-test of that template **as the caller's uid:gid**, or `null`: no template named, or never run for this user. Read `null` as "isolation not proven". `tree_kill` says `subreaper` unless a live sandbox reported the fallback. `supports_host_dir_mounts`: `mounts` are served at all. `mounts_live` and `mounts_synced` (1.1) say which `delivery` is |
 | `server.selftest` | `template`, `max_age_secs?` | `SelftestReport`: `ok`, `reason`, `backend`, `template`, `started_at`, `duration_ms`, `lines[]` of `{id, status: pass \| fail \| inconclusive, required, detail, evidence}` | Runs as the caller's uid:gid. Returns the last report for that template and user when it is younger than `max_age_secs`; otherwise runs one (one at a time per template, at most 180 s). A run that cannot start is `ok: false` with no lines and a reason that starts "isolation not proven". An empty `template` means the server's `default_template` |
 | `sandbox.create` | `SandboxCreate` (below) | `SandboxInfo` | The creating connection serves the sandbox's forwards |
 | `sandbox.get` | `sandbox_id` | `SandboxInfo` | With fresh forward counters from the guest |
 | `sandbox.list` | `labels?` (all must match), `created_after?`, `created_before?` (RFC 3339) | `SandboxInfo[]` | The caller's sandboxes only. Forward counters are zero here; use `sandbox.get` |
-| `sandbox.set_ttl` | `sandbox_id`, `ttl_secs: u64 \| null` (required; `null`: no TTL) | `SandboxInfo` | 0 is `-32602`; above `max_ttl_secs` is `LIMIT_EXCEEDED` |
-| `sandbox.destroy` | `sandbox_id` | `{destroyed}` | `false`: already gone, or not the caller's |
+| `sandbox.set_ttl` | `sandbox_id`, `ttl_secs: u64 \| null` (required; `null`: no TTL) | `SandboxInfo` | 0 is `-32602`; above `max_ttl_secs` is `LIMIT_EXCEEDED`. On `vercel`, `null` is `POLICY_UNENFORCEABLE` (a provider session is never unbounded) and a longer TTL extends the provider session first |
+| `sandbox.destroy` | `sandbox_id`, `sync?: "required" \| "skip"` (1.1; default `required`) | `{destroyed}` | `false`: already gone, or not the caller's. `required` copies the read-write synced mounts back first; when that fails the answer is `SYNC_FAILED` and **the sandbox stays** until its TTL, because it holds the only copy. `skip` destroys without copying back. Without synced mounts `sync` changes nothing |
+| `sandbox.sync` (1.1) | `sandbox_id`, `paths?: string[]` (mount paths; absent: every read-write synced mount), `on_conflict?: "refuse" \| "overwrite"` (default `refuse`) | `{mounts: [{path, files, entries, bytes, status: "synced" \| "conflict" \| "failed", error}]}` | Copies synced mounts back to the host while the sandbox runs. One entry per mount, in mount order; mounts are independent, so one that failed does not undo another. `conflict`: the host folder changed since it was copied in, and nothing was written (`overwrite` forces it). `failed`: nothing was written, try again. `error` is `null` when `synced`. `path` is the mount's `path` as `SandboxInfo.mounts` shows it. One sync per sandbox at a time: a second is `CONFLICT` (also while a destroy copies back). A `paths` entry that is not a read-write synced mount of this sandbox (unknown, a `ro` mount, a live mount, not absolute) is `-32602`, and nothing is copied. A sandbox without synced mounts answers `{mounts: []}` |
 | `sandbox.destroy_by_label` | `labels` (not empty) | `{matched, destroyed, remaining: string[], empty}` | Within the caller's sandboxes: destroy every match, then look again. `empty` only when every destroy succeeded and the second look finds none |
 | `process.cancel` | `process_id`, `grace_ms?` (default 5000; 0 forces) | `{was_running, tree_clean}` | Answers when the tree is gone. A cancel for an id not yet open is remembered (60 s, at most 1024), and that spawn is answered `CANCELLED` |
 | `forward.serve` | `sandbox_id` | `{ports}` | This connection now serves the sandbox's forwards (after a reconnect or a client restart) |
@@ -845,17 +1026,18 @@ A second `server.hello` on a control connection is `-32600`.
 | --- | --- | --- |
 | `template` | required | Empty: the server's `default_template` |
 | `labels` | `{}` | At most 16. Key `[a-z0-9][a-z0-9._-]{0,62}`, not starting with `sandcrab.`; value at most 256 bytes |
-| `ttl_secs` | the server's `default_ttl_secs` | Absent: the default. `null`: no TTL. At most `max_ttl_secs` |
-| `mounts` | `[]` | `{path, mode: "ro" \| "rw"}`. At most `max_mounts`, none nested in another. `path` is absolute, resolved and the same on the host and in the sandbox; it must lie under an allowed root and contain no symlink |
+| `ttl_secs` | the server's `default_ttl_secs` | Absent: the default. `null`: no TTL (`POLICY_UNENFORCEABLE` on `vercel`). At most `max_ttl_secs`, which on `vercel` is capped by the provider's session limit |
+| `mounts` | `[]` | `{path, mode: "ro" \| "rw", delivery?, ignore?}`. At most `max_mounts`, none nested in another. `path` is absolute, resolved and the same on the host and in the sandbox; it must lie under an allowed root and contain no symlink. `delivery` (1.1): `"live"` (the default: shared with the sandbox) or `"synced"` (copied in at create, copied back by `sandbox.sync` and at destroy; a `ro` mount is never copied back). `live` on a backend without live mounts, or `synced` on one without sync, is `POLICY_UNENFORCEABLE`: the server never picks the other one. `ignore` (1.1, only with `synced`): glob patterns relative to the mount root, copied neither in nor back; a trailing `/` means the directory and everything in it |
 | `network` | `"disabled"` | Or `"unrestricted"` |
 | `forwards` | `[]` | `{guest_port, max_connections?}`, at most 16. `max_connections` defaults to 64 |
-| `user` | the peer's uid:gid | `"uid:gid"`. Another uid or gid needs the server's `allow_sandbox_uids` / `allow_sandbox_gids`; uid or gid 0 needs `allow_root_user`. Refusal: `POLICY_UNENFORCEABLE` |
+| `user` | the peer's uid:gid | `"uid:gid"`. Another uid or gid needs the server's `allow_sandbox_uids` / `allow_sandbox_gids`; uid or gid 0 needs `allow_root_user`. Refusal: `POLICY_UNENFORCEABLE`. On a backend that only syncs (`mounts_live: false`) the default is the backend's own sandbox user, not the peer's, and only the rule for 0 applies: no host file is written as the sandbox user |
 | `resources` | the template's | `vcpu`, `memory_mb`, `disk_mb`, `pids_max`, `nofile`. Above a server limit: `LIMIT_EXCEEDED {what, limit}` |
 | `tmp_exec` | `false` | Drop `noexec` from `/tmp` |
 | `tmp_size_mb` | 256 | Size of `/tmp` (counts against the sandbox's memory) |
 
 `SandboxInfo`: `sandbox_id` (a UUID), `template`, `labels`, `state` (`running` \|
-`destroying`), `created_at`, `expires_at` (RFC 3339 or `null`), `backend`, `mounts`,
+`destroying`), `created_at`, `expires_at` (RFC 3339 or `null`), `backend`, `mounts` (as
+created; `delivery` and `ignore` appear only on a synced mount),
 `forwards[]` of `{guest_port, accepted, refused: {no_listener, cap, unclaimed, rejected}}`,
 `forwards_served`.
 
@@ -917,7 +1099,7 @@ The server never connects to anything on a client's say-so.
 | Notification | Params | Sent |
 | --- | --- | --- |
 | `forward.incoming` | `{conn_id, sandbox_id, guest_port}` | On the control connection that serves the sandbox's forwards |
-| `sandbox.destroyed` | `{sandbox_id, reason: "destroyed" \| "ttl" \| "backend_exit"}` | To every control connection of the owner uid, after `sandbox.destroy`, `sandbox.destroy_by_label` (`destroyed`) and a TTL expiry (`ttl`, noticed within about a second). **`backend_exit` is never sent**: a sandbox whose container or VM died stays listed until it is destroyed. A race can send one twice |
+| `sandbox.destroyed` | `{sandbox_id, reason: "destroyed" \| "ttl" \| "backend_exit", mounts_lost?: [{path}]}` | To every control connection of the owner uid, after `sandbox.destroy`, `sandbox.destroy_by_label` (`destroyed`) and a TTL expiry (`ttl`, noticed within about a second). `backend_exit`: the backend no longer runs the sandbox and the server removed it. It is sent on `vercel` only (the provider ended or stopped the session), when a call into the sandbox finds out: a `sandbox.destroy` (which then answers `{destroyed: true}`), a `process.cancel`, or the server's own check of a sandbox whose connection is down, so it can come a minute after the fact. On Docker and libkrun it is never sent: a sandbox whose container or VM died stays listed until it is destroyed. A race can send one twice. `mounts_lost` (1.1): the read-write synced mounts whose changes went with the sandbox (`ttl`: the copy back at the expiry failed; `backend_exit`: nothing was left to copy from), each by the mount's `path`; the host folder is intact and as old as the last sync. Absent: nothing lost |
 | `server.shutdown` | `{grace_ms}` (5000) | To every control connection, when the server starts to stop. Then processes are cancelled with that grace and every sandbox is destroyed |
 
 ### Error codes
@@ -931,12 +1113,24 @@ The server never connects to anything on a client's say-so.
 | -32102 | `SANDBOX_NOT_FOUND` | No such sandbox (or not the caller's) | `{sandbox_id}` |
 | -32103 | `MOUNT_NOT_ALLOWED` | Outside the allowed roots, nested, through a symlink, over the cap, touching the server's own directories, or (libkrun) over a guest system directory | `{path, reason, cap?}` |
 | -32104 | `LIMIT_EXCEEDED` | A server limit: sandboxes, processes, connections, a resource, `ttl_secs` | `{what, limit}` |
-| -32105 | `POLICY_UNENFORCEABLE` | The backend cannot enforce what was asked (forwards on Firecracker), or a sandbox user the config does not allow | `{detail}` |
+| -32105 | `POLICY_UNENFORCEABLE` | The backend cannot enforce what was asked (forwards on Firecracker or vercel, a live mount or no TTL on vercel, a synced mount on a backend with live mounts), or a sandbox user the config does not allow | `{detail}` |
 | -32106 | `TEMPLATE_ERROR` | Template not found, unpinned, or its pin does not match | `{kind: not_found \| unpinned \| pin_mismatch, template}` |
 | -32107 | `SHUTTING_DOWN` | The server is stopping | `{}` |
-| -32108 | `CONFLICT` | A `process_id` in use by a live process | `{detail}` |
+| -32108 | `CONFLICT` | A `process_id` in use by a live process; a `sandbox.sync` while another runs for that sandbox | `{detail}` |
+| -32109 | `SYNC_FAILED` | (1.1) A synced mount could not be copied in (the create fails, nothing is left) or back (`sandbox.destroy`: the sandbox stays). The host folder is untouched | `{detail}` |
+| -32110 | `CONNECTION_LOST` | (1.1) The server's connection to the sandbox dropped while the call was in flight. **The call may have run**; the server did not send it again. Unlike `UNAVAILABLE`, do not retry blindly | `{detail, may_have_run: true}` |
 | -32009 | `UNSUPPORTED_VERSION` | `server.hello` with an `api_version` the server does not serve | `{server, client}` |
 | -32008 | `UNAUTHORIZED` | The peer's uid is not allowed. One frame (`id: null`), then close | `{}` |
+
+There is no `SYNC_CONFLICT` code. A mount whose host folder changed is the status `conflict` of
+that mount in the `sandbox.sync` result, and a second sync at once is `CONFLICT`.
+
+Where the two 1.1 codes come from, as the server is built:
+
+| Code | Answers |
+| --- | --- |
+| `SYNC_FAILED` | `sandbox.create` (a copy in failed: nothing is left) and `sandbox.destroy` with `sync: "required"` (a copy back failed or met a changed host folder: the sandbox stays). Never `sandbox.sync`: there a mount that fails is `status: "failed"` in the result. A mount over a `[sync]` limit at create is `-32602`, before anything is created |
+| `CONNECTION_LOST` | `process.cancel` only: the one client call that travels on the server's control connection to the sandbox. **`process.spawn` never answers it.** A spawn opens a connection of its own: when that cannot be opened the answer is `UNAVAILABLE` (nothing ran); when it drops before the ack the server closes the process connection without an answer; when it drops after the ack the record stream ends without `EXIT` (the SDK's `lost`). `sandbox.sync` and `sandbox.destroy` use connections of their own too, and report a drop per mount or as `SYNC_FAILED` |
 
 Two codes share the name `LIMIT_EXCEEDED`: the server's `-32104` and `crabd`'s `-32011` (the
 guest's process limit, passed through `process.spawn`). Compare the number, not the name.

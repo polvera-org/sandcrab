@@ -21,8 +21,10 @@ pub mod pins;
 pub mod policy;
 pub mod private_dir;
 pub mod process;
+pub mod reconnect;
 pub mod registry;
 pub mod sandbox;
+pub mod sync;
 pub mod template;
 #[cfg(any(test, feature = "test-util"))]
 pub mod testing;
@@ -32,8 +34,8 @@ pub mod workspace;
 
 pub use auth::{AuthConnector, DEFAULT_AUTH_HANDSHAKE_TIMEOUT, generate_auth_token};
 pub use backend::{
-    BackendCapabilities, BackendKind, NprocScope, RequestedOptions, ResolvedSpec, RuntimeBackend,
-    SandboxHandle,
+    BackendCapabilities, BackendKind, BackendStatus, NprocScope, Reconnect, RequestedOptions,
+    ResolvedSpec, RuntimeBackend, SandboxHandle, StatusProbe,
 };
 pub use client::{
     AsyncStream, BoxedStream, CALL_TIMEOUT_GRACE, Connector, CrabdClient, DEFAULT_CALL_TIMEOUT,
@@ -62,6 +64,7 @@ pub use process::{
     DEFAULT_PROCESS_OPEN_TIMEOUT, ProcessEvent, ProcessOutput, ProcessStdin, ProcessStream,
     ProcessTable, open_process,
 };
+pub use reconnect::{ControlClient, ControlHealth, ReconnectPolicy};
 pub use registry::{
     DEFAULT_READ_LIMIT, FileEntry, FileKind, HostWriteOptions, STATE_ROOT_ENV, WorkspaceLease,
     WorkspaceRegistry, default_state_root, verify_workspace_root,
@@ -69,6 +72,11 @@ pub use registry::{
 pub use sandbox::{
     DEFAULT_TTL_SECS, MAX_LABEL_VALUE_LEN, MAX_LABELS, SandboxConfig, SandboxId,
     validate_label_key, validate_labels,
+};
+pub use sync::{
+    DestroyOptions, DestroySync, LostMount, MountSyncReport, OnConflict, SyncConfig, SyncEngine,
+    SyncOutOptions, SyncReport, SyncStats, SyncStatus, SyncTarget, SyncedMountInfo,
+    TreeFingerprint,
 };
 pub use template::{
     ImageArch, ImageVerifier, PinStatus, ResourceLimits, Template, TemplateManifest, TemplateMeta,
@@ -80,8 +88,8 @@ pub use tunnel::{
     ForwarderConfig, MAX_PUBLISHED_PORTS, PortForwarder, PortForwards, StopSignal, validate_ports,
 };
 pub use workspace::{
-    MountMode, RootIdentity, SafeRelPath, Workspace, WorkspaceBacking, WorkspaceId, WorkspaceMount,
-    WorkspaceRef, WorkspaceState, validate_workspace_name,
+    MountDelivery, MountMode, RootIdentity, SafeRelPath, SyncSpec, Workspace, WorkspaceBacking,
+    WorkspaceId, WorkspaceMount, WorkspaceRef, WorkspaceState, validate_workspace_name,
 };
 
 /// Where `scripts/build-crabd.sh` puts the static `crabd` for the host arch:

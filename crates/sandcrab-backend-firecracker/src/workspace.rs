@@ -1,27 +1,30 @@
 //! Workspace drives (design §5): the host directory stays the source of truth.
 //!
 //! - **Attach** ([`build_image`]): pack the host tree into a `sandcrab-tar-v1`-style tar
-//!   ([`pack_dir`]: symlinks stored not followed, special files skipped, setuid/setgid
-//!   dropped, ownership normalised to the guest user) and `mke2fs -d` it into an ext4 image.
+//!   ([`pack_dir`], the shared packer of `sandcrab-archive`: symlinks stored not followed,
+//!   special files skipped, setuid/setgid dropped, ownership normalised to the guest user)
+//!   and `mke2fs -d` it into an ext4 image.
 //!   Read-only images are cached per (generation, tree fingerprint, owner)
 //!   ([`cached_ro_image`]) and shared by every sandbox that mounts that generation.
 //! - **Sync-back** ([`receive_export`] + [`commit`]): the guest streams the rw tree back over
 //!   vsock; [`sandcrab_core::archive::unpack_safe`] writes it into an empty staging dir, then
 //!   it is committed: a `ManagedDir` by an atomic directory swap, a `HostDir` by an in-place
-//!   mirror-apply (non-atomic; documented).
+//!   mirror-apply (non-atomic; documented). Staging, commit and mirror-apply are the shared
+//!   code of [`sandcrab_core::sync`], re-exported here under the names this backend used.
 //!
 //! Everything here is blocking; callers use `spawn_blocking`.
 
-use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use sandcrab_core::archive::{UnpackLimits, UnpackStats, unpack_safe};
-use sandcrab_core::{Result, SandboxError, WorkspaceBacking};
-use sandcrab_protocol::init::archive::{DIR_PERMISSION_MASK, PERMISSION_MASK};
+use sandcrab_core::archive::{PackOptions, UnpackLimits, UnpackStats, pack_tree_with, unpack_safe};
+pub use sandcrab_core::sync::{
+    commit, fresh_staging, mirror_apply, mirror_apply_ignoring, staging_dir,
+};
+use sandcrab_core::{Result, SandboxError};
 use sha2::{Digest, Sha256};
 
 use crate::rootfs::mkfs::{self, MkfsParams, MkfsStrategy};
@@ -48,128 +51,40 @@ impl PackStats {
     }
 }
 
-/// Pack the tree under `root` (not included itself) into a tar on `w`, with every entry
-/// owned by `owner`. Never follows symlinks; stays on `root`'s filesystem; deterministic
-/// (byte-ordered pre-order walk).
-pub fn pack_dir<W: Write>(root: &Path, owner: (u32, u32), w: W) -> io::Result<PackStats> {
-    let root_md = fs::symlink_metadata(root)?;
-    if !root_md.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} is not a directory", root.display()),
-        ));
-    }
-    let dev = root_md.dev();
-    let mut stats = PackStats::default();
-    let mut tar = tar::Builder::new(w);
-    tar.mode(tar::HeaderMode::Complete);
-    let mut stack: Vec<(PathBuf, PathBuf)> = Vec::new();
-    push_children(root, Path::new(""), &mut stack)?;
-    while let Some((rel, abs)) = stack.pop() {
-        let md = match fs::symlink_metadata(&abs) {
-            Ok(md) => md,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        if md.dev() != dev {
-            stats.skipped += 1;
-            continue;
-        }
-        let ft = md.file_type();
-        let mut h = tar::Header::new_gnu();
-        h.set_uid(u64::from(owner.0));
-        h.set_gid(u64::from(owner.1));
-        h.set_mtime(u64::try_from(md.mtime()).unwrap_or(0));
-        if ft.is_dir() {
-            h.set_entry_type(tar::EntryType::Directory);
-            h.set_mode(md.mode() & DIR_PERMISSION_MASK);
-            h.set_size(0);
-            tar.append_data(&mut h, &rel, io::empty())?;
-            stats.dirs += 1;
-            match push_children(&abs, &rel, &mut stack) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        } else if ft.is_symlink() {
-            let target = match fs::read_link(&abs) {
-                Ok(t) => t,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            h.set_entry_type(tar::EntryType::Symlink);
-            h.set_mode(0o777);
-            h.set_size(0);
-            tar.append_link(&mut h, &rel, &target)?;
-            stats.symlinks += 1;
-        } else if ft.is_file() {
-            let file = match File::open(&abs) {
-                Ok(f) => f,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            let size = md.len();
-            h.set_entry_type(tar::EntryType::Regular);
-            h.set_mode(md.mode() & PERMISSION_MASK);
-            h.set_size(size);
-            // Exactly `size` bytes even if the file changes underneath (zero-pad / truncate).
-            let reader = file.take(size).chain(io::repeat(0)).take(size);
-            tar.append_data(&mut h, &rel, reader)?;
-            stats.files += 1;
-            stats.bytes += size;
-        } else {
-            stats.skipped += 1;
+impl From<sandcrab_core::archive::PackStats> for PackStats {
+    fn from(s: sandcrab_core::archive::PackStats) -> Self {
+        Self {
+            dirs: s.dirs,
+            files: s.files,
+            symlinks: s.symlinks,
+            bytes: s.bytes,
+            skipped: s.skipped_special + s.skipped_other_fs,
         }
     }
-    tar.into_inner()?.flush()?;
-    Ok(stats)
 }
 
-fn push_children(abs: &Path, rel: &Path, stack: &mut Vec<(PathBuf, PathBuf)>) -> io::Result<()> {
-    let mut names: Vec<_> = fs::read_dir(abs)?
-        .map(|e| e.map(|e| e.file_name()))
-        .collect::<io::Result<_>>()?;
-    names.sort();
-    for name in names.into_iter().rev() {
-        stack.push((rel.join(&name), abs.join(&name)));
-    }
-    Ok(())
+/// Pack the tree under `root` (not included itself) into a tar on `w`, with every entry
+/// owned by `owner`. Never follows symlinks; stays on `root`'s filesystem; deterministic
+/// (byte-ordered pre-order walk). This is the shared packer (`sandcrab-archive`) with an
+/// owner; unlike a guest export it keeps a `lost+found` at the root, which on the host is
+/// ordinary content.
+pub fn pack_dir<W: Write>(root: &Path, owner: (u32, u32), w: W) -> io::Result<PackStats> {
+    let opts = PackOptions {
+        owner: Some(owner),
+        include_root_lost_found: true,
+        ..PackOptions::default()
+    };
+    pack_tree_with(root, &opts, w).map(Into::into)
 }
 
 /// Cheap change detector for a tree: entry count, total size, newest mtime/ctime (ns),
-/// hashed. Catches out-of-band edits of a `HostDir` between generations.
+/// hashed. Catches out-of-band edits of a `HostDir` between generations. The walk is
+/// [`sandcrab_core::sync::fingerprint`]; the hash of its text form is the cache key this
+/// backend has always used.
 pub fn fingerprint(root: &Path) -> io::Result<String> {
-    let mut count = 0u64;
-    let mut size = 0u64;
-    let mut max_m = i128::MIN;
-    let mut max_c = i128::MIN;
-    let dev = fs::symlink_metadata(root)?.dev();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let md = fs::symlink_metadata(&dir)?;
-        max_m = max_m.max(i128::from(md.mtime()) * 1_000_000_000 + i128::from(md.mtime_nsec()));
-        max_c = max_c.max(i128::from(md.ctime()) * 1_000_000_000 + i128::from(md.ctime_nsec()));
-        for e in fs::read_dir(&dir)? {
-            let e = e?;
-            let md = match fs::symlink_metadata(e.path()) {
-                Ok(md) => md,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(err),
-            };
-            if md.dev() != dev {
-                continue;
-            }
-            count += 1;
-            size += md.len();
-            max_m = max_m.max(i128::from(md.mtime()) * 1_000_000_000 + i128::from(md.mtime_nsec()));
-            max_c = max_c.max(i128::from(md.ctime()) * 1_000_000_000 + i128::from(md.ctime_nsec()));
-            if md.is_dir() {
-                stack.push(e.path());
-            }
-        }
-    }
+    let fp = sandcrab_core::sync::fingerprint(root)?;
     let mut h = Sha256::new();
-    h.update(format!("{count}:{size}:{max_m}:{max_c}"));
+    h.update(fp.to_string());
     Ok(crate::hash::to_hex(&h.finalize())[..16].to_owned())
 }
 
@@ -397,179 +312,6 @@ pub fn receive_export<R: Read>(r: R, staging: &Path, limits: &UnpackLimits) -> R
     unpack_safe(r, staging, limits)
 }
 
-/// Where to stage the sync-back of a workspace so that [`commit`] is cheap: next to a
-/// managed data dir (same filesystem → atomic swap), else under the sandbox run dir.
-#[must_use]
-pub fn staging_dir(
-    backing: &WorkspaceBacking,
-    host_path: &Path,
-    run_dir: &Path,
-    tag: &str,
-) -> PathBuf {
-    match backing {
-        WorkspaceBacking::ManagedDir(_) => {
-            let parent = host_path.parent().unwrap_or(run_dir);
-            parent.join(format!(".sc-staging-{tag}"))
-        }
-        _ => run_dir.join(format!("staging-{tag}")),
-    }
-}
-
-/// Create an empty private staging dir (removing a stale one first).
-pub fn fresh_staging(path: &Path) -> Result<()> {
-    if fs::symlink_metadata(path).is_ok() {
-        fs::remove_dir_all(path).map_err(|e| io_at(path, e))?;
-    }
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(path)
-        .map_err(|e| io_at(path, e))
-}
-
-/// Commit `staging` as the new content of `target`.
-///
-/// - `ManagedDir`: swap the directories (`RENAME_EXCHANGE` where available, else two
-///   renames), keeping `target`'s mode, then delete the old tree.
-/// - `HostDir`: mirror-apply in place (entries absent from staging are deleted; files and
-///   symlinks are replaced by rename, or copied across filesystems). Not atomic: a crash
-///   mid-apply leaves a mix, which is the documented V1 trade-off for user directories.
-pub fn commit(backing: &WorkspaceBacking, staging: &Path, target: &Path) -> Result<()> {
-    match backing {
-        WorkspaceBacking::ManagedDir(_) => swap_dirs(staging, target),
-        WorkspaceBacking::HostDir(_) => {
-            mirror_apply(staging, target).map_err(|e| {
-                SandboxError::Workspace(format!(
-                    "applying sync-back to {} failed midway: {e}",
-                    target.display()
-                ))
-            })?;
-            let _ = fs::remove_dir_all(staging);
-            Ok(())
-        }
-        WorkspaceBacking::BlockVolume(_) => Err(SandboxError::Unimplemented(
-            "sync-back of a block volume (its image is the data)",
-        )),
-    }
-}
-
-fn swap_dirs(staging: &Path, target: &Path) -> Result<()> {
-    let mode = fs::metadata(target).map_err(|e| io_at(target, e))?.mode() & 0o7777;
-    fs::set_permissions(staging, fs::Permissions::from_mode(mode))
-        .map_err(|e| io_at(staging, e))?;
-    if exchange(staging, target).is_ok() {
-        // `staging` now holds the old tree.
-        let _ = fs::remove_dir_all(staging);
-        return Ok(());
-    }
-    let old = target.with_file_name(format!(
-        ".sc-old-{}",
-        target
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    ));
-    let _ = fs::remove_dir_all(&old);
-    fs::rename(target, &old).map_err(|e| io_at(target, e))?;
-    if let Err(e) = fs::rename(staging, target) {
-        let _ = fs::rename(&old, target);
-        return Err(io_at(target, e));
-    }
-    let _ = fs::remove_dir_all(&old);
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn exchange(a: &Path, b: &Path) -> io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE).map_err(io::Error::from)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn exchange(_a: &Path, _b: &Path) -> io::Result<()> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
-}
-
-/// Make `target` mirror `staging`. Never follows symlinks in either tree: every lookup is
-/// `lstat`, a symlink or file in the way of a directory is removed first, and recursion only
-/// enters real directories.
-pub fn mirror_apply(staging: &Path, target: &Path) -> io::Result<()> {
-    let names: BTreeSet<_> = fs::read_dir(staging)?
-        .map(|e| e.map(|e| e.file_name()))
-        .collect::<io::Result<_>>()?;
-    // 1. Delete what the guest deleted.
-    for e in fs::read_dir(target)? {
-        let e = e?;
-        if !names.contains(&e.file_name()) {
-            remove_any(&e.path())?;
-        }
-    }
-    // 2. Add / replace.
-    for name in &names {
-        let s = staging.join(name);
-        let t = target.join(name);
-        let smd = fs::symlink_metadata(&s)?;
-        let tmd = fs::symlink_metadata(&t).ok();
-        if smd.is_dir() {
-            match tmd {
-                Some(md) if md.is_dir() => {}
-                Some(_) => {
-                    fs::remove_file(&t)?;
-                    fs::create_dir(&t)?;
-                }
-                None => fs::create_dir(&t)?,
-            }
-            mirror_apply(&s, &t)?;
-            fs::set_permissions(
-                &t,
-                fs::Permissions::from_mode(smd.mode() & DIR_PERMISSION_MASK),
-            )?;
-        } else {
-            if tmd.is_some_and(|md| md.is_dir()) {
-                fs::remove_dir_all(&t)?;
-            }
-            match fs::rename(&s, &t) {
-                Ok(()) => {}
-                Err(e) if e.raw_os_error() == Some(18) /* EXDEV */ => copy_entry(&s, &t, &smd)?,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    Ok(())
-}
-
-fn copy_entry(s: &Path, t: &Path, smd: &fs::Metadata) -> io::Result<()> {
-    let tmp = t.with_file_name(format!(
-        ".sc-tmp-{}",
-        t.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    ));
-    let _ = fs::remove_file(&tmp);
-    if smd.file_type().is_symlink() {
-        std::os::unix::fs::symlink(fs::read_link(s)?, &tmp)?;
-    } else {
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        io::copy(&mut File::open(s)?, &mut out)?;
-        out.set_permissions(fs::Permissions::from_mode(smd.mode() & PERMISSION_MASK))?;
-        if let Ok(m) = smd.modified() {
-            let _ = out.set_modified(m);
-        }
-    }
-    fs::rename(&tmp, t)
-}
-
-fn remove_any(p: &Path) -> io::Result<()> {
-    let md = fs::symlink_metadata(p)?;
-    if md.is_dir() {
-        fs::remove_dir_all(p)
-    } else {
-        fs::remove_file(p)
-    }
-}
-
 pub(crate) fn create_private_dir_all(p: &Path) -> Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
@@ -667,7 +409,7 @@ fn backend(message: String) -> SandboxError {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{MetadataExt, symlink};
     use std::process::Command;
 
     use super::*;
@@ -898,93 +640,5 @@ mod tests {
         assert!(a == fs::read(&dest).unwrap(), "copy is byte-identical");
         let dest2 = dir.path().join("scratch2.ext4");
         scratch_drive(dir.path(), 512, &dest2).unwrap();
-    }
-
-    #[test]
-    fn mirror_apply_semantics() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("host");
-        let staging = dir.path().join("staging");
-        let outside = dir.path().join("outside");
-        fs::create_dir_all(target.join("gone/deep")).unwrap();
-        fs::create_dir_all(target.join("keep")).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(target.join("gone/deep/x"), "x").unwrap();
-        fs::write(target.join("keep/old.txt"), "old").unwrap();
-        fs::write(target.join("file-becomes-dir"), "f").unwrap();
-        fs::create_dir(target.join("dir-becomes-file")).unwrap();
-        // A host symlink where the guest now has a directory must be replaced, never
-        // followed.
-        symlink(&outside, target.join("link")).unwrap();
-
-        fs::create_dir_all(staging.join("keep")).unwrap();
-        fs::write(staging.join("keep/old.txt"), "new").unwrap();
-        fs::write(staging.join("keep/added.txt"), "added").unwrap();
-        fs::create_dir(staging.join("file-becomes-dir")).unwrap();
-        fs::write(staging.join("dir-becomes-file"), "now a file").unwrap();
-        fs::create_dir(staging.join("link")).unwrap();
-        fs::write(staging.join("link/inside"), "safe").unwrap();
-        symlink("../elsewhere", staging.join("guest-link")).unwrap();
-
-        commit(
-            &WorkspaceBacking::HostDir(target.clone()),
-            &staging,
-            &target,
-        )
-        .unwrap();
-        assert!(!target.join("gone").exists());
-        assert_eq!(
-            fs::read_to_string(target.join("keep/old.txt")).unwrap(),
-            "new"
-        );
-        assert_eq!(
-            fs::read_to_string(target.join("keep/added.txt")).unwrap(),
-            "added"
-        );
-        assert!(target.join("file-becomes-dir").is_dir());
-        assert_eq!(
-            fs::read_to_string(target.join("dir-becomes-file")).unwrap(),
-            "now a file"
-        );
-        assert!(fs::symlink_metadata(target.join("link")).unwrap().is_dir());
-        assert_eq!(
-            fs::read_dir(&outside).unwrap().count(),
-            0,
-            "symlink not followed"
-        );
-        assert_eq!(
-            fs::read_link(target.join("guest-link")).unwrap(),
-            Path::new("../elsewhere")
-        );
-        assert!(!staging.exists());
-    }
-
-    #[test]
-    fn managed_commit_swaps() {
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("data");
-        fs::create_dir(&data).unwrap();
-        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(data.join("old"), "1").unwrap();
-        let staging = staging_dir(
-            &WorkspaceBacking::ManagedDir(data.clone()),
-            &data,
-            Path::new("/nonexistent"),
-            "sb-0",
-        );
-        assert_eq!(staging, dir.path().join(".sc-staging-sb-0"));
-        fresh_staging(&staging).unwrap();
-        fs::write(staging.join("new"), "2").unwrap();
-        commit(&WorkspaceBacking::ManagedDir(data.clone()), &staging, &data).unwrap();
-        assert!(!data.join("old").exists());
-        assert_eq!(fs::read_to_string(data.join("new")).unwrap(), "2");
-        assert_eq!(fs::metadata(&data).unwrap().mode() & 0o777, 0o700);
-        assert!(!staging.exists());
-        let names: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name())
-            .collect();
-        assert_eq!(names, ["data"]);
     }
 }

@@ -8,6 +8,8 @@
 //! tests run in both places.
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -236,11 +238,11 @@ async fn first_line(s: &mut UnixStream) -> String {
 }
 
 #[tokio::test]
-async fn hello_reports_0_3_features_and_refuses_0_2() {
+async fn hello_reports_features_and_refuses_another_version() {
     let t = target().await;
-    let r = call(&t, "hello", json!({"protocol_version": "0.3"})).await;
+    let r = call(&t, "hello", json!({"protocol_version": "0.4"})).await;
     let v = result_of(&r);
-    assert_eq!(v["protocol_version"], "0.3");
+    assert_eq!(v["protocol_version"], "0.4");
     let features: Vec<String> = serde_json::from_value(v["features"].clone()).unwrap();
     assert!(
         features.contains(&"process.open".to_owned()),
@@ -257,10 +259,21 @@ async fn hello_reports_0_3_features_and_refuses_0_2() {
             .contains(&json!("process.open"))
     );
 
-    let r = call(&t, "hello", json!({"protocol_version": "0.2"})).await;
+    // The start id is the same on every connection of one daemon.
+    let id = v["start_id"].as_str().expect("start_id").to_owned();
+    assert!(!id.is_empty());
+    let again = call(&t, "hello", json!({})).await;
+    assert_eq!(result_of(&again)["start_id"], json!(id));
+    // The sync verbs are served (beneath `--sync-root` paths only).
+    assert!(
+        features.contains(&"workspace.sync".to_owned()),
+        "{features:?}"
+    );
+
+    let r = call(&t, "hello", json!({"protocol_version": "0.3"})).await;
     let (code, data) = error_of(&r);
     assert_eq!(code, codes::UNSUPPORTED_VERSION);
-    assert_eq!(data, json!({"crabd": "0.3", "host": "0.2"}));
+    assert_eq!(data, json!({"crabd": "0.4", "host": "0.3"}));
     // Without a version it is still answered.
     result_of(&call(&t, "hello", json!({})).await);
 }
@@ -676,6 +689,29 @@ async fn tcp_and_relay_connections_hand_over_too() {
         let connect = || async move { tokio::net::TcpStream::connect(addr).await.unwrap() };
         handover_checks(&unix, connect, label).await;
     }
+}
+
+/// And for WebSocket connections (`crabd serve --ws`): the supervisor gets the inner end of
+/// a socket pair and the pump in `crabd serve` carries its records.
+#[tokio::test]
+async fn ws_connections_hand_over_too() {
+    use sandcrab_protocol::{AUTH_TOKEN_BYTES, AuthToken};
+    if std::env::var_os(SOCKET_ENV).is_some() {
+        return;
+    }
+    let unix = target().await;
+    let token = AuthToken::from_bytes(&[0x42; AUTH_TOKEN_BYTES]);
+    let mut config = ServerConfig::new(ListenAddr::Ws("127.0.0.1:0".into()));
+    config.auth = Some(sandcrab_guest::AuthConfig::new(token.clone()));
+    config.supervisor.exe = env!("CARGO_BIN_EXE_crabd").into();
+    let server = Server::bind(config, Arc::new(ToolContext::new("/tmp")))
+        .await
+        .unwrap();
+    let addr = server.tcp_addr().unwrap();
+    tokio::spawn(server.run(std::future::pending()));
+    let token = &token;
+    let connect = || async move { common::connect(addr, token).await };
+    handover_checks(&unix, connect, "ws").await;
 }
 
 /// The same on vsock. Needs the `vsock_loopback` transport (CID 1):
