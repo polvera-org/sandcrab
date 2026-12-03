@@ -440,6 +440,9 @@ impl VercelBackend {
             .clone();
 
         let user = spec.user.unwrap_or(self.config.sandbox_user);
+        self.config
+            .check_user(user)
+            .map_err(|why| refused(format!("sandbox user {user}: {why}")))?;
         let tags: BTreeMap<String, String> = [
             (TAG_MANAGED.to_owned(), "1".to_owned()),
             (TAG_INSTANCE.to_owned(), self.instance.to_string()),

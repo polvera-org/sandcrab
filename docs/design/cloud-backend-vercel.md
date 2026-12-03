@@ -361,6 +361,9 @@ region = "iad1"
 crabd_port = 7070
 max_session_secs = 86400                    # the plan's session limit; caps limits.max_ttl_secs
 default_vcpu = 2
+sandbox_user = "1001:1001"                  # who crabd serve and every tool run as
+command_user_uid = 1000                     # the provider's command user, who has sudo
+allow_command_user = false                  # may a sandbox run as that user (review L1)
 # crabd = "upload"                          # development only
 
 [vercel.images]
