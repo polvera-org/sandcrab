@@ -28,8 +28,9 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use sandcrab_core::UserSpec;
+use sandcrab_core::{ReconnectPolicy, UserSpec};
 use serde::Deserialize;
 
 use crate::error::{Result, VercelError};
@@ -253,6 +254,12 @@ pub struct VercelConfig {
     /// Another API endpoint: `https://…`, or `http://` on loopback (the fake provider).
     #[serde(default)]
     pub api_base: Option<String>,
+    /// Tests only: how long a dropped control connection is retried before the provider is
+    /// asked whether the sandbox still runs (default 30 s). Refused unless `api_base` is
+    /// `http://` on loopback, which only a fake provider is: against the real one a short
+    /// budget would give up sandboxes, and the work in them, over a brief network fault.
+    #[serde(default)]
+    pub reconnect_budget_secs: Option<u64>,
     #[serde(default)]
     pub limits: Limits,
 }
@@ -330,6 +337,7 @@ impl VercelConfig {
             crabd_sha256: None,
             images: BTreeMap::new(),
             api_base: None,
+            reconnect_budget_secs: None,
             limits: Limits::default(),
         }
     }
@@ -370,9 +378,37 @@ impl VercelConfig {
                 return bad("images: an empty template name".into());
             }
         }
-        self.api_base()?;
+        let api_base = self.api_base()?;
+        if let Some(secs) = self.reconnect_budget_secs {
+            if !api_base.starts_with("http://") {
+                return bad(
+                    "reconnect_budget_secs is for tests: it is only accepted with an http:// api_base on loopback (a fake provider)"
+                        .into(),
+                );
+            }
+            if secs == 0 {
+                return bad("reconnect_budget_secs must not be 0".into());
+            }
+        }
         self.crabd_source()?;
         self.limits.validate()
+    }
+
+    /// How a dropped control connection is opened again: the default, or the same backoff
+    /// inside `reconnect_budget_secs`.
+    #[must_use]
+    pub fn reconnect_policy(&self) -> ReconnectPolicy {
+        match self.reconnect_budget_secs {
+            Some(secs) => {
+                let budget = Duration::from_secs(secs);
+                ReconnectPolicy::new(
+                    ReconnectPolicy::DEFAULT_INITIAL_BACKOFF,
+                    ReconnectPolicy::DEFAULT_MAX_BACKOFF.min(budget),
+                    budget,
+                )
+            }
+            None => ReconnectPolicy::default(),
+        }
     }
 
     /// The API base to call, checked.
@@ -482,6 +518,36 @@ mod tests {
         std::fs::write(&path, content).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         path
+    }
+
+    #[test]
+    fn the_reconnect_budget_is_only_accepted_with_a_fake_provider() {
+        let mut cfg = VercelConfig::new("team_abc", "prj_abc");
+        assert_eq!(
+            cfg.reconnect_policy().budget,
+            ReconnectPolicy::DEFAULT_BUDGET
+        );
+        cfg.reconnect_budget_secs = Some(2);
+        // The real provider, and any other https endpoint: refused.
+        let e = cfg.validate().unwrap_err().to_string();
+        assert!(e.contains("reconnect_budget_secs is for tests"), "{e}");
+        cfg.api_base = Some("https://vercel.example".into());
+        assert!(cfg.validate().is_err());
+
+        cfg.api_base = Some("http://127.0.0.1:4010".into());
+        cfg.validate().unwrap();
+        let policy = cfg.reconnect_policy();
+        assert_eq!(policy.budget, Duration::from_secs(2));
+        assert_eq!(policy.max_backoff, Duration::from_secs(2));
+        cfg.reconnect_budget_secs = Some(0);
+        assert!(cfg.validate().is_err());
+
+        let cfg: VercelConfig = toml::from_str(
+            "team_id = \"t\"\nproject_id = \"p\"\napi_base = \"http://localhost:1\"\nreconnect_budget_secs = 1\n",
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.reconnect_budget_secs, Some(1));
     }
 
     #[test]

@@ -251,10 +251,17 @@ steps:
     title: "TypeScript e2e through sandcrab server on the fake provider in CI (create with synced mounts, edit in the sandbox, sync, destroy, connection loss), and the same file on demand against the real provider"
     depends_on: [server-sync, ts-sdk]
     artifacts: [sdk/typescript/test, .github/workflows/ci.yml, .github/workflows/e2e-vercel.yml]
-    status: todo
+    status: done
     notes: >-
       Acceptance: the existing Docker and libkrun e2e still pass (API 1.1 server, unchanged tests); the new
       suite passes on the fake provider. Verify: cd sdk/typescript && SANDCRAB_BIN=<path> pnpm test:e2e
+      Done 2026-12-03 on kvm-dedicated: 58 tests, 56 pass, 2 skipped (as before), 0 fail on Docker plus the
+      vercel file on the fake provider (fake-vercel-provider, an example of sandcrab-backend-vercel, with a
+      guest root so copies are real). One existing case changed: the version case of server-contract named
+      1.0 and 1.1 literally and failed against the 1.1 server; it now follows API_VERSION. Not run: the
+      libkrun e2e against the 1.1 server (no libkrun on that host), the vercel file against the real
+      provider (env-gated, also the input `typescript` of e2e-vercel.yml), and the new CI job on a hosted
+      runner.
 
   - id: soak
     phase: verify

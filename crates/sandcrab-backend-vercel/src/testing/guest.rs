@@ -22,6 +22,18 @@
 //! of the prepare config and its environment are recorded and not applied: everything runs
 //! as the test process.
 //!
+//! **Unless the guest has a root** ([`CrabdGuest::with_guest_root`]). Then every sandbox has
+//! its own directory tree, `<root>/<sandbox name>/`, and guest path `/a/b` is
+//! `<root>/<sandbox name>/a/b` on the test host ([`CrabdGuest::host_path`]). A mount that has
+//! the same path on the host and in the sandbox is then two directories, as with a real
+//! sandbox, so a copy in and a copy back are real copies. What is mapped: the sync roots and
+//! the default cwd of the prepare config, `guest_path` of `workspace.import` and
+//! `workspace.export`, and `cwd` of `process.open`. What is not: a path inside a tool call,
+//! and whatever a program does with an absolute path (it runs on the test host and sees the
+//! host's tree). A test that wants its files in the sandbox's tree gives a `cwd` and
+//! relative paths. The port URL then leads to a relay that speaks WebSocket on both sides
+//! and rewrites the first request of each connection; without a root it copies bytes.
+//!
 //! Faults a test can inject: cut every open connection ([`CrabdGuest::cut_connections`]),
 //! make the port unreachable while the session runs ([`CrabdGuest::set_unreachable`],
 //! [`CrabdGuest::set_new_sandboxes_unreachable`]), fail
@@ -31,21 +43,28 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use sandcrab_core::client::Connector;
 use sandcrab_guest::ws::WsConfig;
 use sandcrab_guest::{AuthConfig, ListenAddr, Server, ServerConfig, ToolContext};
-use sandcrab_protocol::{AuthToken, PrepareConfig, PrepareResult};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use sandcrab_protocol::sync::{METHOD_WORKSPACE_EXPORT, METHOD_WORKSPACE_IMPORT};
+use sandcrab_protocol::{
+    AuthToken, HEADER_LEN, METHOD_AUTH, METHOD_PROCESS_OPEN, PrepareConfig, PrepareResult,
+    encode_frame, parse_header,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
 use super::{CommandCall, CommandOutcome, GuestHost};
+use crate::api::PortUrl;
+use crate::ws::{WsConnector, WsTiming, tls_config};
 
 /// Where an image for this backend carries `crabd`.
 const IMAGE_CRABD: &str = "/opt/sandcrab/crabd";
@@ -64,8 +83,25 @@ enum Upstream {
     Stopped,
 }
 
+/// Where guest path `guest` is under a sandbox's `root`. `None` for a relative path.
+fn guest_dir(root: &Path, guest: &Path) -> Option<PathBuf> {
+    guest.strip_prefix("/").ok().map(|rest| root.join(rest))
+}
+
+/// The settings a guest is built with.
+#[derive(Debug, Clone, Default)]
+struct Settings {
+    crabd_exe: Option<PathBuf>,
+    image_has_crabd: bool,
+    ws: WsConfig,
+    guest_root: Option<PathBuf>,
+}
+
 #[derive(Debug)]
 struct Port {
+    /// With a guest root: the tree of this sandbox, and the relay rewrites paths into it.
+    root: Option<PathBuf>,
+    ws: WsConfig,
     upstream: Mutex<Upstream>,
     unreachable: AtomicBool,
     accepted: AtomicUsize,
@@ -109,9 +145,7 @@ impl Drop for Sandbox {
 
 #[derive(Debug)]
 struct Inner {
-    crabd_exe: Option<PathBuf>,
-    image_has_crabd: bool,
-    ws: WsConfig,
+    settings: Settings,
     sandboxes: Mutex<HashMap<String, Sandbox>>,
     fail_prepare: Mutex<Option<String>>,
     fail_seal: Mutex<Option<String>>,
@@ -136,15 +170,13 @@ impl CrabdGuest {
     /// supervised process (`process.open` needs a `crabd` binary: [`Self::with_crabd_exe`]).
     #[must_use]
     pub fn new() -> Self {
-        Self::build(None, false, WsConfig::default())
+        Self::build(Settings::default())
     }
 
-    fn build(crabd_exe: Option<PathBuf>, image_has_crabd: bool, ws: WsConfig) -> Self {
+    fn build(settings: Settings) -> Self {
         Self {
             inner: Arc::new(Inner {
-                crabd_exe,
-                image_has_crabd,
-                ws,
+                settings,
                 sandboxes: Mutex::new(HashMap::new()),
                 fail_prepare: Mutex::new(None),
                 fail_seal: Mutex::new(None),
@@ -157,23 +189,64 @@ impl CrabdGuest {
     /// `process.open`. Set it before the first sandbox.
     #[must_use]
     pub fn with_crabd_exe(self, exe: impl Into<PathBuf>) -> Self {
-        Self::build(
-            Some(exe.into()),
-            self.inner.image_has_crabd,
-            self.inner.ws.clone(),
-        )
+        Self::build(Settings {
+            crabd_exe: Some(exe.into()),
+            ..self.inner.settings.clone()
+        })
     }
 
     /// The image carries `crabd` at `/opt/sandcrab/crabd`, so nothing needs uploading.
     #[must_use]
     pub fn with_crabd_in_image(self) -> Self {
-        Self::build(self.inner.crabd_exe.clone(), true, self.inner.ws.clone())
+        Self::build(Settings {
+            image_has_crabd: true,
+            ..self.inner.settings.clone()
+        })
     }
 
     /// Other WebSocket timing for the guest's `crabd` (pings, idle timeout).
     #[must_use]
     pub fn with_ws(self, ws: WsConfig) -> Self {
-        Self::build(self.inner.crabd_exe.clone(), self.inner.image_has_crabd, ws)
+        Self::build(Settings {
+            ws,
+            ..self.inner.settings.clone()
+        })
+    }
+
+    /// Give every sandbox its own directory tree under `root` (see the
+    /// [module docs](self)): `<root>/<sandbox name>/`, removed when the sandbox stops.
+    /// `root` is created if it is missing. Set it before the first sandbox.
+    ///
+    /// # Panics
+    /// When `root` cannot be created or resolved. This is test code.
+    #[must_use]
+    pub fn with_guest_root(self, root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        std::fs::create_dir_all(&root).expect("create the guest root");
+        // Resolved: `crabd` refuses a sync root that is reached through a symlink.
+        let root = std::fs::canonicalize(&root).expect("resolve the guest root");
+        Self::build(Settings {
+            guest_root: Some(root),
+            ..self.inner.settings.clone()
+        })
+    }
+
+    /// The tree of `sandbox` on the test host, with a guest root.
+    fn root_of(&self, sandbox: &str) -> Option<PathBuf> {
+        let root = self.inner.settings.guest_root.as_ref()?;
+        // A name is one path component; anything else gets no tree.
+        (!sandbox.is_empty() && !sandbox.contains('/') && sandbox != "." && sandbox != "..")
+            .then(|| root.join(sandbox))
+    }
+
+    /// Where guest path `guest` of `sandbox` is on the test host: under the sandbox's tree
+    /// with a guest root ([`Self::with_guest_root`]), else `guest` itself.
+    #[must_use]
+    pub fn host_path(&self, sandbox: &str, guest: impl AsRef<Path>) -> PathBuf {
+        let guest = guest.as_ref();
+        self.root_of(sandbox)
+            .and_then(|root| guest_dir(&root, guest))
+            .unwrap_or_else(|| guest.to_path_buf())
     }
 
     fn with<T>(&self, sandbox: &str, f: impl FnOnce(&mut Sandbox) -> T) -> Option<T> {
@@ -249,7 +322,7 @@ impl CrabdGuest {
     }
 
     fn has_crabd(&self, sandbox: &str, command: &str) -> bool {
-        (self.inner.image_has_crabd && command == IMAGE_CRABD)
+        (self.inner.settings.image_has_crabd && command == IMAGE_CRABD)
             || self
                 .with(sandbox, |s| {
                     s.files.get(command).is_some_and(|f| f.mode & 0o111 != 0)
@@ -309,36 +382,52 @@ impl CrabdGuest {
                 config.auth_token_file.display()
             ));
         };
-        for root in &config.sync_roots {
-            let empty = match std::fs::read_dir(root) {
+        // With a guest root, the sandbox's own tree; else the test host's.
+        let tree = self.root_of(&call.sandbox);
+        if self.inner.settings.guest_root.is_some() && tree.is_none() {
+            return fail("the sandbox name is not a directory name".into());
+        }
+        let at = |guest: &Path| match &tree {
+            Some(tree) => guest_dir(tree, guest),
+            None => Some(guest.to_path_buf()),
+        };
+        let mut sync_roots = Vec::new();
+        for guest in &config.sync_roots {
+            let Some(root) = at(guest) else {
+                return fail(format!("{} is not absolute", guest.display()));
+            };
+            let empty = match std::fs::read_dir(&root) {
                 Ok(mut entries) => entries.next().is_none(),
-                Err(_) => std::fs::create_dir_all(root).is_ok(),
+                Err(_) => std::fs::create_dir_all(&root).is_ok(),
             };
             if !empty {
                 return fail(format!(
                     "{} exists and is not empty, or cannot be created",
-                    root.display()
+                    guest.display()
                 ));
             }
+            sync_roots.push(root);
         }
-        if let Err(e) = std::fs::create_dir_all(&config.default_cwd) {
+        let Some(default_cwd) = at(&config.default_cwd) else {
+            return fail(format!("{} is not absolute", config.default_cwd.display()));
+        };
+        if let Err(e) = std::fs::create_dir_all(&default_cwd) {
             return fail(format!("create {}: {e}", config.default_cwd.display()));
         }
 
         let mut server = ServerConfig::new(ListenAddr::Ws("127.0.0.1:0".into()));
         server.auth = Some(AuthConfig::new(token.clone()));
         server.shutdown_grace = Duration::from_millis(200);
-        server.sync.roots = config.sync_roots.clone();
+        server.sync.roots = sync_roots;
         server.sync.linger = Duration::from_millis(100);
-        server.ws = self.inner.ws.clone();
-        if let Some(exe) = &self.inner.crabd_exe {
+        server.ws = self.inner.settings.ws.clone();
+        if let Some(exe) = &self.inner.settings.crabd_exe {
             server.supervisor.exe = exe.clone();
         }
-        let server =
-            match Server::bind(server, Arc::new(ToolContext::new(&config.default_cwd))).await {
-                Ok(server) => server,
-                Err(e) => return fail(format!("crabd serve ended before it listened: {e}")),
-            };
+        let server = match Server::bind(server, Arc::new(ToolContext::new(&default_cwd))).await {
+            Ok(server) => server,
+            Err(e) => return fail(format!("crabd serve ended before it listened: {e}")),
+        };
         let Some(addr) = server.tcp_addr() else {
             return fail("crabd serve has no address".into());
         };
@@ -389,6 +478,102 @@ async fn refuse(mut stream: TcpStream, status: u16, body: &str) {
     let _ = stream.shutdown().await;
 }
 
+async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Option<Vec<u8>> {
+    let mut header = [0u8; HEADER_LEN];
+    r.read_exact(&mut header).await.ok()?;
+    let mut frame = vec![0u8; HEADER_LEN + parse_header(header).ok()?];
+    frame[..HEADER_LEN].copy_from_slice(&header);
+    r.read_exact(&mut frame[HEADER_LEN..]).await.ok()?;
+    Some(frame)
+}
+
+/// One frame of a connection's start, with its guest path mapped into `root`. The second
+/// value says whether the next frame is to be looked at too: only after `auth`.
+fn remap_frame(frame: Vec<u8>, root: &Path) -> (Vec<u8>, bool) {
+    let Ok(mut request) = serde_json::from_slice::<serde_json::Value>(&frame[HEADER_LEN..]) else {
+        return (frame, false);
+    };
+    let key = match request["method"].as_str() {
+        Some(METHOD_AUTH) => return (frame, true),
+        Some(METHOD_WORKSPACE_IMPORT | METHOD_WORKSPACE_EXPORT) => "guest_path",
+        Some(METHOD_PROCESS_OPEN) => "cwd",
+        _ => return (frame, false),
+    };
+    let mapped = request["params"][key]
+        .as_str()
+        .and_then(|guest| guest_dir(root, Path::new(guest)));
+    let Some(mapped) = mapped else {
+        return (frame, false);
+    };
+    request["params"][key] = serde_json::json!(mapped);
+    (encode_frame(&request).unwrap_or(frame), false)
+}
+
+/// Host to `crabd`: the frames up to the first request with their paths mapped, then bytes.
+async fn remap_requests<R, W>(mut from: R, mut to: W, root: &Path)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    loop {
+        let Some(frame) = read_frame(&mut from).await else {
+            break;
+        };
+        let (frame, more) = remap_frame(frame, root);
+        if to.write_all(&frame).await.is_err() || to.flush().await.is_err() {
+            return;
+        }
+        if !more {
+            let _ = tokio::io::copy(&mut from, &mut to).await;
+            break;
+        }
+    }
+    let _ = to.shutdown().await;
+}
+
+/// The port URL of a sandbox with its own tree: the WebSocket ends here (`crabd`'s own
+/// `accept` and `pump`), the first request of the connection gets its path mapped into
+/// `root`, and a second WebSocket (the backend's connector) carries the bytes to `crabd`.
+/// Dropping this future drops the socket without a close frame.
+async fn remap_relay(stream: TcpStream, crabd: SocketAddr, root: &Path, ws: WsConfig) {
+    let accepted =
+        tokio::time::timeout(ws.handshake_timeout, sandcrab_guest::ws::accept(stream)).await;
+    let Ok(Ok(socket)) = accepted else {
+        return;
+    };
+    let Ok((near, far)) = UnixStream::pair() else {
+        return;
+    };
+    let pump = sandcrab_guest::ws::pump(
+        socket,
+        far,
+        ws,
+        Arc::new(AtomicBool::new(true)),
+        "fake port URL".to_owned(),
+    );
+    let relay = async move {
+        let url = serde_json::from_value::<PortUrl>(serde_json::json!(format!("http://{crabd}")));
+        let connector = url
+            .ok()
+            .zip(tls_config().ok())
+            .and_then(|(url, tls)| WsConnector::new(&url, tls, WsTiming::default()).ok());
+        let Some(connector) = connector else {
+            return;
+        };
+        let Ok(upstream) = connector.connect().await else {
+            return;
+        };
+        let (near_r, mut near_w) = near.into_split();
+        let (mut up_r, up_w) = tokio::io::split(upstream);
+        let answers = async {
+            let _ = tokio::io::copy(&mut up_r, &mut near_w).await;
+            let _ = near_w.shutdown().await;
+        };
+        tokio::join!(remap_requests(near_r, up_w, root), answers);
+    };
+    tokio::join!(pump, relay);
+}
+
 async fn serve_port(listener: TcpListener, port: Arc<Port>) {
     loop {
         let Ok((mut stream, _)) = listener.accept().await else {
@@ -401,16 +586,21 @@ async fn serve_port(listener: TcpListener, port: Arc<Port>) {
         } else {
             *lock(&port.upstream)
         };
+        let port_of_relay = Arc::clone(&port);
         let relay = tokio::spawn(async move {
+            let port = port_of_relay;
             match upstream {
                 Upstream::NotListening => refuse(stream, 502, "SANDBOX_NOT_LISTENING").await,
                 Upstream::Stopped => refuse(stream, 410, "SANDBOX_STOPPED").await,
-                Upstream::Up(addr) => {
-                    if let Ok(mut crabd) = TcpStream::connect(addr).await {
-                        let _ = crabd.set_nodelay(true);
-                        let _ = tokio::io::copy_bidirectional(&mut stream, &mut crabd).await;
+                Upstream::Up(addr) => match &port.root {
+                    Some(root) => remap_relay(stream, addr, root, port.ws.clone()).await,
+                    None => {
+                        if let Ok(mut crabd) = TcpStream::connect(addr).await {
+                            let _ = crabd.set_nodelay(true);
+                            let _ = tokio::io::copy_bidirectional(&mut stream, &mut crabd).await;
+                        }
                     }
-                }
+                },
             }
         });
         let mut relays = lock(&port.relays);
@@ -429,6 +619,8 @@ impl GuestHost for CrabdGuest {
             .local_addr()
             .expect("a bound listener has an address");
         let shared = Arc::new(Port {
+            root: self.root_of(sandbox),
+            ws: self.inner.settings.ws.clone(),
             upstream: Mutex::new(Upstream::NotListening),
             unreachable: AtomicBool::new(self.inner.born_unreachable.load(Ordering::SeqCst)),
             accepted: AtomicUsize::new(0),
@@ -530,5 +722,9 @@ impl GuestHost for CrabdGuest {
             // As at a session's end: a FIN and no close frame.
             s.port.cut();
         });
+        // The sandbox's own tree goes with it.
+        if let Some(tree) = self.root_of(sandbox) {
+            let _ = std::fs::remove_dir_all(tree);
+        }
     }
 }

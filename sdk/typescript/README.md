@@ -326,3 +326,7 @@ For libkrun set `SANDCRAB_E2E_BACKEND=libkrun` and `SANDCRAB_E2E_HOME` to a prep
 [test/e2e/README.md](test/e2e/README.md). Results at release: 52 pass and 2 skipped on Docker and
 on libkrun (Linux KVM and Apple Silicon). The skipped cases are the cross-uid case (it needs a
 second local user) and whichever of the two mount-cap cases does not apply to the platform.
+
+Synced mounts have their own file, `test/e2e/vercel.test.ts`, on a server with the vercel
+backend: against a fake provider in CI (`pnpm test:e2e:vercel`, no credentials, no Docker) and,
+on demand, against the real one. How to run both: [test/e2e/README.md](test/e2e/README.md#the-vercel-backend-verceltestts).
