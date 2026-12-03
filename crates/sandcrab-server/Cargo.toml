@@ -15,6 +15,9 @@ default = ["docker"]
 docker = ["sandcrab-sdk/docker"]
 firecracker = ["sandcrab-sdk/firecracker"]
 libkrun = ["sandcrab-sdk/libkrun"]
+# Vercel Sandbox: the TTL ceiling follows the provider session limit, and a predecessor's
+# provider sandboxes are removed at start.
+vercel = ["sandcrab-sdk/vercel"]
 
 [dependencies]
 sandcrab-sdk = { workspace = true, default-features = false }
@@ -30,6 +33,11 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# `tests/vercel*.rs` run the server on the fake provider, so the tests of this crate
+# always build with the `vercel` feature (`cargo test -p sandcrab-server` needs no flag).
+sandcrab-server = { path = ".", features = ["vercel"] }
+sandcrab-backend-vercel = { workspace = true, features = ["test-util"] }
+sha2.workspace = true
 sandcrab-core = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 tracing-subscriber.workspace = true

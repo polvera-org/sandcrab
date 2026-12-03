@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+pub mod vercel;
+
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

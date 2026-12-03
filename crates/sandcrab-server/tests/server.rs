@@ -20,7 +20,10 @@ async fn hello_and_the_first_frame() {
     let r = c.ok("server.hello", hello("1.0")).await;
     assert_eq!(r["api_version"], "1.1");
     assert_eq!(r["backend"], "docker");
-    assert_eq!(r["features"], json!(["forwards", "mounts", "selftest"]));
+    assert_eq!(
+        r["features"],
+        json!(["forwards", "mounts", "selftest", "sync"])
+    );
     assert_eq!(r["limits"]["max_sandboxes"], 64);
     assert_eq!(r["limits"]["max_mounts"], 16);
     assert_eq!(r["limits"]["default_ttl_secs"], 1800);

@@ -63,7 +63,7 @@ impl Control {
             .await;
         assert_eq!(
             hello["features"],
-            json!(["forwards", "mounts", "selftest"]),
+            json!(["forwards", "mounts", "selftest", "sync"]),
             "{hello}"
         );
         c

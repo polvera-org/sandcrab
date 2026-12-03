@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use sandcrab_sdk::SyncConfig;
+use sandcrab_sdk::core::sync::{DEFAULT_MAX_CONCURRENT_SYNCS, SyncLimits};
 use sandcrab_sdk::protocol::api::MountMode;
 use serde::{Deserialize, Deserializer};
 
@@ -26,6 +28,8 @@ pub enum BackendName {
     Docker,
     Libkrun,
     Firecracker,
+    /// Vercel Sandbox (cargo feature `vercel`): needs the `[vercel]` table.
+    Vercel,
 }
 
 impl BackendName {
@@ -35,6 +39,7 @@ impl BackendName {
             Self::Docker => "docker",
             Self::Libkrun => "libkrun",
             Self::Firecracker => "firecracker",
+            Self::Vercel => "vercel",
         }
     }
 }
@@ -47,8 +52,9 @@ impl std::str::FromStr for BackendName {
             "docker" => Ok(Self::Docker),
             "libkrun" => Ok(Self::Libkrun),
             "firecracker" => Ok(Self::Firecracker),
+            "vercel" => Ok(Self::Vercel),
             other => Err(format!(
-                "unknown backend `{other}` (docker, libkrun or firecracker)"
+                "unknown backend `{other}` (docker, libkrun, firecracker or vercel)"
             )),
         }
     }
@@ -114,6 +120,60 @@ impl Default for LimitsConfig {
     }
 }
 
+/// `[sync]`: bounds on synced mounts (a mount with `delivery: "synced"`), checked before the
+/// first byte is sent and again by the receiver. Only used on a backend that syncs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SyncLimitsConfig {
+    /// Bytes of file content in one mount, uncompressed.
+    pub max_bytes: u64,
+    /// Directories, files and symlinks in one mount.
+    pub max_entries: u64,
+    /// Bytes of one file.
+    pub max_file_bytes: u64,
+    /// Syncs at once, for the whole server. One more waits for a slot.
+    pub max_concurrent: u32,
+}
+
+impl Default for SyncLimitsConfig {
+    fn default() -> Self {
+        let limits = SyncLimits::default();
+        Self {
+            max_bytes: limits.max_bytes,
+            max_entries: limits.max_entries,
+            max_file_bytes: limits.max_file_bytes,
+            max_concurrent: u32::try_from(DEFAULT_MAX_CONCURRENT_SYNCS).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+impl SyncLimitsConfig {
+    /// The core sync settings with these bounds; everything else at its default.
+    #[must_use]
+    pub fn to_core(self) -> SyncConfig {
+        SyncConfig {
+            limits: SyncLimits {
+                max_bytes: self.max_bytes,
+                max_entries: self.max_entries,
+                max_file_bytes: self.max_file_bytes,
+            },
+            max_concurrent: self.max_concurrent as usize,
+            ..SyncConfig::default()
+        }
+    }
+}
+
+/// The `[vercel]` table as written. The server crate does not read it: whoever builds the
+/// backend does (`sandcrab server` parses and validates it, unknown keys refused). It is
+/// kept here so one file can carry the server's keys and the backend's.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct VercelTable(pub toml::Table);
+
+// A TOML table holds floats, so `Eq` is not derived; the table is only ever compared as
+// part of a whole config in tests.
+impl Eq for VercelTable {}
+
 /// The whole configuration. Every key is optional in the file; [`Self::validate`] requires
 /// `socket` and `backend` (a flag may give them).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -151,6 +211,9 @@ pub struct ServerConfig {
     pub limits: LimitsConfig,
     /// No roots: every mount is refused.
     pub mount_roots: Vec<MountRootConfig>,
+    pub sync: SyncLimitsConfig,
+    /// Only with `backend = "vercel"`.
+    pub vercel: Option<VercelTable>,
 }
 
 impl Default for ServerConfig {
@@ -170,6 +233,8 @@ impl Default for ServerConfig {
             selftest_on_start: Vec::new(),
             limits: LimitsConfig::default(),
             mount_roots: Vec::new(),
+            sync: SyncLimitsConfig::default(),
+            vercel: None,
         }
     }
 }
@@ -222,8 +287,8 @@ impl ServerConfig {
         self.socket_path()?;
         if self.backend.is_none() {
             return Err(ServerError::Config(
-                "no backend: set `backend` (docker, libkrun or firecracker) in the config or \
-                 pass --backend; the server never picks one"
+                "no backend: set `backend` (docker, libkrun, firecracker or vercel) in the \
+                 config or pass --backend; the server never picks one"
                     .into(),
             ));
         }
@@ -249,6 +314,11 @@ impl ServerConfig {
                 "`limits.default_ttl_secs` ({}) is above `limits.max_ttl_secs` ({})",
                 l.default_ttl_secs, l.max_ttl_secs
             )));
+        }
+        let s = &self.sync;
+        if s.max_bytes == 0 || s.max_entries == 0 || s.max_file_bytes == 0 || s.max_concurrent == 0
+        {
+            return Err(ServerError::Config("`sync` values must be positive".into()));
         }
         for (key, ranges) in [
             ("allow_sandbox_uids", &self.allow_sandbox_uids),
@@ -334,6 +404,18 @@ mode = "rw"
 [[mount_roots]]
 path = "/srv/tools"
 mode = "ro"
+
+[sync]
+max_bytes = 1048576
+max_concurrent = 2
+
+[vercel]
+team_id = "team_x"
+project_id = "prj_x"
+max_session_secs = 2700
+
+[vercel.images]
+base = "team/base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 "#,
         )
         .unwrap();
@@ -350,6 +432,15 @@ mode = "ro"
         assert_eq!(c.selftest_on_start, ["base"]);
         assert_eq!(c.allow_sandbox_uids, [[60000, 62999]]);
         assert_eq!(c.allow_sandbox_gids[1], [70000, 70000]);
+        // `[sync]`: what is given, the rest at its default.
+        assert_eq!((c.sync.max_bytes, c.sync.max_concurrent), (1_048_576, 2));
+        assert_eq!(c.sync.max_entries, SyncLimitsConfig::default().max_entries);
+        let core = c.sync.to_core();
+        assert_eq!((core.limits.max_bytes, core.max_concurrent), (1_048_576, 2));
+        // `[vercel]` is carried as written, for whoever builds the backend.
+        let vercel = c.vercel.unwrap().0;
+        assert_eq!(vercel["team_id"].as_str(), Some("team_x"));
+        assert!(vercel["images"].as_table().unwrap().contains_key("base"));
     }
 
     #[test]
@@ -362,6 +453,13 @@ mode = "ro"
         assert_eq!(c.limits.max_sandboxes, 64);
         assert!(c.mount_roots.is_empty() && !c.allow_root_user);
         assert!(c.selftest_on_start.is_empty());
+        assert_eq!(c.sync.max_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!((c.sync.max_entries, c.sync.max_concurrent), (200_000, 8));
+        assert_eq!(c.sync.max_file_bytes, 1024 * 1024 * 1024);
+        assert!(c.vercel.is_none());
+        let v = ServerConfig::from_toml("socket = \"/s/x.sock\"\nbackend = \"vercel\"").unwrap();
+        assert_eq!(v.backend, Some(BackendName::Vercel));
+        assert_eq!("vercel".parse::<BackendName>().unwrap().as_str(), "vercel");
     }
 
     #[test]
@@ -373,6 +471,7 @@ mode = "ro"
             "socket_mode = 600",
             "backend = \"qemu\"",
             "[limits]\nmax_processes = 3",
+            "[sync]\nmax_files = 3",
             "[[mount_roots]]\npath = \"/x\"\nmode = \"rx\"",
         ] {
             assert!(ServerConfig::from_toml(bad).is_err(), "{bad}");
@@ -390,6 +489,8 @@ mode = "ro"
             "allow_uids = []",
             "[limits]\nmax_sandboxes = 0",
             "[limits]\nmax_disk_mb = 0",
+            "[sync]\nmax_bytes = 0",
+            "[sync]\nmax_concurrent = 0",
             "[limits]\ndefault_ttl_secs = 100000",
             "[[mount_roots]]\npath = \"rel\"",
             "default_template = \"\"",

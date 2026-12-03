@@ -13,18 +13,20 @@ use chrono::{DateTime, Utc};
 use sandcrab_sdk::protocol::api::{
     self, ApiError, Capabilities, CapabilitiesParams, ConnectionLostData, DestroyByLabelParams,
     DestroyByLabelResult, DestroyReason, DetailData, Empty, ForwardInfo, ForwardRejectParams,
-    ForwardServeParams, ForwardServeResult, LimitExceededData, MountMode, MountNotAllowedData,
-    MountSpec, NetworkMode, SandboxCreate, SandboxDestroyParams, SandboxDestroyResult,
-    SandboxDestroyed, SandboxGetParams, SandboxInfo, SandboxListParams, SandboxNotFoundData,
-    SandboxSetTtlParams, SandboxState, ServerHelloParams, ServerHelloResult, TemplateErrorData,
-    TemplateErrorKind, decode_params,
+    ForwardServeParams, ForwardServeResult, LimitExceededData, MountDelivery, MountMode,
+    MountNotAllowedData, MountSpec, MountSyncResult, NetworkMode, SandboxCreate,
+    SandboxDestroyParams, SandboxDestroyResult, SandboxDestroyed, SandboxGetParams, SandboxInfo,
+    SandboxListParams, SandboxNotFoundData, SandboxSetTtlParams, SandboxState, SandboxSyncParams,
+    SandboxSyncResult, ServerHelloParams, ServerHelloResult, TemplateErrorData, TemplateErrorKind,
+    decode_params,
 };
 use sandcrab_sdk::protocol::{
     ForwardRefused, ProcessCancelParams, ProtocolError, RpcMessage, RpcRequest, RpcResponse,
 };
 use sandcrab_sdk::{
-    ForwardSpec, HostMount, NetworkPolicy, NprocScope, ResourceOverrides, SandboxConfig,
-    SandboxError, SandboxFilter, SandboxId, UserSpec,
+    DestroyOptions, ForwardSpec, HostMount, LostMount, NetworkPolicy, NprocScope,
+    ResourceOverrides, SandboxConfig, SandboxError, SandboxFilter, SandboxId, SyncOutOptions,
+    SyncSpec, UserSpec,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -39,11 +41,13 @@ use crate::{
 };
 
 /// Features this server serves now ([`api::features`]). Process connections are part of API
-/// 1.0 and need no feature.
+/// 1.0 and need no feature. `sync` says the server knows the 1.1 fields and `sandbox.sync`;
+/// whether the backend delivers a synced mount is `mounts_synced` in `server.capabilities`.
 pub(crate) const FEATURES: &[&str] = &[
     api::features::FORWARDS,
     api::features::MOUNTS,
     api::features::SELFTEST,
+    api::features::SYNC,
 ];
 
 /// Serve a control connection whose first frame was `hello`.
@@ -200,6 +204,7 @@ async fn call(
         api::METHOD_SANDBOX_LIST => ok(&list(shared, peer, decode_params(params)?)?),
         api::METHOD_SANDBOX_SET_TTL => ok(&set_ttl(shared, peer, decode_params(params)?).await?),
         api::METHOD_SANDBOX_DESTROY => ok(&destroy(shared, peer, decode_params(params)?).await?),
+        api::METHOD_SANDBOX_SYNC => ok(&sync(shared, peer, decode_params(params)?).await?),
         api::METHOD_SANDBOX_DESTROY_BY_LABEL => {
             ok(&destroy_by_label(shared, peer, decode_params(params)?).await?)
         }
@@ -354,7 +359,15 @@ fn to_info(
         mounts: i
             .host_mounts
             .into_iter()
-            .map(|m| MountSpec::new(m.path.display().to_string(), api_mode(m.mode)))
+            .map(|m| {
+                let (path, mode) = (m.path.display().to_string(), api_mode(m.mode));
+                match m.delivery {
+                    sandcrab_sdk::MountDelivery::Live => MountSpec::new(path, mode),
+                    sandcrab_sdk::MountDelivery::Synced => {
+                        MountSpec::synced(path, mode, m.sync.map(|s| s.ignore).unwrap_or_default())
+                    }
+                }
+            })
             .collect(),
         forwards: i
             .forwards
@@ -393,10 +406,10 @@ fn capabilities(shared: &Shared, peer: Peer, template: Option<&str>) -> Capabili
         backend: shared.backend.clone(),
         hardware_isolated: caps.hardware_isolated,
         multi_tenant_safe: caps.multi_tenant_safe,
+        // "Mounts are served at all", as 1.0 clients read it; the two below say how.
         supports_host_dir_mounts: caps.supports_host_mounts,
-        // Synced mounts are not served yet (no feature `sync`), so every mount is live.
-        mounts_live: caps.supports_host_mounts,
-        mounts_synced: false,
+        mounts_live: caps.supports_host_mounts && caps.supports_host_dir_mounts,
+        mounts_synced: caps.supports_host_mounts && caps.supports_sync,
         supports_forwards: caps.supports_forwards,
         tree_kill: if fallback {
             "process_group"
@@ -418,6 +431,11 @@ fn capabilities(shared: &Shared, peer: Peer, template: Option<&str>) -> Capabili
 /// The `SandboxConfig` of a create, after the server's own rules: the default template and
 /// TTL, the TTL ceiling, resource ceilings, and the sandbox user (the request's, else the
 /// peer's uid:gid; uid or gid 0 only with `allow_root_user`).
+///
+/// On a backend that only syncs (no live mount, so no host file is ever written as the
+/// sandbox user) the client's uid means nothing in the sandbox: without `user` the sandbox
+/// runs as the template's user or the backend's own, and a `user` other than the client's needs
+/// no `allow_sandbox_uids` range. Uid or gid 0 still needs `allow_root_user`.
 pub(crate) fn sandbox_config(
     shared: &Shared,
     peer: Peer,
@@ -445,7 +463,21 @@ pub(crate) fn sandbox_config(
     c.host_mounts = p
         .mounts
         .into_iter()
-        .map(|m| HostMount::new(m.path, core_mode(m.mode)))
+        .map(|m| {
+            let mode = core_mode(m.mode);
+            match m.delivery {
+                // Core refuses ignore patterns on a live mount, and a live mount on a backend
+                // that only syncs: neither is ever turned into the other.
+                MountDelivery::Live if m.ignore.is_empty() => HostMount::new(m.path, mode),
+                MountDelivery::Live => HostMount {
+                    sync: Some(SyncSpec { ignore: m.ignore }),
+                    ..HostMount::new(m.path, mode)
+                },
+                MountDelivery::Synced => {
+                    HostMount::synced(m.path, mode, SyncSpec { ignore: m.ignore })
+                }
+            }
+        })
         .collect();
     c = c.network(match p.network {
         NetworkMode::Disabled => NetworkPolicy::Disabled,
@@ -459,20 +491,26 @@ pub(crate) fn sandbox_config(
             max_connections: f.max_connections,
         })
         .collect();
+    let synced_only = shared.sandcrab.backend_capabilities().syncs_workspaces();
     let user = match &p.user {
-        Some(u) => u.parse::<UserSpec>().map_err(|e| invalid(e.to_string()))?,
-        None => UserSpec::new(peer.uid, peer.gid),
+        Some(u) => Some(u.parse::<UserSpec>().map_err(|e| invalid(e.to_string()))?),
+        None if synced_only => None,
+        None => Some(UserSpec::new(peer.uid, peer.gid)),
     };
-    if (user.uid == 0 || user.gid == 0) && !cfg.allow_root_user {
-        return Err(ApiError::PolicyUnenforceable(DetailData {
-            detail: format!(
-                "sandbox user {user} has uid or gid 0, which needs `allow_root_user = true` in \
-                 the server config (name another user with `user`)"
-            ),
-        }));
+    if let Some(user) = user {
+        if (user.uid == 0 || user.gid == 0) && !cfg.allow_root_user {
+            return Err(ApiError::PolicyUnenforceable(DetailData {
+                detail: format!(
+                    "sandbox user {user} has uid or gid 0, which needs `allow_root_user = true` \
+                     in the server config (name another user with `user`)"
+                ),
+            }));
+        }
+        if !synced_only {
+            check_other_user(cfg, peer, user)?;
+        }
     }
-    check_other_user(cfg, peer, user)?;
-    c.user = Some(user);
+    c.user = user;
     let r = p.resources;
     let over = |v: Option<u64>, max: u64| v.is_some_and(|v| v > max);
     if over(r.vcpu.map(u64::from), u64::from(MAX_VCPU)) {
@@ -659,29 +697,126 @@ async fn destroy(
     let Ok(sid) = owned(shared, peer, &p.sandbox_id) else {
         return Ok(SandboxDestroyResult { destroyed: false });
     };
-    match shared.sandcrab.manager().destroy(sid).await {
+    let Ok(sb) = shared.sandcrab.manager().get(sid) else {
+        gone(shared, peer.uid, sid, DestroyReason::Destroyed, &[]);
+        return Ok(SandboxDestroyResult { destroyed: false });
+    };
+    let options = match p.sync {
+        api::DestroySync::Required => DestroyOptions::default(),
+        api::DestroySync::Skip => DestroyOptions::skip_sync(),
+    };
+    // `required` with a copy back that fails: `SYNC_FAILED`, and the sandbox stays (it holds
+    // the only copy) until its TTL or a destroy with `sync: "skip"`.
+    match sb.destroy_with(options).await {
         Ok(_) => {
-            gone(shared, peer, sid);
+            announce_destroyed(shared, peer.uid, &sb);
             tracing::info!(uid = peer.uid, sandbox = %sid, "sandbox destroyed");
             Ok(SandboxDestroyResult { destroyed: true })
         }
         Err(SandboxError::NotFound { .. }) => {
-            gone(shared, peer, sid);
+            gone(shared, peer.uid, sid, DestroyReason::Destroyed, &[]);
             Ok(SandboxDestroyResult { destroyed: false })
         }
         Err(e) => Err(map_err(e, "")),
     }
 }
 
-/// A sandbox of `peer` was destroyed: forget it and tell the uid's control connections.
-fn gone(shared: &Shared, peer: Peer, id: SandboxId) {
+/// `sandbox.sync`: copy read-write synced mounts back while the sandbox runs. A mount that
+/// fails or conflicts is an entry of the result, not an error; a second sync of the same
+/// sandbox at once is `CONFLICT`, and a `paths` entry that is not a read-write synced mount
+/// of the sandbox is `-32602`.
+async fn sync(
+    shared: &Shared,
+    peer: Peer,
+    p: SandboxSyncParams,
+) -> Result<SandboxSyncResult, ApiError> {
+    let sid = owned(shared, peer, &p.sandbox_id)?;
+    let sb = shared
+        .sandcrab
+        .manager()
+        .get(sid)
+        .map_err(|_| not_found(&p.sandbox_id))?;
+    let options = SyncOutOptions {
+        // An ad-hoc mount has one path, on the host and in the sandbox.
+        mounts: p.paths.map(|v| v.into_iter().map(Into::into).collect()),
+        on_conflict: match p.on_conflict {
+            api::OnConflict::Refuse => sandcrab_sdk::OnConflict::Refuse,
+            api::OnConflict::Overwrite => sandcrab_sdk::OnConflict::Overwrite,
+        },
+    };
+    let report = sb.sync_out(options).await.map_err(|e| map_err(e, ""))?;
+    let mounts: Vec<MountSyncResult> = report
+        .mounts
+        .into_iter()
+        .map(|m| MountSyncResult {
+            path: m.host_path.display().to_string(),
+            files: m.files,
+            entries: m.entries,
+            bytes: m.bytes,
+            status: match m.status {
+                sandcrab_sdk::SyncStatus::Synced => api::SyncStatus::Synced,
+                sandcrab_sdk::SyncStatus::Conflict => api::SyncStatus::Conflict,
+                sandcrab_sdk::SyncStatus::Failed => api::SyncStatus::Failed,
+            },
+            error: m.error,
+        })
+        .collect();
+    tracing::info!(
+        uid = peer.uid,
+        sandbox = %sid,
+        mounts = mounts.len(),
+        synced = mounts
+            .iter()
+            .filter(|m| m.status == api::SyncStatus::Synced)
+            .count(),
+        "sandbox synced"
+    );
+    Ok(SandboxSyncResult { mounts })
+}
+
+/// The `sandbox.destroyed` notification of sandbox `id`.
+pub(crate) fn destroyed_event(
+    id: SandboxId,
+    reason: DestroyReason,
+    lost: &[LostMount],
+) -> SandboxDestroyed {
+    SandboxDestroyed {
+        mounts_lost: lost
+            .iter()
+            .map(|m| api::LostMount {
+                path: m.host_path.display().to_string(),
+            })
+            .collect(),
+        ..SandboxDestroyed::new(id.to_string(), reason)
+    }
+}
+
+/// A sandbox of `uid` is gone: forget it and tell the uid's control connections.
+pub(crate) fn gone(
+    shared: &Shared,
+    uid: u32,
+    id: SandboxId,
+    reason: DestroyReason,
+    lost: &[LostMount],
+) {
     shared.forget(id);
     shared.hub.forget(id);
     shared.hub.notify(
-        Some(peer.uid),
+        Some(uid),
         api::NOTIFY_SANDBOX_DESTROYED,
-        &SandboxDestroyed::new(id.to_string(), DestroyReason::Destroyed),
+        &destroyed_event(id, reason, lost),
     );
+}
+
+/// [`gone`] after a destroy on request that returned: `backend_exit` when the destroy found
+/// the backend gone (nothing was left to copy back), with the mounts that were lost.
+fn announce_destroyed(shared: &Shared, uid: u32, sb: &sandcrab_sdk::core::Sandbox) {
+    let reason = if sb.backend_exited() {
+        DestroyReason::BackendExit
+    } else {
+        DestroyReason::Destroyed
+    };
+    gone(shared, uid, sb.id(), reason, &sb.mounts_lost());
 }
 
 /// Design §7, within the peer's own sandboxes: destroy every match, then look again.
@@ -701,13 +836,15 @@ async fn destroy_by_label(
         .collect();
     let mut tasks = tokio::task::JoinSet::new();
     for id in matched.iter().copied() {
-        let manager = shared.sandcrab.manager().clone();
-        tasks.spawn(async move { (id, manager.destroy(id).await.is_ok()) });
+        // One whose copy back fails is not destroyed: it is in `remaining`.
+        if let Ok(sb) = shared.sandcrab.manager().get(id) {
+            tasks.spawn(async move { sb.destroy().await.is_ok().then_some(sb) });
+        }
     }
     let mut destroyed = 0u64;
     while let Some(r) = tasks.join_next().await {
-        if let Ok((id, true)) = r {
-            gone(shared, peer, id);
+        if let Ok(Some(sb)) = r {
+            announce_destroyed(shared, peer.uid, &sb);
             destroyed += 1;
         }
     }
@@ -794,6 +931,18 @@ mod tests {
         );
         let ttl = json!({"sandbox_id": id_a, "ttl_secs": 60});
         assert_eq!(call(&s, 2000, "sandbox.set_ttl", ttl).await, nf);
+        // Nor sync it: the owner gets an answer (no synced mounts here, so an empty one).
+        let sync = json!({"sandbox_id": id_a, "on_conflict": "overwrite"});
+        assert_eq!(call(&s, 2000, "sandbox.sync", sync.clone()).await, nf);
+        assert_eq!(
+            call(&s, 1000, "sandbox.sync", sync).await,
+            Ok(json!({"mounts": []}))
+        );
+        let skip = json!({"sandbox_id": id_a, "sync": "skip"});
+        assert_eq!(
+            call(&s, 2000, "sandbox.destroy", skip).await,
+            Ok(json!({"destroyed": false}))
+        );
         assert_eq!(
             call(&s, 2000, "sandbox.destroy", json!({"sandbox_id": id_a})).await,
             Ok(json!({"destroyed": false}))
@@ -825,6 +974,55 @@ mod tests {
             call(&s, 1000, "sandbox.destroy", json!({"sandbox_id": id_a})).await,
             Ok(json!({"destroyed": true}))
         );
+    }
+
+    /// The sandbox user: the client's uid and gid where mounts are live; on a backend that
+    /// only syncs, the image's user unless one is named, and any named user but root.
+    #[test]
+    fn the_client_uid_rule_applies_only_where_mounts_are_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let peer = Peer {
+            uid: 1000,
+            gid: 1000,
+        };
+        let create = |user: Option<&str>| -> SandboxCreate {
+            let mut v = json!({"template": "base"});
+            if let Some(u) = user {
+                v["user"] = json!(u);
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let user_of = |s: &Shared, user: Option<&str>| {
+            sandbox_config(s, peer, create(user)).map(|c| c.user.map(|u| u.to_string()))
+        };
+
+        let live = shared(tmp.path());
+        assert_eq!(user_of(&live, None).unwrap().as_deref(), Some("1000:1000"));
+        let e = user_of(&live, Some("1234:1234")).unwrap_err();
+        assert_eq!(e.code(), api::codes::POLICY_UNENFORCEABLE);
+
+        let mut backend = FakeBackend::shared_kernel();
+        backend.caps.supports_host_dir_mounts = false;
+        backend.caps.supports_sync = true;
+        let sandcrab = Sandcrab::builder()
+            .backend(backend)
+            .state_dir(tmp.path().join("state2"))
+            .templates_dir(tmp.path().join("templates"))
+            .build()
+            .unwrap();
+        let synced = Shared::new(sandcrab, ServerConfig::default(), vec![1000]);
+        assert_eq!(user_of(&synced, None).unwrap(), None);
+        assert_eq!(
+            user_of(&synced, Some("1234:1234")).unwrap().as_deref(),
+            Some("1234:1234")
+        );
+        let e = user_of(&synced, Some("0:0")).unwrap_err();
+        assert_eq!(e.code(), api::codes::POLICY_UNENFORCEABLE);
+        // And the capabilities say which delivery is served.
+        let caps = capabilities(&synced, peer, None);
+        assert!(caps.supports_host_dir_mounts && caps.mounts_synced && !caps.mounts_live);
+        let caps = capabilities(&live, peer, None);
+        assert!(caps.supports_host_dir_mounts && caps.mounts_live && !caps.mounts_synced);
     }
 
     #[tokio::test]
