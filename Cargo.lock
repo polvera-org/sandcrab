@@ -1608,6 +1608,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandcrab-archive"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "globset",
+ "rustix",
+ "sandcrab-protocol",
+ "tar",
+ "tempfile",
+]
+
+[[package]]
 name = "sandcrab-backend-docker"
 version = "0.1.0"
 dependencies = [
@@ -1712,11 +1724,11 @@ dependencies = [
  "chrono",
  "getrandom 0.4.3",
  "rustix",
+ "sandcrab-archive",
  "sandcrab-guest",
  "sandcrab-protocol",
  "serde",
  "serde_json",
- "tar",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1738,6 +1750,7 @@ dependencies = [
  "ignore",
  "pty-process",
  "rustix",
+ "sandcrab-archive",
  "sandcrab-protocol",
  "serde",
  "serde_json",
