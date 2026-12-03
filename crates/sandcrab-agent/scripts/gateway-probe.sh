@@ -7,8 +7,9 @@
 #   PROBE_API_KEY=...      scripts/gateway-probe.sh <base_url> <model> [out_dir]
 #
 # The key is read from the environment only, handed to curl on stdin (not in argv), and
-# never printed. Output is sanitized: response ids, fingerprints and provider routing names
-# are replaced. Read the files before committing them all the same.
+# never printed. Output is sanitized: response ids, fingerprints, provider routing names and
+# signatures are replaced, and tool-call ids are renumbered (call_fixture_1, ...). Read the
+# files before committing them all the same.
 #
 # Optional: PROBE_REASONING_MODEL=<id> (a model that reasons), PROBE_CACHE_CONTROL=1 (send
 # `cache_control` parts in the caching check).
@@ -18,10 +19,21 @@ target="${1:?usage: gateway-probe.sh opencode|openrouter|<base_url> <model> [out
 model="${2:?model id}"
 out="${3:-./gateway-probe-out}"
 
+# fake_key: well-formed for the server but obviously not real (a key of the wrong shape can be
+# answered as "no key at all", which is not the error a wrong key gets).
+session=()
 case "$target" in
-  opencode)   base="https://opencode.ai/inference/openai/v1"; key="${OPENCODE_API_KEY:-}" ;;
-  openrouter) base="https://openrouter.ai/api/v1";            key="${OPENROUTER_API_KEY:-}" ;;
-  http://*|https://*) base="${target%/}";                     key="${PROBE_API_KEY:-}" ;;
+  opencode)
+    base="https://opencode.ai/inference/openai/v1"; key="${OPENCODE_API_KEY:-}"
+    fake_key="oc_sk_000000000000_00000000000000000000000000000000"
+    # OpenCode's own header; no other server is sent it.
+    session=(-H "x-opencode-session: ses_probe$$") ;;
+  openrouter)
+    base="https://openrouter.ai/api/v1"; key="${OPENROUTER_API_KEY:-}"
+    fake_key="sk-or-v1-0000000000000000000000000000000000000000000000000000000000000000" ;;
+  http://*|https://*)
+    base="${target%/}"; key="${PROBE_API_KEY:-}"
+    fake_key="sk-00000000000000000000000000000000" ;;
   *) echo "unknown target: $target" >&2; exit 2 ;;
 esac
 [ -n "$key" ] || { echo "no key in the environment for $target" >&2; exit 2; }
@@ -33,21 +45,45 @@ post() {
   printf 'header = "Authorization: Bearer %s"\n' "$2" |
     curl -sS -K - -o "$3" -w '%{http_code}' -m 180 \
       -H 'content-type: application/json' -H 'accept: text/event-stream' \
-      -H "x-opencode-session: ses_probe$$" \
+      ${session[@]+"${session[@]}"} \
       --data-binary "@$1" "$base/chat/completions"
 }
 
 # Replace what identifies an account or a generation.
 sanitize() {
   python3 -I -c '
-import re, sys
-s = sys.stdin.read()
-s = re.sub(r"\"id\":\s*\"(?!call_|toolu_)[^\"]*\"", "\"id\":\"<id>\"", s)
-for k in ("system_fingerprint", "provider", "user_id", "request_id", "generation_id"):
-    s = re.sub(r"\"%s\":\s*\"[^\"]*\"" % k, "\"%s\":\"<%s>\"" % (k, k), s)
-s = re.sub(r"\"created\":\s*\d+", "\"created\":0", s)
-s = re.sub(r"(sk|oc_sk|sk-or)[-_][A-Za-z0-9_\-]{8,}", "<key>", s)
-sys.stdout.write(s)'
+import json, re, sys
+calls = {}
+def clean(v, in_tool_call=False):
+    if isinstance(v, list):
+        return [clean(x, in_tool_call) for x in v]
+    if not isinstance(v, dict):
+        return v
+    out = {}
+    for k, x in v.items():
+        if k == "id" and isinstance(x, str):
+            # Tool-call ids stay distinct (the follow-up pairs results by them).
+            out[k] = calls.setdefault(x, "call_fixture_%d" % (len(calls) + 1)) if in_tool_call else "<id>"
+        elif k in ("system_fingerprint", "provider", "user_id", "request_id", "generation_id") and isinstance(x, str):
+            out[k] = "<%s>" % k
+        elif k == "created":
+            out[k] = 0
+        elif k == "signature" and isinstance(x, str):
+            out[k] = "c2lnbmF0dXJlLWZpeHR1cmU="
+        elif k == "data" and isinstance(x, str) and v.get("type", "").startswith("reasoning"):
+            out[k] = "ZGF0YS1maXh0dXJl"
+        else:
+            out[k] = clean(x, in_tool_call or k == "tool_calls")
+    return out
+def line(l):
+    body = l[5:].strip() if l.startswith("data:") else l.strip()
+    try:
+        v = json.loads(body)
+    except ValueError:
+        return re.sub(r"(sk|oc_sk|sk-or)[-_][A-Za-z0-9_\-]{8,}", "<key>", l)
+    text = json.dumps(clean(v), separators=(",", ":"), ensure_ascii=False)
+    return ("data: " if l.startswith("data:") else "") + text + "\n"
+sys.stdout.write("".join(line(l) for l in sys.stdin))'
 }
 
 # Summarize a stream: delta keys seen, finish reason, usage, assembled tool calls.
@@ -170,12 +206,12 @@ EOF
   run reasoning.sse "$req"
 fi
 
-# 5. Error bodies: an obviously fake key, an unknown model.
+# 5. Error bodies: a well-formed but fake key, an unknown model.
 cat >"$req" <<EOF
 {"model":"$model","stream":true,"messages":[{"role":"user","content":"hi"}]}
 EOF
 raw="$(mktemp)"
-status="$(post "$req" "not-a-real-key" "$raw")"
+status="$(post "$req" "$fake_key" "$raw")"
 sanitize <"$raw" >"$out/error_bad_key.json"; rm -f "$raw"
 echo "== error_bad_key.json: HTTP $status"; head -c 600 "$out/error_bad_key.json"; echo
 cat >"$req" <<EOF
