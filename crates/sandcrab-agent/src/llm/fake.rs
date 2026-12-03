@@ -2,11 +2,11 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::time::Duration;
 
-use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use super::{EventSink, LlmClient, LlmError, Request, Response, StreamEvent, Usage};
+use super::{EventSink, LlmClient, LlmError, LlmEvent, LlmStream, Request, Response, Usage};
 
 /// Replays `responses` (or errors) in order; fails once the script is exhausted.
 #[derive(Debug, Default)]
@@ -14,6 +14,10 @@ pub struct ScriptedLlm {
     script: Mutex<VecDeque<Result<Response, LlmError>>>,
     /// `messages` of every request received, in order.
     pub requests: Mutex<Vec<Vec<Value>>>,
+    /// `system` of every request received, in order.
+    pub systems: Mutex<Vec<String>>,
+    /// Wait this long before the first byte of every response (a stand-in for model latency).
+    delay: Duration,
 }
 
 impl ScriptedLlm {
@@ -28,12 +32,27 @@ impl ScriptedLlm {
         Self {
             script: Mutex::new(results.into()),
             requests: Mutex::new(Vec::new()),
+            systems: Mutex::new(Vec::new()),
+            delay: Duration::ZERO,
         }
+    }
+
+    /// Answer every request only after `delay`.
+    #[must_use]
+    pub fn with_delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
     }
 
     #[must_use]
     pub fn requests(&self) -> Vec<Vec<Value>> {
         self.requests.lock().expect("lock").clone()
+    }
+
+    /// The system prompt of every request, in order.
+    #[must_use]
+    pub fn systems(&self) -> Vec<String> {
+        self.systems.lock().expect("lock").clone()
     }
 
     #[must_use]
@@ -82,35 +101,57 @@ pub fn reply(content: Vec<Value>, stop_reason: &str) -> Response {
     }
 }
 
-#[async_trait]
 impl LlmClient for ScriptedLlm {
     fn model(&self) -> &str {
         "fake-model"
     }
 
-    async fn send(
-        &self,
-        req: &Request<'_>,
-        sink: &mut dyn EventSink,
-    ) -> Result<Response, LlmError> {
+    fn send(&self, req: &Request<'_>) -> LlmStream {
         self.requests
             .lock()
             .expect("lock")
             .push(req.messages.to_vec());
-        let resp = self
-            .script
+        self.systems
             .lock()
             .expect("lock")
-            .pop_front()
-            .ok_or_else(|| LlmError::Stream("fake LLM script exhausted".into()))??;
-        for b in &resp.content {
-            let kind = b["type"].as_str().unwrap_or("");
-            sink.on_event(StreamEvent::BlockStart { kind });
-            if kind == "text" {
-                sink.on_event(StreamEvent::TextDelta(b["text"].as_str().unwrap_or("")));
+            .push(req.system.to_owned());
+        let next = self.script.lock().expect("lock").pop_front();
+        let delay = self.delay;
+        LlmStream::spawn(move |mut tx| async move {
+            tx.on_event(LlmEvent::RequestSent);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
-            sink.on_event(StreamEvent::BlockStop);
-        }
-        Ok(resp)
+            let resp =
+                next.ok_or_else(|| LlmError::Stream("fake LLM script exhausted".into()))??;
+            tx.on_event(LlmEvent::FirstByte);
+            tx.on_event(LlmEvent::Started);
+            for (index, b) in resp.content.iter().enumerate() {
+                let kind = b["type"].as_str().unwrap_or("").to_owned();
+                tx.on_event(LlmEvent::BlockStart {
+                    index,
+                    kind: kind.clone(),
+                });
+                match kind.as_str() {
+                    "text" => tx.on_event(LlmEvent::TextDelta(
+                        b["text"].as_str().unwrap_or("").to_owned(),
+                    )),
+                    "thinking" => tx.on_event(LlmEvent::ThinkingDelta(
+                        b["thinking"].as_str().unwrap_or("").to_owned(),
+                    )),
+                    _ => {}
+                }
+                let invalid_input = b["id"]
+                    .as_str()
+                    .and_then(|id| resp.invalid_tool_inputs.get(id))
+                    .cloned();
+                tx.on_event(LlmEvent::BlockStop {
+                    index,
+                    block: b.clone(),
+                    invalid_input,
+                });
+            }
+            Ok(resp)
+        })
     }
 }

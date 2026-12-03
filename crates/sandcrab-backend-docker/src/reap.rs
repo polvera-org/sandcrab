@@ -6,10 +6,13 @@
 //! `sandcrab.backend=docker` (or the pre-rename `docker-dev`) are considered; unlabeled
 //! containers are never touched.
 //!
-//! Every container also records its [`Owner`] (host uid, pid, boot id, state dir). The
-//! default [`ReapScope::Owned`] only removes containers spawned by **this uid** for **this
-//! state dir** whose owning process is gone (dead pid, or a previous boot) — live sandboxes
-//! of other processes or users survive. [`ReapScope::All`] is the host-wide sweep.
+//! Every container also records its [`Owner`] (host uid, pid, start time, boot id, state
+//! dir). The default [`ReapScope::Owned`] only removes containers spawned by **this uid**
+//! for **this state dir** whose owning process is gone (dead or a zombie, its pid taken by
+//! a process that started at another time, or a previous boot) — live sandboxes of other
+//! processes or users survive. [`ReapScope::OwnerGone`] removes the sandboxes of one named
+//! owner, for a caller that knows that owner is gone. [`ReapScope::All`] is the host-wide
+//! sweep.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -27,7 +30,8 @@ use crate::DockerBackend;
 use crate::backend::{SandboxObjects, backend_err, status_code, teardown};
 use crate::spec::{
     BACKEND_LABEL_VALUE, LABEL_BACKEND, LABEL_MANAGED, LABEL_OWNER_BOOT_ID, LABEL_OWNER_PID,
-    LABEL_OWNER_UID, LABEL_SANDBOX_ID, LABEL_STATE_DIR, LEGACY_BACKEND_LABEL_VALUE,
+    LABEL_OWNER_START, LABEL_OWNER_UID, LABEL_SANDBOX_ID, LABEL_STATE_DIR,
+    LEGACY_BACKEND_LABEL_VALUE,
 };
 
 /// Socket dirs younger than this are left alone by [`ReapScope::Owned`]: another process
@@ -42,6 +46,12 @@ pub enum ReapScope {
     /// (spawned before they existed) are kept.
     #[default]
     Owned,
+    /// Only containers of this uid, state dir and boot whose owner is the process `pid`
+    /// (started at `start`, see [`Owner::start`]; `0`: not compared), **without** asking
+    /// whether that process is alive: for a caller that knows it is gone, such as a
+    /// watcher that held a pipe to it and saw it close. A process that was just killed
+    /// can still look alive (a zombie until its parent collects it).
+    OwnerGone { pid: u32, start: u64 },
     /// Every managed docker container on the daemon — including live sandboxes of
     /// other processes and users. Destructive; ask first.
     All,
@@ -58,6 +68,8 @@ pub struct Owner {
     pub boot_id: String,
     /// [`state_dir_key`] of the socket state directory.
     pub state_dir: String,
+    /// When the process started ([`process_start`]); `0` where that is unknown.
+    pub start: u64,
 }
 
 impl Owner {
@@ -69,11 +81,13 @@ impl Owner {
             pid: std::process::id(),
             boot_id: boot_id(),
             state_dir: state_dir_key(state_dir),
+            start: process_start(std::process::id()),
         }
     }
 
-    pub(crate) fn labels(&self) -> [(&'static str, String); 4] {
+    pub(crate) fn labels(&self) -> [(&'static str, String); 5] {
         [
+            (LABEL_OWNER_START, self.start.to_string()),
             (LABEL_OWNER_UID, self.uid.to_string()),
             (LABEL_OWNER_PID, self.pid.to_string()),
             (LABEL_OWNER_BOOT_ID, self.boot_id.clone()),
@@ -98,6 +112,47 @@ pub fn state_dir_key(dir: &Path) -> String {
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// State and start time of process `pid` from `/proc/<pid>/stat` (fields 3 and 22; the
+/// start time is in clock ticks since boot). `None` where there is no `/proc` or no such
+/// process.
+fn proc_stat(pid: u32) -> Option<(char, u64)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat(&stat)
+}
+
+/// The fields after the command name, which is in parentheses and may itself hold spaces
+/// and parentheses: everything is counted from the last `)`.
+fn parse_proc_stat(stat: &str) -> Option<(char, u64)> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_ascii_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let start = fields.nth(18)?.parse().ok()?;
+    Some((state, start))
+}
+
+/// When process `pid` started, in clock ticks since boot; `0` where that cannot be told
+/// (no `/proc`, as on macOS). Together with the pid it names one process of this boot: a
+/// pid is reused, a pid with its start time is not.
+#[must_use]
+pub fn process_start(pid: u32) -> u64 {
+    proc_stat(pid).map_or(0, |(_, start)| start)
+}
+
+/// Is the process that recorded `pid` and `start` on a container still running? Not when
+/// the pid is free, when it is a zombie (killed, not yet collected: it will never destroy
+/// anything), or when the process that has the pid now started at another time. Where the
+/// start time is unknown on either side, the pid alone decides.
+fn owner_alive(pid: u32, start: u64) -> bool {
+    if !pid_alive(pid) {
+        return false;
+    }
+    match proc_stat(pid) {
+        Some(('Z' | 'X', _)) => false,
+        Some((_, now)) => start == 0 || now == start,
+        None => true,
+    }
+}
+
 /// `kill(pid, 0)`: alive unless the kernel says "no such process".
 fn pid_alive(pid: u32) -> bool {
     let Some(pid) = i32::try_from(pid)
@@ -113,12 +168,12 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 /// Whether an untracked managed container may be reaped under `scope`. Pure: the liveness
-/// probe is injected.
+/// probe (pid and recorded start time → still running?) is injected.
 pub(crate) fn is_orphan(
     labels: &HashMap<String, String>,
     me: &Owner,
     scope: ReapScope,
-    pid_alive: impl Fn(u32) -> bool,
+    owner_alive: impl Fn(u32, u64) -> bool,
 ) -> bool {
     if scope == ReapScope::All {
         return true;
@@ -136,12 +191,30 @@ pub(crate) fn is_orphan(
     if uid != me.uid || dir != me.state_dir {
         return false;
     }
+    // Containers spawned before the label existed carry no start time: the pid decides.
+    let start = get(LABEL_OWNER_START)
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    if let ReapScope::OwnerGone {
+        pid: gone,
+        start: gone_start,
+    } = scope
+    {
+        // That one process of this boot, and nothing else.
+        return boot == me.boot_id
+            && pid == gone
+            && (start == 0 || gone_start == 0 || start == gone_start);
+    }
     if boot != me.boot_id {
         // Spawned in a previous boot: that process is gone, whatever owns the pid now.
         return true;
     }
     // Our own pid: the container is untracked by this process (cancelled spawn) → orphan.
-    pid == me.pid || !pid_alive(pid)
+    // (Our pid with another start time: a process that had this pid before us.)
+    if pid == me.pid {
+        return true;
+    }
+    !owner_alive(pid, start)
 }
 
 /// A container removed by [`DockerBackend::reap_orphans`].
@@ -232,7 +305,7 @@ impl DockerBackend {
                 live.insert(id);
                 continue;
             }
-            if !is_orphan(&labels, &me, scope, pid_alive) {
+            if !is_orphan(&labels, &me, scope, owner_alive) {
                 report.kept += 1;
                 if let Some(id) = sandbox_id {
                     live.insert(id);
@@ -300,7 +373,7 @@ impl DockerBackend {
             if !meta.is_dir() {
                 continue;
             }
-            if scope == ReapScope::Owned {
+            if scope != ReapScope::All {
                 let age = meta
                     .modified()
                     .ok()
@@ -351,7 +424,7 @@ impl DockerBackend {
             if sandbox_id.is_some_and(|id| tracked.contains(&id) || live.contains(&id)) {
                 continue;
             }
-            if !is_orphan(&v.labels, me, scope, pid_alive) {
+            if !is_orphan(&v.labels, me, scope, owner_alive) {
                 continue;
             }
             match self
@@ -400,6 +473,7 @@ mod tests {
             pid: 500,
             boot_id: "boot-now".into(),
             state_dir: "aaaaaaaaaaaaaaaa".into(),
+            start: 1000,
         }
     }
 
@@ -411,10 +485,30 @@ mod tests {
     }
 
     #[test]
+    fn proc_stat_is_read_past_a_command_name_with_spaces_and_parentheses() {
+        let line = "4242 (tmux: server (1)) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 \
+                    987654 1000000 200 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0";
+        assert_eq!(parse_proc_stat(line), Some(('S', 987_654)));
+        let zombie = "7 (crabagent) Z 1 7 7 0 -1 4 0 0 0 0 0 0 0 0 20 0 1 0 55 0 0";
+        assert_eq!(parse_proc_stat(zombie), Some(('Z', 55)));
+        assert_eq!(parse_proc_stat("garbage"), None);
+        // This process: known on Linux, `0` where there is no /proc.
+        let me = process_start(std::process::id());
+        assert_eq!(me != 0, std::path::Path::new("/proc/self/stat").exists());
+        assert!(owner_alive(std::process::id(), me));
+        if me != 0 {
+            assert!(
+                !owner_alive(std::process::id(), me + 1),
+                "another start time"
+            );
+        }
+    }
+
+    #[test]
     fn orphan_decision() {
         let me = me();
-        let alive = |_: u32| true;
-        let dead = |_: u32| false;
+        let alive = |_: u32, _: u64| true;
+        let dead = |_: u32, _: u64| false;
         let other = |f: fn(&mut Owner)| {
             let mut o = Owner {
                 pid: 700,
@@ -461,6 +555,51 @@ mod tests {
         let mut bad = other(|_| {});
         bad.insert(LABEL_OWNER_PID.to_owned(), "nope".to_owned());
         assert!(!is_orphan(&bad, &me, owned, dead));
+
+        // L12 of the agent harness review: the probe gets the start time the owner
+        // recorded, so a pid that another process has taken does not keep an orphan.
+        let recorded = std::cell::Cell::new((0, 0));
+        let probe = |pid: u32, start: u64| {
+            recorded.set((pid, start));
+            false
+        };
+        assert!(is_orphan(&other(|o| o.start = 4242), &me, owned, probe));
+        assert_eq!(recorded.get(), (700, 4242));
+        // A container without the label (spawned before it existed): the pid alone.
+        let mut old = other(|_| {});
+        old.remove(LABEL_OWNER_START);
+        assert!(!is_orphan(&old, &me, owned, alive));
+        assert!(is_orphan(&old, &me, owned, dead));
+
+        // `OwnerGone`: the sandboxes of that one process, alive or not by the probe.
+        let gone = ReapScope::OwnerGone {
+            pid: 700,
+            start: 4242,
+        };
+        assert!(is_orphan(&other(|o| o.start = 4242), &me, gone, alive));
+        assert!(is_orphan(&old, &me, gone, alive));
+        // Another process, the same pid at another time, another boot, another user.
+        assert!(!is_orphan(&other(|o| o.pid = 701), &me, gone, dead));
+        assert!(!is_orphan(&other(|o| o.start = 9), &me, gone, dead));
+        assert!(!is_orphan(
+            &other(|o| {
+                o.start = 4242;
+                o.boot_id = "boot-old".into();
+            }),
+            &me,
+            gone,
+            dead
+        ));
+        assert!(!is_orphan(
+            &other(|o| {
+                o.start = 4242;
+                o.uid = 0;
+            }),
+            &me,
+            gone,
+            dead
+        ));
+        assert!(!is_orphan(&labels_of(&me), &me, gone, dead));
 
         // `All`: everything untracked goes.
         assert!(is_orphan(&HashMap::new(), &me, ReapScope::All, alive));

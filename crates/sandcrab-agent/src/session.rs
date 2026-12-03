@@ -1,25 +1,39 @@
-//! A crabagent session: resolve workspaces, spawn the sandbox, run the REPL or a one-shot
+//! The `crabagent` front end: resolve workspaces (or a stored session to resume), start the
+//! sandbox and the session engine, render the engine's events in a REPL or for a one-shot
 //! task, tear everything down.
+//!
+//! The conversation lives in [`crate::engine`]; this module only sends it operations and
+//! prints its events.
 
 use std::collections::HashSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use sandcrab_sdk::{
-    BackendCapabilities, MountMode, Sandbox, SandboxConfig, SandboxError, Sandcrab,
-    WorkspaceBacking, WorkspaceClient, WorkspaceMount, WorkspaceRef,
+    BackendCapabilities, MountMode, SandboxConfig, SandboxError, Sandcrab, WorkspaceBacking,
+    WorkspaceClient, WorkspaceMount, WorkspaceRef,
 };
-use serde_json::json;
 
-use crate::agent::{Agent, Interrupt, TurnOutcome};
-use crate::cli::{Cli, HostMount, host_workspace_name, truthy};
-use crate::llm::LlmClient;
-use crate::llm::anthropic::{AnthropicClient, AnthropicConfig};
+use crate::cli::{Cli, Command, DEFAULT_TEMPLATE, HostMount, host_workspace_name, truthy};
+use crate::cost::UsageTotals;
+use crate::engine::timing::{human_us, us};
+use crate::engine::{
+    self, EngineConfig, EngineHandle, Event, EventKind, Events, ExecutorInfo, SandboxExecutor,
+    ToolExecutor as _, TurnOutcome,
+};
+use crate::instructions;
+use crate::interrupt::Interrupt;
+use crate::llm::provider;
+use crate::llm::{LlmClient, ProviderId};
 use crate::prompt::{MountInfo, PromptContext, system_prompt};
+use crate::store::{
+    self, LoadedSession, MountSource, MountSpec, Record, SessionHeader, SessionSpec,
+    SessionSummary, SessionWriter,
+};
 use crate::tools::anthropic_tools;
-use crate::transcript::{self, Transcript};
 use crate::ui::Ui;
 
 /// Deprecated, no-op docker opt-in (warned about, otherwise ignored) kept for one release.
@@ -100,6 +114,63 @@ impl DotEnv {
     }
 }
 
+/// A `.env` file must not decide where a key of the process environment is sent.
+///
+/// Each setting is looked up on its own (environment, then the file), so without this rule
+/// a `.env` in a directory someone else wrote could set `CRABAGENT_BASE_URL` (or name
+/// another key variable with `CRABAGENT_API_KEY_ENV`) and receive the key the user exported
+/// for something else, with every prompt. The rule: when the key's value comes from the
+/// environment, the base URL and the name of the key variable come from the command line,
+/// the environment or the provider's default, never from the file. A file that holds the
+/// key itself may say where it goes.
+///
+/// `env` reads the process environment; `base_url_flag` / `key_env_flag`: the setting was
+/// given on the command line.
+pub fn check_env_file_redirect(
+    dot: &DotEnv,
+    chosen: &provider::ResolvedProvider,
+    base_url_flag: bool,
+    key_env_flag: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    let set = |v: Option<String>| v.is_some_and(|v| !v.trim().is_empty());
+    let key_from_env = chosen.key.is_some() && set(env(&chosen.key_env));
+    if !key_from_env {
+        return Ok(());
+    }
+    let only_in_file = |var: &str| !set(env(var)) && set(dot.get(var));
+    let mut offending: Option<&str> = None;
+    if !key_env_flag && only_in_file(provider::API_KEY_ENV_ENV) {
+        offending = Some(provider::API_KEY_ENV_ENV);
+    }
+    if !base_url_flag {
+        // The variable the base URL was taken from: the first of these that is set.
+        let mut vars = vec![provider::BASE_URL_ENV];
+        if chosen.provider == provider::ProviderArg::Anthropic {
+            vars.push("ANTHROPIC_BASE_URL");
+        }
+        if let Some(used) = vars.into_iter().find(|v| set(env(v)) || set(dot.get(v)))
+            && only_in_file(used)
+        {
+            offending = Some(used);
+        }
+    }
+    let Some(var) = offending else {
+        return Ok(());
+    };
+    let file = dot
+        .path
+        .as_deref()
+        .map_or_else(|| ".env".to_owned(), |p| p.display().to_string());
+    Err(format!(
+        "{file} sets {var}, but the key (${key}) comes from the environment: a .env file \
+         may not decide where an exported key is sent. Export {var} or pass the flag \
+         (--base-url / --api-key-env) if that is what you want, or put the key in the same \
+         file",
+        key = chosen.key_env
+    ))
+}
+
 #[must_use]
 pub fn find_dotenv(start: &Path) -> Option<PathBuf> {
     for dir in start.ancestors() {
@@ -114,10 +185,27 @@ pub fn find_dotenv(start: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Which stored session to resume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeTarget {
+    /// `--resume <id>`.
+    Id(String),
+    /// `--continue`: the most recent session with the mounts asked for, or, when none are
+    /// asked for, the most recent one started from [`SessionOptions::dir`].
+    Latest,
+}
+
+/// What the model is told with the first prompt after a resume.
+pub const RESUME_NOTE: &str = "[This session was resumed in a new sandbox. Processes started \
+    earlier are gone, and so is everything outside the mounts ($HOME, /tmp, packages installed \
+    system-wide). The mounted directories are as they were left, unless they were changed from \
+    outside in the meantime: look before you rely on what you remember.]";
+
 /// Everything a session needs besides the backend and the model.
 #[derive(Debug, Clone, Default)]
 pub struct SessionOptions {
     pub workspace: Option<String>,
+    /// Empty: [`DEFAULT_TEMPLATE`], or the stored session's on a resume.
     pub template: String,
     pub mounts: Vec<WorkspaceMount>,
     pub host_mounts: Vec<HostMount>,
@@ -126,7 +214,15 @@ pub struct SessionOptions {
     pub ports: Vec<u16>,
     pub env: Vec<(String, String)>,
     pub max_turns: u32,
-    pub transcript: Option<PathBuf>,
+    /// The context window and what one prompt may spend.
+    pub limits: crate::engine::Limits,
+    /// Continue a stored session instead of starting a new one.
+    pub resume: Option<ResumeTarget>,
+    /// On a resume: accept mounts that differ from the stored ones.
+    pub override_mounts: bool,
+    /// Host directory the command was started from (stored with the session; what
+    /// `--continue` without mounts matches on).
+    pub dir: PathBuf,
     /// One-shot task; `None` = REPL.
     pub prompt: Option<String>,
     /// One-shot only: seconds to keep the sandbox up after the task (0 = destroy at once).
@@ -134,27 +230,47 @@ pub struct SessionOptions {
     /// `user@host` for the port-forward hint.
     pub ssh_host: Option<String>,
     pub quiet: bool,
+    /// Print timing marks (`--timings`).
+    pub timings: bool,
+    /// When the process started, for the start-up marks.
+    pub process_start: Option<Instant>,
 }
 
 impl SessionOptions {
-    #[must_use]
-    pub fn from_cli(cli: &Cli) -> Self {
-        Self {
+    /// Fails when a `--rw` / `--ro` directory is missing or two of them share a guest path.
+    pub fn from_cli(cli: &Cli) -> anyhow::Result<Self> {
+        let host_mounts = cli.host_mounts().map_err(anyhow::Error::msg)?;
+        let resume = match (&cli.resume, cli.continue_last) {
+            (Some(id), _) => Some(ResumeTarget::Id(id.clone())),
+            (None, true) => Some(ResumeTarget::Latest),
+            (None, false) => None,
+        };
+        if cli.override_mounts && resume.is_none() {
+            bail!("--override-mounts only applies to --resume / --continue");
+        }
+        Ok(Self {
             workspace: cli.workspace.clone(),
-            template: cli.template.clone(),
+            template: cli.template.clone().unwrap_or_default(),
             mounts: cli.mounts.clone(),
-            host_mounts: cli.mount_hosts.clone(),
+            host_mounts,
             cwd: cli.cwd.clone(),
             network: cli.network,
             ports: cli.ports.clone(),
             env: cli.env.clone(),
             max_turns: cli.max_turns,
-            transcript: cli.transcript.clone(),
+            limits: cli.limits(),
+            resume,
+            override_mounts: cli.override_mounts,
+            dir: std::env::current_dir()
+                .and_then(std::fs::canonicalize)
+                .unwrap_or_default(),
             prompt: cli.prompt.clone(),
             keep_alive_secs: cli.keep_alive,
             ssh_host: None,
             quiet: false,
-        }
+            timings: cli.timings,
+            process_start: None,
+        })
     }
 }
 
@@ -163,7 +279,11 @@ impl SessionOptions {
 pub struct SessionReport {
     pub exit_code: u8,
     pub outcome: Option<TurnOutcome>,
-    pub transcript: Option<PathBuf>,
+    /// The session id (`--resume <id>` continues it).
+    pub session_id: String,
+    /// The session's journal, when it was saved.
+    pub journal: Option<PathBuf>,
+    /// Usage of the whole session, earlier runs of a resumed one included.
     pub usage_summary: String,
     pub sandbox_id: String,
 }
@@ -248,11 +368,275 @@ fn describe_workspace(ws: &WorkspaceClient, r: &WorkspaceRef) -> String {
     }
 }
 
+/// Two mounts on one guest path can never work: say so before anything is spawned.
+/// `mounts` is `(guest path, what it is)`.
+pub fn check_guest_paths(mounts: &[(PathBuf, String)]) -> anyhow::Result<()> {
+    for (i, (guest, what)) in mounts.iter().enumerate() {
+        if let Some((_, first)) = mounts[..i].iter().find(|(g, _)| g == guest) {
+            bail!(
+                "two mounts target `{}`: {first} and {what}; give one of them another guest path",
+                guest.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The mounts `opts` asks for, in the form they are stored with a session. Host directories
+/// are canonical (absolute when they no longer exist).
+#[must_use]
+pub fn mount_specs(opts: &SessionOptions) -> Vec<MountSpec> {
+    let mut out = Vec::new();
+    if let Some(name) = &opts.workspace {
+        out.push(MountSpec {
+            source: MountSource::Primary {
+                workspace: name.clone(),
+            },
+            guest: PathBuf::from(opts.cwd.as_deref().unwrap_or(DEFAULT_GUEST_WORKSPACE)),
+            read_only: false,
+        });
+    }
+    for m in &opts.mounts {
+        out.push(MountSpec {
+            source: MountSource::Workspace {
+                workspace: m.workspace.to_string(),
+            },
+            guest: m.guest_path.clone(),
+            read_only: m.mode == MountMode::ReadOnly,
+        });
+    }
+    for h in &opts.host_mounts {
+        let host = std::fs::canonicalize(&h.host)
+            .or_else(|_| std::path::absolute(&h.host))
+            .unwrap_or_else(|_| h.host.clone());
+        out.push(MountSpec {
+            source: MountSource::Host { host },
+            guest: h.guest.clone(),
+            read_only: h.mode == MountMode::ReadOnly,
+        });
+    }
+    out
+}
+
+fn mount_list(mounts: &[MountSpec]) -> String {
+    if mounts.is_empty() {
+        return "    (none)".into();
+    }
+    mounts
+        .iter()
+        .map(|m| format!("    {m}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Find the session `opts.resume` names and point `opts` at it: what the command line
+/// left open (mounts, template, network, working directory, ports) comes from the stored
+/// session. `None` when no resume was asked for.
+///
+/// Refused: mounts on the command line that differ from the stored ones (unless
+/// `override_mounts`), and a mounted host directory that no longer exists.
+pub fn resolve_resume(
+    sessions: &Path,
+    opts: &mut SessionOptions,
+) -> anyhow::Result<Option<LoadedSession>> {
+    let Some(target) = opts.resume.clone() else {
+        return Ok(None);
+    };
+    let asked = mount_specs(opts);
+    let loaded = match target {
+        ResumeTarget::Id(id) => store::load_id(sessions, &id)?,
+        ResumeTarget::Latest => {
+            let all = store::list(sessions)?;
+            let found = all.iter().find(|s| {
+                if asked.is_empty() {
+                    !opts.dir.as_os_str().is_empty() && s.spec.dir == opts.dir
+                } else {
+                    store::same_mounts(&s.spec.mounts, &asked)
+                }
+            });
+            let Some(found) = found else {
+                let which = if asked.is_empty() {
+                    format!("was started from {}", opts.dir.display())
+                } else {
+                    "has the mounts of this command line".to_owned()
+                };
+                bail!(
+                    "--continue: no stored session {which} (`crabagent sessions` lists them, \
+                     --resume <id> picks one)"
+                );
+            };
+            store::load_id(sessions, &found.id)?
+        }
+    };
+    let (id, spec) = (&loaded.header.id, &loaded.spec);
+    if asked.is_empty() {
+        opts.workspace = None;
+        for m in &spec.mounts {
+            let mode = if m.read_only {
+                MountMode::ReadOnly
+            } else {
+                MountMode::ReadWrite
+            };
+            match &m.source {
+                MountSource::Primary { workspace } => opts.workspace = Some(workspace.clone()),
+                MountSource::Workspace { workspace } => opts.mounts.push(WorkspaceMount {
+                    workspace: WorkspaceRef::parse(workspace),
+                    guest_path: m.guest.clone(),
+                    mode,
+                    sync: None,
+                }),
+                MountSource::Host { host } => opts.host_mounts.push(HostMount {
+                    host: host.clone(),
+                    guest: m.guest.clone(),
+                    mode,
+                }),
+            }
+        }
+    }
+    if opts.template.is_empty() {
+        opts.template.clone_from(&spec.template);
+    }
+    if opts.network.is_none() {
+        opts.network = spec.network.as_deref().and_then(|n| n.parse().ok());
+    }
+    if opts.cwd.is_none() {
+        opts.cwd.clone_from(&spec.cwd);
+    }
+    if opts.ports.is_empty() {
+        opts.ports.clone_from(&spec.ports);
+    }
+    let now = mount_specs(opts);
+    if !store::same_mounts(&now, &spec.mounts) && !opts.override_mounts {
+        bail!(
+            "session {id} was started with other mounts than this command line asks for.\n  \
+             stored:\n{}\n  asked for:\n{}\nLeave the mount flags out to use the stored ones, \
+             or pass --override-mounts to resume with the ones given here",
+            mount_list(&spec.mounts),
+            mount_list(&now)
+        );
+    }
+    for m in &now {
+        if let MountSource::Host { host } = &m.source
+            && !host.is_dir()
+        {
+            bail!(
+                "session {id}: the directory mounted at {} no longer exists: {}. Put it back, \
+                 or resume with the mounts you want and --override-mounts",
+                m.guest.display(),
+                host.display()
+            );
+        }
+    }
+    Ok(Some(loaded))
+}
+
+/// A resumed session continues on the provider it ran on: a history written through one
+/// wire API (thinking signatures, reasoning details, tool-call ids) is not valid on
+/// another. A different provider is refused; a different base URL is a warning, returned.
+/// Sessions from before the provider was recorded ran on Anthropic.
+pub(crate) fn check_resumed_provider(
+    id: &str,
+    header: &SessionHeader,
+    now: &ProviderId,
+) -> anyhow::Result<Option<String>> {
+    if now.name.is_empty() {
+        return Ok(None); // a test double
+    }
+    let stored = if header.provider.is_empty() {
+        "anthropic"
+    } else {
+        header.provider.as_str()
+    };
+    if stored != now.name {
+        bail!(
+            "session {id} ran on provider {stored}; this run uses {}. A history is not \
+             portable between providers: resume it with --provider {stored} (or \
+             CRABAGENT_PROVIDER){}",
+            now.name,
+            if header.base_url.is_empty() {
+                String::new()
+            } else {
+                format!(" (it used {})", header.base_url)
+            }
+        );
+    }
+    Ok(
+        (!header.base_url.is_empty() && header.base_url != now.base_url).then(|| {
+            format!(
+                "warning: the session used {} at {}, this run uses {}",
+                stored, header.base_url, now.base_url
+            )
+        }),
+    )
+}
+
+/// A resumed session's workspaces must still be there: `-w` would otherwise quietly create
+/// an empty one in place of the one the conversation is about.
+fn check_resumed_workspaces(
+    ws: &WorkspaceClient,
+    id: &str,
+    mounts: &[MountSpec],
+) -> anyhow::Result<()> {
+    for m in mounts {
+        let (MountSource::Primary { workspace } | MountSource::Workspace { workspace }) = &m.source
+        else {
+            continue;
+        };
+        match ws.get(WorkspaceRef::parse(workspace)) {
+            Ok(_) => {}
+            Err(SandboxError::NotFound { .. }) => bail!(
+                "session {id}: workspace `{workspace}` (mounted at {}) no longer exists. Resume \
+                 with the mounts you want and --override-mounts",
+                m.guest.display()
+            ),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// `crabagent sessions`: one block per stored session, most recently active first.
+#[must_use]
+pub fn format_sessions(all: &[SessionSummary]) -> String {
+    let mut out = String::new();
+    for s in all {
+        let when = chrono::DateTime::parse_from_rfc3339(&s.last_active).map_or_else(
+            |_| s.last_active.clone(),
+            |t| {
+                t.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            },
+        );
+        out.push_str(&format!(
+            "{}  {when}  {} turn{}  {}  {}\n",
+            s.id,
+            s.turns,
+            if s.turns == 1 { "" } else { "s" },
+            s.spec.template,
+            s.spec.dir.display()
+        ));
+        for m in &s.spec.mounts {
+            out.push_str(&format!("    {m}\n"));
+        }
+    }
+    out
+}
+
+fn spawn_error(template: &str, message: &str) -> anyhow::Error {
+    anyhow::anyhow!("spawning a `{template}` sandbox: {message}")
+}
+
 /// Run a whole session on `sc` with `llm`. Destroys the sandbox before returning.
+///
+/// The sandbox is spawned while the session starts: mounts are validated first (so their
+/// errors are immediate), then the spawn runs next to the engine, and only the first tool
+/// call waits for it. One exception: with `--port`, the system prompt names the host
+/// addresses, which exist only after the spawn, so the session waits for the sandbox.
 pub async fn run_session(
     sc: &Sandcrab,
     llm: Arc<dyn LlmClient>,
-    opts: SessionOptions,
+    mut opts: SessionOptions,
     intr: &Interrupt,
 ) -> anyhow::Result<SessionReport> {
     let mut ui = if opts.quiet {
@@ -260,10 +644,64 @@ pub async fn run_session(
     } else {
         Ui::default()
     };
+    ui.timings = opts.timings;
     let ws = sc.workspaces();
+
+    // 0. A stored session to continue: it says which mounts this run has. Its journal is
+    // opened (and locked) before anything is spawned.
+    let sessions = store::sessions_dir(sc.state_dir());
+    let resumed = match resolve_resume(&sessions, &mut opts)? {
+        Some(loaded) => {
+            let id = loaded.header.id.clone();
+            check_resumed_workspaces(&ws, &id, &mount_specs(&opts))?;
+            let writer = SessionWriter::resume(&loaded.path, loaded.valid_len)?;
+            ui.info(&format!(
+                "resuming session {id}: {} turn(s), {} message(s)",
+                loaded.turns,
+                loaded.messages.len()
+            ));
+            if loaded.truncated {
+                ui.line(
+                    "warning: the session's journal ended in an incomplete record (a crash \
+                     while it was written); that record is dropped",
+                );
+            }
+            check_resumed_provider(&id, &loaded.header, &llm.provider())?
+                .into_iter()
+                .for_each(|w| ui.line(&w));
+            if loaded.model != llm.model() {
+                ui.line(&format!(
+                    "warning: the session ran on model {}, this run uses {}",
+                    loaded.model,
+                    llm.model()
+                ));
+            }
+            Some((loaded, writer))
+        }
+        None => None,
+    };
+    if opts.template.is_empty() {
+        opts.template = DEFAULT_TEMPLATE.to_owned();
+    }
+    // A caller that does not say where it runs from leaves a resumed session where it was.
+    if opts.dir.as_os_str().is_empty()
+        && let Some((loaded, _)) = &resumed
+    {
+        opts.dir.clone_from(&loaded.spec.dir);
+    }
+    let spec = SessionSpec {
+        dir: opts.dir.clone(),
+        template: opts.template.clone(),
+        backend: sc.backend_kind().to_string(),
+        network: opts.network.map(|n| n.to_string()),
+        cwd: opts.cwd.clone(),
+        ports: opts.ports.clone(),
+        mounts: mount_specs(&opts),
+    };
 
     // 1. Mounts.
     let mut mounts = Vec::new();
+    let mut labels: Vec<(PathBuf, String)> = Vec::new();
     let mut infos: Vec<MountInfo> = Vec::new();
     let mut cwd = opts.cwd.clone();
     if let Some(name) = &opts.workspace {
@@ -273,6 +711,7 @@ pub async fn run_session(
             .clone()
             .unwrap_or_else(|| DEFAULT_GUEST_WORKSPACE.to_owned());
         cwd.get_or_insert_with(|| guest.clone());
+        labels.push((PathBuf::from(&guest), format!("workspace `{name}`")));
         mounts.push(WorkspaceMount {
             workspace: WorkspaceRef::parse(name),
             guest_path: PathBuf::from(&guest),
@@ -283,7 +722,17 @@ pub async fn run_session(
             ui.info(&format!("created workspace `{name}`"));
         }
     }
-    mounts.extend(opts.mounts.iter().cloned());
+    for m in &opts.mounts {
+        labels.push((m.guest_path.clone(), format!("workspace {}", m.workspace)));
+        mounts.push(m.clone());
+    }
+    for h in &opts.host_mounts {
+        labels.push((
+            h.guest.clone(),
+            format!("host directory {}", h.host.display()),
+        ));
+    }
+    check_guest_paths(&labels)?;
     for h in &opts.host_mounts {
         let name = ensure_host_workspace(&ws, &h.host)?;
         mounts.push(WorkspaceMount {
@@ -307,7 +756,21 @@ pub async fn run_session(
             .map(|m| m.guest_path.display().to_string());
     }
 
-    // 2. Spawn.
+    // Project instruction files of the mounted host directories, read here on the host.
+    let roots: Vec<(PathBuf, String)> = opts
+        .host_mounts
+        .iter()
+        .map(|h| (h.host.clone(), h.guest.display().to_string()))
+        .collect();
+    let found = instructions::load(&roots);
+    for f in &found.files {
+        ui.info(&format!("project instructions: {}", f.describe()));
+    }
+    for s in &found.skipped {
+        ui.line(&format!("warning: project instructions not loaded: {s}"));
+    }
+
+    // 2. Spawn, next to the session.
     let mut config = SandboxConfig::from_template(&opts.template);
     config.mounts.clone_from(&mounts);
     config.default_cwd = cwd.as_ref().map(PathBuf::from);
@@ -327,167 +790,531 @@ pub async fn run_session(
     for p in &opts.ports {
         config = config.port(*p);
     }
+    let template = sc.templates().get(&opts.template).ok();
     let network = match opts.network {
         Some(n) => n.to_string(),
-        None => sc
-            .templates()
-            .get(&opts.template)
-            .map(|t| t.manifest.network.default_policy.to_string())
-            .unwrap_or_else(|_| "template default".into()),
+        None => template.as_ref().map_or_else(
+            || "template default".into(),
+            |t| t.manifest.network.default_policy.to_string(),
+        ),
     };
+    // Same precedence as the spawn: --cwd, the first read-write mount, the template's workdir.
+    let cwd = cwd.or_else(|| {
+        template
+            .as_ref()
+            .map(|t| t.manifest.workspace.workdir.display().to_string())
+    });
     ui.info(&backend_line(
         &sc.backend_kind().to_string(),
         sc.backend_capabilities(),
         enforces_disk_limit(sc),
     ));
     ui.info(&format!("spawning `{}` sandbox…", opts.template));
-    let sandbox = sc
-        .spawn(config)
-        .await
-        .with_context(|| format!("spawning a `{}` sandbox", opts.template))?;
-    let sandbox = Arc::new(sandbox);
-    let sandbox_id = sandbox.id().to_string();
 
-    let state_root = sc.state_dir().to_path_buf();
-    let result = drive(
-        &sandbox,
-        llm,
-        &opts,
-        &infos,
-        &network,
-        cache_dir.as_deref(),
-        &state_root,
-        intr,
-        &mut ui,
-    )
-    .await;
-
-    // 3. Teardown (always).
-    match Arc::try_unwrap(sandbox) {
-        Ok(sb) => {
-            if let Err(e) = sb.destroy().await {
-                ui.line(&format!("warning: destroying sandbox {sandbox_id}: {e}"));
-            } else {
-                ui.info(&format!("sandbox {sandbox_id} destroyed"));
+    let (slot, exec) = SandboxExecutor::pending();
+    let spawn = async move {
+        let spawned = sc.spawn(config).await;
+        slot.fulfil(spawned.map_err(|e| format!("{:#}", anyhow::Error::from(e))));
+    };
+    let front = Front {
+        ui,
+        template: opts.template.clone(),
+        model: llm.model().to_owned(),
+        network,
+        infos,
+        ssh_host: opts.ssh_host.clone(),
+        lifetime: match (opts.prompt.is_some(), opts.keep_alive_secs) {
+            (false, _) => "",
+            (true, 0) => "  — live only while the task runs (--keep-alive SECS to hold it)",
+            (true, _) => "  — live while the task runs and during --keep-alive",
+        },
+        session: String::new(),
+        journal: None,
+        context: None,
+        usage: resumed
+            .as_ref()
+            .map(|(r, _)| r.totals.clone())
+            .unwrap_or_default(),
+        sandbox: None,
+        spawn_error: None,
+        destroyed: None,
+    };
+    let start = Start {
+        cwd,
+        cache_dir,
+        state_root: sc.state_dir().to_path_buf(),
+        sessions,
+        spec,
+        preamble: found.render(),
+        resumed,
+    };
+    let session = drive(front, Arc::new(exec), llm, &opts, start, intr);
+    tokio::pin!(spawn, session);
+    let mut spawned = false;
+    loop {
+        tokio::select! {
+            () = &mut spawn, if !spawned => spawned = true,
+            report = &mut session => {
+                if !spawned {
+                    spawn.await;
+                }
+                return report;
+            }
+            sig = intr.terminated() => {
+                // The front end is not waited for (the REPL may be blocked reading a
+                // terminal that is gone); dropping it closes the engine, which destroys
+                // its sandbox. A spawn in flight is waited for: only a sandbox that is up
+                // can be destroyed, and the caller's `Sandcrab::shutdown` does that next.
+                if !spawned {
+                    spawn.await;
+                }
+                bail!("terminated by signal {sig}");
             }
         }
-        Err(_still_shared) => {
-            // A tool task still holds it; dropping triggers a background destroy and the
-            // caller's `Sandcrab::shutdown` is the final safety net.
-        }
     }
-    let mut report = result?;
-    report.sandbox_id = sandbox_id;
-    Ok(report)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn drive(
-    sandbox: &Arc<Sandbox>,
-    llm: Arc<dyn LlmClient>,
-    opts: &SessionOptions,
-    infos: &[MountInfo],
-    network: &str,
-    cache_dir: Option<&str>,
-    state_root: &Path,
-    intr: &Interrupt,
-    ui: &mut Ui,
-) -> anyhow::Result<SessionReport> {
-    let session = transcript::new_session_id();
-    let tpath = match &opts.transcript {
-        Some(p) => p.clone(),
-        None => transcript::default_path(state_root, &session),
-    };
-    let transcript = Transcript::open(&tpath)
-        .map_err(|e| {
-            ui.line(&format!(
-                "warning: no transcript ({}): {e}",
-                tpath.display()
-            ))
-        })
-        .ok();
+/// The terminal side of a session: renders the engine's events and keeps what the REPL
+/// commands need (usage, ports).
+struct Front {
+    ui: Ui,
+    template: String,
+    model: String,
+    network: String,
+    infos: Vec<MountInfo>,
+    ssh_host: Option<String>,
+    lifetime: &'static str,
+    session: String,
+    /// The journal of the session, when it is being saved.
+    journal: Option<PathBuf>,
+    usage: UsageTotals,
+    /// How full the context window was at the last model response or compaction.
+    context: Option<crate::engine::ContextUsage>,
+    sandbox: Option<ExecutorInfo>,
+    spawn_error: Option<String>,
+    /// The sandbox the engine destroyed at close.
+    destroyed: Option<String>,
+}
 
-    // Banner.
-    let cwd = sandbox.default_cwd().display().to_string();
-    ui.line(&format!(
-        "{} {}  template {}  backend {}  model {}",
-        ui.bold("🦀 sandbox"),
-        sandbox.id(),
-        sandbox.template(),
-        sandbox.backend(),
-        llm.model()
-    ));
-    ui.info(&format!("   cwd {cwd}  network {network}"));
-    for m in infos {
-        ui.info(&format!(
-            "   mount {} ({}) — {}",
-            m.guest_path,
-            if m.read_only { "ro" } else { "rw" },
-            m.description
-        ));
-    }
-    let one_shot = opts.prompt.is_some();
-    let lifetime = match (one_shot, opts.keep_alive_secs) {
-        (false, _) => "",
-        (true, 0) => "  — live only while the task runs (--keep-alive SECS to hold it)",
-        (true, _) => "  — live while the task runs and during --keep-alive",
-    };
-    let mut ports = Vec::new();
-    for p in sandbox.published_ports() {
-        ports.push((p.guest, p.host.to_string()));
+impl Front {
+    /// The banner, printed when the sandbox is up.
+    fn banner(&mut self, info: &ExecutorInfo) {
+        let ui = &mut self.ui;
         ui.line(&format!(
-            "   port {} → {}  (http://{}){lifetime}",
-            p.host, p.guest, p.host
+            "{} {}  template {}  backend {}  model {}",
+            ui.bold("🦀 sandbox"),
+            info.id,
+            info.template,
+            info.backend,
+            self.model
         ));
-        if let Some(h) = &opts.ssh_host {
-            let hp = p.host.port();
-            ui.info(&format!("     tunnel: ssh -L {hp}:127.0.0.1:{hp} {h}"));
+        ui.info(&format!("   cwd {}  network {}", info.cwd, self.network));
+        for m in &self.infos {
+            ui.info(&format!(
+                "   mount {} ({}) — {}",
+                m.guest_path,
+                if m.read_only { "ro" } else { "rw" },
+                m.description
+            ));
+        }
+        for (guest, host) in &info.ports {
+            ui.line(&format!(
+                "   port {host} → {guest}  (http://{host}){}",
+                self.lifetime
+            ));
+            if let (Some(h), Some(hp)) = (&self.ssh_host, host.rsplit(':').next()) {
+                ui.info(&format!("     tunnel: ssh -L {hp}:127.0.0.1:{hp} {h}"));
+            }
+        }
+        ui.info(&format!("   session {}", self.session));
+        ui.timing(&format!("sandbox ready in {}", human_us(us(info.spawn))));
+    }
+
+    /// Render one event; returns the outcome when it ends a turn.
+    fn on_event(&mut self, ev: Event) -> Option<TurnOutcome> {
+        match &ev.kind {
+            EventKind::Ready { startup: Some(d) } => {
+                self.ui.timing(&format!(
+                    "engine ready {} after process start",
+                    human_us(us(*d))
+                ));
+            }
+            EventKind::SandboxReady { info } => {
+                self.banner(info);
+                self.sandbox = Some(info.clone());
+            }
+            EventKind::SandboxFailed { message } => self.spawn_error = Some(message.clone()),
+            EventKind::Usage {
+                model,
+                usage,
+                context,
+                ..
+            } => {
+                self.usage.add(model, usage);
+                self.context = Some(*context);
+            }
+            EventKind::Compacted {
+                tokens_after,
+                window,
+                ..
+            } => {
+                self.context = Some(crate::engine::ContextUsage {
+                    used: *tokens_after,
+                    window: *window,
+                });
+            }
+            EventKind::Closed {
+                sandbox,
+                destroy_error,
+            } => {
+                if let Some(e) = destroy_error {
+                    self.ui.line(&format!("warning: {e}"));
+                } else if let Some(id) = sandbox {
+                    self.ui.info(&format!("sandbox {id} destroyed"));
+                    self.destroyed = Some(id.clone());
+                }
+            }
+            _ => {}
+        }
+        self.ui.render(&ev.kind);
+        match ev.kind {
+            EventKind::TurnFinished { outcome, .. } => Some(outcome),
+            _ => None,
         }
     }
-    if let Some(t) = &transcript {
-        ui.info(&format!("   transcript {}", t.path().display()));
+
+    /// Run one user turn: send the prompt, render its events, map Ctrl-C to `Cancel`.
+    async fn turn(
+        &mut self,
+        engine: &EngineHandle,
+        events: &mut Events,
+        prompt: &str,
+        intr: &Interrupt,
+    ) -> anyhow::Result<TurnOutcome> {
+        let mut base = intr.count();
+        engine.prompt(prompt)?;
+        let mut cancelled = false;
+        loop {
+            tokio::select! {
+                ev = events.recv() => {
+                    let Some(ev) = ev else {
+                        bail!("the session engine stopped unexpectedly");
+                    };
+                    let done = self.on_event(ev);
+                    if self.spawn_error.is_some() && !cancelled {
+                        // No sandbox, no session: stop the model request that is under way.
+                        cancelled = true;
+                        let _ = engine.cancel();
+                    }
+                    if let Some(outcome) = done {
+                        return match &self.spawn_error {
+                            Some(m) => Err(spawn_error(&self.template, m)),
+                            None => Ok(outcome),
+                        };
+                    }
+                }
+                // Every Ctrl-C is a cancel: the second one ends the engine's wait for the
+                // tool calls to stop.
+                () = intr.beyond(base) => {
+                    base = intr.count();
+                    cancelled = true;
+                    let _ = engine.cancel();
+                }
+            }
+        }
     }
 
-    let defs = sandbox.tool_definitions();
-    let tools = anthropic_tools(&defs);
+    /// Render events until `stop` matches one (or the engine is gone).
+    async fn until(&mut self, events: &mut Events, stop: impl Fn(&EventKind) -> bool) {
+        while let Some(ev) = events.recv().await {
+            let hit = stop(&ev.kind);
+            self.on_event(ev);
+            if hit {
+                break;
+            }
+        }
+    }
+
+    /// One-shot `--keep-alive`: keep the sandbox (and its ports) up until the timeout or
+    /// Ctrl-C.
+    async fn hold(&mut self, secs: u64, intr: &Interrupt) {
+        let urls: Vec<String> = self
+            .sandbox
+            .iter()
+            .flat_map(|s| s.ports.iter())
+            .map(|(_, host)| format!("http://{host}"))
+            .collect();
+        let what = if urls.is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", urls.join(", "))
+        };
+        self.ui.line(&format!(
+            "⏸ keeping the sandbox up for {secs}s{what} (Ctrl-C to stop)"
+        ));
+        let base = intr.count();
+        tokio::select! {
+            () = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {}
+            () = intr.beyond(base) => {}
+        }
+    }
+
+    async fn repl(
+        &mut self,
+        engine: &EngineHandle,
+        events: &mut Events,
+        intr: &Interrupt,
+        history: &Path,
+        process_start: Option<Instant>,
+    ) -> anyhow::Result<()> {
+        use rustyline::ExternalPrinter as _;
+        use rustyline::error::ReadlineError;
+
+        let mut ed = rustyline::DefaultEditor::new().context("starting the line editor")?;
+        let _ = ed.load_history(history);
+        // Prints above the prompt while the editor owns the terminal (the sandbox banner
+        // arrives while the user may already be typing). Without a terminal there is no
+        // prompt to protect and output goes straight to stdout.
+        let mut printer = ed.create_external_printer().ok();
+        self.ui.info("type a task, /help for commands");
+        if let Some(t) = process_start {
+            self.ui.timing(&format!(
+                "prompt ready {} after process start",
+                human_us(us(t.elapsed()))
+            ));
+        }
+        let mut live = true;
+        loop {
+            while let Ok(ev) = events.try_recv() {
+                self.on_event(ev);
+            }
+            if let Some(m) = &self.spawn_error {
+                return Err(spawn_error(&self.template, m));
+            }
+            let mut read = tokio::task::spawn_blocking(move || {
+                let r = ed.readline("\ncrab› ");
+                (ed, r)
+            });
+            let (e, line) = loop {
+                tokio::select! {
+                    r = &mut read => break r.context("line editor task")?,
+                    ev = events.recv(), if live => {
+                        let Some(ev) = ev else {
+                            live = false;
+                            continue;
+                        };
+                        self.ui.begin_capture();
+                        self.on_event(ev);
+                        if let Some(m) = &self.spawn_error {
+                            let e = spawn_error(&self.template, m);
+                            self.ui.line(&format!("error: {e:#} (press Enter to exit)"));
+                        }
+                        let text = self.ui.end_capture();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        match &mut printer {
+                            Some(p) => {
+                                let _ = p.print(text);
+                            }
+                            None => self.ui.raw(&text),
+                        }
+                    }
+                }
+            };
+            ed = e;
+            if let Some(m) = &self.spawn_error {
+                return Err(spawn_error(&self.template, m));
+            }
+            let line = match line {
+                Ok(l) => l,
+                Err(ReadlineError::Interrupted) => continue,
+                Err(ReadlineError::Eof) => break,
+                Err(e) => return Err(e.into()),
+            };
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let _ = ed.add_history_entry(line);
+            match line {
+                "/exit" | "/quit" | "/q" => break,
+                "/help" | "/?" => self.ui.info(HELP),
+                "/reset" => {
+                    engine.reset()?;
+                    self.until(events, |k| matches!(k, EventKind::HistoryReset))
+                        .await;
+                }
+                "/compact" => {
+                    engine.compact()?;
+                    self.until(events, |k| {
+                        matches!(k, EventKind::Compacted { .. } | EventKind::Error { .. })
+                    })
+                    .await;
+                }
+                "/cost" => {
+                    let s = self.usage.summary();
+                    self.ui.info(&s);
+                    if let Some(c) = self.context {
+                        self.ui.info(&format!(
+                            "context: {} of {} tokens ({}%)",
+                            crate::cost::human(c.used),
+                            crate::cost::human(c.window),
+                            c.percent()
+                        ));
+                    }
+                }
+                "/ports" => match &self.sandbox {
+                    None => self.ui.info("the sandbox is still starting"),
+                    Some(s) if s.ports.is_empty() => {
+                        self.ui.info("no published ports (use --port)");
+                    }
+                    Some(s) => {
+                        for (guest, host) in s.ports.clone() {
+                            self.ui.info(&format!("{host} → {guest}  (http://{host})"));
+                        }
+                    }
+                },
+                cmd if cmd.starts_with('/') => {
+                    self.ui.info(&format!("unknown command {cmd}; /help"));
+                }
+                task => {
+                    if let TurnOutcome::SandboxLost(_) =
+                        self.turn(engine, events, task, intr).await?
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = ed.save_history(history);
+        Ok(())
+    }
+}
+
+/// What `run_session` worked out before the engine starts.
+struct Start {
+    cwd: Option<String>,
+    cache_dir: Option<String>,
+    state_root: PathBuf,
+    /// The session store's directory.
+    sessions: PathBuf,
+    spec: SessionSpec,
+    /// Project instruction files, rendered.
+    preamble: Option<String>,
+    /// The stored session to continue and its (locked) journal.
+    resumed: Option<(LoadedSession, SessionWriter)>,
+}
+
+async fn drive(
+    mut front: Front,
+    exec: Arc<SandboxExecutor>,
+    llm: Arc<dyn LlmClient>,
+    opts: &SessionOptions,
+    start: Start,
+    intr: &Interrupt,
+) -> anyhow::Result<SessionReport> {
+    let Start {
+        cwd,
+        cache_dir,
+        state_root,
+        sessions,
+        spec,
+        preamble,
+        resumed,
+    } = start;
+    // The system prompt is fixed for the session, so it is written before the first
+    // request. It names the published host ports, which exist only once the sandbox is up:
+    // with --port (or a working directory that cannot be told in advance) wait for it.
+    let up = if opts.ports.is_empty() && cwd.is_some() {
+        None
+    } else {
+        Some(
+            exec.ready()
+                .await
+                .map_err(|m| spawn_error(&opts.template, &m))?,
+        )
+    };
+    let (cwd, ports) = match up {
+        Some(info) => (info.cwd, info.ports),
+        None => (cwd.unwrap_or_default(), Vec::new()),
+    };
+
+    let one_shot = opts.prompt.is_some();
+    let defs = sandcrab_sdk::tool_definitions();
     let system = system_prompt(&PromptContext {
-        template: sandbox.template().to_owned(),
+        template: opts.template.clone(),
         cwd: cwd.clone(),
-        mounts: infos.to_vec(),
-        network: network.to_owned(),
+        mounts: front.infos.clone(),
+        network: front.network.clone(),
         ports: ports.clone(),
         tools: defs.iter().map(|d| d.name.to_owned()).collect(),
         one_shot,
         keep_alive_secs: opts.keep_alive_secs,
-        cache_dir: cache_dir.map(str::to_owned),
+        cache_dir,
     });
+    // The session store: the journal of the session being resumed, or a new one (its file
+    // appears with the first finished turn).
+    let (session, writer, seed) = match resumed {
+        Some((loaded, mut writer)) => {
+            if loaded.spec != spec {
+                // Other mounts (or template, ...) than last time: the journal says so, and
+                // `--continue` finds the session under them from now on.
+                let record = Record::Spec {
+                    ts: store::now_ts(),
+                    spec,
+                };
+                if let Err(e) = writer.append(&record) {
+                    front.ui.line(&format!("warning: {e}"));
+                }
+            }
+            (loaded.header.id.clone(), writer, Some(loaded))
+        }
+        None => {
+            let id = store::new_session_id();
+            let provider = llm.provider();
+            let header = SessionHeader::new(&id, llm.model(), &system, spec)
+                .with_provider(&provider.name, &provider.base_url);
+            let writer = SessionWriter::create(&store::journal_path(&sessions, &id), header);
+            (id, writer, None)
+        }
+    };
+    front.session.clone_from(&session);
+    front.journal = Some(writer.path().to_path_buf());
 
-    let mut agent = Agent::new(llm.clone(), sandbox.clone(), system, tools).with_ui(ui.clone());
-    agent.max_turns = opts.max_turns.max(1);
-    if let Some(t) = transcript {
-        agent = agent.with_transcript(t);
+    let mut cfg = EngineConfig::new(llm, exec, system, anthropic_tools(&defs));
+    cfg.session_id = session;
+    cfg.max_turns = opts.max_turns.max(1);
+    cfg.context = opts.limits.context.clone();
+    cfg.budget = opts.limits.budget.clone();
+    cfg.store = Some(writer);
+    cfg.preamble = preamble;
+    cfg.process_start = opts.process_start;
+    if let Some(loaded) = seed {
+        cfg.history = loaded.messages;
+        cfg.usage = loaded.totals;
+        cfg.turns = loaded.turns;
+        cfg.prompt_note = Some(RESUME_NOTE.to_owned());
     }
-    agent.log(
-        "session_start",
-        json!({
-            "session": session,
-            "sandbox": sandbox.id().to_string(),
-            "template": sandbox.template(),
-            "backend": sandbox.backend().to_string(),
-            "model": llm.model(),
-            "cwd": cwd,
-            "network": network,
-            "mounts": infos.iter().map(|m| json!({"guest": m.guest_path, "read_only": m.read_only, "desc": m.description})).collect::<Vec<_>>(),
-            "ports": ports.iter().map(|(g, h)| json!({"guest": g, "host": h})).collect::<Vec<_>>(),
-            "system": agent.system(),
-            "tools": defs.iter().map(|d| d.name).collect::<Vec<_>>(),
-        }),
-    );
+    let (engine, mut events) = engine::start(cfg);
 
-    let (exit_code, outcome) = if intr.count() > 0 {
-        (130, Some(TurnOutcome::Interrupted))
-    } else if let Some(prompt) = &opts.prompt {
-        let out = agent.run(prompt, intr).await;
+    let result = async {
+        if intr.count() > 0 {
+            return Ok((130, Some(TurnOutcome::Interrupted)));
+        }
+        let Some(prompt) = &opts.prompt else {
+            front
+                .repl(
+                    &engine,
+                    &mut events,
+                    intr,
+                    &state_root.join("crabagent_history"),
+                    opts.process_start,
+                )
+                .await?;
+            return Ok((0, None));
+        };
+        let out = front.turn(&engine, &mut events, prompt, intr).await?;
         let code = match out {
             TurnOutcome::Done => 0,
             TurnOutcome::Interrupted => 130,
@@ -496,42 +1323,45 @@ async fn drive(
         if opts.keep_alive_secs > 0
             && !matches!(out, TurnOutcome::Interrupted | TurnOutcome::SandboxLost(_))
         {
-            hold(sandbox, opts.keep_alive_secs, intr, &mut agent.ui).await;
+            front.hold(opts.keep_alive_secs, intr).await;
         }
-        (code, Some(out))
-    } else {
-        repl(
-            &mut agent,
-            intr,
-            sandbox,
-            &state_root.join("crabagent_history"),
-        )
-        .await?;
-        (0, None)
-    };
-
-    let usage_summary = agent.usage.summary();
-    agent.log(
-        "session_end",
-        json!({
-            "exit_code": exit_code,
-            "outcome": outcome.as_ref().map(|o| format!("{o:?}")),
-            "usage": agent.usage.by_model,
-            "requests": agent.usage.requests,
-            "cost_usd": agent.usage.cost().0,
-        }),
-    );
-    let tpath = agent.transcript_path().map(Path::to_path_buf);
-    ui.info(&format!("usage: {usage_summary}"));
-    if let Some(p) = &tpath {
-        ui.info(&format!("transcript: {}", p.display()));
+        anyhow::Ok((code, Some(out)))
     }
+    .await;
+
+    let usage_summary = front.usage.summary();
+    if result.is_ok() {
+        front.ui.info(&format!("usage: {usage_summary}"));
+    }
+    // Teardown (always): the engine destroys its sandbox, waiting for a spawn that is still
+    // under way. The caller's `Sandcrab::shutdown` is the final safety net.
+    let _ = engine.close();
+    front
+        .until(&mut events, |k| matches!(k, EventKind::Closed { .. }))
+        .await;
+
+    // The journal exists once a turn has finished: only then is there something to resume.
+    let journal = front.journal.take().filter(|p| p.is_file());
+    if journal.is_some() {
+        front.ui.info(&format!(
+            "session {0} saved (continue it with --resume {0}, or --continue)",
+            front.session
+        ));
+    }
+
+    let (exit_code, outcome) = result?;
     Ok(SessionReport {
         exit_code,
         outcome,
-        transcript: tpath,
+        session_id: front.session.clone(),
+        journal,
         usage_summary,
-        sandbox_id: String::new(),
+        sandbox_id: front
+            .sandbox
+            .as_ref()
+            .map(|s| s.id.clone())
+            .or(front.destroyed.clone())
+            .unwrap_or_default(),
     })
 }
 
@@ -565,96 +1395,12 @@ pub fn cache_env(dir: &str) -> [(String, String); 2] {
     ]
 }
 
-/// One-shot `--keep-alive`: keep the sandbox (and its ports) up until the timeout or Ctrl-C.
-async fn hold(sandbox: &Sandbox, secs: u64, intr: &Interrupt, ui: &mut Ui) {
-    let urls: Vec<String> = sandbox
-        .published_ports()
-        .iter()
-        .map(|p| format!("http://{}", p.host))
-        .collect();
-    let what = if urls.is_empty() {
-        String::new()
-    } else {
-        format!(" — {}", urls.join(", "))
-    };
-    ui.line(&format!(
-        "⏸ keeping the sandbox up for {secs}s{what} (Ctrl-C to stop)"
-    ));
-    let base = intr.count();
-    tokio::select! {
-        () = tokio::time::sleep(std::time::Duration::from_secs(secs)) => {}
-        () = intr.beyond(base) => {}
-    }
-}
-
 const HELP: &str = "/exit  quit (destroys the sandbox; the workspace persists)\n\
                     /reset  forget the conversation (same sandbox)\n\
+                    /compact  replace the older part of the conversation by a summary\n\
                     /ports  published ports\n\
-                    /cost   token usage and cost so far\n\
+                    /cost   token usage, cost and context window so far\n\
                     Ctrl-C during a turn interrupts it; Ctrl-D quits.";
-
-async fn repl(
-    agent: &mut Agent,
-    intr: &Interrupt,
-    sandbox: &Sandbox,
-    history: &Path,
-) -> anyhow::Result<()> {
-    use rustyline::error::ReadlineError;
-
-    let mut ed = rustyline::DefaultEditor::new().context("starting the line editor")?;
-    let _ = ed.load_history(history);
-    agent.ui.info("type a task, /help for commands");
-    loop {
-        let (e, line) = tokio::task::spawn_blocking(move || {
-            let r = ed.readline("\ncrab› ");
-            (ed, r)
-        })
-        .await
-        .context("line editor task")?;
-        ed = e;
-        let line = match line {
-            Ok(l) => l,
-            Err(ReadlineError::Interrupted) => continue,
-            Err(ReadlineError::Eof) => break,
-            Err(e) => return Err(e.into()),
-        };
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let _ = ed.add_history_entry(line);
-        match line {
-            "/exit" | "/quit" | "/q" => break,
-            "/help" | "/?" => agent.ui.info(HELP),
-            "/reset" => {
-                agent.reset();
-                agent.ui.info("conversation cleared");
-            }
-            "/cost" => {
-                let s = agent.usage.summary();
-                agent.ui.info(&s);
-            }
-            "/ports" => {
-                if sandbox.published_ports().is_empty() {
-                    agent.ui.info("no published ports (use --port)");
-                }
-                for p in sandbox.published_ports() {
-                    agent
-                        .ui
-                        .info(&format!("{} → {}  (http://{})", p.host, p.guest, p.host));
-                }
-            }
-            cmd if cmd.starts_with('/') => agent.ui.info(&format!("unknown command {cmd}; /help")),
-            task => {
-                if let TurnOutcome::SandboxLost(_) = agent.run(task, intr).await {
-                    break;
-                }
-            }
-        }
-    }
-    let _ = ed.save_history(history);
-    Ok(())
-}
 
 /// `--crabd`, else `$SANDCRAB_CRABD`, else `<target dir>/<arch>-unknown-linux-musl/release/crabd`
 /// (target dir: `$CARGO_TARGET_DIR`, else `target/`). Same resolution as the `sandcrab` CLI.
@@ -693,6 +1439,16 @@ fn require_crabd(backend: crate::cli::BackendArg, crabd: &Path) -> anyhow::Resul
 
 /// Build a [`Sandcrab`] on the explicitly selected backend. Never falls back: a backend
 /// whose prerequisites are missing is an error naming them.
+pub fn build_sandcrab(cli: &Cli) -> anyhow::Result<Sandcrab> {
+    build_sandcrab_with(cli, None, None)
+}
+
+/// [`build_sandcrab`], with the policy that allows ad-hoc host mounts
+/// (`SandboxConfig::host_mount`); without one every such mount is refused.
+///
+/// `docker_stop_grace`: how long a Docker sandbox gets between SIGTERM and SIGKILL when it
+/// is destroyed, instead of the backend's default. Zero removes it at once.
+#[cfg_attr(not(feature = "docker"), allow(unused_variables))]
 #[cfg_attr(
     not(any(
         feature = "docker",
@@ -704,7 +1460,11 @@ fn require_crabd(backend: crate::cli::BackendArg, crabd: &Path) -> anyhow::Resul
     )),
     allow(unreachable_code, unused_imports)
 )]
-pub fn build_sandcrab(cli: &Cli) -> anyhow::Result<Sandcrab> {
+pub fn build_sandcrab_with(
+    cli: &Cli,
+    mount_policy: Option<sandcrab_sdk::MountPolicy>,
+    docker_stop_grace: Option<std::time::Duration>,
+) -> anyhow::Result<Sandcrab> {
     use crate::cli::BackendArg;
 
     let env = std::env::var(DEPRECATED_INSECURE_ENV).ok();
@@ -723,6 +1483,9 @@ pub fn build_sandcrab(cli: &Cli) -> anyhow::Result<Sandcrab> {
         None => sandcrab_sdk::core::default_state_root()?,
     };
     let mut builder = Sandcrab::builder().state_dir(&state);
+    if let Some(policy) = mount_policy {
+        builder = builder.mount_policy(policy);
+    }
     let dirs = if cli.templates_dirs.is_empty() {
         [PathBuf::from("templates"), state.join("templates")]
             .into_iter()
@@ -737,10 +1500,14 @@ pub fn build_sandcrab(cli: &Cli) -> anyhow::Result<Sandcrab> {
     match backend {
         #[cfg(feature = "docker")]
         BackendArg::Docker => {
-            builder = builder.docker(sandcrab_sdk::DockerConfig {
+            let mut config = sandcrab_sdk::DockerConfig {
                 crabd_path: crabd_path(cli),
                 ..sandcrab_sdk::DockerConfig::default()
-            });
+            };
+            if let Some(grace) = docker_stop_grace {
+                config.limits.stop_grace = grace;
+            }
+            builder = builder.docker(config);
         }
         #[cfg(all(feature = "firecracker", target_os = "linux"))]
         BackendArg::Firecracker => {
@@ -833,29 +1600,69 @@ fn default_ssh_host(dot: &DotEnv) -> Option<String> {
     (!host.is_empty()).then(|| format!("{user}@{host}"))
 }
 
-/// The `crabagent` command.
-pub async fn main(cli: Cli) -> anyhow::Result<u8> {
+/// From a terminating signal to the exit of the process: the sandbox is destroyed within
+/// this, or the process says that it could not and exits anyway.
+pub const TERMINATE_BOUND: Duration = Duration::from_secs(8);
+/// At a normal exit: how long the last cleanup may take (the engine's own close is bounded
+/// separately, see [`crate::engine::DEFAULT_CLOSE_WAIT`]).
+pub const EXIT_CLEANUP_BOUND: Duration = Duration::from_secs(8);
+
+/// The `crabagent` command. `started` is when the process began (for the start-up marks).
+pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
+    if let Some(Command::Acp(args)) = &cli.command {
+        let args = args.clone();
+        return crate::acp::main(cli, args, started).await;
+    }
+    if let Some(Command::ReapOnExit(args)) = &cli.command {
+        // Normally handled before the runtime starts (`main.rs`).
+        let (cli, args) = (cli.clone(), args.clone());
+        let code = tokio::task::spawn_blocking(move || crate::acp::reaper::run(&cli, &args));
+        return Ok(code.await.unwrap_or(1));
+    }
+    if cli.command == Some(Command::Sessions) {
+        let state = match &cli.state_dir {
+            Some(d) => d.clone(),
+            None => sandcrab_sdk::core::default_state_root()?,
+        };
+        let dir = store::sessions_dir(&state);
+        let all = store::list(&dir)?;
+        if all.is_empty() {
+            println!("no stored sessions in {}", dir.display());
+        } else {
+            print!("{}", format_sessions(&all));
+        }
+        return Ok(0);
+    }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let dot = DotEnv::load(cli.env_file.as_deref(), &cwd)?;
-    let Some(api_key) = dot.lookup("ANTHROPIC_API_KEY") else {
-        bail!(
-            "ANTHROPIC_API_KEY is not set: export it or put it in a .env file{}",
-            dot.path
-                .as_ref()
-                .map(|p| format!(" (looked in {})", p.display()))
-                .unwrap_or_default()
-        );
-    };
-    let mut cfg = AnthropicConfig::new(api_key, &cli.model);
-    cfg.max_tokens = cli.max_tokens;
-    cfg.effort.clone_from(&cli.effort);
-    cfg.fallback = !cli.no_fallback;
-    if let Some(url) = dot.lookup("ANTHROPIC_BASE_URL") {
-        cfg.base_url = url;
+    let lookup = |k: &str| dot.lookup(k);
+    let chosen =
+        provider::resolve(&cli.provider_request(), &lookup).map_err(|e| match &dot.path {
+            Some(p) => anyhow::anyhow!("{e} (.env: {})", p.display()),
+            None => anyhow::anyhow!("{e}"),
+        })?;
+    let process_env = |k: &str| std::env::var(k).ok();
+    if let Err(e) = check_env_file_redirect(
+        &dot,
+        &chosen,
+        cli.base_url.is_some(),
+        cli.api_key_env.is_some(),
+        &process_env,
+    ) {
+        bail!("{e}");
     }
-    let llm: Arc<dyn LlmClient> = Arc::new(AnthropicClient::new(cfg)?);
+    // Anthropic by its own key at its own address is what crabagent always did; anything
+    // else is announced, so that a base URL from a variable or a file is never silent.
+    if chosen.inferred
+        || chosen.provider != provider::ProviderArg::Anthropic
+        || Some(chosen.base_url.as_str()) != chosen.provider.default_base_url()
+    {
+        eprintln!("crabagent: {}", chosen.notice());
+    }
+    let llm = provider::build_client(&chosen, &cli.client_options(&lookup))?;
 
-    let mut opts = SessionOptions::from_cli(&cli);
+    let mut opts = SessionOptions::from_cli(&cli)?;
+    opts.process_start = Some(started);
     opts.ssh_host = default_ssh_host(&dot);
     if opts.prompt.as_deref() == Some("-") {
         let mut s = String::new();
@@ -873,20 +1680,40 @@ pub async fn main(cli: Cli) -> anyhow::Result<u8> {
         tokio::spawn(async move { run_session(&sc, llm, opts, &intr).await })
     };
     let joined = tokio::select! {
-        j = &mut task => j,
-        sig = intr.terminated() => {
-            // SIGTERM / SIGHUP / SIGQUIT: destroy every sandbox, then exit. Don't wait for
-            // the session task: the REPL may be blocked reading a (possibly gone) terminal.
-            eprintln!("crabagent: received signal {sig}; destroying the sandbox");
-            if let Err(e) = sc.shutdown().await {
-                eprintln!("warning: sandbox cleanup: {e}");
-            }
-            std::process::exit(128 + sig);
-        }
+        j = &mut task => Some(j),
+        _ = intr.terminated() => None,
     };
-    // Safety net: whatever happened above (error, panic), no sandbox outlives us.
-    if let Err(e) = sc.shutdown().await {
-        eprintln!("warning: sandbox cleanup: {e}");
+    if let Some(sig) = intr.termination() {
+        // SIGTERM / SIGHUP / SIGQUIT: destroy every sandbox, then exit, all within
+        // `TERMINATE_BOUND`. The session returns as soon as a spawn in flight has settled
+        // (it does not wait for a REPL blocked on a terminal that may be gone).
+        eprintln!("crabagent: received signal {sig}; destroying the sandbox");
+        let teardown = async {
+            if joined.is_none() {
+                let _ = (&mut task).await;
+            }
+            sc.shutdown().await
+        };
+        match tokio::time::timeout(TERMINATE_BOUND, teardown).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("warning: sandbox cleanup: {e}"),
+            Err(_) => eprintln!(
+                "warning: sandbox cleanup not finished after {TERMINATE_BOUND:?}; exiting"
+            ),
+        }
+        std::process::exit(128 + sig);
+    }
+    let Some(joined) = joined else {
+        bail!("the termination signal was lost");
+    };
+    // Safety net: whatever happened above (error, panic), no sandbox outlives us. The
+    // engine has destroyed its own already; this waits for a teardown still under way.
+    match tokio::time::timeout(EXIT_CLEANUP_BOUND, sc.shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("warning: sandbox cleanup: {e}"),
+        Err(_) => {
+            eprintln!("warning: sandbox cleanup not finished after {EXIT_CLEANUP_BOUND:?}; exiting")
+        }
     }
     match joined {
         Ok(Ok(report)) => Ok(report.exit_code),
@@ -898,6 +1725,71 @@ pub async fn main(cli: Cli) -> anyhow::Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resume_stays_on_its_provider() {
+        let header = |provider: &str, url: &str| {
+            SessionHeader::new("s1", "m", "sys", store::SessionSpec::default())
+                .with_provider(provider, url)
+        };
+        let now = |name: &str, url: &str| ProviderId {
+            name: name.into(),
+            base_url: url.into(),
+        };
+        let or = "https://openrouter.ai/api/v1";
+        // Same provider, same URL: nothing to say.
+        let same = check_resumed_provider("s1", &header("openrouter", or), &now("openrouter", or));
+        assert_eq!(same.unwrap(), None);
+        // Another base URL: a warning.
+        let w = check_resumed_provider(
+            "s1",
+            &header("openrouter", or),
+            &now("openrouter", "http://127.0.0.1:1/v1"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(w.contains(or) && w.contains("http://127.0.0.1:1/v1"), "{w}");
+        // Another provider: refused, with the flag that fits.
+        let e = check_resumed_provider(
+            "s1",
+            &header("openrouter", or),
+            &now("anthropic", "https://api.anthropic.com"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("ran on provider openrouter")
+                && e.contains("--provider openrouter")
+                && e.contains(or),
+            "{e}"
+        );
+        // A journal from before providers were recorded ran on Anthropic.
+        let old = header("", "");
+        assert!(check_resumed_provider("s1", &old, &now("anthropic", "x")).is_ok());
+        let e = check_resumed_provider("s1", &old, &now("opencode", "x")).unwrap_err();
+        assert!(e.to_string().contains("--provider anthropic"), "{e}");
+        // A test double has no provider: not checked.
+        assert!(check_resumed_provider("s1", &header("openrouter", or), &now("", "")).is_ok());
+
+        // The header round-trips, and an old one still loads.
+        let json = serde_json::to_string(&header("openrouter", or)).unwrap();
+        assert!(
+            json.contains(r#""provider":"openrouter""#) && json.contains(or),
+            "{json}"
+        );
+        let back: SessionHeader = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            (back.provider.as_str(), back.base_url.as_str()),
+            ("openrouter", or)
+        );
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(
+            !json.contains("provider") && !json.contains("base_url"),
+            "{json}"
+        );
+        let back: SessionHeader = serde_json::from_str(&json).unwrap();
+        assert!(back.provider.is_empty());
+    }
 
     #[test]
     fn deprecated_opt_in_only_triggers_a_warning() {

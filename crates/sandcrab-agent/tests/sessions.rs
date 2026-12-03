@@ -1,0 +1,919 @@
+//! The session store and resume. First the engine on a scripted fake model and a fake tool
+//! executor (what is written, what a crash leaves, what a resumed session sends), then the
+//! `crabagent` session on core's fake backend (mounts stored with the session, project
+//! instruction files). No network, no API key, no sandbox.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use sandcrab_agent::cli::HostMount;
+use sandcrab_agent::engine::exec::fake::FakeExecutor;
+use sandcrab_agent::engine::history::count_images;
+use sandcrab_agent::engine::{self, EngineConfig, EngineHandle, Event, EventKind, Events};
+use sandcrab_agent::engine::{Notice, TurnOutcome};
+use sandcrab_agent::instructions::MAX_FILE_BYTES;
+use sandcrab_agent::interrupt::Interrupt;
+use sandcrab_agent::llm::anthropic::{AnthropicClient, AnthropicConfig};
+use sandcrab_agent::llm::fake::{ScriptedLlm, bad_request, reply, text, tool_use};
+use sandcrab_agent::llm::{Request, Response};
+use sandcrab_agent::session::{
+    RESUME_NOTE, ResumeTarget, SessionOptions, SessionReport, run_session,
+};
+use sandcrab_agent::store::{
+    self, LoadedSession, MountSource, SessionHeader, SessionSpec, SessionWriter,
+};
+use sandcrab_core::testing::FakeBackend;
+use sandcrab_sdk::{MountMode, Sandcrab};
+use serde_json::{Value, json};
+
+const DEADLINE: Duration = Duration::from_secs(20);
+
+struct Rig {
+    engine: EngineHandle,
+    events: Events,
+    seen: Vec<Event>,
+}
+
+impl Rig {
+    fn start(cfg: EngineConfig) -> Self {
+        let (engine, events) = engine::start(cfg);
+        Self {
+            engine,
+            events,
+            seen: Vec::new(),
+        }
+    }
+
+    async fn until(&mut self, stop: impl Fn(&EventKind) -> bool) -> Event {
+        loop {
+            let ev = tokio::time::timeout(DEADLINE, self.events.recv())
+                .await
+                .expect("an event before the deadline")
+                .expect("the event stream is open");
+            self.seen.push(ev.clone());
+            if stop(&ev.kind) {
+                return ev;
+            }
+        }
+    }
+
+    /// Run one turn; returns its number and outcome.
+    async fn turn(&mut self, prompt: &str) -> (u64, TurnOutcome) {
+        self.engine.prompt(prompt).unwrap();
+        let ev = self
+            .until(|k| matches!(k, EventKind::TurnFinished { .. }))
+            .await;
+        match ev.kind {
+            EventKind::TurnFinished { turn, outcome, .. } => (turn, outcome),
+            _ => unreachable!(),
+        }
+    }
+
+    async fn history(&self) -> Vec<Value> {
+        tokio::time::timeout(DEADLINE, self.engine.history())
+            .await
+            .expect("history before the deadline")
+            .unwrap()
+    }
+
+    async fn close(mut self) -> Vec<Event> {
+        self.engine.close().unwrap();
+        self.until(|k| matches!(k, EventKind::Closed { .. })).await;
+        self.seen
+    }
+}
+
+fn thinking(t: &str, signature: &str) -> Value {
+    json!({"type": "thinking", "thinking": t, "signature": signature})
+}
+
+fn header(id: &str) -> SessionHeader {
+    SessionHeader::new(id, "fake-model", "sys", SessionSpec::default())
+}
+
+/// An executor whose `download` returns a 1x1 PNG (the engine attaches it as an image).
+fn executor() -> Arc<FakeExecutor> {
+    use base64::Engine as _;
+    let png = sandcrab_agent::media::fixtures::png(1, 1);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    Arc::new(FakeExecutor::new().on("download", move |input| {
+        Ok(json!({
+            "path": input["path"],
+            "content_base64": b64,
+            "size": png.len(),
+            "mode": 420,
+        }))
+    }))
+}
+
+/// A new session writing to `path`.
+fn new_session(path: &Path, id: &str, script: Vec<Response>) -> (Rig, Arc<ScriptedLlm>) {
+    let llm = Arc::new(ScriptedLlm::new(script));
+    let mut cfg = EngineConfig::new(llm.clone(), executor(), "sys", Vec::new());
+    cfg.session_id = id.to_owned();
+    cfg.store = Some(SessionWriter::create(path, header(id)));
+    (Rig::start(cfg), llm)
+}
+
+/// What `--resume` does with a loaded journal: history, usage, turn counter, id, journal.
+fn resumed_session(
+    loaded: &LoadedSession,
+    script: Vec<Result<Response, sandcrab_agent::llm::LlmError>>,
+) -> (Rig, Arc<ScriptedLlm>) {
+    let llm = Arc::new(ScriptedLlm::with_results(script));
+    let mut cfg = EngineConfig::new(llm.clone(), executor(), "sys", Vec::new());
+    cfg.session_id.clone_from(&loaded.header.id);
+    cfg.history.clone_from(&loaded.messages);
+    cfg.usage = loaded.totals.clone();
+    cfg.turns = loaded.turns;
+    cfg.store = Some(SessionWriter::resume(&loaded.path, loaded.valid_len).unwrap());
+    cfg.prompt_note = Some(RESUME_NOTE.to_owned());
+    (Rig::start(cfg), llm)
+}
+
+fn records(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn types(records: &[Value]) -> Vec<&str> {
+    records
+        .iter()
+        .map(|r| r["type"].as_str().unwrap())
+        .collect()
+}
+
+/// A first turn with thinking, a tool call and an image; a second, plain one.
+fn two_turns() -> Vec<Response> {
+    vec![
+        reply(
+            vec![
+                thinking("Look at the screenshot first.", "c2lnLTE="),
+                text("Looking."),
+                tool_use("t1", "download", json!({"path": "shot.png"})),
+                tool_use("t2", "bash", json!({"command": "ls"})),
+            ],
+            "tool_use",
+        ),
+        reply(
+            vec![
+                json!({"type": "redacted_thinking", "data": "b3BhcXVl"}),
+                text("It is a 1x1 image."),
+            ],
+            "end_turn",
+        ),
+        reply(
+            vec![thinking("Nothing to do.", "c2lnLTI="), text("Yes.")],
+            "end_turn",
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn the_journal_holds_the_exact_messages_and_replays_to_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store::journal_path(&store::sessions_dir(dir.path()), "s1");
+    let (mut r, llm) = new_session(&path, "s1", two_turns());
+    assert!(!path.exists(), "nothing is written before the first answer");
+
+    assert_eq!(r.turn("what is in shot.png?").await, (1, TurnOutcome::Done));
+    // The turn is on disk by the time `TurnFinished` is delivered.
+    let after_one = store::load(&path).unwrap();
+    assert_eq!(after_one.messages, r.history().await);
+    assert_eq!(after_one.turns, 1);
+
+    assert_eq!(r.turn("sure?").await, (2, TurnOutcome::Done));
+    let history = r.history().await;
+    r.close().await;
+
+    let s = store::load(&path).unwrap();
+    assert_eq!(s.messages, history);
+    assert_eq!(
+        serde_json::to_vec(&s.messages).unwrap(),
+        serde_json::to_vec(&history).unwrap()
+    );
+    assert!(!s.truncated);
+    assert_eq!(s.header.id, "s1");
+    assert_eq!((s.turns, s.totals.requests), (2, 3));
+    assert_eq!(s.totals.total().input_tokens, 300);
+    assert_eq!(s.model, "fake-model");
+
+    // Thinking blocks are stored as produced, signatures included; so is the image.
+    assert_eq!(
+        s.messages[1]["content"][0],
+        thinking("Look at the screenshot first.", "c2lnLTE=")
+    );
+    assert_eq!(
+        s.messages[3]["content"][0],
+        json!({"type": "redacted_thinking", "data": "b3BhcXVl"})
+    );
+    assert_eq!(count_images(&s.messages), 1);
+    assert_eq!(s.messages, {
+        let mut h = llm.requests()[2].clone();
+        h.push(json!({"role": "assistant", "content": [
+            thinking("Nothing to do.", "c2lnLTI="), text("Yes."),
+        ]}));
+        h
+    });
+
+    // On disk: a header; per turn a record for every assistant message and every round of
+    // tool results as they completed, then the turn's own record; the end. Each record
+    // adds to what is there.
+    let recs = records(&path);
+    assert_eq!(
+        types(&recs),
+        [
+            "session", "step", "step", "step", "turn", "step", "turn", "end"
+        ]
+    );
+    assert_eq!(recs[0]["v"], 2);
+    let shape = |i: usize| {
+        (
+            recs[i]["turn"].as_u64().unwrap(),
+            recs[i]["base"].as_u64().unwrap(),
+            recs[i]["messages"].as_array().unwrap().len(),
+        )
+    };
+    // Turn 1: the prompt with the first answer, the tool results, the second answer.
+    assert_eq!(
+        [shape(1), shape(2), shape(3)],
+        [(1, 0, 2), (1, 2, 1), (1, 3, 1)]
+    );
+    assert_eq!(
+        (&recs[1]["step"], &recs[2]["step"], &recs[3]["step"]),
+        (&json!(1), &json!(1), &json!(2))
+    );
+    assert_eq!(recs[2]["messages"][0]["content"][0]["type"], "tool_result");
+    // The steps wrote everything: the turn record closes the turn and adds no message.
+    assert_eq!(shape(4), (1, 4, 0));
+    assert_eq!(shape(5), (2, 4, 2));
+    assert_eq!(shape(6), (2, 6, 0));
+    assert_eq!(recs[6]["outcome"], json!({"type": "done"}));
+    assert_eq!(recs[6]["usage"]["input_tokens"], 100);
+    for i in [5, 6] {
+        assert_eq!(
+            recs[i]["totals"]["by_model"]["fake-model"]["input_tokens"],
+            300
+        );
+    }
+    assert_eq!(recs[4]["timings"]["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(recs[7]["turns"], 2);
+    for r in &recs {
+        let ts = r["ts"].as_str().unwrap();
+        assert!(ts.ends_with('Z') && ts.len() == 24, "{ts}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+    }
+}
+
+#[tokio::test]
+async fn a_journal_cut_by_a_crash_loads_and_the_session_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store::journal_path(dir.path(), "s1");
+    let (mut r, _llm) = new_session(&path, "s1", two_turns());
+    r.turn("what is in shot.png?").await;
+    let after_one = r.history().await;
+    let good = std::fs::metadata(&path).unwrap().len() as usize;
+    r.turn("sure?").await;
+    let after_two = r.history().await;
+    // The process dies here: no close, no `end` record, and the last write is cut short.
+    let whole = std::fs::read(&path).unwrap();
+    drop(r);
+    assert!(whole.len() > good + 100);
+    // Turn 2 is two records: the step with the prompt and the answer, then the turn.
+    let step_end = good + whole[good..].iter().position(|b| *b == b'\n').unwrap() + 1;
+    assert!(step_end < whole.len() - 1);
+
+    let crashed = store::journal_path(dir.path(), "crashed");
+    // Cut inside the step: the state before the turn.
+    for cut in [good + 1, (good + step_end) / 2, step_end - 1] {
+        std::fs::write(&crashed, &whole[..cut]).unwrap();
+        let s = store::load(&crashed).unwrap();
+        assert!(s.truncated, "cut at {cut}");
+        assert_eq!(s.valid_len, good as u64);
+        assert_eq!(s.messages, after_one, "cut at {cut}");
+        assert_eq!((s.turns, s.totals.requests, s.cut_turn), (1, 2, None));
+    }
+    // Cut inside the turn record: the step is whole, so the turn's messages are there.
+    for cut in [step_end + 1, whole.len() - 1] {
+        std::fs::write(&crashed, &whole[..cut]).unwrap();
+        let s = store::load(&crashed).unwrap();
+        assert!(s.truncated, "cut at {cut}");
+        assert_eq!(s.valid_len, step_end as u64);
+        assert_eq!(s.messages, after_two, "cut at {cut}");
+        assert_eq!((s.turns, s.totals.requests, s.cut_turn), (2, 3, Some(2)));
+    }
+
+    // Resume from the journal cut inside the step: the torn record is removed, the next
+    // turn is turn 2.
+    std::fs::write(&crashed, &whole[..good + 1]).unwrap();
+    let s = store::load(&crashed).unwrap();
+    let (mut r, llm) = resumed_session(&s, vec![Ok(reply(vec![text("Back.")], "end_turn"))]);
+    assert_eq!(r.turn("again").await, (2, TurnOutcome::Done));
+    assert_eq!(llm.requests()[0][..after_one.len()], after_one[..]);
+    let history = r.history().await;
+    r.close().await;
+    let s = store::load(&crashed).unwrap();
+    assert!(!s.truncated);
+    assert_eq!(s.messages, history);
+    assert_eq!((s.turns, s.totals.requests), (2, 3));
+    assert_eq!(
+        types(&records(&crashed)),
+        [
+            "session", "step", "step", "step", "turn", "step", "turn", "end"
+        ]
+    );
+}
+
+/// M2: a process that dies in the middle of a turn loses none of the steps that finished.
+/// The journal as a kill leaves it holds every assistant message and every completed round
+/// of tool results; the round that was running is answered as interrupted on resume.
+#[tokio::test]
+async fn a_process_killed_mid_turn_resumes_with_the_steps_that_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store::journal_path(dir.path(), "s1");
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(
+            vec![
+                text("Building first."),
+                tool_use("t1", "bash", json!({"command": "make"})),
+            ],
+            "tool_use",
+        ),
+        reply(
+            vec![tool_use("t2", "deploy", json!({"target": "staging"}))],
+            "tool_use",
+        ),
+    ]));
+    // The second round's call never returns: the process is "killed" while it runs.
+    let exec = Arc::new(FakeExecutor::new().slow("deploy", Duration::from_secs(3600)));
+    let mut cfg = EngineConfig::new(llm, exec, "sys", Vec::new());
+    cfg.session_id = "s1".into();
+    cfg.cancel_wait = Duration::from_millis(50);
+    cfg.store = Some(SessionWriter::create(&path, header("s1")));
+    let mut r = Rig::start(cfg);
+    r.engine.prompt("build and deploy").unwrap();
+    r.until(|k| matches!(k, EventKind::ToolCallStarted { id, .. } if id == "t2"))
+        .await;
+
+    // What SIGKILL leaves is the file as it is at this moment: no turn record, no end.
+    let killed = store::journal_path(dir.path(), "killed");
+    std::fs::copy(&path, &killed).unwrap();
+    assert_eq!(
+        types(&records(&killed)),
+        ["session", "step", "step", "step"]
+    );
+    let s = store::load(&killed).unwrap();
+    assert!(!s.truncated);
+    assert_eq!((s.turns, s.cut_turn, s.totals.requests), (1, Some(1), 2));
+    // The prompt, the first answer, its tool results, the second answer.
+    assert_eq!(s.messages.len(), 4);
+    assert_eq!(s.messages[0]["content"], "build and deploy");
+    assert_eq!(s.messages[2]["content"][0]["tool_use_id"], "t1");
+    assert_eq!(s.messages[3]["content"][0]["id"], "t2");
+
+    // A new process resumes: the open call is answered as interrupted, nothing is run
+    // again, and the conversation can be sent.
+    let (mut r2, llm2) = resumed_session(&s, vec![Ok(reply(vec![text("Checking.")], "end_turn"))]);
+    let h = r2.history().await;
+    assert_eq!(h.len(), 5);
+    assert_eq!(h[..4], s.messages[..]);
+    let answer = &h[4]["content"][0];
+    assert_eq!(answer["tool_use_id"], "t2");
+    assert_eq!(answer["is_error"], true);
+    let body: Value = serde_json::from_str(answer["content"].as_str().unwrap()).unwrap();
+    assert_eq!(body["error"]["code"], "interrupted");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("the agent process stopped"),
+        "{body}"
+    );
+    assert_eq!(r2.turn("go on").await, (2, TurnOutcome::Done));
+    assert_eq!(llm2.requests()[0][..5], h[..]);
+    let history = r2.history().await;
+    r2.close().await;
+    let s = store::load(&killed).unwrap();
+    assert_eq!(s.messages, history);
+    assert_eq!((s.turns, s.cut_turn, s.totals.requests), (2, None, 3));
+
+    r.engine.cancel().unwrap();
+    r.close().await;
+}
+
+/// The `messages` of the request body the Anthropic client would send, as bytes.
+fn body_messages(messages: &[Value]) -> String {
+    let client = AnthropicClient::new(AnthropicConfig::new("test-key", "claude-sonnet-5-5"))
+        .expect("client");
+    let body = client.build_body(&Request {
+        system: "sys",
+        tools: &[],
+        messages,
+    });
+    serde_json::to_string(&body["messages"]).unwrap()
+}
+
+#[tokio::test]
+async fn a_resumed_session_sends_the_prior_messages_byte_for_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store::journal_path(dir.path(), "s1");
+    let (mut r, _llm) = new_session(&path, "s1", two_turns());
+    r.turn("what is in shot.png?").await;
+    r.turn("sure?").await;
+    let before = r.history().await;
+    r.close().await;
+
+    // A new process: everything it knows comes from the journal.
+    let loaded = store::load(&path).unwrap();
+    let (mut r, llm) = resumed_session(
+        &loaded,
+        vec![Ok(reply(vec![text("Still a 1x1 image.")], "end_turn"))],
+    );
+    assert_eq!(r.engine.session(), "s1");
+    assert_eq!(r.history().await, before);
+    // The turn counter goes on where it stopped.
+    assert_eq!(r.turn("and now?").await, (3, TurnOutcome::Done));
+    assert!(r.seen.iter().all(|e| &*e.session == "s1"));
+
+    let req = llm.requests()[0].clone();
+    assert_eq!(req.len(), before.len() + 1);
+    // Byte for byte: the body of the next request starts with the body of the old history.
+    let old = body_messages(&before);
+    let new = body_messages(&req);
+    assert!(old.len() > 500 && old.ends_with(']'));
+    assert_eq!(
+        new.as_bytes()[..old.len() - 1],
+        old.as_bytes()[..old.len() - 1]
+    );
+    assert!(new.contains("\"signature\":\"c2lnLTE=\""));
+    assert!(new.contains("\"type\":\"redacted_thinking\""));
+    assert_eq!(count_images(&req), 1);
+    // What is new is one user message: the note that the sandbox is new, then the prompt.
+    assert_eq!(
+        req[before.len()],
+        json!({"role": "user", "content": [text(RESUME_NOTE), text("and now?")]})
+    );
+
+    // The note comes once; usage totals continue from the stored ones.
+    let history = r.history().await;
+    r.close().await;
+    let s = store::load(&path).unwrap();
+    assert_eq!(s.messages, history);
+    assert_eq!((s.turns, s.totals.requests), (3, 4));
+    assert_eq!(s.totals.total().input_tokens, 400);
+    let recs = records(&path);
+    assert_eq!(
+        types(&recs),
+        [
+            "session", "step", "step", "step", "turn", "step", "turn", "end", "step", "turn", "end"
+        ]
+    );
+    assert_eq!(recs[8]["base"], before.len());
+    assert_eq!(recs[8]["messages"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn rewrites_of_earlier_messages_rollbacks_and_resets_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store::journal_path(dir.path(), "s1");
+    let llm = Arc::new(ScriptedLlm::with_results(vec![
+        Ok(two_turns().remove(0)),
+        Ok(two_turns().remove(1)),
+        // Turn 2: the API rejects the image; it is dropped from message 2 and the request
+        // is sent again.
+        Err(bad_request("messages.2: Could not process image")),
+        Ok(reply(vec![text("Without the image, then.")], "end_turn")),
+        // Turn 3: rejected outright, rolled back.
+        Err(bad_request("messages.6: something is invalid")),
+        // After the reset.
+        Ok(reply(vec![text("Fresh.")], "end_turn")),
+        Ok(reply(vec![text("Second.")], "end_turn")),
+    ]));
+    let mut cfg = EngineConfig::new(llm.clone(), executor(), "sys", Vec::new());
+    cfg.store = Some(SessionWriter::create(&path, header("s1")));
+    cfg.preamble = Some("<project_instructions>use pnpm</project_instructions>".into());
+    let mut r = Rig::start(cfg);
+
+    r.turn("what is in shot.png?").await;
+    assert_eq!(count_images(&store::load(&path).unwrap().messages), 1);
+
+    assert_eq!(r.turn("sure?").await.1, TurnOutcome::Done);
+    assert!(
+        r.seen
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::Notice(Notice::ImageRejected)))
+    );
+    let history = r.history().await;
+    let s = store::load(&path).unwrap();
+    assert_eq!(
+        s.messages, history,
+        "the edit of message 2 is in the journal"
+    );
+    assert_eq!(count_images(&s.messages), 0);
+    // The thinking after the edited message went with it, the thinking before it stayed.
+    assert_eq!(s.messages[1]["content"][0]["type"], "thinking");
+    assert_eq!(s.messages[3]["content"][0]["type"], "text");
+
+    let (turn, outcome) = r.turn("more").await;
+    assert!(matches!(outcome, TurnOutcome::Failed(_)), "{outcome:?}");
+    assert_eq!(turn, 3);
+    let s = store::load(&path).unwrap();
+    assert_eq!(s.messages, history, "a rolled-back turn leaves no message");
+    assert_eq!(s.turns, 3);
+
+    r.engine.reset().unwrap();
+    r.until(|k| matches!(k, EventKind::HistoryReset)).await;
+    assert!(store::load(&path).unwrap().messages.is_empty());
+    r.turn("start over").await;
+    r.turn("go on").await;
+    let history = r.history().await;
+    r.close().await;
+    let s = store::load(&path).unwrap();
+    assert_eq!(s.messages, history);
+    assert_eq!(s.messages.len(), 4);
+    assert_eq!(s.turns, 5);
+
+    let recs = records(&path);
+    assert_eq!(
+        types(&recs),
+        [
+            "session", "step", "step", "step", "turn", "step", "turn", "turn", "reset", "step",
+            "turn", "step", "turn", "end"
+        ]
+    );
+    // Turn 2 rewrote from message 2 on: its step carries them again, with what it added.
+    // Turn 3 was rolled back before it had an answer: no step, and a turn record that
+    // changes nothing.
+    assert_eq!(
+        (
+            &recs[5]["base"],
+            recs[5]["messages"].as_array().unwrap().len()
+        ),
+        (&json!(2), 4)
+    );
+    assert_eq!(
+        (
+            &recs[7]["base"],
+            recs[7]["messages"].as_array().unwrap().len()
+        ),
+        (&json!(6), 0)
+    );
+    assert_eq!(recs[7]["outcome"]["type"], "failed");
+    assert_eq!(recs[9]["base"], 0);
+
+    // The preamble opens a conversation (also after a reset) and nothing else; the system
+    // prompt is the same bytes in every request.
+    let pre = text("<project_instructions>use pnpm</project_instructions>");
+    let reqs = llm.requests();
+    assert_eq!(
+        reqs[0][0]["content"],
+        json!([pre, text("what is in shot.png?")])
+    );
+    assert_eq!(reqs[2][4]["content"], "sure?");
+    assert_eq!(s.messages[0]["content"], json!([pre, text("start over")]));
+    assert_eq!(s.messages[2]["content"], "go on");
+    assert_eq!(reqs.len(), 7);
+    assert!(llm.systems().iter().all(|s| s == "sys"));
+}
+
+// --- the `crabagent` session on core's fake backend --------------------------------------
+
+struct Host {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    sc: Sandcrab,
+    backend: FakeBackend,
+}
+
+fn host() -> Host {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let t = root.join("templates/base");
+    std::fs::create_dir_all(&t).unwrap();
+    std::fs::write(t.join("Dockerfile"), "FROM scratch\n").unwrap();
+    std::fs::write(
+        t.join("sandcrab.toml"),
+        "[template]\nname = \"base\"\nversion = \"0.1.0\"\nimage = \"sandcrab/base:0.1.0\"\n\
+         [resources]\nvcpu = 1\nmemory_mb = 512\ndisk_mb = 2048\n",
+    )
+    .unwrap();
+    let backend = FakeBackend::shared_kernel();
+    let sc = Sandcrab::builder()
+        .state_dir(root.join("state"))
+        .templates_dir(root.join("templates"))
+        .ready_timeout(Duration::from_secs(5))
+        .backend(backend.clone())
+        .build()
+        .unwrap();
+    Host {
+        _dir: dir,
+        root,
+        sc,
+        backend,
+    }
+}
+
+impl Host {
+    fn repo(&self, name: &str) -> PathBuf {
+        let d = self.root.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Run a one-shot session whose model answers once.
+    async fn run(&self, opts: SessionOptions) -> (anyhow::Result<SessionReport>, Arc<ScriptedLlm>) {
+        let llm = Arc::new(ScriptedLlm::new(vec![reply(vec![text("ok")], "end_turn")]));
+        let opts = SessionOptions {
+            max_turns: 5,
+            quiet: true,
+            ..opts
+        };
+        let res = tokio::time::timeout(
+            DEADLINE,
+            run_session(&self.sc, llm.clone(), opts, &Interrupt::default()),
+        )
+        .await
+        .expect("the session ends before the deadline");
+        (res, llm)
+    }
+}
+
+fn mount(host: &Path, guest: &str, mode: MountMode) -> HostMount {
+    HostMount {
+        host: host.to_owned(),
+        guest: PathBuf::from(guest),
+        mode,
+    }
+}
+
+fn resume(id: &str, prompt: &str) -> SessionOptions {
+    SessionOptions {
+        resume: Some(ResumeTarget::Id(id.to_owned())),
+        prompt: Some(prompt.to_owned()),
+        ..SessionOptions::default()
+    }
+}
+
+#[tokio::test]
+async fn a_session_is_resumed_with_its_mounts_and_other_mounts_are_refused() {
+    let h = host();
+    let (app, lib, other) = (h.repo("app"), h.repo("lib"), h.repo("other"));
+    let mounts = vec![
+        mount(&app, "/work/app", MountMode::ReadWrite),
+        mount(&lib, "/work/lib", MountMode::ReadOnly),
+    ];
+    let (first, _) = h
+        .run(SessionOptions {
+            template: "base".into(),
+            host_mounts: mounts.clone(),
+            dir: app.clone(),
+            prompt: Some("first".into()),
+            ..SessionOptions::default()
+        })
+        .await;
+    let first = first.unwrap();
+    let id = first.session_id.clone();
+    let journal = first.journal.clone().expect("saved");
+    let stored = store::load(&journal).unwrap();
+    assert_eq!(stored.header.spec.dir, app);
+    assert_eq!(stored.header.spec.template, "base");
+    let specs = &stored.header.spec.mounts;
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[0].source, MountSource::Host { host: app.clone() });
+    assert_eq!(
+        (specs[0].guest.as_path(), specs[0].read_only),
+        (Path::new("/work/app"), false)
+    );
+    assert_eq!(
+        (specs[1].guest.as_path(), specs[1].read_only),
+        (Path::new("/work/lib"), true)
+    );
+
+    // `--resume <id>` with no mount flags: template and mounts come from the session.
+    let (second, llm) = h.run(resume(&id, "second")).await;
+    let second = second.unwrap();
+    assert_eq!(second.session_id, id);
+    assert_ne!(second.sandbox_id, first.sandbox_id, "a new sandbox");
+    let req = &llm.requests()[0];
+    assert_eq!(req[..2], stored.messages[..]);
+    assert_eq!(
+        req[2]["content"],
+        json!([text(RESUME_NOTE), text("second")])
+    );
+    let system = &llm.systems()[0];
+    assert!(system.contains("/work/app  read-write"), "{system}");
+    assert!(system.contains("/work/lib  READ-ONLY"), "{system}");
+    assert!(system.contains("template `base`"), "{system}");
+    assert!(
+        second.usage_summary.starts_with("2 requests"),
+        "{}",
+        second.usage_summary
+    );
+
+    // `--continue`: by directory when no mounts are given, by mount set when they are.
+    let (third, llm) = h
+        .run(SessionOptions {
+            resume: Some(ResumeTarget::Latest),
+            dir: app.clone(),
+            prompt: Some("third".into()),
+            ..SessionOptions::default()
+        })
+        .await;
+    assert_eq!(third.unwrap().session_id, id);
+    assert_eq!(llm.requests()[0].len(), 5);
+    let (fourth, _) = h
+        .run(SessionOptions {
+            resume: Some(ResumeTarget::Latest),
+            host_mounts: mounts.iter().rev().cloned().collect(),
+            dir: other.clone(),
+            prompt: Some("fourth".into()),
+            ..SessionOptions::default()
+        })
+        .await;
+    assert_eq!(fourth.unwrap().session_id, id);
+    for opts in [
+        SessionOptions {
+            dir: h.repo("elsewhere"),
+            ..SessionOptions::default()
+        },
+        SessionOptions {
+            host_mounts: vec![mounts[0].clone()],
+            dir: app.clone(),
+            ..SessionOptions::default()
+        },
+    ] {
+        let (res, llm) = h
+            .run(SessionOptions {
+                resume: Some(ResumeTarget::Latest),
+                prompt: Some("x".into()),
+                ..opts
+            })
+            .await;
+        let e = res.unwrap_err().to_string();
+        assert!(e.starts_with("--continue: no stored session "), "{e}");
+        assert!(llm.requests().is_empty());
+    }
+    assert_eq!(store::load(&journal).unwrap().turns, 4);
+
+    // Mounts that differ from the stored ones are refused before anything is spawned ...
+    let spawned = h.backend.events().len();
+    let changed = SessionOptions {
+        host_mounts: vec![
+            mount(&app, "/work/app", MountMode::ReadWrite),
+            // The same directory, now writable: a different mount.
+            mount(&lib, "/work/lib", MountMode::ReadWrite),
+        ],
+        ..resume(&id, "fifth")
+    };
+    let (res, llm) = h.run(changed.clone()).await;
+    let e = res.unwrap_err().to_string();
+    assert!(
+        e.contains(&format!("session {id} was started with other mounts")),
+        "{e}"
+    );
+    assert!(
+        e.contains(&format!("{} at /work/lib (ro)", lib.display())),
+        "{e}"
+    );
+    assert!(
+        e.contains(&format!("{} at /work/lib (rw)", lib.display())),
+        "{e}"
+    );
+    assert!(e.contains("--override-mounts"), "{e}");
+    assert!(llm.requests().is_empty());
+    assert_eq!(h.backend.events().len(), spawned, "nothing was spawned");
+    assert_eq!(
+        store::load(&journal).unwrap().turns,
+        4,
+        "nothing was written"
+    );
+
+    // ... unless the flag says the new mounts are meant. The session then has them.
+    let (res, llm) = h
+        .run(SessionOptions {
+            override_mounts: true,
+            ..changed
+        })
+        .await;
+    assert_eq!(res.unwrap().session_id, id);
+    assert!(llm.systems()[0].contains("/work/lib  read-write"));
+    let s = store::load(&journal).unwrap();
+    assert_eq!(s.turns, 5);
+    assert!(!s.spec.mounts[1].read_only);
+    assert!(
+        s.header.spec.mounts[1].read_only,
+        "the header is not rewritten"
+    );
+    let listed = store::list(&store::sessions_dir(h.sc.state_dir())).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!((listed[0].id.as_str(), listed[0].turns), (id.as_str(), 5));
+    assert_eq!(listed[0].spec, s.spec);
+    let table = sandcrab_agent::session::format_sessions(&listed);
+    assert!(table.starts_with(&id), "{table}");
+    assert!(table.contains("5 turns  base"), "{table}");
+    assert!(
+        table.contains(&format!("    {} at /work/lib (rw)\n", lib.display())),
+        "{table}"
+    );
+
+    // A mounted directory that is gone is an error that names it.
+    std::fs::remove_dir_all(&lib).unwrap();
+    let (res, llm) = h.run(resume(&id, "sixth")).await;
+    let e = res.unwrap_err().to_string();
+    assert!(
+        e.contains(&format!(
+            "session {id}: the directory mounted at /work/lib no longer exists: {}",
+            lib.display()
+        )),
+        "{e}"
+    );
+    assert!(llm.requests().is_empty());
+
+    // An unknown id, and an id that is not one.
+    let (res, _) = h.run(resume("20260101-000000-abcdef", "x")).await;
+    assert_eq!(
+        res.unwrap_err().to_string(),
+        "no stored session `20260101-000000-abcdef`"
+    );
+    let (res, _) = h.run(resume("../../etc/passwd", "x")).await;
+    assert!(res.unwrap_err().to_string().contains("is not a session id"));
+    assert!(h.sc.list_sandboxes().is_empty());
+}
+
+#[tokio::test]
+async fn project_instruction_files_open_the_conversation_capped_and_marked() {
+    let h = host();
+    let (app, kit) = (h.repo("app"), h.repo("kit"));
+    std::fs::write(app.join("AGENTS.md"), "Use pnpm, never npm.\n").unwrap();
+    let big = format!("# Kit rules\n{}", "0123456789abcdef".repeat(4096));
+    std::fs::write(kit.join("CLAUDE.md"), &big).unwrap();
+    assert!(big.len() > MAX_FILE_BYTES);
+
+    let (first, llm) = h
+        .run(SessionOptions {
+            template: "base".into(),
+            host_mounts: vec![
+                mount(&app, "/work/app", MountMode::ReadWrite),
+                mount(&kit, "/work/kit", MountMode::ReadOnly),
+            ],
+            prompt: Some("add a script".into()),
+            ..SessionOptions::default()
+        })
+        .await;
+    let first = first.unwrap();
+    let req = &llm.requests()[0];
+    let content = req[0]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[1], text("add a script"));
+    let pre = content[0]["text"].as_str().unwrap();
+    assert!(
+        pre.starts_with("<project_instructions>\n"),
+        "{}",
+        &pre[..80]
+    );
+    assert!(
+        pre.contains("<file path=\"/work/app/AGENTS.md\">\nUse pnpm, never npm.\n</file>"),
+        "{}",
+        &pre[..400]
+    );
+    assert!(pre.contains("<file path=\"/work/kit/CLAUDE.md\">\n# Kit rules\n"));
+    // The cap, and the note that says what was cut.
+    let note = format!(
+        "[truncated: the first {MAX_FILE_BYTES} of {} bytes of /work/kit/CLAUDE.md are shown; \
+         read the rest with file_read if you need it]",
+        big.len()
+    );
+    assert!(pre.contains(&note), "{}", &pre[pre.len() - 400..]);
+    assert!(pre.len() < MAX_FILE_BYTES + 2048, "{}", pre.len());
+    // Not in the system prompt: that one holds nothing of the project's files.
+    let system = &llm.systems()[0];
+    assert!(!system.contains("pnpm") && !system.contains("Kit rules"));
+
+    // The files are a snapshot taken when the conversation starts: a resume replays the
+    // stored message and does not read them again.
+    std::fs::write(app.join("AGENTS.md"), "Use npm after all.\n").unwrap();
+    let (second, llm) = h.run(resume(&first.session_id, "and a test")).await;
+    second.unwrap();
+    let req2 = &llm.requests()[0];
+    assert_eq!(req2[0], req[0]);
+    assert!(
+        !serde_json::to_string(req2)
+            .unwrap()
+            .contains("npm after all")
+    );
+    assert_eq!(
+        llm.systems()[0],
+        *system,
+        "the same system prompt after a resume"
+    );
+}

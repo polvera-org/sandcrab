@@ -1,0 +1,1142 @@
+//! The session engine driven through its public interface (operations in, events out) with
+//! a scripted fake model and a fake tool executor: no network, no sandbox.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sandcrab_agent::cost::UsageTotals;
+use sandcrab_agent::engine::exec::fake::FakeExecutor;
+use sandcrab_agent::engine::history::count_images;
+use sandcrab_agent::engine::{
+    self, EngineConfig, EngineHandle, Event, EventKind, Events, InFlight, Notice, Op, ToolTiming,
+    TurnOutcome, TurnTimings,
+};
+use sandcrab_agent::llm::fake::{ScriptedLlm, bad_request, reply, text, tool_use};
+use sandcrab_agent::llm::{EventSink, LlmClient, LlmEvent, LlmStream, Request, Response};
+use sandcrab_agent::store::{
+    Record, SessionHeader, SessionSpec, SessionWriter, StepRecord, now_ts,
+};
+use serde_json::{Value, json};
+
+const DEADLINE: Duration = Duration::from_secs(20);
+
+struct Rig {
+    engine: EngineHandle,
+    events: Events,
+    /// Every event received so far.
+    seen: Vec<Event>,
+}
+
+/// What a finished turn reported.
+struct Finished {
+    outcome: TurnOutcome,
+    timings: TurnTimings,
+    in_flight: Option<InFlight>,
+}
+
+fn rig_with(cfg: EngineConfig) -> Rig {
+    let (engine, events) = engine::start(cfg);
+    Rig {
+        engine,
+        events,
+        seen: Vec::new(),
+    }
+}
+
+fn rig(llm: Arc<dyn LlmClient>, exec: Arc<FakeExecutor>) -> Rig {
+    rig_with(EngineConfig::new(llm, exec, "sys", Vec::new()))
+}
+
+impl Rig {
+    async fn next(&mut self) -> Event {
+        let ev = tokio::time::timeout(DEADLINE, self.events.recv())
+            .await
+            .expect("an event before the deadline")
+            .expect("the event stream is open");
+        self.seen.push(ev.clone());
+        ev
+    }
+
+    /// Read events until `stop` matches one; returns it.
+    async fn until(&mut self, stop: impl Fn(&EventKind) -> bool) -> Event {
+        loop {
+            let ev = self.next().await;
+            if stop(&ev.kind) {
+                return ev;
+            }
+        }
+    }
+
+    async fn finish(&mut self) -> Finished {
+        let ev = self
+            .until(|k| matches!(k, EventKind::TurnFinished { .. }))
+            .await;
+        match ev.kind {
+            EventKind::TurnFinished {
+                outcome,
+                timings,
+                in_flight,
+                ..
+            } => Finished {
+                outcome,
+                timings,
+                in_flight,
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    async fn turn(&mut self, prompt: &str) -> Finished {
+        self.engine.prompt(prompt).unwrap();
+        self.finish().await
+    }
+
+    async fn history(&self) -> Vec<Value> {
+        tokio::time::timeout(DEADLINE, self.engine.history())
+            .await
+            .expect("history before the deadline")
+            .unwrap()
+    }
+
+    /// Close the session and read the stream to its end.
+    async fn close(mut self) -> Vec<Event> {
+        self.engine.close().unwrap();
+        self.until(|k| matches!(k, EventKind::Closed { .. })).await;
+        assert!(
+            tokio::time::timeout(DEADLINE, self.events.recv())
+                .await
+                .unwrap()
+                .is_none(),
+            "nothing after Closed"
+        );
+        self.seen
+    }
+
+    /// Short names of the events seen, for order assertions.
+    fn names(&self) -> Vec<String> {
+        self.seen.iter().map(|e| name(&e.kind)).collect()
+    }
+}
+
+fn name(k: &EventKind) -> String {
+    match k {
+        EventKind::Ready { .. } => "ready".into(),
+        EventKind::SandboxReady { .. } => "sandbox_ready".into(),
+        EventKind::SandboxFailed { .. } => "sandbox_failed".into(),
+        EventKind::TurnStarted { turn } => format!("turn_started:{turn}"),
+        EventKind::BlockStarted { kind } => format!("block_started:{kind}"),
+        EventKind::TextDelta { text } => format!("text:{text}"),
+        EventKind::ThinkingDelta { text } => format!("thinking:{text}"),
+        EventKind::BlockFinished { kind } => format!("block_finished:{kind}"),
+        EventKind::Retry { attempt, .. } => format!("retry:{attempt}"),
+        EventKind::Usage { step, .. } => format!("usage:{step}"),
+        EventKind::ToolCallStarted { id, .. } => format!("tool_started:{id}"),
+        EventKind::ToolCallFinished { outcome, .. } => format!("tool_finished:{}", outcome.id),
+        EventKind::Notice(n) => format!("notice:{n:?}"),
+        EventKind::Error { .. } => "error".into(),
+        EventKind::TurnFinished { turn, .. } => format!("turn_finished:{turn}"),
+        EventKind::HistoryReset => "history_reset".into(),
+        EventKind::Compacted { reason, .. } => format!("compacted:{}", reason.as_str()),
+        EventKind::Closed { .. } => "closed".into(),
+    }
+}
+
+fn result_json(block: &Value) -> Value {
+    serde_json::from_str(block["content"].as_str().unwrap()).unwrap()
+}
+
+fn thinking(t: &str) -> Value {
+    json!({"type": "thinking", "thinking": t, "signature": "c2ln"})
+}
+
+#[tokio::test]
+async fn a_turn_is_an_ordered_stream_of_events() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(
+            vec![
+                thinking("Listing first."),
+                text("Looking around."),
+                tool_use("t1", "bash", json!({"command": "ls"})),
+                tool_use("t2", "bash", json!({"command": "pwd"})),
+            ],
+            "tool_use",
+        ),
+        reply(vec![text("Done.")], "end_turn"),
+    ]));
+    let exec = Arc::new(FakeExecutor::new());
+    let mut r = rig(llm.clone(), exec.clone());
+    let done = r.turn("look around").await;
+    assert_eq!(done.outcome, TurnOutcome::Done);
+    assert_eq!(done.in_flight, None);
+
+    // Sequence numbers start at 1, have no gaps, and every event names the session.
+    for (i, ev) in r.seen.iter().enumerate() {
+        assert_eq!(ev.seq, i as u64 + 1);
+        assert_eq!(&*ev.session, r.engine.session());
+    }
+    let mut names = r.names();
+    // The sandbox reports on its own schedule; the two results arrive as they finish.
+    names.retain(|n| n != "sandbox_ready");
+    let pos = |n: &str| {
+        names
+            .iter()
+            .position(|x| x == n)
+            .unwrap_or_else(|| panic!("{n}"))
+    };
+    assert_eq!(
+        names[..12],
+        [
+            "ready",
+            "turn_started:1",
+            "block_started:thinking",
+            "thinking:Listing first.",
+            "block_finished:thinking",
+            "block_started:text",
+            "text:Looking around.",
+            "block_finished:text",
+            "block_started:tool_use",
+            "block_finished:tool_use",
+            "block_started:tool_use",
+            "block_finished:tool_use",
+        ]
+    );
+    assert_eq!(
+        names[12..15],
+        ["usage:1", "tool_started:t1", "tool_started:t2"]
+    );
+    assert!(pos("tool_finished:t1") > pos("tool_started:t2"));
+    assert!(pos("tool_finished:t2") > pos("tool_started:t2"));
+    assert_eq!(
+        names[17..],
+        [
+            "block_started:text",
+            "text:Done.",
+            "block_finished:text",
+            "usage:2",
+            "turn_finished:1"
+        ]
+    );
+
+    // What went to the model: results in one message, in call order; thinking echoed
+    // verbatim (signature included).
+    let reqs = llm.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[1][1]["content"][0], thinking("Listing first."));
+    let results = reqs[1][2]["content"].as_array().unwrap();
+    assert_eq!(results[0]["tool_use_id"], "t1");
+    assert_eq!(results[1]["tool_use_id"], "t2");
+    assert_eq!(result_json(&results[0])["stdout"], "ls");
+    assert_eq!(result_json(&results[1])["stdout"], "pwd");
+    assert_eq!(exec.calls().len(), 2);
+
+    // The tool events carry the call and its timing.
+    let started = r
+        .seen
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ToolCallStarted { id, name, input } if id == "t1" => {
+                Some((name.clone(), input.clone()))
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(started, ("bash".to_owned(), json!({"command": "ls"})));
+    let finished: Vec<ToolTiming> = r
+        .seen
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::ToolCallFinished { outcome, timing } => {
+                assert!(!outcome.is_error);
+                timing.clone()
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished.len(), 2);
+    let in_turn: Vec<&ToolTiming> = done.timings.tools().collect();
+    assert_eq!(in_turn.len(), 2);
+    assert_eq!(
+        (in_turn[0].id.as_str(), in_turn[1].id.as_str()),
+        ("t1", "t2")
+    );
+    for t in &finished {
+        assert!(in_turn.contains(&t));
+        assert!(t.block_stop_us.unwrap() <= t.start_us && t.start_us <= t.end_us);
+    }
+
+    assert_eq!(r.history().await, {
+        let mut h = reqs[1].clone();
+        h.push(json!({"role": "assistant", "content": [text("Done.")]}));
+        h
+    });
+    let all = r.close().await;
+    assert!(matches!(
+        &all.last().unwrap().kind,
+        EventKind::Closed { sandbox: Some(id), destroy_error: None } if id == "fake-sandbox"
+    ));
+    assert!(exec.is_closed());
+}
+
+#[tokio::test]
+async fn the_first_request_does_not_wait_for_the_sandbox_but_the_first_tool_call_does() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(
+            vec![tool_use("t1", "bash", json!({"command": "ls"}))],
+            "tool_use",
+        ),
+        reply(vec![text("ok")], "end_turn"),
+    ]));
+    let exec = Arc::new(FakeExecutor::not_ready());
+    let mut r = rig(llm.clone(), exec.clone());
+    r.engine.prompt("go").unwrap();
+
+    // The model answered while the "sandbox" is still starting.
+    r.until(|k| matches!(k, EventKind::Usage { step: 1, .. }))
+        .await;
+    assert_eq!(llm.requests().len(), 1);
+    assert!(!r.names().contains(&"sandbox_ready".to_owned()));
+
+    // The tool call is held back: nothing was dispatched, no event arrives.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(exec.calls().is_empty());
+    assert!(r.events.try_recv().is_err(), "{:?}", r.names());
+
+    exec.set_ready(Ok(()));
+    let done = r.finish().await;
+    assert_eq!(done.outcome, TurnOutcome::Done);
+    assert_eq!(exec.calls().len(), 1);
+    let names = r.names();
+    let pos = |n: &str| names.iter().position(|x| x == n).unwrap();
+    assert!(pos("usage:1") < pos("tool_started:t1"));
+    assert!(pos("tool_started:t1") < pos("tool_finished:t1"));
+    assert!(names.contains(&"sandbox_ready".to_owned()));
+
+    // The wait is its own mark: it is neither tool time nor harness overhead.
+    let step = &done.timings.steps[0];
+    assert!(step.sandbox_wait_us >= 60_000, "{step:?}");
+    assert!(step.tools_us() < step.sandbox_wait_us, "{step:?}");
+    assert!(step.overhead_us() < 30_000, "{step:?}");
+    assert_eq!(done.timings.steps[1].sandbox_wait_us / 1000, 0);
+    r.close().await;
+}
+
+#[tokio::test]
+async fn a_sandbox_that_never_comes_up_ends_the_turn_at_the_first_tool_call() {
+    let llm = Arc::new(ScriptedLlm::new(vec![reply(
+        vec![tool_use("t1", "bash", json!({"command": "ls"}))],
+        "tool_use",
+    )]));
+    let exec = Arc::new(FakeExecutor::not_ready());
+    exec.set_ready(Err("no such template".into()));
+    let mut r = rig(llm, exec.clone());
+    let done = r.turn("go").await;
+    assert_eq!(
+        done.outcome,
+        TurnOutcome::SandboxLost("no such template".into())
+    );
+    assert!(exec.calls().is_empty());
+    assert!(r.seen.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::SandboxFailed { message } if message == "no such template"
+    )));
+    // The call is still answered, so the history stays sendable.
+    let h = r.history().await;
+    let res = &h.last().unwrap()["content"][0];
+    assert_eq!(res["tool_use_id"], "t1");
+    assert_eq!(result_json(res)["error"]["code"], "sandbox_unavailable");
+    r.close().await;
+}
+
+/// A model that sends the start of a text block and then never finishes.
+struct Stalls;
+
+impl LlmClient for Stalls {
+    fn model(&self) -> &str {
+        "stalls"
+    }
+    fn send(&self, _req: &Request<'_>) -> LlmStream {
+        LlmStream::spawn(|mut tx| async move {
+            tx.on_event(LlmEvent::RequestSent);
+            tx.on_event(LlmEvent::FirstByte);
+            tx.on_event(LlmEvent::BlockStart {
+                index: 0,
+                kind: "text".into(),
+            });
+            tx.on_event(LlmEvent::TextDelta("I will".into()));
+            std::future::pending::<Result<Response, _>>().await
+        })
+    }
+}
+
+#[tokio::test]
+async fn cancel_during_the_model_request_stops_the_stream_and_reports_it() {
+    let exec = Arc::new(FakeExecutor::new());
+    let mut r = rig(Arc::new(Stalls), exec);
+    r.engine.prompt("hi").unwrap();
+    r.until(|k| matches!(k, EventKind::TextDelta { .. })).await;
+    r.engine.cancel().unwrap();
+    let done = r.finish().await;
+    assert_eq!(done.outcome, TurnOutcome::Interrupted);
+    assert_eq!(done.in_flight, Some(InFlight::Model { step: 1, blocks: 1 }));
+    // Nothing of the dropped response is kept.
+    assert_eq!(
+        r.history().await,
+        [json!({"role": "user", "content": "hi"})]
+    );
+    // A cancel with no turn running is a no-op.
+    r.engine.cancel().unwrap();
+    assert_eq!(r.history().await.len(), 1);
+    r.close().await;
+}
+
+#[tokio::test]
+async fn cancel_during_tools_reports_the_running_calls_and_keeps_the_history_valid() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(
+            vec![
+                tool_use("slow", "bash", json!({"command": "sleep 600"})),
+                tool_use("fast", "file_read", json!({"path": "a"})),
+            ],
+            "tool_use",
+        ),
+        reply(vec![text("stopped")], "end_turn"),
+    ]));
+    // A call that does not react to its cancel token: the engine waits, then drops it.
+    let exec = Arc::new(FakeExecutor::new().slow("bash", Duration::from_secs(600)));
+    let wait = Duration::from_millis(150);
+    let mut cfg = EngineConfig::new(llm.clone(), exec.clone(), "sys", Vec::new());
+    cfg.cancel_wait = wait;
+    let mut r = rig_with(cfg);
+    r.engine.prompt("go").unwrap();
+    r.until(|k| matches!(k, EventKind::ToolCallFinished { outcome, .. } if outcome.id == "fast"))
+        .await;
+    let cancelled_at = Instant::now();
+    r.engine.cancel().unwrap();
+    let done = r.finish().await;
+    assert!(
+        cancelled_at.elapsed() >= wait,
+        "the call gets the whole wait"
+    );
+    assert_eq!(done.outcome, TurnOutcome::Interrupted);
+    assert_eq!(
+        done.in_flight,
+        Some(InFlight::Tools {
+            step: 1,
+            running: vec![("slow".into(), "bash".into())],
+            unconfirmed: vec!["slow".into()],
+        })
+    );
+    assert!(exec.stopped().is_empty());
+    // Both calls are answered: the finished one with its result, the other as interrupted.
+    let h = r.history().await;
+    let results = h.last().unwrap()["content"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["tool_use_id"], "slow");
+    assert_eq!(results[0]["is_error"], true);
+    let slow = result_json(&results[0]);
+    assert_eq!(slow["error"]["code"], "interrupted");
+    assert!(
+        slow["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("abandoned"),
+        "{slow}"
+    );
+    assert_eq!(results[1]["tool_use_id"], "fast");
+    assert_eq!(result_json(&results[1])["error"]["code"], "unimplemented");
+    // Only the call that ran has a timing.
+    assert_eq!(done.timings.tools().count(), 1);
+
+    // The session goes on.
+    assert_eq!(r.turn("and now?").await.outcome, TurnOutcome::Done);
+    assert_eq!(llm.requests()[1][..3], h[..]);
+    r.close().await;
+}
+
+fn one_slow_bash() -> Arc<ScriptedLlm> {
+    Arc::new(ScriptedLlm::new(vec![
+        reply(
+            vec![tool_use("slow", "bash", json!({"command": "sleep 600"}))],
+            "tool_use",
+        ),
+        reply(vec![text("stopped")], "end_turn"),
+    ]))
+}
+
+/// The cancel token reaches the running call; what it returns when it stops is its result.
+#[tokio::test]
+async fn cancel_stops_a_running_call_and_records_its_partial_result() {
+    let llm = one_slow_bash();
+    let exec = Arc::new(
+        FakeExecutor::new()
+            .slow("bash", Duration::from_secs(600))
+            .stoppable("bash"),
+    );
+    // The wait is far longer than the test's deadline: only a stopped call ends the turn.
+    let mut cfg = EngineConfig::new(llm.clone(), exec.clone(), "sys", Vec::new());
+    cfg.cancel_wait = Duration::from_secs(3600);
+    let mut r = rig_with(cfg);
+    r.engine.prompt("go").unwrap();
+    r.until(|k| matches!(k, EventKind::ToolCallStarted { .. }))
+        .await;
+    r.engine.cancel().unwrap();
+    let finished = r
+        .until(|k| matches!(k, EventKind::ToolCallFinished { .. }))
+        .await;
+    match finished.kind {
+        EventKind::ToolCallFinished { outcome, timing } => {
+            assert!(outcome.cancelled() && !outcome.is_error, "{outcome:?}");
+            assert!(timing.is_some(), "a call that returned has its timing");
+        }
+        _ => unreachable!(),
+    }
+    let done = r.finish().await;
+    assert_eq!(done.outcome, TurnOutcome::Interrupted);
+    assert_eq!(
+        done.in_flight,
+        Some(InFlight::Tools {
+            step: 1,
+            running: vec![("slow".into(), "bash".into())],
+            unconfirmed: Vec::new(),
+        })
+    );
+    assert_eq!(exec.stopped(), ["bash"]);
+    let h = r.history().await;
+    let results = h.last().unwrap()["content"].as_array().unwrap();
+    let slow = result_json(&results[0]);
+    assert_eq!(slow["cancelled"], true);
+    assert_eq!(slow["stdout"], "partial");
+    assert!(results[0].get("is_error").is_none());
+
+    // The history is valid: the session goes on from it.
+    assert_eq!(r.turn("and now?").await.outcome, TurnOutcome::Done);
+    assert_eq!(llm.requests()[1][..3], h[..]);
+    r.close().await;
+}
+
+/// The wait for a call that does not stop ends at a second cancel, and at a close.
+#[tokio::test]
+async fn a_second_cancel_or_a_close_ends_the_wait() {
+    let stuck = || {
+        let exec = Arc::new(FakeExecutor::new().slow("bash", Duration::from_secs(600)));
+        let mut cfg = EngineConfig::new(one_slow_bash(), exec.clone(), "sys", Vec::new());
+        cfg.cancel_wait = Duration::from_secs(3600);
+        (rig_with(cfg), exec)
+    };
+
+    let (mut r, _exec) = stuck();
+    r.engine.prompt("go").unwrap();
+    r.until(|k| matches!(k, EventKind::ToolCallStarted { .. }))
+        .await;
+    r.engine.cancel().unwrap();
+    // The engine is waiting for the call: nothing more arrives.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), r.events.recv())
+            .await
+            .is_err()
+    );
+    r.engine.cancel().unwrap();
+    let done = r.finish().await;
+    assert_eq!(done.outcome, TurnOutcome::Interrupted);
+    assert!(
+        matches!(&done.in_flight, Some(InFlight::Tools { unconfirmed, .. }) if unconfirmed == &["slow"]),
+        "{:?}",
+        done.in_flight
+    );
+    // More cancels change nothing.
+    r.engine.cancel().unwrap();
+    r.close().await;
+
+    let (mut r, exec) = stuck();
+    r.engine.prompt("go").unwrap();
+    r.until(|k| matches!(k, EventKind::ToolCallStarted { .. }))
+        .await;
+    r.engine.cancel().unwrap();
+    let all = r.close().await;
+    let names: Vec<String> = all.iter().map(|e| name(&e.kind)).collect();
+    assert_eq!(names[names.len() - 2..], ["turn_finished:1", "closed"]);
+    assert!(exec.is_closed());
+
+    // A close with no cancel before it does not wait either.
+    let (mut r, exec) = stuck();
+    r.engine.prompt("go").unwrap();
+    r.until(|k| matches!(k, EventKind::ToolCallStarted { .. }))
+        .await;
+    r.close().await;
+    assert!(exec.is_closed());
+}
+
+/// A cancel while the sandbox is still starting: no call was dispatched, the turn ends at
+/// once, and closing the session still tears the executor down.
+#[tokio::test]
+async fn cancel_while_the_sandbox_starts_runs_nothing_and_close_tears_it_down() {
+    let exec = Arc::new(FakeExecutor::not_ready());
+    let mut cfg = EngineConfig::new(one_slow_bash(), exec.clone(), "sys", Vec::new());
+    cfg.cancel_wait = Duration::from_secs(3600);
+    let mut r = rig_with(cfg);
+    r.engine.prompt("go").unwrap();
+    r.until(|k| matches!(k, EventKind::Usage { .. })).await;
+    r.engine.cancel().unwrap();
+    let done = r.finish().await;
+    assert_eq!(done.outcome, TurnOutcome::Interrupted);
+    assert_eq!(
+        done.in_flight,
+        Some(InFlight::Tools {
+            step: 1,
+            running: vec![("slow".into(), "bash".into())],
+            unconfirmed: Vec::new(),
+        })
+    );
+    assert!(exec.calls().is_empty());
+    let h = r.history().await;
+    let res = result_json(&h.last().unwrap()["content"][0]);
+    assert_eq!(res["error"]["code"], "interrupted");
+    assert!(
+        res["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not run"),
+        "{res}"
+    );
+    // The "spawn" finishes after the cancel: the sandbox is the session's, and closing it
+    // destroys it.
+    exec.set_ready(Ok(()));
+    r.close().await;
+    assert!(exec.is_closed());
+}
+
+#[tokio::test]
+async fn operations_that_cannot_run_are_answered_with_an_error() {
+    let exec = Arc::new(FakeExecutor::new());
+    let mut r = rig(Arc::new(Stalls), exec);
+    let error = |ev: Event| match ev.kind {
+        EventKind::Error { message } => message,
+        other => panic!("{other:?}"),
+    };
+
+    // A reserved operation exists in the type but is not implemented.
+    r.engine
+        .send(Op::Steer {
+            content: "x".into(),
+        })
+        .unwrap();
+    let e = error(r.until(|k| matches!(k, EventKind::Error { .. })).await);
+    assert_eq!(e, "`steer` is not implemented yet");
+    // Compacting an empty conversation changes nothing and says so.
+    r.engine.send(Op::Compact).unwrap();
+    let e = error(r.until(|k| matches!(k, EventKind::Error { .. })).await);
+    assert!(e.starts_with("nothing to compact"), "{e}");
+
+    // One turn at a time.
+    r.engine.prompt("first").unwrap();
+    r.until(|k| matches!(k, EventKind::TextDelta { .. })).await;
+    r.engine.prompt("second").unwrap();
+    let e = error(r.until(|k| matches!(k, EventKind::Error { .. })).await);
+    assert!(e.contains("`prompt` rejected: a turn is running"), "{e}");
+    r.engine.reset().unwrap();
+    let e = error(r.until(|k| matches!(k, EventKind::Error { .. })).await);
+    assert!(e.contains("`reset` rejected"), "{e}");
+    r.engine.compact().unwrap();
+    let e = error(r.until(|k| matches!(k, EventKind::Error { .. })).await);
+    assert!(e.contains("`compact` rejected"), "{e}");
+
+    // A history request made during a turn is answered when the turn is over.
+    let engine = r.engine.clone();
+    let history = tokio::spawn(async move { engine.history().await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!history.is_finished());
+    r.engine.cancel().unwrap();
+    assert_eq!(r.finish().await.outcome, TurnOutcome::Interrupted);
+    assert_eq!(history.await.unwrap().unwrap().len(), 1);
+
+    r.engine.reset().unwrap();
+    r.until(|k| matches!(k, EventKind::HistoryReset)).await;
+    assert!(r.history().await.is_empty());
+    r.close().await;
+}
+
+#[tokio::test]
+async fn close_cancels_the_running_turn_and_dropping_every_handle_closes() {
+    let exec = Arc::new(FakeExecutor::new());
+    let mut r = rig(Arc::new(Stalls), exec.clone());
+    r.engine.prompt("hi").unwrap();
+    r.until(|k| matches!(k, EventKind::TextDelta { .. })).await;
+    let all = r.close().await;
+    let names: Vec<String> = all.iter().map(|e| name(&e.kind)).collect();
+    assert_eq!(names[names.len() - 2..], ["turn_finished:1", "closed"]);
+    assert!(exec.is_closed());
+
+    // No handle left: the session ends by itself and the executor is torn down.
+    let exec = Arc::new(FakeExecutor::new());
+    let Rig {
+        engine, mut events, ..
+    } = rig(Arc::new(ScriptedLlm::new(Vec::new())), exec.clone());
+    drop(engine);
+    let mut last = None;
+    while let Some(ev) = tokio::time::timeout(DEADLINE, events.recv()).await.unwrap() {
+        last = Some(ev.kind);
+    }
+    assert!(matches!(last, Some(EventKind::Closed { .. })), "{last:?}");
+    assert!(exec.is_closed());
+}
+
+/// Fails the first attempt after some output, then answers.
+struct RetriesOnce;
+
+impl LlmClient for RetriesOnce {
+    fn model(&self) -> &str {
+        "retries"
+    }
+    fn send(&self, _req: &Request<'_>) -> LlmStream {
+        LlmStream::spawn(|mut tx| async move {
+            tx.on_event(LlmEvent::RequestSent);
+            tx.on_event(LlmEvent::FirstByte);
+            tx.on_event(LlmEvent::BlockStart {
+                index: 0,
+                kind: "text".into(),
+            });
+            tx.on_event(LlmEvent::TextDelta("half an ans".into()));
+            tx.on_event(LlmEvent::Retry {
+                attempt: 1,
+                wait: Duration::from_millis(5),
+                reason: "overloaded".into(),
+            });
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            tx.on_event(LlmEvent::RequestSent);
+            tx.on_event(LlmEvent::FirstByte);
+            let resp = reply(vec![text("a whole answer")], "end_turn");
+            tx.on_event(LlmEvent::BlockStart {
+                index: 0,
+                kind: "text".into(),
+            });
+            tx.on_event(LlmEvent::TextDelta("a whole answer".into()));
+            tx.on_event(LlmEvent::BlockStop {
+                index: 0,
+                block: resp.content[0].clone(),
+                invalid_input: None,
+            });
+            Ok(resp)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_retried_request_keeps_only_the_final_answer() {
+    let mut r = rig(Arc::new(RetriesOnce), Arc::new(FakeExecutor::new()));
+    let done = r.turn("q").await;
+    assert_eq!(done.outcome, TurnOutcome::Done);
+    let names = r.names();
+    let retry = names.iter().position(|n| n == "retry:1").unwrap();
+    assert!(names[..retry].contains(&"text:half an ans".to_owned()));
+    assert!(names[retry..].contains(&"text:a whole answer".to_owned()));
+    let h = r.history().await;
+    assert_eq!(h[1]["content"], json!([text("a whole answer")]));
+    let step = &done.timings.steps[0];
+    assert_eq!(step.retries, 1);
+    // Model time runs from the first attempt; first-byte marks are those of the last one.
+    assert!(step.model_us() >= 5_000, "{step:?}");
+    assert!(step.first_byte_us.unwrap() >= step.request_sent_us.unwrap() + 5_000);
+    r.close().await;
+}
+
+#[tokio::test]
+async fn timings_split_a_step_into_model_tools_and_harness() {
+    let llm = Arc::new(
+        ScriptedLlm::new(vec![
+            reply(
+                vec![
+                    tool_use("t1", "bash", json!({"command": "a"})),
+                    tool_use("t2", "bash", json!({"command": "b"})),
+                ],
+                "tool_use",
+            ),
+            reply(vec![text("ok")], "end_turn"),
+        ])
+        .with_delay(Duration::from_millis(40)),
+    );
+    let exec = Arc::new(FakeExecutor::new().slow("bash", Duration::from_millis(25)));
+    let mut r = rig(llm, exec);
+    let done = r.turn("go").await;
+    assert_eq!(done.outcome, TurnOutcome::Done);
+    let t = &done.timings;
+    assert_eq!(t.steps.len(), 2);
+    let s = &t.steps[0];
+    assert_eq!(s.step, 1);
+    // Marks are in order.
+    let sent = s.request_sent_us.unwrap();
+    let byte = s.first_byte_us.unwrap();
+    let token = s.first_token_us.unwrap();
+    let stop = s.message_stop_us.unwrap();
+    assert!(s.start_us <= sent && sent <= byte && byte <= token && token <= stop);
+    assert!(stop <= s.tools[0].start_us && s.tools[0].end_us <= s.end_us);
+    // The model's 40 ms and the tools' 25 ms (two calls side by side, not 50 ms) are theirs.
+    assert!(s.model_us() >= 40_000, "{s:?}");
+    for c in &s.tools {
+        assert!(c.round_trip_us() >= 25_000, "{c:?}");
+    }
+    assert!(s.tools_us() >= 25_000, "{s:?}");
+    assert!(
+        s.tools_us() < s.tools[0].round_trip_us() + s.tools[1].round_trip_us(),
+        "{s:?}"
+    );
+    assert_eq!(
+        s.wall_us(),
+        s.model_us() + s.tools_us() + s.sandbox_wait_us + s.overhead_us()
+    );
+    // Time to first token: the model's share is the delay, ours is what is left.
+    assert!(t.first_token_us().unwrap() >= 40_000);
+    assert!(t.model_first_token_us().unwrap() >= 40_000);
+    assert_eq!(
+        t.first_token_us().unwrap(),
+        t.harness_first_token_us().unwrap() + t.model_first_token_us().unwrap()
+    );
+    assert!(t.total_us >= t.steps[1].end_us);
+    assert_eq!(t.overhead_us(), s.overhead_us() + t.steps[1].overhead_us());
+    r.close().await;
+}
+
+fn percentile(sorted: &[u64], p: usize) -> u64 {
+    sorted[(sorted.len() * p / 100).min(sorted.len() - 1)]
+}
+
+/// Sorted samples of one fake-driven run: harness overhead per step, harness time to first
+/// token and tool round trips, in microseconds, and how many messages the history reached.
+struct Overhead {
+    step: Vec<u64>,
+    first_token: Vec<u64>,
+    round_trip: Vec<u64>,
+    messages: usize,
+}
+
+impl Overhead {
+    fn print(&self, what: &str) {
+        let line = |what: &str, v: &[u64]| {
+            println!(
+                "  {what}: p50 {} us, p95 {} us, max {} us (n = {})",
+                percentile(v, 50),
+                percentile(v, 95),
+                v[v.len() - 1],
+                v.len()
+            );
+        };
+        println!(
+            "{what}: fake model, fake executor; history grows to {} messages",
+            self.messages
+        );
+        line("harness overhead per step", &self.step);
+        line("harness time to first token", &self.first_token);
+        line("tool round trip (fake executor)", &self.round_trip);
+    }
+}
+
+/// 20 turns of 10 tool rounds (two calls each) and a final answer, with the journal given.
+async fn measure_overhead(store: Option<SessionWriter>) -> Overhead {
+    const TURNS: usize = 20;
+    const STEPS: usize = 10;
+    let mut script = Vec::new();
+    for turn in 0..TURNS {
+        for step in 0..STEPS {
+            let id = |n: u8| format!("t{turn}_{step}_{n}");
+            script.push(reply(
+                vec![
+                    text("working"),
+                    tool_use(&id(1), "bash", json!({"command": format!("echo {step}")})),
+                    tool_use(&id(2), "bash", json!({"command": "ls -la"})),
+                ],
+                "tool_use",
+            ));
+        }
+        script.push(reply(vec![text("done")], "end_turn"));
+    }
+    let llm = Arc::new(ScriptedLlm::new(script));
+    let mut cfg = EngineConfig::new(
+        llm.clone(),
+        Arc::new(FakeExecutor::new()),
+        "sys",
+        Vec::new(),
+    );
+    cfg.store = store;
+    let mut r = rig_with(cfg);
+    let mut o = Overhead {
+        step: Vec::new(),
+        first_token: Vec::new(),
+        round_trip: Vec::new(),
+        messages: 0,
+    };
+    for turn in 0..TURNS {
+        let done = r.turn(&format!("task {turn}")).await;
+        assert_eq!(done.outcome, TurnOutcome::Done);
+        assert_eq!(done.timings.steps.len(), STEPS + 1);
+        o.first_token
+            .push(done.timings.harness_first_token_us().unwrap());
+        o.step
+            .extend(done.timings.steps.iter().map(|s| s.overhead_us()));
+        o.round_trip
+            .extend(done.timings.tools().map(ToolTiming::round_trip_us));
+    }
+    o.messages = llm.requests().last().unwrap().len();
+    r.close().await;
+    for v in [&mut o.step, &mut o.first_token, &mut o.round_trip] {
+        v.sort_unstable();
+    }
+    o
+}
+
+/// The harness numbers a fake-driven run can show: the model and the tools answer at once,
+/// so what the marks report is the engine's own work (history bookkeeping, events, joining
+/// tool tasks). Run with `--nocapture` to see them. The asserted bounds are the budgets of
+/// the design (10 ms per step, 5 ms to first token), far above what is measured.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn harness_overhead_stays_inside_the_budget() {
+    let o = measure_overhead(None).await;
+    o.print("no journal");
+    assert!(percentile(&o.step, 50) < 10_000, "{:?}", o.step);
+    assert!(
+        percentile(&o.first_token, 50) < 5_000,
+        "{:?}",
+        o.first_token
+    );
+}
+
+/// M2: the journal is written at every step (two records per tool round), and that must
+/// not slow the loop down: a step record is one `write` of what changed, its `fdatasync`
+/// runs off the engine's task. Budget: 1 ms added per step (two records at most), asserted
+/// on the write itself; the two whole runs are printed for comparison only (they differ by
+/// more than the journal costs from one run to the next). Run with `--nocapture` to see the numbers next to a run without one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_journaling_stays_inside_the_per_step_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bench.jsonl");
+    let header = SessionHeader::new("bench", "fake-model", "sys", SessionSpec::default());
+    let plain = measure_overhead(None).await;
+    let journaled = measure_overhead(Some(SessionWriter::create(&path, header))).await;
+    plain.print("no journal");
+    journaled.print("step journal");
+    let records = std::fs::read_to_string(&path).unwrap().lines().count();
+    println!(
+        "journal: {records} records, {} bytes",
+        std::fs::metadata(&path).unwrap().len()
+    );
+    // Header, 20 turns of (10 rounds x 2 step records + the last answer's + the turn's), end.
+    assert_eq!(records, 1 + 20 * (10 * 2 + 2) + 1);
+    // The write itself, measured alone: a step record with a 4 KiB tool result, appended
+    // to a journal that the background flush is working on.
+    let bench = dir.path().join("append.jsonl");
+    let mut w = SessionWriter::create(
+        &bench,
+        SessionHeader::new("append", "fake-model", "sys", SessionSpec::default()),
+    );
+    let mut sync = sandcrab_agent::store::BackgroundSync::start();
+    let message = json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "t1", "content": "x".repeat(4096)},
+    ]});
+    let mut appends = Vec::new();
+    for n in 0..500u32 {
+        let record = Record::Step(StepRecord {
+            ts: now_ts(),
+            turn: 1,
+            step: n,
+            model: "fake-model".into(),
+            base: n as usize,
+            messages: std::borrow::Cow::Borrowed(std::slice::from_ref(&message)),
+            totals: UsageTotals::default(),
+            compaction: None,
+        });
+        let at = Instant::now();
+        w.append_unsynced(&record).unwrap();
+        if let Some(file) = w.sync_file() {
+            sync.request(file);
+        }
+        appends.push(at.elapsed().as_micros() as u64);
+        if n % 50 == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    sync.stop().await;
+    appends.sort_unstable();
+    println!(
+        "one step record (4 KiB), write + flush request: p50 {} us, p95 {} us, max {} us (n = {})",
+        percentile(&appends, 50),
+        percentile(&appends, 95),
+        appends[appends.len() - 1],
+        appends.len()
+    );
+    // The budget: 1 ms per step. A step writes at most two records.
+    assert!(percentile(&appends, 95) < 500, "{appends:?}");
+}
+
+#[tokio::test]
+async fn refusals_cut_off_responses_and_bad_tool_input_are_noticed() {
+    let mut bad_json = reply(vec![tool_use("t1", "bash", json!({}))], "tool_use");
+    bad_json
+        .invalid_tool_inputs
+        .insert("t1".into(), "{\"command\": \"ls".into());
+    let mut refusal = reply(
+        vec![tool_use("t4", "bash", json!({"command": "x"}))],
+        "refusal",
+    );
+    refusal.stop_details = Some(json!({"type": "refusal", "category": "cyber"}));
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        bad_json,
+        reply(
+            vec![tool_use("t2", "bash", json!({"command": "cat > big"}))],
+            "max_tokens",
+        ),
+        reply(vec![text("partial")], "max_tokens"),
+        refusal,
+    ]));
+    let exec = Arc::new(FakeExecutor::new());
+    let mut r = rig(llm, exec.clone());
+    let done = r.turn("go").await;
+    assert_eq!(done.outcome, TurnOutcome::Refused);
+    assert!(exec.calls().is_empty(), "none of these calls may run");
+    let notices: Vec<&Notice> = r
+        .seen
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::Notice(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notices,
+        [
+            &Notice::MaxTokensToolTruncated,
+            &Notice::MaxTokensContinue,
+            &Notice::Refused {
+                category: "cyber".into()
+            }
+        ]
+    );
+    // Every call got a result event, none with a timing (none was dispatched).
+    let finished: Vec<(String, String)> = r
+        .seen
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::ToolCallFinished { outcome, timing } => {
+                assert!(timing.is_none() && outcome.is_error);
+                Some((
+                    outcome.id.clone(),
+                    outcome.output["error"]["code"].as_str().unwrap().to_owned(),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    let want = [
+        ("t1", "INVALID_JSON"),
+        ("t2", "max_tokens"),
+        ("t4", "refused"),
+    ];
+    assert_eq!(finished.len(), want.len());
+    for ((id, code), (wid, wcode)) in finished.iter().zip(want) {
+        assert_eq!((id.as_str(), code.as_str()), (wid, wcode));
+    }
+    assert!(!r.names().iter().any(|n| n.starts_with("tool_started")));
+    r.close().await;
+}
+
+fn image_result(id: &str, path: &str) -> Value {
+    let note = json!({"path": path, "width": 1280, "height": 800, "mime": "image/png"});
+    json!({"role": "user", "content": [{
+        "type": "tool_result",
+        "tool_use_id": id,
+        "content": [
+            {"type": "text", "text": note.to_string()},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+        ],
+    }]})
+}
+
+/// user prompt, then `n` rounds of (assistant with thinking, image tool_result).
+fn history_with_images(n: usize) -> Vec<Value> {
+    let mut m = vec![json!({"role": "user", "content": "go"})];
+    for i in 0..n {
+        m.push(json!({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "", "signature": "sig"},
+            {"type": "tool_use", "id": format!("t{i}"), "name": "download", "input": {}},
+        ]}));
+        m.push(image_result(&format!("t{i}"), &format!("shot{i}.png")));
+    }
+    m
+}
+
+fn resumed(llm: Arc<ScriptedLlm>, history: Vec<Value>) -> Rig {
+    let mut cfg = EngineConfig::new(llm, Arc::new(FakeExecutor::new()), "sys", Vec::new());
+    cfg.history = history;
+    rig_with(cfg)
+}
+
+/// A session can start from a history (what resume needs): it is the prefix of the first
+/// request, untouched.
+#[tokio::test]
+async fn a_session_continues_from_a_given_history() {
+    let llm = Arc::new(ScriptedLlm::new(vec![reply(vec![text("ok")], "end_turn")]));
+    let before = history_with_images(2);
+    let mut r = resumed(llm.clone(), before.clone());
+    assert_eq!(r.history().await, before);
+    assert_eq!(r.turn("again").await.outcome, TurnOutcome::Done);
+    let req = &llm.requests()[0];
+    assert_eq!(req[..before.len()], before[..]);
+    assert_eq!(req[before.len()]["content"], "again");
+    r.close().await;
+}
+
+#[tokio::test]
+async fn image_rejection_strips_the_images_and_retries_once() {
+    let llm = Arc::new(ScriptedLlm::with_results(vec![
+        Err(bad_request(
+            "messages.2.content.0.content.1.image.source.base64: image dimensions exceed max allowed size for many-image requests: 2000 pixels",
+        )),
+        Ok(reply(vec![text("ok")], "end_turn")),
+    ]));
+    let mut history = history_with_images(1);
+    history.push(json!({"role": "assistant", "content": [
+        {"type": "thinking", "thinking": "", "signature": "late"},
+        {"type": "text", "text": "looked"},
+    ]}));
+    let mut r = resumed(llm.clone(), history);
+    assert_eq!(r.turn("again").await.outcome, TurnOutcome::Done);
+    assert!(r.names().contains(&"notice:ImageRejected".to_owned()));
+    let reqs = llm.requests();
+    assert_eq!(reqs.len(), 2, "exactly one retry");
+    assert_eq!(count_images(&reqs[0]), 1);
+    assert_eq!(count_images(&reqs[1]), 0);
+    let note = reqs[1][2]["content"][0]["content"][1]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        note.starts_with("[image removed: the API rejected it"),
+        "{note}"
+    );
+    assert!(note.contains("shot0.png 1280x800"), "{note}");
+    // thinking after the edit is gone, thinking before it stays
+    assert_eq!(reqs[1][1]["content"][0]["type"], "thinking");
+    assert_eq!(reqs[1][3]["content"][0]["type"], "text");
+    assert_eq!(r.history().await.len(), 6);
+    r.close().await;
+
+    // A second image rejection on the retry is not retried again: the turn fails and is
+    // rolled back, and no image is left to fail the next turn.
+    let llm = Arc::new(ScriptedLlm::with_results(vec![
+        Err(bad_request("Could not process image")),
+        Err(bad_request("Could not process image")),
+    ]));
+    let history = history_with_images(2);
+    let n = history.len();
+    let mut r = resumed(llm.clone(), history);
+    let done = r.turn("again").await;
+    assert!(
+        matches!(done.outcome, TurnOutcome::Failed(_)),
+        "{:?}",
+        done.outcome
+    );
+    assert_eq!(llm.requests().len(), 2);
+    let names = r.names();
+    let error = names.iter().position(|n| n == "error").unwrap();
+    assert_eq!(names[error + 1], "notice:RolledBack");
+    let h = r.history().await;
+    assert_eq!(h.len(), n, "turn rolled back");
+    assert_eq!(count_images(&h), 0);
+    r.close().await;
+}

@@ -13,7 +13,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use sandcrab_agent::agent::{Interrupt, TurnOutcome};
+use sandcrab_agent::engine::TurnOutcome;
+use sandcrab_agent::interrupt::Interrupt;
 use sandcrab_agent::llm::fake::{ScriptedLlm, reply, text, tool_use};
 use sandcrab_agent::session::{SessionOptions, run_session};
 use sandcrab_sdk::{DockerConfig, Sandcrab};
@@ -94,7 +95,6 @@ async fn fake_llm_builds_a_page_in_a_real_sandbox_and_it_persists() {
         workspace: Some("landing".into()),
         template: template.clone(),
         max_turns: 10,
-        transcript: Some(dir.path().join("s1.jsonl")),
         prompt: Some("write a landing page".into()),
         quiet: true,
         ..SessionOptions::default()
@@ -138,7 +138,6 @@ async fn fake_llm_builds_a_page_in_a_real_sandbox_and_it_persists() {
         workspace: Some("landing".into()),
         template,
         max_turns: 5,
-        transcript: Some(dir.path().join("s2.jsonl")),
         prompt: Some("is the page there?".into()),
         quiet: true,
         ..SessionOptions::default()
@@ -186,12 +185,10 @@ async fn images_reach_the_model_as_image_blocks() {
         ),
         reply(vec![text("Seen.")], "end_turn"),
     ]));
-    let transcript = dir.path().join("img.jsonl");
     let opts = SessionOptions {
         workspace: Some("pics".into()),
         template,
         max_turns: 5,
-        transcript: Some(transcript.clone()),
         prompt: Some("look at shot.png".into()),
         quiet: true,
         ..SessionOptions::default()
@@ -226,9 +223,13 @@ async fn images_reach_the_model_as_image_blocks() {
         bash["stdout"].as_str().unwrap().trim(),
         "/workspace/.cache /workspace/.cache/npm 0"
     );
-    // The transcript keeps the shape but not the image bytes.
-    let t = std::fs::read_to_string(&transcript).unwrap();
-    assert!(!t.contains(&b64));
-    assert!(t.contains("base64 chars elided"));
+    // The journal holds the messages exactly as they were sent, image bytes included: a
+    // resumed session sends the same request prefix.
+    let stored = sandcrab_agent::store::load(&report.journal.expect("saved")).unwrap();
+    assert_eq!(stored.messages[..reqs[1].len()], reqs[1][..]);
+    assert_eq!(
+        stored.messages[2]["content"][0]["content"][1]["source"]["data"],
+        b64
+    );
     sc.shutdown().await.unwrap();
 }

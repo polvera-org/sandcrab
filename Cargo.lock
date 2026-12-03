@@ -1593,6 +1593,7 @@ dependencies = [
  "clap",
  "dotenvy",
  "reqwest",
+ "rustix",
  "rustyline",
  "sandcrab-core",
  "sandcrab-sdk",

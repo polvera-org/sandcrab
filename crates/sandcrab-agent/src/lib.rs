@@ -1,18 +1,38 @@
-//! `crabagent`: a minimal, pi-coding-agent-style coding agent that drives Claude (Anthropic
-//! Messages API) whose tools are exactly Sandcrab's sandbox tools.
+//! `crabagent`: a coding agent that drives Claude (Anthropic Messages API) whose tools are
+//! exactly Sandcrab's sandbox tools.
 //!
-//! - [`llm`]: the LLM client trait, the streaming Anthropic client and a scripted fake.
-//! - [`agent`]: the tool-use loop (parallel tool calls via `Sandbox::tool_dispatch`).
-//! - [`media`]: images in tool results become `image` blocks; no base64 as text.
-//! - [`session`]: workspace resolution, sandbox lifecycle, REPL / one-shot.
+//! The engine (a library, no terminal code):
+//!
+//! - [`engine`]: one task per session owns the history and the sandbox; operations in,
+//!   ordered events out; the tool-use loop (parallel tool calls) and its timing marks.
+//! - [`llm`]: the model boundary ([`llm::LlmClient`], a stream of events per request), the
+//!   streaming Anthropic client and a scripted fake.
+//! - [`store`]: the session store, an append-only journal of the exact API messages per
+//!   session, written by the engine and replayed to resume.
+//! - [`media`], [`tools`], [`prompt`], [`cost`], [`instructions`]: what the engine is made
+//!   of and fed with.
+//!
+//! The `crabagent` front end, one consumer of the engine's events:
+//!
+//! - [`session`]: workspace resolution, resume, sandbox spawn, REPL / one-shot.
+//! - [`ui`]: terminal rendering of events. [`cli`]: arguments. [`interrupt`]: signals.
+//!
+//! The `crabagent acp` front end, another consumer:
+//!
+//! - [`acp`]: an Agent Client Protocol agent on stdio (sessions, modes, permissions).
+//! - [`mcp`]: the client for the MCP servers a session brings (streamable HTTP).
 
-pub mod agent;
+pub mod acp;
 pub mod cli;
 pub mod cost;
+pub mod engine;
+pub mod instructions;
+pub mod interrupt;
 pub mod llm;
+pub mod mcp;
 pub mod media;
 pub mod prompt;
 pub mod session;
+pub mod store;
 pub mod tools;
-pub mod transcript;
 pub mod ui;

@@ -2,10 +2,12 @@
 
 use std::path::{Path, PathBuf};
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use sandcrab_sdk::{MountMode, NetworkPolicy, WorkspaceMount};
 
-use crate::llm::anthropic::{DEFAULT_MAX_TOKENS, DEFAULT_MODEL};
+use crate::llm::provider::{
+    self, ClientOptions, ProviderArg, ProviderRequest, WireApi, parse_provider, parse_wire_api,
+};
 
 /// Runtime backends this binary knows about. Only compiled ones parse successfully (same
 /// gating as the `sandcrab` CLI).
@@ -152,6 +154,102 @@ pub fn parse_mount_host(s: &str) -> Result<HostMount, String> {
     })
 }
 
+/// A `--rw` / `--ro` value: a host directory and, optionally, where to mount it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirMount {
+    pub host: PathBuf,
+    /// `None`: [`DEFAULT_DIR_MOUNT_ROOT`]`/<directory name>`.
+    pub guest: Option<PathBuf>,
+}
+
+/// Where `--rw` / `--ro` directories are mounted when no guest path is given.
+pub const DEFAULT_DIR_MOUNT_ROOT: &str = "/work";
+
+/// `<host_dir>[:<guest_path>]`. The mode comes from the flag, not from the value.
+pub fn parse_dir_mount(s: &str) -> Result<DirMount, String> {
+    let (host, guest) = match s.rsplit_once(':') {
+        None => (s, None),
+        Some((_, "ro" | "rw")) => {
+            return Err(format!(
+                "`{s}`: the mode comes from the flag (--rw or --ro); write <host_dir>[:<guest_path>]"
+            ));
+        }
+        Some((h, g)) if g.starts_with('/') => (h, Some(g)),
+        Some((_, g)) => return Err(format!("`{s}`: guest path `{g}` must be absolute")),
+    };
+    if host.is_empty() {
+        return Err(format!("`{s}`: empty host directory"));
+    }
+    Ok(DirMount {
+        host: PathBuf::from(host),
+        guest: guest.map(PathBuf::from),
+    })
+}
+
+/// Turn `--rw` / `--ro` into host mounts, after `explicit` (the `--mount-host` ones): every
+/// directory must exist, and no two host mounts may share a guest path. `--rw` comes before
+/// `--ro`, each in command-line order.
+pub fn resolve_dir_mounts(
+    explicit: &[HostMount],
+    rw: &[DirMount],
+    ro: &[DirMount],
+) -> Result<Vec<HostMount>, String> {
+    // (mount, how the user wrote it)
+    let mut out: Vec<(HostMount, String)> = explicit
+        .iter()
+        .map(|m| (m.clone(), format!("--mount-host {}", m.host.display())))
+        .collect();
+    let dirs = rw
+        .iter()
+        .map(|d| (d, "--rw", MountMode::ReadWrite))
+        .chain(ro.iter().map(|d| (d, "--ro", MountMode::ReadOnly)));
+    for (d, flag, mode) in dirs {
+        let shown = format!("{flag} {}", d.host.display());
+        match std::fs::metadata(&d.host) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(format!("{shown}: not a directory")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("{shown}: no such directory"));
+            }
+            Err(e) => return Err(format!("{shown}: {e}")),
+        }
+        let guest = match &d.guest {
+            Some(g) => g.clone(),
+            None => {
+                // The name of the directory itself, also for `.` or a symlink.
+                let name = std::fs::canonicalize(&d.host)
+                    .ok()
+                    .and_then(|c| c.file_name().map(|n| n.to_owned()));
+                let Some(name) = name else {
+                    return Err(format!(
+                        "{shown}: the directory has no name to mount it under; give a guest \
+                         path, e.g. `{shown}:{DEFAULT_DIR_MOUNT_ROOT}/root`"
+                    ));
+                };
+                Path::new(DEFAULT_DIR_MOUNT_ROOT).join(name)
+            }
+        };
+        if let Some((_, other)) = out.iter().find(|(m, _)| m.guest == guest) {
+            return Err(format!(
+                "{shown}: guest path `{}` is already used by {other}; give one of them its \
+                 own, e.g. `{flag} {}:{}-2`",
+                guest.display(),
+                d.host.display(),
+                guest.display()
+            ));
+        }
+        out.push((
+            HostMount {
+                host: d.host.clone(),
+                guest,
+                mode,
+            },
+            shown,
+        ));
+    }
+    Ok(out.into_iter().map(|(m, _)| m).collect())
+}
+
 /// `KEY=VALUE`.
 pub fn parse_env(s: &str) -> Result<(String, String), String> {
     let (k, v) = s
@@ -193,6 +291,75 @@ pub fn host_workspace_name(dir: &Path) -> String {
     format!("host-{slug}").chars().take(56).collect()
 }
 
+/// Template used when none is given (and none is stored with a resumed session).
+pub const DEFAULT_TEMPLATE: &str = "ts-dev";
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum Command {
+    /// List stored sessions (id, last activity, turns, directory, mounts), newest first.
+    Sessions,
+    /// Serve the Agent Client Protocol (v1) on stdin / stdout for a host program: one
+    /// sandbox per session, mounts from the session's directories. Backend, template, model
+    /// and state root come from the top-level flags or their environment variables.
+    Acp(AcpArgs),
+    /// Internal: started by `crabagent acp` on the Docker backend. Waits until the process
+    /// that started it is gone (the end of the pipe on stdin), then removes the sandboxes
+    /// that process left.
+    #[command(name = "reap-on-exit", hide = true)]
+    ReapOnExit(ReaperArgs),
+}
+
+/// Flags of the internal `crabagent reap-on-exit`.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct ReaperArgs {
+    /// Pid of the process whose sandboxes are removed once it is gone.
+    #[arg(long)]
+    pub owner_pid: u32,
+    /// When that process started (clock ticks since boot; 0: unknown).
+    #[arg(long, default_value_t = 0)]
+    pub owner_start: u64,
+}
+
+/// Flags of `crabagent acp`.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct AcpArgs {
+    /// The mode a session starts in: `ask` (the client approves commands and file changes)
+    /// or `auto` (no questions).
+    #[arg(long, env = "CRABAGENT_ACP_MODE", default_value = "ask", value_parser = ["ask", "auto"])]
+    pub mode: String,
+
+    /// Seconds the client has to answer a permission request before the call is refused.
+    #[arg(long, env = "CRABAGENT_PERMISSION_TIMEOUT_SECS", default_value_t = 600)]
+    pub permission_timeout_secs: u64,
+
+    /// Seconds `session/new` waits for the session's MCP servers before it fails.
+    #[arg(long, env = "CRABAGENT_MCP_CONNECT_TIMEOUT_SECS", default_value_t = 20)]
+    pub mcp_connect_timeout_secs: u64,
+
+    /// Seconds one call of an MCP tool may take before the model is told it timed out.
+    #[arg(long, env = "CRABAGENT_MCP_CALL_TIMEOUT_SECS", default_value_t = 120)]
+    pub mcp_call_timeout_secs: u64,
+
+    /// Where session journals are written. Default: `<state root>/agent/sessions`.
+    #[arg(long, env = "CRABAGENT_SESSIONS_DIR")]
+    pub sessions_dir: Option<PathBuf>,
+
+    /// Directories a session may work in, separated by `:`. When set, `session/new` (and
+    /// load, resume) is refused for a `cwd` or an additional directory that is not one of
+    /// them or inside one. Unset: the client decides.
+    #[arg(long, env = "CRABAGENT_ALLOWED_ROOTS", value_delimiter = ':')]
+    pub allowed_roots: Vec<PathBuf>,
+
+    /// Run tools in a scripted stand-in instead of a sandbox (protocol tests only).
+    #[arg(long, hide = true)]
+    pub fake_executor: bool,
+
+    /// Do not start the process that removes this one's Docker sandboxes if it is killed
+    /// (tests of the sweep at the next start).
+    #[arg(long, hide = true)]
+    pub no_orphan_watch: bool,
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "crabagent",
@@ -200,25 +367,45 @@ pub fn host_workspace_name(dir: &Path) -> String {
     about = "Minimal coding agent: Claude working inside a Sandcrab sandbox",
     long_about = "Minimal coding agent: Claude working inside a Sandcrab sandbox.\n\n\
         One ephemeral sandbox per session; persistent workspaces survive across sessions. \
-        Without -p: interactive REPL (/exit, /reset, /ports, /cost, /help). \
-        With -p: run one task to completion (exit 0 = done, 1 = not done, 130 = Ctrl-C).",
+        Without -p: interactive REPL (/exit, /reset, /compact, /ports, /cost, /help). \
+        With -p: run one task to completion (exit 0 = done, 1 = not done, 130 = Ctrl-C). \
+        Every session is saved: --continue or --resume <id> picks one up again in a new \
+        sandbox with the same mounts; `crabagent sessions` lists them.",
     after_help = "Example (landing page):\n  crabagent --workspace landing --template ts-dev \
         --mount-host docs/site:/kit:ro --network unrestricted --port 5173 \
         --backend docker\n\n\
         Hardware-isolated microVM (libkrun on Apple Silicon / Linux; `sandcrab libkrun install` \
         first):\n  crabagent --template base --mount-host .:/workspace:rw --network disabled \
         --backend libkrun\n\n\
-        ANTHROPIC_API_KEY is read from the environment or a .env file (cwd up to the repo root)."
+        Work on host directories (mounted at /work/<name>; the first --rw is the working \
+        directory):\n  crabagent --backend libkrun --rw ~/code/app --rw ~/code/lib \
+        --ro ~/code/design-system\n\n\
+        Pick up the last session of this directory (or of these mounts):\n  \
+        crabagent --backend libkrun --continue\n\n\
+        Model provider: --provider, else CRABAGENT_PROVIDER, else the one of ANTHROPIC_API_KEY / \
+        OPENCODE_API_KEY / OPENROUTER_API_KEY that is set (more than one: an error, name the \
+        provider). Base URL, key variable and model each: the flag, else its CRABAGENT_* \
+        variable, else the provider's default. Variables are read from the environment, then \
+        a .env file (cwd up to the repo root).\n\n\
+        One OpenCode Console key:\n  OPENCODE_API_KEY=... crabagent --provider opencode \
+        --model <id> --backend docker\n\
+        Any OpenAI-compatible server:\n  crabagent --provider openai-compatible --base-url \
+        http://127.0.0.1:11434/v1 --model <id> --backend docker\n\
+        The OpenAI API (Responses):\n  OPENAI_API_KEY=... crabagent --provider openai \
+        --model <id> --backend docker"
 )]
 pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
     /// Persistent workspace mounted read-write at --cwd (default /workspace); created if
     /// missing.
     #[arg(long, short = 'w')]
     pub workspace: Option<String>,
 
-    /// Sandbox template.
-    #[arg(long, short = 't', default_value = "ts-dev")]
-    pub template: String,
+    /// Sandbox template (default: ts-dev; with --resume / --continue, the session's).
+    #[arg(long, short = 't')]
+    pub template: Option<String>,
 
     /// Mount an existing workspace: `<workspace>:<guest_path>[:rw|ro]`. Repeatable.
     #[arg(long = "mount", short = 'm', value_parser = parse_mount)]
@@ -228,6 +415,17 @@ pub struct Cli {
     /// it: `<host_dir>:<guest_path>[:ro|rw]` (default ro). Repeatable.
     #[arg(long = "mount-host", value_parser = parse_mount_host)]
     pub mount_hosts: Vec<HostMount>,
+
+    /// Mount a host directory read-write: `<dir>[:<guest_path>]`, guest path
+    /// `/work/<dir name>` by default. Repeatable. The first read-write mount is the working
+    /// directory unless --cwd says otherwise.
+    #[arg(long = "rw", value_name = "DIR[:GUEST_PATH]", value_parser = parse_dir_mount)]
+    pub rw: Vec<DirMount>,
+
+    /// Mount a host directory read-only: `<dir>[:<guest_path>]`, guest path
+    /// `/work/<dir name>` by default. Repeatable.
+    #[arg(long = "ro", value_name = "DIR[:GUEST_PATH]", value_parser = parse_dir_mount)]
+    pub ro: Vec<DirMount>,
 
     /// Working directory in the sandbox (default: /workspace with --workspace, else the
     /// first rw mount, else the template workdir).
@@ -257,7 +455,7 @@ pub struct Cli {
     pub allow_insecure: bool,
 
     /// Sandcrab state root. Default: $SANDCRAB_HOME, else ~/.sandcrab.
-    #[arg(long, env = "SANDCRAB_HOME")]
+    #[arg(long, env = "SANDCRAB_HOME", global = true)]
     pub state_dir: Option<PathBuf>,
 
     /// Template directory; repeatable, first wins. Default: ./templates, then
@@ -270,29 +468,130 @@ pub struct Cli {
     #[arg(long)]
     pub crabd: Option<PathBuf>,
 
-    /// Claude model id.
-    #[arg(long, env = "CRABAGENT_MODEL", default_value = DEFAULT_MODEL)]
-    pub model: String,
+    /// Model provider: anthropic | openai-compatible (any Chat Completions or Responses
+    /// server; needs --base-url and --model) | opencode | openrouter (presets of
+    /// openai-compatible) | openai (the OpenAI Responses API with OPENAI_API_KEY) | codex
+    /// (see --allow-codex-token-reuse). Also CRABAGENT_PROVIDER. Default: the one of
+    /// anthropic, opencode, openrouter whose key is set.
+    #[arg(long, value_parser = parse_provider)]
+    pub provider: Option<ProviderArg>,
 
-    /// Effort (output_config.effort). Default: the model's default.
+    /// The API an openai-compatible server is spoken to in: chat (Chat Completions, the
+    /// default) | responses. Also CRABAGENT_WIRE_API.
+    #[arg(long, value_name = "API", value_parser = parse_wire_api)]
+    pub wire_api: Option<WireApi>,
+
+    /// Allow `--provider codex`: reuse the ChatGPT sign-in that the Codex CLI stored
+    /// (`codex login`, file store) on the ChatGPT-backed endpoint, refreshing it as Codex
+    /// does. NOT ALLOWED by OpenAI's published terms as read on 2026-12-03: the route they
+    /// offer to other clients is Sign in with ChatGPT with the client's own registration,
+    /// its tokens obtained "only through OpenAI's supported sign-in flow", and their docs
+    /// say "do not point it at ChatGPT's backend-api endpoints". The account holder risks
+    /// rate limits, suspension or loss of the ChatGPT account. Not verified against the
+    /// live service. Without this flag `--provider codex` is refused.
+    #[arg(long)]
+    pub allow_codex_token_reuse: bool,
+
+    /// API base URL. Also CRABAGENT_BASE_URL. Default: the provider's. For
+    /// openai-compatible it ends with the version segment (`.../v1`). Needs a provider.
+    #[arg(long, value_name = "URL")]
+    pub base_url: Option<String>,
+
+    /// Name of the variable that holds the API key. Also CRABAGENT_API_KEY_ENV. Default:
+    /// ANTHROPIC_API_KEY, OPENCODE_API_KEY, OPENROUTER_API_KEY or OPENAI_API_KEY, by provider
+    /// (codex reads no key).
+    #[arg(long, value_name = "VAR")]
+    pub api_key_env: Option<String>,
+
+    /// Model id. Default: claude-sonnet-5-5 for anthropic; required for every other
+    /// provider.
+    #[arg(long, env = "CRABAGENT_MODEL")]
+    pub model: Option<String>,
+
+    /// OpenAI paths: send the model's reasoning back with its earlier messages (some
+    /// servers need it, some reject it). `--echo-reasoning` or `--echo-reasoning=false`.
+    /// Also CRABAGENT_ECHO_REASONING. Default: on for openrouter and on the Responses API
+    /// (encrypted reasoning items).
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub echo_reasoning: Option<bool>,
+
+    /// OpenAI-compatible providers: send `cache_control` breakpoints. `--cache-control` or
+    /// `--cache-control=false`. Also CRABAGENT_CACHE_CONTROL. Default: on for openrouter
+    /// with an `anthropic/` model.
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub cache_control: Option<bool>,
+
+    /// Effort (anthropic: output_config.effort; Responses: reasoning.effort; Chat
+    /// Completions: reasoning_effort). Default: the model's default.
     #[arg(long, env = "CRABAGENT_EFFORT", value_parser = ["low", "medium", "high", "xhigh", "max"])]
     pub effort: Option<String>,
 
-    /// max_tokens per model response.
-    #[arg(long, default_value_t = DEFAULT_MAX_TOKENS)]
-    pub max_tokens: u32,
+    /// max_tokens per model response. Default: 64000 for anthropic; the server's own limit
+    /// on the OpenAI paths (not sent unless given; never sent for codex).
+    #[arg(long)]
+    pub max_tokens: Option<u32>,
 
     /// Model calls per user turn before giving up.
-    #[arg(long, default_value_t = 100)]
+    #[arg(long, env = "CRABAGENT_MAX_TURNS", default_value_t = 100)]
     pub max_turns: u32,
+
+    /// Retries of model requests per user turn, summed over its requests (0: no cap).
+    #[arg(long, env = "CRABAGENT_MAX_RETRIES", default_value_t = 20)]
+    pub max_retries: u32,
+
+    /// Seconds one user turn may run, checked before each model request. Default: no cap.
+    #[arg(long, env = "CRABAGENT_MAX_WALL_SECS")]
+    pub max_wall_secs: Option<u64>,
+
+    /// Tokens one user turn may use (prompt tokens of every request plus output).
+    /// Default: no cap.
+    #[arg(long, env = "CRABAGENT_MAX_TURN_TOKENS")]
+    pub max_turn_tokens: Option<u64>,
+
+    /// US dollars one user turn may cost, where the cost is known. Default: no cap.
+    #[arg(long, env = "CRABAGENT_MAX_TURN_COST")]
+    pub max_turn_cost: Option<f64>,
+
+    /// Stop a turn when the same tool calls returned the same results this many rounds in
+    /// a row (0: never).
+    #[arg(long, env = "CRABAGENT_LOOP_LIMIT", default_value_t = 8)]
+    pub loop_limit: u32,
+
+    /// The model's context window in tokens. Default: known per model family, else 128000.
+    #[arg(long, env = "CRABAGENT_CONTEXT_WINDOW")]
+    pub context_window: Option<u64>,
+
+    /// Compact the conversation when it takes this percentage of the context window
+    /// (after the reserve for the answer). 0: never automatically.
+    #[arg(long, env = "CRABAGENT_COMPACT_AT", default_value_t = 80)]
+    pub compact_at: u8,
+
+    /// Tokens of the context window kept free for the model's answer.
+    #[arg(long, env = "CRABAGENT_CONTEXT_RESERVE", default_value_t = 20_000)]
+    pub context_reserve: u64,
+
+    /// The most bytes one tool result may put into the conversation.
+    #[arg(long, env = "CRABAGENT_MAX_RESULT_BYTES", default_value_t = 98_304)]
+    pub max_result_bytes: usize,
 
     /// Do not send the server-side refusal fallback (`fallbacks: "default"`).
     #[arg(long)]
     pub no_fallback: bool,
 
-    /// Transcript path (JSONL). Default: <state root>/transcripts/<session>.jsonl.
+    /// Resume the stored session ID in a new sandbox with the mounts it was started with
+    /// (`crabagent sessions` lists ids).
+    #[arg(long, value_name = "ID", conflicts_with = "continue_last")]
+    pub resume: Option<String>,
+
+    /// Resume the most recent session: the one with the mounts given on this command
+    /// line, or, when none are given, the one started from the current directory.
+    #[arg(long = "continue")]
+    pub continue_last: bool,
+
+    /// With --resume / --continue: use the mounts of this command line although they
+    /// differ from the session's (without it, that is an error).
     #[arg(long)]
-    pub transcript: Option<PathBuf>,
+    pub override_mounts: bool,
 
     /// Run one task and exit (`-` reads it from stdin). Without it: interactive REPL.
     #[arg(long, short = 'p')]
@@ -304,14 +603,78 @@ pub struct Cli {
     #[arg(long, value_name = "SECS", default_value_t = 0, requires = "prompt")]
     pub keep_alive: u64,
 
-    /// .env file to read ANTHROPIC_API_KEY (etc.) from. Default: the first .env from the
+    /// .env file to read the API key (etc.) from. Default: the first .env from the
     /// current directory up to the repository root.
     #[arg(long)]
     pub env_file: Option<PathBuf>,
 
+    /// Print timing marks: start-up, sandbox spawn, and per turn the time to first token,
+    /// each tool round trip and the harness overhead of every step.
+    #[arg(long)]
+    pub timings: bool,
+
     /// Debug logs to stderr (-vv for more).
     #[arg(long, short = 'v', action = clap::ArgAction::Count)]
     pub verbose: u8,
+}
+
+impl Cli {
+    /// The context and per-prompt limits the flags (or their environment variables) give.
+    #[must_use]
+    pub fn limits(&self) -> crate::engine::Limits {
+        use crate::engine::{Budget, ContextConfig, Limits};
+        Limits {
+            context: ContextConfig {
+                window: self.context_window.filter(|w| *w > 0),
+                reserve_output: self.context_reserve,
+                compact_at_pct: self.compact_at.min(100),
+                max_result_bytes: self.max_result_bytes,
+                ..ContextConfig::default()
+            },
+            budget: Budget {
+                max_retries: self.max_retries,
+                max_wall: self.max_wall_secs.map(std::time::Duration::from_secs),
+                max_tokens: self.max_turn_tokens,
+                max_cost_usd: self.max_turn_cost.filter(|c| *c > 0.0),
+                loop_limit: self.loop_limit,
+            },
+        }
+    }
+
+    /// Every host directory to mount: `--mount-host`, then `--rw`, then `--ro`. Fails on a
+    /// missing `--rw` / `--ro` directory and on two host mounts with one guest path.
+    pub fn host_mounts(&self) -> Result<Vec<HostMount>, String> {
+        resolve_dir_mounts(&self.mount_hosts, &self.rw, &self.ro)
+    }
+
+    /// What the flags say about the provider. The variables are read by
+    /// [`provider::resolve`].
+    #[must_use]
+    pub fn provider_request(&self) -> ProviderRequest<'_> {
+        ProviderRequest {
+            provider: self.provider,
+            base_url: self.base_url.as_deref(),
+            model: self.model.as_deref(),
+            api_key_env: self.api_key_env.as_deref(),
+            wire_api: self.wire_api,
+            allow_codex_token_reuse: self.allow_codex_token_reuse,
+        }
+    }
+
+    /// The request options of the model client: each flag, else its variable (read with
+    /// `lookup`), else the provider's default.
+    #[must_use]
+    pub fn client_options(&self, lookup: &dyn Fn(&str) -> Option<String>) -> ClientOptions {
+        let on = |flag: Option<bool>, var: &str| flag.or_else(|| lookup(var).map(|v| truthy(&v)));
+        ClientOptions {
+            max_tokens: self.max_tokens,
+            effort: self.effort.clone(),
+            fallback: !self.no_fallback,
+            echo_reasoning: on(self.echo_reasoning, provider::ECHO_REASONING_ENV),
+            cache_control: on(self.cache_control, provider::CACHE_CONTROL_ENV),
+            reasoning_summary: on(None, provider::REASONING_SUMMARY_ENV),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -334,6 +697,107 @@ mod tests {
         for bad in ["a", "a:b", ":/b", "a:/b:rx", "a:/b:ro:x"] {
             assert!(parse_mount_host(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn rw_ro_specs() {
+        let d = parse_dir_mount("~/code/app").unwrap();
+        assert_eq!(d.host, PathBuf::from("~/code/app"));
+        assert_eq!(d.guest, None);
+        let d = parse_dir_mount("../lib:/src/lib").unwrap();
+        assert_eq!(d.host, PathBuf::from("../lib"));
+        assert_eq!(d.guest, Some(PathBuf::from("/src/lib")));
+        let e = parse_dir_mount("a:/b:rw").unwrap_err();
+        assert!(e.contains("the mode comes from the flag"), "{e}");
+        let e = parse_dir_mount("a:b").unwrap_err();
+        assert!(e.contains("must be absolute"), "{e}");
+        assert!(parse_dir_mount(":/b").is_err());
+        assert!(parse_dir_mount("").is_err());
+
+        let c = Cli::try_parse_from([
+            "crabagent",
+            "--rw",
+            "a",
+            "--ro",
+            "b:/kit",
+            "--rw",
+            "c",
+            "--timings",
+        ])
+        .unwrap();
+        assert_eq!(c.rw.len(), 2);
+        assert_eq!(c.rw[1].host, PathBuf::from("c"));
+        assert_eq!(c.ro[0].guest, Some(PathBuf::from("/kit")));
+        assert!(c.timings);
+        assert!(Cli::try_parse_from(["crabagent", "--rw", "a:rel"]).is_err());
+    }
+
+    #[test]
+    fn rw_ro_resolve_to_host_mounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        let lib = dir.path().join("lib");
+        let other_app = dir.path().join("other/app");
+        for d in [&app, &lib, &other_app] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(dir.path().join("file"), "x").unwrap();
+        let dm = |host: &Path, guest: Option<&str>| DirMount {
+            host: host.to_owned(),
+            guest: guest.map(PathBuf::from),
+        };
+
+        // Defaults: /work/<name>; --rw before --ro; modes from the flags.
+        let m = resolve_dir_mounts(&[], &[dm(&app, None)], &[dm(&lib, Some("/kit"))]).unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].host, app);
+        assert_eq!(m[0].guest, PathBuf::from("/work/app"));
+        assert_eq!(m[0].mode, MountMode::ReadWrite);
+        assert_eq!(m[1].guest, PathBuf::from("/kit"));
+        assert_eq!(m[1].mode, MountMode::ReadOnly);
+
+        // `--mount-host` mounts come first and are kept as they are.
+        let explicit = parse_mount_host("docs:/docs").unwrap();
+        let m =
+            resolve_dir_mounts(std::slice::from_ref(&explicit), &[dm(&app, None)], &[]).unwrap();
+        assert_eq!(m[0], explicit);
+        assert_eq!(m[1].guest, PathBuf::from("/work/app"));
+
+        // The name is the directory's own, also through `.`.
+        let m = resolve_dir_mounts(&[], &[dm(&app.join("."), None)], &[]).unwrap();
+        assert_eq!(m[0].guest, PathBuf::from("/work/app"));
+
+        // Missing directory, a file, a duplicate guest path: clear errors.
+        let gone = dir.path().join("gone");
+        let e = resolve_dir_mounts(&[], &[dm(&gone, None)], &[]).unwrap_err();
+        assert_eq!(e, format!("--rw {}: no such directory", gone.display()));
+        let file = dir.path().join("file");
+        let e = resolve_dir_mounts(&[], &[], &[dm(&file, None)]).unwrap_err();
+        assert_eq!(e, format!("--ro {}: not a directory", file.display()));
+        let e = resolve_dir_mounts(&[], &[dm(&app, None)], &[dm(&other_app, None)]).unwrap_err();
+        assert!(
+            e.starts_with(&format!("--ro {}", other_app.display())),
+            "{e}"
+        );
+        assert!(
+            e.contains("guest path `/work/app` is already used by --rw")
+                && e.contains(":/work/app-2"),
+            "{e}"
+        );
+        let e = resolve_dir_mounts(
+            &[parse_mount_host("docs:/kit").unwrap()],
+            &[dm(&app, Some("/kit"))],
+            &[],
+        )
+        .unwrap_err();
+        assert!(e.contains("already used by --mount-host docs"), "{e}");
+        // An explicit guest path settles it.
+        resolve_dir_mounts(
+            &[],
+            &[dm(&app, None)],
+            &[dm(&other_app, Some("/work/app-2"))],
+        )
+        .unwrap();
     }
 
     #[test]
@@ -393,6 +857,98 @@ mod tests {
     }
 
     #[test]
+    fn provider_flags_parse() {
+        let c = Cli::try_parse_from([
+            "crabagent",
+            "--provider",
+            "openai-compatible",
+            "--base-url",
+            "http://127.0.0.1:11434/v1",
+            "--api-key-env",
+            "MY_KEY",
+            "--model",
+            "qwen",
+            "--max-tokens",
+            "4096",
+            "--echo-reasoning",
+        ])
+        .unwrap();
+        assert_eq!(c.provider, Some(ProviderArg::OpenAiCompatible));
+        assert_eq!(c.base_url.as_deref(), Some("http://127.0.0.1:11434/v1"));
+        assert_eq!(c.api_key_env.as_deref(), Some("MY_KEY"));
+        assert_eq!(c.max_tokens, Some(4096));
+        assert_eq!((c.echo_reasoning, c.cache_control), (Some(true), None));
+        let c = Cli::try_parse_from([
+            "crabagent",
+            "--cache-control=false",
+            "--echo-reasoning=false",
+            "-p",
+            "go",
+        ])
+        .unwrap();
+        assert_eq!(
+            (c.echo_reasoning, c.cache_control),
+            (Some(false), Some(false))
+        );
+        assert_eq!(c.prompt.as_deref(), Some("go"));
+        for p in ["anthropic", "opencode", "openrouter", "openai", "codex"] {
+            assert!(Cli::try_parse_from(["crabagent", "--provider", p]).is_ok());
+        }
+        assert!(Cli::try_parse_from(["crabagent", "--provider", "bedrock"]).is_err());
+
+        assert_eq!((c.wire_api, c.allow_codex_token_reuse), (None, false));
+        let c = Cli::try_parse_from([
+            "crabagent",
+            "--provider",
+            "openai-compatible",
+            "--wire-api",
+            "responses",
+        ])
+        .unwrap();
+        assert_eq!(c.wire_api, Some(WireApi::OpenAiResponses));
+        assert!(Cli::try_parse_from(["crabagent", "--wire-api", "grpc"]).is_err());
+        let c = Cli::try_parse_from([
+            "crabagent",
+            "--provider",
+            "codex",
+            "--allow-codex-token-reuse",
+        ])
+        .unwrap();
+        assert_eq!(c.provider, Some(ProviderArg::Codex));
+        assert!(c.allow_codex_token_reuse);
+        // The flag's help states the finding, so nobody opts in unaware.
+        let help = <Cli as clap::CommandFactory>::command()
+            .render_long_help()
+            .to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            help.contains("NOT ALLOWED by OpenAI's published terms"),
+            "{help}"
+        );
+    }
+
+    #[test]
+    fn resume_flags_and_the_sessions_command() {
+        let c = Cli::try_parse_from(["crabagent", "--resume", "20261202-101500-ab12cd"]).unwrap();
+        assert_eq!(c.resume.as_deref(), Some("20261202-101500-ab12cd"));
+        assert!(!c.continue_last && !c.override_mounts);
+        assert_eq!(c.template, None, "no default: a resume uses the stored one");
+        let c = Cli::try_parse_from(["crabagent", "--continue", "--rw", "a", "--override-mounts"])
+            .unwrap();
+        assert!(c.continue_last && c.override_mounts && c.resume.is_none());
+        assert!(Cli::try_parse_from(["crabagent", "--continue", "--resume", "x"]).is_err());
+
+        let c = Cli::try_parse_from(["crabagent", "sessions"]).unwrap();
+        assert_eq!(c.command, Some(Command::Sessions));
+        let c = Cli::try_parse_from(["crabagent", "sessions", "--state-dir", "/s"]).unwrap();
+        assert_eq!(c.state_dir, Some(PathBuf::from("/s")));
+        // A task that happens to be the word is still a task.
+        let c = Cli::try_parse_from(["crabagent", "-p", "sessions"]).unwrap();
+        assert_eq!(c.command, None);
+        assert_eq!(c.prompt.as_deref(), Some("sessions"));
+    }
+
+    #[test]
     fn host_names() {
         assert_eq!(host_workspace_name(Path::new("/x/docs/site")), "host-site");
         assert_eq!(
@@ -423,7 +979,8 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(cli.workspace.as_deref(), Some("landing"));
-        assert_eq!(cli.template, "ts-dev");
+        assert_eq!(cli.template.as_deref(), Some("ts-dev"));
+        assert_eq!(cli.command, None);
         assert_eq!(cli.mount_hosts.len(), 1);
         assert_eq!(cli.network, Some(NetworkPolicy::Unrestricted));
         assert_eq!(cli.ports, [5173]);
@@ -433,6 +990,7 @@ mod tests {
         assert_eq!(cli.backend, Some(BackendArg::Docker));
         assert!(cli.prompt.is_none());
         assert_eq!(cli.max_turns, 100);
+        assert_eq!(cli.limits(), crate::engine::Limits::default());
     }
 
     #[test]
@@ -449,8 +1007,6 @@ mod tests {
             "claude-opus-5-5",
             "--effort",
             "high",
-            "--transcript",
-            "/tmp/t.jsonl",
             "-e",
             "A=1",
             "--cwd",
@@ -461,7 +1017,37 @@ mod tests {
         assert_eq!(cli.mounts[0].workspace, WorkspaceRef::parse("lib"));
         assert_eq!(cli.mounts[0].mode, MountMode::ReadOnly);
         assert_eq!(cli.max_turns, 7);
-        assert_eq!(cli.model, "claude-opus-5-5");
+        let limited = Cli::try_parse_from([
+            "crabagent",
+            "--context-window",
+            "32000",
+            "--compact-at",
+            "70",
+            "--max-retries",
+            "3",
+            "--max-wall-secs",
+            "60",
+            "--max-turn-tokens",
+            "500000",
+            "--max-turn-cost",
+            "1.5",
+            "--loop-limit",
+            "0",
+        ])
+        .unwrap();
+        let l = limited.limits();
+        assert_eq!(
+            (l.context.window, l.context.compact_at_pct),
+            (Some(32_000), 70)
+        );
+        assert_eq!(l.context.compact_at(32_000), Some(11_200));
+        assert_eq!((l.budget.max_retries, l.budget.loop_limit), (3, 0));
+        assert_eq!(l.budget.max_wall, Some(std::time::Duration::from_secs(60)));
+        assert_eq!(l.budget.max_tokens, Some(500_000));
+        assert_eq!(l.budget.max_cost_usd, Some(1.5));
+        assert_eq!(cli.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(cli.provider, None);
+        assert_eq!(cli.max_tokens, None);
         assert_eq!(cli.effort.as_deref(), Some("high"));
         assert_eq!(cli.env, [("A".to_owned(), "1".to_owned())]);
         assert_eq!(cli.cwd.as_deref(), Some("/src"));

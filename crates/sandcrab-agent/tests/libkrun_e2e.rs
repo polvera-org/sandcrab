@@ -19,8 +19,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use sandcrab_agent::agent::{Interrupt, TurnOutcome};
 use sandcrab_agent::cli::HostMount;
+use sandcrab_agent::engine::TurnOutcome;
+use sandcrab_agent::interrupt::Interrupt;
 use sandcrab_agent::llm::fake::{ScriptedLlm, reply, text, tool_use};
 use sandcrab_agent::session::{SessionOptions, backend_line, run_session};
 use sandcrab_sdk::{LibkrunConfig, MountMode, NetworkPolicy, Sandcrab};
@@ -91,7 +92,6 @@ async fn fake_llm_edits_a_host_dir_live_inside_a_libkrun_microvm() {
         }],
         network: Some(NetworkPolicy::Disabled),
         max_turns: 5,
-        transcript: Some(dir.path().join("s.jsonl")),
         prompt: Some("read seed.txt and write out.txt".into()),
         quiet: true,
         ..SessionOptions::default()
