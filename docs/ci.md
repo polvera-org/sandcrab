@@ -139,8 +139,10 @@ run stops, re-enable it from the Actions tab.
 The only workflow that holds secrets and the only one that spends money: it creates real
 sandboxes at the provider. So it never runs on a push, a pull request or a schedule.
 
-- **Trigger**: `workflow_dispatch` only. Inputs: `image` (another image by digest; empty means
-  the managed image pinned in the test), `max_session_secs` (the plan's session limit,
+- **Trigger**: `workflow_dispatch` only. Inputs: `crabd_delivery` (`upload`, the default, or
+  `image`), `image` (another image by digest; empty means the managed image pinned in the
+  test; required in image mode: the reference `templates/push-vercel.sh base` printed, pushed
+  with a `crabd` from the same commit), `max_session_secs` (the plan's session limit,
   default 2700 for Hobby) and `typescript` (off by default: also run the TypeScript SDK's
   `test/e2e/vercel.test.ts` through `sandcrab server` against the provider; three more
   sandboxes, one at a time. **Not run yet** as of 2026-12-03: CI runs the same file on the
@@ -165,9 +167,9 @@ with `typescript`, the SDK's e2e) and to no other step.
 What a run does:
 
 1. Builds the static `crabd` (`scripts/build-crabd.sh x86_64`) and the test binary.
-2. Runs `sandcrab-backend-vercel --test vercel_e2e` with `--test-threads=1`. `crabd` goes in by
-   upload onto the provider's managed image, pinned by digest (image mode needs a pushed
-   template image and is not proven yet).
+2. Runs `sandcrab-backend-vercel --test vercel_e2e` with `--test-threads=1`. By default `crabd`
+   goes in by upload onto the provider's managed image, pinned by digest; with
+   `crabd_delivery: image` the sandboxes boot the given template image, which carries it.
 3. Runs `zz_cleanup_by_prefix` whatever happened before: it stops and deletes every sandbox
    named `sc-e2e0…` and fails if one is still listed.
 
@@ -212,8 +214,29 @@ fixes, was green with the same numbers:
 | Destroy | 2.0 to 2.3 s | Stop is synchronous at the provider (1.3 s) |
 | Silent connection noticed | 6.0 s | With the test's 2 s ping and 6 s idle limit; 45 s with the defaults |
 
-The design's target of a spawn under 2 s is **not met in upload mode**. It needs image mode
-(no upload), which is still open.
+The design's target of a spawn under 2 s is **not met in upload mode**.
+
+**Image mode**, 2026-12-03 (flow step `template-image`): the `base` template image pushed by
+`templates/push-vercel.sh`, same plan, region and test host, the control-plane calls again
+through a relay (the token stays on another host). One full run green, then
+`core_tools_process_ttl` once more, green; nothing left at the provider. Run by hand as above,
+plus:
+
+```sh
+export SANDCRAB_VERCEL_CRABD_DELIVERY=image SANDCRAB_VERCEL_IMAGE='sandcrab-base@sha256:<digest>'
+```
+
+| Measured | Value | Note |
+| --- | --- | --- |
+| Spawn without mounts | 2.6 to 3.8 s | Three spawns (two `disabled`, one `egress_restricted`); 3.8 s is the one with a 2.0 s create |
+| The same, provider calls only | about 1.5 s | Create 0.9 s (2.0 s once), bootstrap files (under 1 KB) 0.3 s, `crabd prepare` 0.3 s, as the relay saw them; then connect, `auth` and `hello` 0.4 to 0.6 s, direct |
+| Spawn with three mounts | 3.5 s | |
+| Warm tool call, p50 | 19.2 to 19.5 ms (`bash true`), 18.1 ms (`file_read`) | p95 21 to 24 ms |
+| Destroy | 2.0 s | |
+
+So the relay costs about 0.7 s of each spawn here: without it the same spawns would take about
+1.9 s (3.1 s with the slow create). That run was not made, so the 2 s target is **still not
+shown**, and a create of 2 s, seen twice in six, would miss it on its own.
 
 ## Runners and cost
 

@@ -137,7 +137,7 @@ steps:
     title: "templates/push-vercel.sh: a one-layer image on the pinned template image that adds the pinned static crabd, pushed to the provider's registry, reference printed with its digest; how to put it in the server config"
     depends_on: [provider-contract]
     artifacts: [templates/push-vercel.sh, docs/template-pins.md]
-    status: todo
+    status: done
     notes: >-
       Deferred by the owner (2026-12-02): the registry push is unproven (risk R13); the first version ships
       with crabd upload mode only, and this step follows once a credential that can push exists.
@@ -145,6 +145,17 @@ steps:
       SHA-256 does not match; a sandbox created from the printed reference answers hello with the expected
       crabd version. Verify: bash -n templates/push-vercel.sh && shellcheck templates/push-vercel.sh; the live
       check runs in e2e-live.
+
+      Done 2026-12-03 (feat/vb-template-image), with Docker on mac-m2 logged in by the owner through
+      `vercel vcr login docker`. Registry path vcr.vercel.com/<team-slug>/<project>/<name> (the documented
+      form; a 1 KB scratch probe first). The script refused an unpinned image, a pin mismatch, a missing or
+      wrong crabd SHA-256 and a non-x86_64 crabd; it pushed base (75 MB) in 8 s and printed the reference by
+      digest. Live, image mode: create accepted `sandcrab-base@sha256:…`, commands run as root (no USER; with
+      USER 1000 as uid 1000), WORKDIR and ENV honoured, no sudo, so one fix (prepare and seal without
+      sudo: true when the command user is root; command_user_uid defaults to 0 in image mode). Then the live
+      suite in image mode green (5 of 5) and its spawn test once more green; hello reported this tree's crabd
+      version. image_not_ready was never reached (R13 keeps it). 6 sandbox starts, about 1.5
+      sandbox-minutes, nothing left at the provider.
 
   - id: core-sync
     phase: implement
@@ -249,6 +260,13 @@ steps:
       to 7.7 s, warm call p50 17 to 18 ms, nothing left at the provider; sandcrab doctor and sandcrab run
       were run live too (docs/reviews/vercel-backend-results.md). The status stays todo for the same two
       reasons: the spawn target, and the workflow that has never run.
+
+      Image mode on 2026-12-03 (with template-image): the suite green once, core_tools_process_ttl green
+      once more (so not "twice in a row" for the whole suite in this mode); spawn without mounts 2.6 to
+      3.8 s through the relay, about 0.7 s of it the relay, so about 1.9 s estimated without it (3.1 s
+      with a 2.0 s create, seen in two creates of six); warm call p50 18 to 20 ms; nothing left at the
+      provider. Still todo: the 2 s target needs a run without the relay from a host near the region,
+      and the workflow has never run.
 
   - id: ts-e2e
     phase: verify

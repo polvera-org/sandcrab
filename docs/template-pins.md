@@ -9,6 +9,7 @@ what a pin is, what it does and does not prove, and how to create one.
 | --- | --- | --- |
 | Template base images (`FROM debian:…@sha256:…`, `node`, `uv`, `bun`) | OCI digest, reproducible | Committed `templates/*/Dockerfile` |
 | Built template images (`sandcrab/<name>:<version>`) | Local Docker image ID, **per host** | `~/.sandcrab/template-pins/` (not committed) |
+| Template images pushed for the Vercel backend | Registry digest, printed by `templates/push-vercel.sh` | The operator's `[vercel.images]` ([below](#pushing-a-template-image-to-the-vercel-registry)) |
 | microVM rootfs, Firecracker kernel and binary, libkrun libraries, `crabd` | SHA-256 | Rootfs cache manifests, compiled-in artifact pins |
 | The built rootfs image, libkrun/libkrunfw, the netstack, the libkrun helper | SHA-256 + stat stamp, checked per spawn through the fd that is then used | Rootfs cache `manifest.json` (`rootfs_stamp`), artifact `manifest.json` (`stamp`), `<helper>.pin.json` |
 
@@ -150,6 +151,30 @@ What the image must provide:
 
 The microVM rootfs pipeline (libkrun, Firecracker) exports the image's files without running
 it, so an image with no shell and a non-root `USER` works there too.
+
+## Pushing a template image to the Vercel registry
+
+The Vercel backend ([cloud-vercel.md](cloud-vercel.md#push-a-template-image)) boots images
+from the provider's registry, so the host pin cannot be checked at spawn. The pin is checked
+once, when the image is pushed, and the registry digest takes over from there:
+
+```sh
+templates/build.sh --platform linux/amd64 base      # build and pin for linux/amd64
+templates/push-vercel.sh --repo vcr.vercel.com/<team-slug>/<project>/sandcrab-base \
+  --crabd <path>/crabd --crabd-sha256 <64 hex digits> base
+```
+
+`push-vercel.sh` reads the host-local pin of the template for `amd64` (same store, same
+`SANDCRAB_TEMPLATE_PINS` / `SANDCRAB_HOME` resolution) and refuses to push when there is
+none, or when the local image is not the pinned one or not `linux/amd64`. It checks again
+after the build. It adds exactly one layer, the static `crabd` at `/opt/sandcrab/crabd`, after
+checking its SHA-256 against the one given; the image's labels record the template, its
+version, the pinned image ID and the `crabd` SHA-256. It prints the pushed reference with its
+**registry digest**, and the server config pins that (`[vercel.images] base =
+"sandcrab-base@sha256:…"`; a reference without a digest is refused). Unlike a host image ID,
+a registry digest is content-addressed and the same for everyone who pulls it, so an
+operator may commit it to their own config. It is still not provenance: it says the image
+is the one that was pushed, not who built its contents.
 
 ## Legacy in-manifest pins
 
