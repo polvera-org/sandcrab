@@ -1684,17 +1684,30 @@ name = "sandcrab-backend-vercel"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
+ "flate2",
+ "futures-util",
+ "getrandom 0.4.3",
+ "httparse",
  "reqwest",
+ "sandcrab-backend-vercel",
  "sandcrab-core",
+ "sandcrab-guest",
  "sandcrab-protocol",
  "serde",
  "serde_json",
+ "sha1_smol",
+ "sha2",
+ "tar",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
  "toml",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots",
 ]
 
 [[package]]

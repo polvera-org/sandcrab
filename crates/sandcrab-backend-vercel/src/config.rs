@@ -10,6 +10,7 @@
 //! crabd_port = 7070
 //! max_session_secs = 86400
 //! default_vcpu = 2
+//! sandbox_user = "1001:1001"                  # who crabd serve and every tool run as
 //! # crabd = "upload"                          # development only, with crabd_path and crabd_sha256
 //!
 //! [vercel.images]
@@ -28,6 +29,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use sandcrab_core::UserSpec;
 use serde::Deserialize;
 
 use crate::error::{Result, VercelError};
@@ -231,6 +233,12 @@ pub struct VercelConfig {
     pub max_session_secs: u64,
     #[serde(default = "default_vcpu")]
     pub default_vcpu: u32,
+    /// The user `crabd serve`, and so every tool and process, runs as when a sandbox asks for
+    /// none. It must not be the user the provider runs commands as (uid 1000 in the managed
+    /// images): that one has `sudo`, and could undo the seal of a read-only mount. A uid
+    /// without a passwd entry is fine.
+    #[serde(default = "default_sandbox_user")]
+    pub sandbox_user: UserSpec,
     #[serde(default)]
     pub crabd: CrabdDelivery,
     /// Only with `crabd = "upload"`.
@@ -260,6 +268,9 @@ fn default_max_session_secs() -> u64 {
 }
 fn default_vcpu() -> u32 {
     2
+}
+fn default_sandbox_user() -> UserSpec {
+    UserSpec::new(1001, 1001)
 }
 
 /// The provider's rule for `resources.vcpus`: 1, or an even number. The plan's maximum is
@@ -313,6 +324,7 @@ impl VercelConfig {
             crabd_port: default_crabd_port(),
             max_session_secs: default_max_session_secs(),
             default_vcpu: default_vcpu(),
+            sandbox_user: default_sandbox_user(),
             crabd: CrabdDelivery::Image,
             crabd_path: None,
             crabd_sha256: None,
@@ -346,6 +358,12 @@ impl VercelConfig {
                 "default_vcpu = {}: the provider takes 1 or an even number",
                 self.default_vcpu
             ));
+        }
+        if self.sandbox_user.uid == 0 {
+            return bad(
+                "sandbox_user must not be root: tools would run with every privilege in the sandbox"
+                    .into(),
+            );
         }
         for template in self.images.keys() {
             if template.is_empty() {
@@ -659,6 +677,7 @@ mod tests {
             ("session", Box::new(|c| c.max_session_secs = 0)),
             ("vcpu 3", Box::new(|c| c.default_vcpu = 3)),
             ("vcpu 0", Box::new(|c| c.default_vcpu = 0)),
+            ("root", Box::new(|c| c.sandbox_user = UserSpec::new(0, 0))),
             ("limits", Box::new(|c| c.limits.create_burst = 0)),
             (
                 "base",
