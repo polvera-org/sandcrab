@@ -26,6 +26,9 @@ firecracker = ["sandcrab-sdk/firecracker"]
 # aarch64 and Linux (a no-op elsewhere): Cargo default features cannot be target-specific, so
 # the SDK dependency is target-gated and the code is `cfg`-gated on the same targets.
 libkrun = ["sandcrab-sdk/libkrun"]
+# Vercel Sandbox cloud backend: passed through to the SDK, off by default. `crabagent` has no
+# `--backend vercel` yet; the feature only compiles the backend in.
+vercel = ["sandcrab-sdk/vercel"]
 
 [dependencies]
 sandcrab-sdk = { workspace = true, default-features = false }
