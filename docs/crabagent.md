@@ -57,16 +57,18 @@ in the environment or `.env` overrides the API endpoint.
 
 ## Model providers
 
-crabagent speaks two wire APIs, each through its own small client behind one boundary
+crabagent speaks three wire APIs, each through its own small client behind one boundary
 (`LlmClient`); no provider framework is involved. The engine and its history are the same
-on both.
+on all of them.
 
 | `--provider` | Wire API | Base URL | Key variable | Default model |
 | --- | --- | --- | --- | --- |
 | `anthropic` | Anthropic Messages | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` | `claude-sonnet-5-5` |
-| `openai-compatible` | OpenAI Chat Completions | none: `--base-url` is required | `OPENAI_API_KEY`, optional (a local server may need none) | none: `--model` is required |
+| `openai-compatible` | OpenAI Chat Completions, or Responses with `--wire-api responses` | none: `--base-url` is required | `OPENAI_API_KEY`, optional (a local server may need none) | none: `--model` is required |
 | `opencode` | OpenAI Chat Completions (preset) | `https://opencode.ai/inference/openai/v1` | `OPENCODE_API_KEY` | none: `--model` is required |
 | `openrouter` | OpenAI Chat Completions (preset) | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | none: `--model` is required |
+| `openai` | OpenAI Responses | `https://api.openai.com/v1` | `OPENAI_API_KEY` | none: `--model` is required |
+| `codex` | OpenAI Responses | `https://chatgpt.com/backend-api/codex` | none: the ChatGPT sign-in stored by `codex login`. Refused without `--allow-codex-token-reuse`, see [below](#the-codex-provider-not-allowed-by-openais-terms) | none: `--model` is required |
 
 ```sh
 # One OpenCode Console key (pay-as-you-go); every text model of the Console answers here
@@ -80,10 +82,18 @@ crabagent --provider openai-compatible --base-url http://127.0.0.1:11434/v1 --mo
   -w demo --backend docker
 crabagent --provider openai-compatible --base-url https://llm.example/v1 --api-key-env MY_LLM_KEY \
   --model <id> -w demo --backend docker
+
+# The OpenAI API (Responses)
+OPENAI_API_KEY=... crabagent --provider openai --model <id> -w demo --backend docker
+
+# Any server that speaks the Responses API
+crabagent --provider openai-compatible --wire-api responses --base-url https://llm.example/v1 \
+  --model <id> -w demo --backend docker
 ```
 
 For OpenAI-compatible providers the base URL ends with the version segment (`.../v1`);
-crabagent appends `/chat/completions`. The OpenCode Go plan is served from
+crabagent appends `/chat/completions`, or `/responses` on the Responses API. `openai` used
+to be accepted as another spelling of `openai-compatible`; it is now the OpenAI API itself. The OpenCode Go plan is served from
 `https://opencode.ai/inference/go/openai/v1`: pass it with `--base-url`.
 
 ### Precedence
@@ -92,7 +102,8 @@ Each setting is settled on its own, in this order:
 
 | Setting | 1. Flag | 2. Variable | 3. Otherwise |
 | --- | --- | --- | --- |
-| Provider | `--provider` | `CRABAGENT_PROVIDER` | The one of `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` that is set. More than one set: an error that asks for `--provider`. None: an error |
+| Provider | `--provider` | `CRABAGENT_PROVIDER` | The one of `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` that is set. More than one set: an error that asks for `--provider`. None: an error. `openai` and `codex` are never chosen this way: `OPENAI_API_KEY` is set on many machines for other tools |
+| Wire API | `--wire-api chat\|responses` | `CRABAGENT_WIRE_API` | The provider's. Only `openai-compatible` has a choice; naming another API for any other provider is an error |
 | Base URL | `--base-url` | `CRABAGENT_BASE_URL` (then `ANTHROPIC_BASE_URL`, for `anthropic` only) | The provider's |
 | Key variable | `--api-key-env <VAR>` | `CRABAGENT_API_KEY_ENV` | The provider's |
 | Model | `--model` | `CRABAGENT_MODEL` | `claude-sonnet-5-5` for `anthropic`; required for every other provider |
@@ -180,9 +191,88 @@ The history stays in the Anthropic shape; the client translates at its boundary.
 | 400 / 422 | `invalid_request_error`; when the server names a field crabagent sent (`reasoning_effort`, `cache_control`, `reasoning_details`, `max_tokens`, ...), the message names it and the flag that drops it | no |
 | 408, 409, 5xx, a cut stream, an in-stream overload | as on Anthropic | yes, with backoff |
 
+### What the Responses path translates
+
+`--provider openai`, `--provider codex` and `--wire-api responses`. Requests are stateless
+(`store: false`): the whole history is sent each time, as on the other paths.
+
+| Engine (Anthropic shape) | Responses API |
+| --- | --- |
+| System prompt | `instructions` (`codex`: the first `input` message, `role: "developer"`) |
+| Tool `{name, description, input_schema}` | `{type: "function", name, description, parameters}`, with `tool_choice: "auto"` and `parallel_tool_calls: true` |
+| User text, `image` block | `message` item, `role: "user"`, parts `input_text`, `input_image` (`data:` URL) |
+| `tool_result` block | `function_call_output` item with `call_id`; `output` is the text, or an array of `input_text` / `input_image` parts when the result holds images |
+| Assistant `text` blocks | `message` item, `role: "assistant"`, `output_text` parts |
+| Assistant `tool_use` block | `function_call` item: `call_id`, `name`, `arguments` as a JSON string |
+| Assistant `thinking` block that holds a stored reasoning item | That `reasoning` item as it arrived, without `id` and `status`. Only with `encrypted_content`, only when echo is on, and not when nothing follows it in the turn |
+| `response.created` | Response id and model |
+| `response.output_item.added` (`reasoning`, `message`, `function_call`) | `thinking`, `text`, `tool_use` block, one per `output_index` |
+| `response.output_text.delta`, `response.refusal.delta` | Text of the `text` block |
+| `response.reasoning_summary_text.delta` | Text of the `thinking` block (parts separated by a blank line) |
+| `response.function_call_arguments.delta` / `.done`, `response.output_item.done` | The `tool_use` block, finished when its item is: arguments parsed then. Arguments that are not a JSON object are answered with an error and the tool is not run |
+| `response.output_item.done` of a reasoning item | The whole item, stored opaque in the `thinking` block under `responses_item` |
+| `response.completed` | `tool_use` when a function was called, else `end_turn`; `refusal` after a refusal part |
+| `response.incomplete`, reason `max_output_tokens` / `content_filter` | `max_tokens` / `refusal` |
+| `response.failed`, `error` | An in-stream error: rate limit, overload and server errors are retried |
+| `usage.input_tokens`, `output_tokens`, `input_tokens_details.cached_tokens` and `cache_write_tokens` | Uncached input (input minus cached), output, cache-read and cache-write tokens |
+| `--effort` | `reasoning.effort`, unchanged |
+| `--max-tokens` | `max_output_tokens`, only when given; never for `codex` |
+| Always | `store: false`, `stream: true`; `reasoning.summary: "auto"` unless `CRABAGENT_REASONING_SUMMARY=0`; `include: ["reasoning.encrypted_content"]` unless `--echo-reasoning=false`; `prompt_cache_key` (one id per session) on `openai` and `codex` |
+
+What differs from the Chat Completions path:
+
+- **Reasoning round-trips by default.** The encrypted reasoning items are stored in the
+  history and sent back, so the model keeps its reasoning between the tool calls of a task.
+  `--echo-reasoning=false` (`CRABAGENT_ECHO_REASONING=0`) asks for none and sends none.
+- **Tool calls start as each one finishes,** as on Anthropic.
+- **Tool-result images stay in the tool result.**
+- **No cache breakpoints** (`--cache-control` has no effect): caching is automatic, helped
+  by `prompt_cache_key`.
+- No adaptive thinking configuration, no beta headers, no server-side refusal fallback, and
+  cost is shown only for models with a known price, as on the Chat Completions path.
+- The 400 / 422 advice names this path's fields (`reasoning.effort`, `reasoning.summary`,
+  `encrypted_content`, `max_output_tokens`, `prompt_cache_key`, `input_image`).
+
+**Nothing on this path is verified live.** It is built from OpenAI's documentation (read
+2026-12-03) and tested on hand-written fixtures in
+`tests/fixtures/openai-responses/synthetic/`, replayed through the client over a loopback
+HTTP server: a tool-calling turn, parallel calls, reasoning items echoed on the next
+request, usage, error mapping. The design note
+[`docs/design/agent-providers.md`](design/agent-providers.md#what-a-live-check-must-cover)
+lists what a live check must cover; the probe sends the same request shapes:
+
+```sh
+OPENAI_API_KEY=... crates/sandcrab-agent/scripts/responses-probe.sh openai <cheap model>
+```
+
+### The `codex` provider: not allowed by OpenAI's terms
+
+`--provider codex` reuses the ChatGPT sign-in that the official `codex login` stored in
+`$CODEX_HOME/auth.json` (default `~/.codex/auth.json`), on the ChatGPT-backed Responses
+endpoint. crabagent has no sign-in of its own.
+
+**On our reading of OpenAI's published terms (2026-12-03) this is prohibited,** and the
+account holder risks rate limits, suspension or loss of the ChatGPT account. The quotes and
+the reasoning are in [`docs/design/agent-providers.md`](design/agent-providers.md#c-what-openais-terms-say-about-reusing-that-sign-in).
+It is therefore refused unless you pass `--allow-codex-token-reuse` (a flag only: no
+variable turns it on). Use `--provider openai` with an API key instead where you can.
+
+With the flag:
+
+- The file is read again for every request and never copied. A file readable by group or
+  others is refused. A sign-in kept in the OS keyring is not read.
+- An access token within five minutes of its expiry is refreshed before the request, and
+  once more after a 401, at `auth.openai.com` as the Codex CLI does. The new tokens are
+  written back the way Codex writes them (lock file, private temporary file, rename), unless
+  another process refreshed the file first, in which case its tokens are used.
+- When the refresh token is dead the error says to run `codex login`.
+- Tokens are never printed, logged, put in an error or event, or written to the session
+  journal. The session start line names the file, not its content.
+- Not verified live, like the rest of the Responses path.
+
 ### What is verified
 
-The client was checked against OpenRouter on 2026-12-03 with the probe script, on
+The Chat Completions client was checked against OpenRouter on 2026-12-03 with the probe script, on
 `openai/gpt-5.4-nano`, `anthropic/claude-haiku-5.5` and `deepseek/deepseek-v4.1-flash`. The
 responses are kept, sanitized, in `tests/fixtures/openai-compatible/openrouter/`, and the
 tests replay them through the client over a loopback HTTP server. Two hand-written fixtures
@@ -290,13 +380,15 @@ crabagent -w landing --port 5173 --network unrestricted --backend docker \
 | `--state-dir <dir>` | `$SANDCRAB_HOME`, else `~/.sandcrab` | State root |
 | `--templates-dir <dir>` | `./templates`, then `<state root>/templates` | Repeatable, first wins |
 | `--crabd <path>` | `$SANDCRAB_CRABD`, else `<target dir>/<arch>-unknown-linux-musl/release/crabd` (target dir: `$CARGO_TARGET_DIR`, else `target/`) | Static `crabd` |
-| `--provider anthropic\|openai-compatible\|opencode\|openrouter` | the one whose key is set | See [Model providers](#model-providers). Also `CRABAGENT_PROVIDER` |
+| `--provider anthropic\|openai-compatible\|opencode\|openrouter\|openai\|codex` | the one of the first, third and fourth whose key is set | See [Model providers](#model-providers). Also `CRABAGENT_PROVIDER` |
+| `--wire-api chat\|responses` | `chat` | `openai-compatible` only: the API the server is spoken to in. Also `CRABAGENT_WIRE_API` |
+| `--allow-codex-token-reuse` | off | Allows `--provider codex`, which [OpenAI's terms do not allow](#the-codex-provider-not-allowed-by-openais-terms). No variable |
 | `--base-url <url>` | the provider's | Needs a provider. Also `CRABAGENT_BASE_URL` |
 | `--api-key-env <VAR>` | the provider's | Name of the variable that holds the key. Also `CRABAGENT_API_KEY_ENV` |
 | `--model <id>` | `claude-sonnet-5-5` on `anthropic`; required otherwise | Also `CRABAGENT_MODEL` |
-| `--effort low\|medium\|high\|xhigh\|max` | model default | `output_config.effort`; `reasoning_effort` on OpenAI-compatible providers. Also `CRABAGENT_EFFORT` |
-| `--max-tokens <n>` | `64000` on `anthropic`; not sent otherwise | Per model response |
-| `--echo-reasoning[=true\|false]` | on for `openrouter`, off otherwise | OpenAI-compatible providers: send reasoning back. Also `CRABAGENT_ECHO_REASONING` |
+| `--effort low\|medium\|high\|xhigh\|max` | model default | `output_config.effort`; `reasoning_effort` on Chat Completions; `reasoning.effort` on Responses. Also `CRABAGENT_EFFORT` |
+| `--max-tokens <n>` | `64000` on `anthropic`; not sent otherwise | Per model response. Never sent on `codex` |
+| `--echo-reasoning[=true\|false]` | on for `openrouter` and on the Responses API, off otherwise | OpenAI paths: send reasoning back. Also `CRABAGENT_ECHO_REASONING` |
 | `--cache-control[=true\|false]` | on for `openrouter` with an `anthropic/` model, off otherwise | OpenAI-compatible providers: send `cache_control` breakpoints. Also `CRABAGENT_CACHE_CONTROL` |
 | `--max-turns <n>` | `100` | Model calls per user turn |
 | `--no-fallback` | off | Do not send the server-side refusal fallback (`anthropic` only) |
