@@ -11,7 +11,8 @@
 //! max_session_secs = 86400
 //! default_vcpu = 2
 //! sandbox_user = "1001:1001"                  # who crabd serve and every tool run as
-//! command_user_uid = 1000                     # the provider's command user (has sudo)
+//! # command_user_uid = 0                      # the provider's command user: default 0 (root)
+//!                                             # in image mode, 1000 (with sudo) in upload mode
 //! allow_command_user = false                  # may a sandbox run as that user
 //! # crabd = "upload"                          # development only, with crabd_path and crabd_sha256
 //!
@@ -237,16 +238,18 @@ pub struct VercelConfig {
     #[serde(default = "default_vcpu")]
     pub default_vcpu: u32,
     /// The user `crabd serve`, and so every tool and process, runs as when a sandbox asks for
-    /// none. It must not be the user the provider runs commands as (uid 1000 in the managed
-    /// images): that one has `sudo`, and could undo the seal of a read-only mount. A uid
-    /// without a passwd entry is fine.
+    /// none. It must not be the user the provider runs commands as
+    /// ([`Self::command_user`]): that one is root or has `sudo`, and could undo the seal of a
+    /// read-only mount. A uid without a passwd entry is fine.
     #[serde(default = "default_sandbox_user")]
     pub sandbox_user: UserSpec,
-    /// The uid the provider runs commands as (1000 in the managed images). It has
-    /// password-less `sudo`, so a sandbox whose tools run as it is root in its microVM: it
-    /// can undo the seal of a read-only mount and replace `crabd`.
-    #[serde(default = "default_command_user_uid")]
-    pub command_user_uid: u32,
+    /// The uid the provider runs commands as: the image's `USER`, root when it sets none.
+    /// Unset, [`Self::command_user`] picks it by mode. A user other than root needs
+    /// password-less `sudo` in the image (the managed images give uid 1000 that), so a
+    /// sandbox whose tools run as it is root in its microVM either way: it can undo the seal
+    /// of a read-only mount and replace `crabd`.
+    #[serde(default)]
+    pub command_user_uid: Option<u32>,
     /// Let a sandbox run as [`Self::command_user_uid`], whether a caller names it or
     /// [`Self::sandbox_user`] does. Off by default: such a sandbox is refused.
     #[serde(default)]
@@ -290,9 +293,9 @@ fn default_vcpu() -> u32 {
 fn default_sandbox_user() -> UserSpec {
     UserSpec::new(1001, 1001)
 }
-fn default_command_user_uid() -> u32 {
-    1000
-}
+/// The command user of the managed images (`ubuntu`, or `vercel-sandbox` on the legacy
+/// runtime), who has password-less `sudo`.
+pub const MANAGED_IMAGE_COMMAND_UID: u32 = 1000;
 
 /// The provider's rule for `resources.vcpus`: 1, or an even number. The plan's maximum is
 /// the provider's to enforce.
@@ -346,7 +349,7 @@ impl VercelConfig {
             max_session_secs: default_max_session_secs(),
             default_vcpu: default_vcpu(),
             sandbox_user: default_sandbox_user(),
-            command_user_uid: default_command_user_uid(),
+            command_user_uid: None,
             allow_command_user: false,
             crabd: CrabdDelivery::Image,
             crabd_path: None,
@@ -358,14 +361,34 @@ impl VercelConfig {
         }
     }
 
-    /// May a sandbox run as `user`? Not as the provider's command user, which has `sudo`,
-    /// unless `allow_command_user` says so. The error is the reason.
+    /// The uid the provider runs commands as: `command_user_uid`, else by mode. In image mode
+    /// root: Sandcrab's template images set no `USER`, and the provider then runs commands
+    /// as root (verified 2026-12-03, risk R13). In upload mode uid 1000, the managed images'
+    /// user with `sudo`.
+    #[must_use]
+    pub fn command_user(&self) -> u32 {
+        self.command_user_uid.unwrap_or(match self.crabd {
+            CrabdDelivery::Image => 0,
+            CrabdDelivery::Upload => MANAGED_IMAGE_COMMAND_UID,
+        })
+    }
+
+    /// Whether `crabd prepare` and `crabd seal` go through the image's `sudo`: only when the
+    /// command user is not root. The provider's `sudo: true` runs the image's own `sudo`
+    /// binary and fails with `executable_not_found` on an image without one.
+    #[must_use]
+    pub fn needs_sudo(&self) -> bool {
+        self.command_user() != 0
+    }
+
+    /// May a sandbox run as `user`? Not as the provider's command user, which is root or has
+    /// `sudo`, unless `allow_command_user` says so. The error is the reason.
     pub fn check_user(&self, user: UserSpec) -> std::result::Result<(), String> {
-        if user.uid == self.command_user_uid && !self.allow_command_user {
+        if user.uid == self.command_user() && !self.allow_command_user {
             return Err(format!(
-                "uid {} is the user the provider runs commands as, who has `sudo`: tools would \
-                 be root in the sandbox and could undo the seal of a read-only mount (set \
-                 `allow_command_user = true` in `[vercel]` to allow it)",
+                "uid {} is the user the provider runs commands as, who is root or has `sudo`: \
+                 tools would be root in the sandbox and could undo the seal of a read-only \
+                 mount (set `allow_command_user = true` in `[vercel]` to allow it)",
                 user.uid
             ));
         }
@@ -558,10 +581,8 @@ mod tests {
     #[test]
     fn the_command_user_is_refused_unless_allowed() {
         let mut cfg = VercelConfig::new("team_x", "prj_y");
-        assert_eq!(
-            (cfg.command_user_uid, cfg.allow_command_user),
-            (1000, false)
-        );
+        cfg.crabd = CrabdDelivery::Upload;
+        assert_eq!((cfg.command_user(), cfg.allow_command_user), (1000, false));
         cfg.check_user(UserSpec::new(1001, 1001)).unwrap();
         cfg.check_user(UserSpec::new(1234, 1000)).unwrap();
         let why = cfg.check_user(UserSpec::new(1000, 1000)).unwrap_err();
@@ -570,7 +591,7 @@ mod tests {
             "{why}"
         );
         // Another image, another command user.
-        cfg.command_user_uid = 500;
+        cfg.command_user_uid = Some(500);
         cfg.check_user(UserSpec::new(1000, 1000)).unwrap();
         cfg.check_user(UserSpec::new(500, 500)).unwrap_err();
         cfg.allow_command_user = true;
@@ -581,8 +602,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            (parsed.command_user_uid, parsed.allow_command_user),
+            (parsed.command_user(), parsed.allow_command_user),
             (1500, true)
+        );
+    }
+
+    /// R13, verified 2026-12-03: on an image that sets no `USER` the provider runs commands
+    /// as root, and such an image (Sandcrab's templates) has no `sudo`.
+    #[test]
+    fn the_command_user_follows_the_mode_unless_set() {
+        let mut cfg = VercelConfig::new("team_x", "prj_y");
+        assert_eq!(cfg.crabd, CrabdDelivery::Image);
+        assert_eq!(cfg.command_user(), 0);
+        assert!(!cfg.needs_sudo());
+        // Root is the command user, so a caller may not ask for root either.
+        cfg.check_user(UserSpec::new(1000, 1000)).unwrap();
+        cfg.check_user(UserSpec::new(0, 0)).unwrap_err();
+
+        cfg.crabd = CrabdDelivery::Upload;
+        assert_eq!(cfg.command_user(), MANAGED_IMAGE_COMMAND_UID);
+        assert!(cfg.needs_sudo());
+
+        // A custom image with `USER 1000` and `sudo`: said in the config.
+        cfg.crabd = CrabdDelivery::Image;
+        cfg.command_user_uid = Some(1000);
+        assert!(cfg.needs_sudo());
+        cfg.check_user(UserSpec::new(1000, 1000)).unwrap_err();
+        // An upload onto an image whose commands run as root.
+        cfg.crabd = CrabdDelivery::Upload;
+        cfg.command_user_uid = Some(0);
+        assert!(!cfg.needs_sudo());
+
+        let parsed: VercelConfig =
+            toml::from_str("team_id = \"t\"\nproject_id = \"p\"\ncommand_user_uid = 0").unwrap();
+        assert_eq!(
+            (parsed.command_user_uid, parsed.command_user()),
+            (Some(0), 0)
         );
     }
 
@@ -812,11 +867,14 @@ mod tests {
             ("root", Box::new(|c| c.sandbox_user = UserSpec::new(0, 0))),
             (
                 "command user",
-                Box::new(|c| c.sandbox_user = UserSpec::new(1000, 1000)),
+                Box::new(|c| {
+                    c.command_user_uid = Some(1000);
+                    c.sandbox_user = UserSpec::new(1000, 1000);
+                }),
             ),
             (
                 "moved command user",
-                Box::new(|c| c.command_user_uid = c.sandbox_user.uid),
+                Box::new(|c| c.command_user_uid = Some(c.sandbox_user.uid)),
             ),
             ("limits", Box::new(|c| c.limits.create_burst = 0)),
             (

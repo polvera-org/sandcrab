@@ -7,9 +7,9 @@
 //! | 1 | Check the spec ([`VercelBackend::plan`]): every refusal is made here, by name, before anything exists at the provider | none |
 //! | 2 | Create, with the network policy and `persistent: false` in the body. The image the provider reports must be the pinned digest | create |
 //! | 3 | Upload the `crabd` token and the prepare config, and `crabd` itself in upload mode (checked against its SHA-256 pin first) | file write |
-//! | 4 | `sudo crabd prepare`: makes one sync root per synced mount, then starts `crabd serve --ws` as the sandbox user and returns | command |
+//! | 4 | `crabd prepare` as root (see [Users](#users)): makes one sync root per synced mount, then starts `crabd serve --ws` as the sandbox user and returns | command |
 //! | 5 | Dial the port URL over WebSocket, `auth`, `hello`: `crabd` must be this version and list `workspace.sync` | none |
-//! | 6 | Return the handle. Core copies the synced mounts in, then calls [`SandboxHandle::seal_read_only`], which runs `sudo crabd seal` | command, only with read-only mounts |
+//! | 6 | Return the handle. Core copies the synced mounts in, then calls [`SandboxHandle::seal_read_only`], which runs `crabd seal` as root | command, only with read-only mounts |
 //!
 //! A step that fails stops and deletes the sandbox before the error is returned, and so does
 //! a spawn that is cancelled half-way. The provider's exec API runs `crabd prepare` and
@@ -17,9 +17,12 @@
 //!
 //! # Users
 //!
-//! The provider's `sudo: true` runs the image's own `sudo` as the user it runs commands as
-//! (uid 1000 in the managed images), so that user can become root. `crabd serve`, and with it
-//! every tool and process, runs as a second user that is not in `sudoers`:
+//! The provider runs commands as the image's `USER`: root on Sandcrab's template images
+//! (image mode), uid 1000 on the managed images (upload mode). `crabd prepare` and `crabd
+//! seal` need root, so they go through the provider's `sudo: true` only when that user is not
+//! root ([`VercelConfig::needs_sudo`]); `sudo: true` runs the image's own `sudo`, which the
+//! template images do not have. Either way the command user can become root. `crabd serve`,
+//! and with it every tool and process, runs as a second user that is not in `sudoers`:
 //! [`VercelConfig::sandbox_user`], or the sandbox's own `user`. A caller that names the
 //! command user as `user` gets tools that can undo the seal of a read-only mount.
 //!
@@ -553,15 +556,17 @@ impl VercelBackend {
             .await?;
         spec.timings.mark_custom("vercel_uploaded");
 
-        let prepare = Command::new(
-            self.crabd_path(),
-            [
-                "prepare".to_owned(),
-                "--config".to_owned(),
-                format!("{BOOT_DIR}/{PREPARE_FILE}"),
-            ],
-        )
-        .sudo();
+        let prepare = privileged(
+            Command::new(
+                self.crabd_path(),
+                [
+                    "prepare".to_owned(),
+                    "--config".to_owned(),
+                    format!("{BOOT_DIR}/{PREPARE_FILE}"),
+                ],
+            ),
+            self.config.needs_sudo(),
+        );
         let output = client
             .run_command(&session.session_id, &prepare, PREPARE_DEADLINE)
             .await?;
@@ -588,6 +593,13 @@ impl VercelBackend {
         spec.timings.mark_custom("vercel_crabd_ready");
         Ok(connector)
     }
+}
+
+/// A lifecycle step that needs root: through the image's `sudo` when the provider's command
+/// user is not root, as is ([`VercelConfig::needs_sudo`]). An image without `sudo` answers
+/// a `sudo: true` command with `400 executable_not_found`.
+fn privileged(command: Command, sudo: bool) -> Command {
+    if sudo { command.sudo() } else { command }
 }
 
 /// The sync root of one mount, or the refusal of a mount this backend cannot deliver.
@@ -797,6 +809,7 @@ impl RuntimeBackend for VercelBackend {
                     session,
                     connector,
                     crabd: self.crabd_path(),
+                    sudo: self.config.needs_sudo(),
                     reconnect: self.reconnect,
                     timings: spec.timings.clone(),
                 }))
@@ -864,6 +877,8 @@ struct VercelHandle {
     /// `AuthConnector(WsConnector)`: holds the port URL and the `crabd` token.
     connector: Arc<dyn Connector>,
     crabd: String,
+    /// `crabd seal` through the image's `sudo` ([`VercelConfig::needs_sudo`]).
+    sudo: bool,
     reconnect: ReconnectPolicy,
     timings: LifecycleTimings,
 }
@@ -910,7 +925,7 @@ impl SandboxHandle for VercelHandle {
             };
             args.push(path.to_owned());
         }
-        let seal = Command::new(self.crabd.clone(), args).sudo();
+        let seal = privileged(Command::new(self.crabd.clone(), args), self.sudo);
         let output = self
             .shared
             .client

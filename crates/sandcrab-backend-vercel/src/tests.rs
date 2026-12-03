@@ -71,6 +71,8 @@ fn load(name: &str) -> Fixture {
         .replace("cmd_<ID>", "cmd_fixture")
         .replace("sbx_<ID>", "sbx_other")
         .replace("sha256:<DIGEST>", &digest)
+        .replace("<TEAM_SLUG>", "team-slug")
+        .replace("<PROJECT_SLUG>", "project-slug")
         .replace("<OPAQUE>", CURSOR)
         .replace("<varies>", "7");
     assert!(
@@ -412,6 +414,36 @@ async fn every_recorded_exchange_round_trips() {
     assert_eq!(policy.denied_cidrs, ["169.254.0.0/16"]);
     assert_eq!(made.sandbox.cwd.as_deref(), Some("/vercel"));
 
+    // A template image pushed by templates/push-vercel.sh, by digest, with the bare
+    // repository name (recorded 2026-12-03 by the live e2e in image mode). The provider
+    // reports it team-scoped, with the same digest; `WORKDIR` is the session's cwd.
+    let r = replay("create_v3_template_image_by_digest", s).await;
+    let pinned = format!("sandcrab-base@sha256:{}", "a".repeat(64));
+    let request = CreateSandbox {
+        name: NAME.into(),
+        image: Some(pinned.clone()),
+        ports: vec![7070],
+        timeout: Duration::from_secs(420),
+        vcpus: 1,
+        region: Some("iad1".into()),
+        network_policy: NetworkPolicy::DenyAll,
+        tags: tags(&[("sandcrab", "1"), ("sandcrab-instance", "e2e0808e9f144398")]),
+    };
+    let made = r.client.create(&request).await.unwrap();
+    r.check("create_v3_template_image_by_digest", Exact);
+    let reported = made.sandbox.image.as_deref().unwrap();
+    assert!(
+        reported.starts_with("team-slug/project-slug/sandcrab-base@sha256:"),
+        "{reported}"
+    );
+    assert!(
+        crate::ImageRef::parse(&pinned)
+            .unwrap()
+            .matches_reported(reported)
+    );
+    assert_eq!(made.sandbox.cwd.as_deref(), Some("/workspace"));
+    assert_eq!(made.session.status, Status::Running);
+
     let r = replay("create_v3_no_image", s).await;
     let request = CreateSandbox {
         name: NAME.into(),
@@ -696,6 +728,46 @@ async fn every_recorded_exchange_round_trips() {
     assert_eq!(
         (e.kind, e.code.as_str()),
         (ErrorKind::Refused, "executable_not_found")
+    );
+
+    // A template image (no `USER`, no `sudo`): commands run as root in its `WORKDIR`
+    // (R13, 2026-12-03).
+    let r = replay("cmd_wait_identity_template_image", s).await;
+    let script = "id; echo home=$HOME cwd=$(pwd); command -v sudo || echo no-sudo; head -2 /etc/os-release; ls -ln /opt/sandcrab/crabd; /opt/sandcrab/crabd --version; ls -ldn /workspace /tmp /home/sandcrab; cat /proc/1/comm; getent passwd 1000 1001; env | sort | grep -v -i token | head -30";
+    let out = r
+        .client
+        .run_command(SESSION, &Command::new("sh", ["-c", script]), DEADLINE)
+        .await
+        .unwrap();
+    r.check("cmd_wait_identity_template_image", Exact);
+    assert!(out.success());
+    assert!(
+        out.stdout.starts_with(
+            "uid=0(root) gid=0(root) groups=0(root)\nhome=/home/sandcrab cwd=/workspace\nno-sudo\n"
+        ),
+        "{}",
+        out.stdout
+    );
+    assert!(out.stdout.contains("crabd 0.1.0\n"), "{}", out.stdout);
+
+    // So `crabd prepare` runs without `sudo: true` there, and starts `crabd serve` as the
+    // sandbox user.
+    let r = replay("cmd_prepare_as_root_template_image", s).await;
+    let prepare = Command::new(
+        "/opt/sandcrab/crabd",
+        ["prepare", "--config", "/tmp/sandcrab-boot/prepare.json"],
+    );
+    let out = r
+        .client
+        .run_command(SESSION, &prepare, DEADLINE)
+        .await
+        .unwrap();
+    r.check("cmd_prepare_as_root_template_image", Exact);
+    assert!(out.success());
+    assert!(
+        out.stdout.contains("\"uid\":1001,\"gid\":1001"),
+        "{}",
+        out.stdout
     );
 
     // Recorded without `logs`; the client always asks for the output.
