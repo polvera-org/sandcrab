@@ -38,7 +38,7 @@ pub use self::exec::{
 pub use self::timing::{StepTimings, ToolTiming, TurnTimings};
 use self::turn::{Session, TurnStop};
 use crate::cost::UsageTotals;
-use crate::llm::{LlmClient, Usage};
+use crate::llm::{ErrorClass, LlmClient, Usage};
 use crate::store::SessionWriter;
 use crate::tools::ToolOutcome;
 
@@ -220,6 +220,9 @@ pub enum EventKind {
         timings: TurnTimings,
         /// Set when the turn was cancelled.
         in_flight: Option<InFlight>,
+        /// Set when a model request failed the turn: what kind of failure it was, as the
+        /// provider reported it (not read back out of the message).
+        failure: Option<ErrorClass>,
     },
     /// The conversation was forgotten ([`Op::Reset`]).
     HistoryReset,

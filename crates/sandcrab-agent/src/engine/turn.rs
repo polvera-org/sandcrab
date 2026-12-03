@@ -30,7 +30,7 @@ use super::history::{
 use super::timing::{Clock, StepTimings, ToolTiming, TurnTimings};
 use super::{Emitter, EngineConfig, EventKind, InFlight, Notice, TurnOutcome};
 use crate::cost::UsageTotals;
-use crate::llm::{LlmClient, LlmError, LlmEvent, Request, Response, Usage};
+use crate::llm::{ErrorClass, LlmClient, LlmError, LlmEvent, Request, Response, Usage};
 use crate::media;
 use crate::store::{Record, SessionWriter, TurnRecord, now_ts};
 use crate::tools::ToolOutcome;
@@ -83,6 +83,8 @@ pub(crate) struct Session {
     out: Arc<Emitter>,
     turns: u64,
     cancel_wait: Duration,
+    /// What kind of model failure ended the running turn, for [`EventKind::TurnFinished`].
+    failure: Option<ErrorClass>,
 }
 
 /// What ended the model request of a step.
@@ -109,6 +111,7 @@ impl Session {
             out,
             turns: cfg.turns,
             cancel_wait: cfg.cancel_wait,
+            failure: None,
         }
     }
 
@@ -216,16 +219,19 @@ impl Session {
         self.emit(EventKind::TurnStarted { turn });
         let before = self.usage.total();
         let mut timings = TurnTimings::default();
+        self.failure = None;
         let (outcome, in_flight) = self.turn_loop(&prompt, stop, &clock, &mut timings).await;
         timings.total_us = clock.now();
         let usage = usage_since(&self.usage.total(), &before);
         self.commit(turn, started, &outcome, in_flight.as_ref(), usage, &timings);
+        let failure = self.failure.take();
         self.emit(EventKind::TurnFinished {
             turn,
             outcome,
             usage,
             timings,
             in_flight,
+            failure,
         });
     }
 
@@ -294,7 +300,7 @@ impl Session {
             let r = self.request(stop, clock, t, &mut block_stops).await;
             match r {
                 // One automatic retry per request, without the images.
-                Reply::Failed(e) if !retried && e.is_image_rejection() => {
+                Reply::Failed(e) if !retried && e.class() == ErrorClass::ImageRejected => {
                     retried = true;
                     if self.drop_rejected_images(turn_start, &e) {
                         continue;
@@ -316,8 +322,15 @@ impl Session {
                 self.emit(EventKind::Error {
                     message: msg.clone(),
                 });
-                if e.is_request_rejection() {
-                    self.rollback(turn_start, e.is_image_rejection());
+                // Only a request the API refused as invalid is undone: sending it again
+                // fails the same way. A key, a missing model, an empty account or a server
+                // in trouble say nothing against the history, which stays.
+                let class = e.class();
+                self.failure = Some(class);
+                match class {
+                    ErrorClass::InvalidRequest => self.rollback(turn_start, false),
+                    ErrorClass::ImageRejected => self.rollback(turn_start, true),
+                    _ => {}
                 }
                 return (Some(TurnOutcome::Failed(msg)), None);
             }

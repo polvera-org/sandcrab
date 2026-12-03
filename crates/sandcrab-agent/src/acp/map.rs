@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use super::rpc::{AUTH_REQUIRED, INTERNAL_ERROR, RpcError};
 use crate::cost::UsageTotals;
 use crate::engine::{EventKind, TurnOutcome};
-use crate::llm::Usage;
+use crate::llm::{ErrorClass, Usage};
 use crate::tools::{ToolOutcome, summarize_call, summarize_result};
 
 /// Longest string kept in a `rawInput` (a file body is also sent as a diff).
@@ -406,24 +406,15 @@ pub fn usage_json(u: &Usage) -> Value {
     })
 }
 
-/// The JSON-RPC error code of a failed model request: sign-in problems are ACP's
-/// "authentication required", everything else an internal error.
-#[must_use]
-pub fn model_error_code(message: &str) -> i64 {
-    let m = message.to_ascii_lowercase();
-    if m.contains("http 401")
-        || m.contains("http 403")
-        || m.contains("authentication_error")
-        || m.contains("permission_error")
-    {
-        AUTH_REQUIRED
-    } else {
-        INTERNAL_ERROR
-    }
-}
-
-/// The answer to `session/prompt` for a turn that ended with `outcome`.
-pub fn prompt_result(outcome: &TurnOutcome, usage: &Usage) -> Result<Value, RpcError> {
+/// The answer to `session/prompt` for a turn that ended with `outcome`. `failure` is the
+/// class of the model failure that ended it, when one did: a sign-in problem is ACP's
+/// "authentication required", decided from the provider's status and error type and never
+/// from words in the message (a tool result that quotes `HTTP 401` is not a sign-in problem).
+pub fn prompt_result(
+    outcome: &TurnOutcome,
+    usage: &Usage,
+    failure: Option<ErrorClass>,
+) -> Result<Value, RpcError> {
     let stop = match outcome {
         TurnOutcome::Done => "end_turn",
         TurnOutcome::MaxTurns => "max_turn_requests",
@@ -434,8 +425,15 @@ pub fn prompt_result(outcome: &TurnOutcome, usage: &Usage) -> Result<Value, RpcE
                 .with_data(json!({"kind": "sandbox_lost"})));
         }
         TurnOutcome::Failed(m) => {
-            return Err(RpcError::new(model_error_code(m), m.clone())
-                .with_data(json!({"kind": "model_error"})));
+            let code = match failure {
+                Some(ErrorClass::Auth) => AUTH_REQUIRED,
+                _ => INTERNAL_ERROR,
+            };
+            let mut data = json!({"kind": "model_error"});
+            if let Some(class) = failure {
+                data["class"] = json!(class);
+            }
+            return Err(RpcError::new(code, m.clone()).with_data(data));
         }
     };
     Ok(json!({"stopReason": stop, "usage": usage_json(usage)}))
@@ -1151,35 +1149,37 @@ mod tests {
             cache_read_input_tokens: 5,
             cost_nanousd: None,
         };
-        let stop = |o: TurnOutcome| prompt_result(&o, &u).unwrap()["stopReason"].clone();
+        let stop = |o: TurnOutcome| prompt_result(&o, &u, None).unwrap()["stopReason"].clone();
         assert_eq!(stop(TurnOutcome::Done), "end_turn");
         assert_eq!(stop(TurnOutcome::MaxTurns), "max_turn_requests");
         assert_eq!(stop(TurnOutcome::Refused), "refusal");
         assert_eq!(stop(TurnOutcome::Interrupted), "cancelled");
         assert_eq!(
-            prompt_result(&TurnOutcome::Done, &u).unwrap()["usage"],
+            prompt_result(&TurnOutcome::Done, &u, None).unwrap()["usage"],
             json!({
                 "inputTokens": 10, "outputTokens": 2, "cachedReadTokens": 5,
                 "cachedWriteTokens": 3, "totalTokens": 20,
             })
         );
-        let e = prompt_result(&TurnOutcome::SandboxLost("gone".into()), &u).unwrap_err();
+        let e = prompt_result(&TurnOutcome::SandboxLost("gone".into()), &u, None).unwrap_err();
         assert_eq!(e.code, INTERNAL_ERROR);
         assert!(e.message.contains("gone"));
-        let e = prompt_result(
-            &TurnOutcome::Failed(
-                "Anthropic API error (HTTP 401, authentication_error): bad key".into(),
-            ),
-            &u,
-        )
-        .unwrap_err();
+        // A sign-in problem is the class the provider layer gave the failure, never words
+        // in its text: a model error that only quotes `HTTP 401` is an internal error.
+        let failed = |m: &str, class| {
+            prompt_result(&TurnOutcome::Failed(m.into()), &u, class).unwrap_err()
+        };
+        let e = failed("API error (HTTP 401, authentication_error): bad key", Some(ErrorClass::Auth));
         assert_eq!(e.code, AUTH_REQUIRED);
-        let e = prompt_result(
-            &TurnOutcome::Failed("Anthropic API error (HTTP 529, overloaded_error): busy".into()),
-            &u,
-        )
-        .unwrap_err();
+        assert_eq!(e.data, Some(json!({"kind": "model_error", "class": "auth"})));
+        let quoted = "API error (HTTP 400, invalid_request_error): the tool result said \
+            `HTTP 401 authentication_error` and that is not valid here";
+        let e = failed(quoted, Some(ErrorClass::InvalidRequest));
         assert_eq!(e.code, INTERNAL_ERROR);
+        assert_eq!(e.data.unwrap()["class"], "invalid_request");
+        let e = failed("API error (HTTP 529, overloaded_error): busy", Some(ErrorClass::Transient));
+        assert_eq!(e.code, INTERNAL_ERROR);
+        assert_eq!(failed("no class", None).code, INTERNAL_ERROR);
         // `TurnTimings` is not part of the answer; the type is here so a new outcome
         // variant fails to compile above rather than slipping through.
         let _ = TurnTimings::default();

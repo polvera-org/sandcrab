@@ -654,6 +654,16 @@ fn error_bodies_of_every_shape_classify() {
         e.to_string(),
         "API error (HTTP 400, invalid_request_error): context length exceeded"
     );
+    // The context window: a server without a code is read by its phrase, one with the
+    // provider's code is classified from the code, whatever the message says.
+    assert_eq!(e.class(), crate::llm::ErrorClass::ContextTooLong);
+    let e = api(
+        400,
+        r#"{"error":{"message":"Please reduce the length of the messages.","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}"#,
+    );
+    assert_eq!(kind(&e), crate::llm::KIND_CONTEXT);
+    assert_eq!(e.class(), crate::llm::ErrorClass::ContextTooLong);
+    assert!(!e.is_retryable() && e.is_request_rejection());
     let e = api(503, "upstream unavailable");
     assert_eq!(kind(&e), "http_error");
     assert!(e.is_retryable());

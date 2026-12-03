@@ -281,7 +281,12 @@ async fn pump(
             } => {
                 tracing::warn!(session = %session.id, attempt, "model request retried: {reason}");
             }
-            EventKind::TurnFinished { outcome, usage, .. } => {
+            EventKind::TurnFinished {
+                outcome,
+                usage,
+                failure,
+                ..
+            } => {
                 for u in mapper.close_open() {
                     if let Some(id) = u["toolCallId"].as_str() {
                         gate.announced().remove(id);
@@ -295,7 +300,7 @@ async fn pump(
                 if let Some(id) = active {
                     let result = match broken {
                         Some(m) => Err(sandbox_error(&m)),
-                        None => map::prompt_result(&outcome, &usage),
+                        None => map::prompt_result(&outcome, &usage, failure),
                     };
                     conn.respond(&id, result);
                 }

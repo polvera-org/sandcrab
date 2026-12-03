@@ -61,9 +61,9 @@ pub fn stream_failure(code: Option<&str>, kind: Option<&str>, message: &str) -> 
         | "usage_not_included"
         | "subscription_sharing_usage_limit_exceeded"
         | "subscription_sharing_usage_unavailable" => KIND_NO_CREDITS,
-        "context_length_exceeded" | "invalid_prompt" | "invalid_request_error" => {
-            "invalid_request_error"
-        }
+        // Kept apart from the other rejections: the history is fine, only too long.
+        "context_length_exceeded" => crate::llm::KIND_CONTEXT,
+        "invalid_prompt" | "invalid_request_error" => "invalid_request_error",
         other => other,
     };
     let message: String = if normal == named || message.contains(named) {
@@ -832,9 +832,13 @@ mod tests {
         let e = feed(&[json!({"type": "error", "error":
             {"type": "invalid_request_error", "code": "context_length_exceeded", "message": "Too long."}})])
         .unwrap_err();
-        assert_eq!(kind(&e), "invalid_request_error");
+        // The code is kept as the kind: the engine compacts on it instead of rolling back.
+        assert_eq!(kind(&e), crate::llm::KIND_CONTEXT);
+        assert_eq!(e.class(), crate::llm::ErrorClass::ContextTooLong);
         assert!(e.is_request_rejection() && !e.is_retryable());
         assert!(e.to_string().contains("context_length_exceeded"), "{e}");
+        let e = stream_failure(Some("invalid_prompt"), None, "bad");
+        assert_eq!(e.class(), crate::llm::ErrorClass::InvalidRequest);
         // An exhausted allowance is not retried.
         for code in ["insufficient_quota", "usage_limit_reached"] {
             let e = stream_failure(Some(code), None, "no more");

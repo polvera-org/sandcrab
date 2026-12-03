@@ -262,6 +262,16 @@ pub fn api_error(
             "rate_limit_error".to_owned(),
             format!("rate limited by {}", ctx.provider),
         )
+    } else if matches!(status, 400 | 413 | 422)
+        && [&b.code, &b.kind]
+            .iter()
+            .any(|c| c.as_deref() == Some(crate::llm::KIND_CONTEXT))
+    {
+        // The server said so with its code: nothing to guess from the message.
+        (
+            crate::llm::KIND_CONTEXT.to_owned(),
+            "the conversation no longer fits the model's context window".to_owned(),
+        )
     } else if matches!(status, 400 | 422) {
         // Name what was refused: the server's `param`, or a field of ours it mentions.
         let named = b.param.clone().map(|p| (p, None)).or_else(|| {

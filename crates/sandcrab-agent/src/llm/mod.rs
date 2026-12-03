@@ -226,6 +226,81 @@ impl Drop for LlmStream {
     }
 }
 
+/// The error kind of a request that does not fit the model's context window, on every
+/// provider that says so with a code (`context_length_exceeded`).
+pub const KIND_CONTEXT: &str = "context_length_exceeded";
+
+/// What a failed model request means to its caller. See [`LlmError::class`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorClass {
+    /// The key is missing, wrong or not allowed (401 / 403).
+    Auth,
+    /// The account is out of credits or over its budget.
+    Credits,
+    /// The model does not exist at this provider.
+    ModelUnavailable,
+    RateLimited,
+    /// The conversation does not fit the model's context window. Nothing is wrong with the
+    /// history: it is too long.
+    ContextTooLong,
+    /// The request was refused over an image in it.
+    ImageRejected,
+    /// The request was refused for another reason: sending the same history again fails the
+    /// same way.
+    InvalidRequest,
+    /// Network trouble, a broken stream, an overloaded or failing server: retried by the
+    /// client, and this is what is left when the retries ran out.
+    Transient,
+    Other,
+}
+
+/// The phrases with which an API without an error code says "the prompt is too long".
+/// Anthropic: `prompt is too long: N tokens > M maximum`, `input length and max_tokens
+/// exceed context limit`. OpenAI-compatible servers that send no `code`: `This model's
+/// maximum context length is N tokens`, `... exceeds the context window ...`.
+#[must_use]
+pub fn says_context_too_long(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    [
+        "prompt is too long",
+        "exceed context limit",
+        "context_length_exceeded",
+        "maximum context length",
+        "context length exceeded",
+        "exceeds the context window",
+        "exceeds the model's context window",
+        "context window exceeded",
+    ]
+    .iter()
+    .any(|p| m.contains(p))
+}
+
+/// The phrases with which an API without an error code blames an image. Anthropic names the
+/// block (`messages.2.content.0.image.source...`) or says `Could not process image`,
+/// `image exceeds 5 MB`, `image dimensions exceed`, `too many images`; OpenAI-compatible
+/// servers name the part (`image_url`) or say the model takes no image input.
+#[must_use]
+pub fn says_image(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    [
+        ".image.source",
+        "could not process image",
+        "image exceeds",
+        "image dimensions",
+        "too many images",
+        "invalid image",
+        "unsupported image",
+        "image_url",
+        "input_image",
+        "image input",
+        "support image",
+        "support vision",
+    ]
+    .iter()
+    .any(|p| m.contains(p))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum LlmError {
     #[error("API error (HTTP {status}, {kind}): {message}")]
@@ -264,6 +339,58 @@ impl LlmError {
         }
     }
 
+    /// What kind of failure this is, for callers that act on it (the engine: compact,
+    /// drop images, roll back or keep the turn; a front end: which error to report).
+    ///
+    /// Decided from what the provider said in a structured way, in this order: the kind a
+    /// client normalised ([`KIND_CONTEXT`], [`openai_chat::KIND_NO_CREDITS`],
+    /// [`openai_chat::KIND_MODEL`]), the provider's error type, the HTTP status. Only where
+    /// an API has no code for a case (Anthropic reports an over-long prompt and a bad image
+    /// as a plain `invalid_request_error`) is the message read, and then against a short
+    /// list of the phrases that API uses ([`says_context_too_long`], [`says_image`]).
+    #[must_use]
+    pub fn class(&self) -> ErrorClass {
+        let (status, kind, message) = match self {
+            Self::Api {
+                status,
+                kind,
+                message,
+                ..
+            } => (Some(*status), kind.as_str(), message.as_str()),
+            Self::StreamApi { kind, message } => (None, kind.as_str(), message.as_str()),
+            Self::Transport(_) | Self::Stream(_) => return ErrorClass::Transient,
+            Self::Config(_) => return ErrorClass::Other,
+        };
+        match kind {
+            openai_chat::KIND_NO_CREDITS => return ErrorClass::Credits,
+            openai_chat::KIND_MODEL => return ErrorClass::ModelUnavailable,
+            KIND_CONTEXT | "request_too_large" => return ErrorClass::ContextTooLong,
+            "authentication_error" | "permission_error" => return ErrorClass::Auth,
+            "rate_limit_error" => return ErrorClass::RateLimited,
+            "overloaded_error" | "api_error" => return ErrorClass::Transient,
+            _ => {}
+        }
+        let rejected = match status {
+            Some(401 | 403) => return ErrorClass::Auth,
+            Some(413) => return ErrorClass::ContextTooLong,
+            Some(429) => return ErrorClass::RateLimited,
+            Some(408 | 409) => return ErrorClass::Transient,
+            Some(s) if s >= 500 => return ErrorClass::Transient,
+            Some(400 | 422) => true,
+            Some(_) => false,
+            None => kind == "invalid_request_error",
+        };
+        if !rejected {
+            ErrorClass::Other
+        } else if says_context_too_long(message) {
+            ErrorClass::ContextTooLong
+        } else if says_image(message) {
+            ErrorClass::ImageRejected
+        } else {
+            ErrorClass::InvalidRequest
+        }
+    }
+
     /// The API refused the request itself (400 / 413 / 422, or an in-stream
     /// `invalid_request_error`): resending the same history fails the same way.
     #[must_use]
@@ -271,7 +398,10 @@ impl LlmError {
         match self {
             Self::Api { status, .. } => matches!(status, 400 | 413 | 422),
             Self::StreamApi { kind, .. } => {
-                matches!(kind.as_str(), "invalid_request_error" | "request_too_large")
+                matches!(
+                    kind.as_str(),
+                    "invalid_request_error" | "request_too_large" | KIND_CONTEXT
+                )
             }
             _ => false,
         }
@@ -280,12 +410,7 @@ impl LlmError {
     /// A request rejection that blames an image (dimensions, format, corrupt data, too many).
     #[must_use]
     pub fn is_image_rejection(&self) -> bool {
-        let msg = match self {
-            Self::Api { message, .. } | Self::StreamApi { message, .. } => message,
-            _ => return false,
-        };
-        let m = msg.to_ascii_lowercase();
-        self.is_request_rejection() && (m.contains("image") || m.contains("media"))
+        self.class() == ErrorClass::ImageRejected
     }
 
     #[must_use]
@@ -331,4 +456,92 @@ pub trait LlmClient: Send + Sync {
     /// it is finished; retries happen inside and show up as [`LlmEvent::Retry`]. Must be
     /// called inside a Tokio runtime. Dropping the stream cancels the request.
     fn send(&self, req: &Request<'_>) -> LlmStream;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn api(status: u16, kind: &str, message: &str) -> LlmError {
+        LlmError::Api {
+            status,
+            kind: kind.into(),
+            message: message.into(),
+            retry_after: None,
+        }
+    }
+
+    fn stream(kind: &str, message: &str) -> LlmError {
+        LlmError::StreamApi {
+            kind: kind.into(),
+            message: message.into(),
+        }
+    }
+
+    /// L6: a failure is classified from the status and the provider's error type; words are
+    /// read only for the two cases an API has no code for, against that API's own phrases.
+    #[test]
+    fn failures_are_classified_from_structure_not_from_any_word() {
+        use ErrorClass::{
+            Auth, ContextTooLong, Credits, ImageRejected, InvalidRequest, ModelUnavailable, Other,
+            RateLimited, Transient,
+        };
+        let inv = "invalid_request_error";
+        let cases = [
+            // The context window, as each provider says it.
+            (
+                api(400, inv, "prompt is too long: 215001 tokens > 200000 maximum"),
+                ContextTooLong,
+            ),
+            (
+                api(400, inv, "input length and `max_tokens` exceed context limit: 1 + 2 > 3"),
+                ContextTooLong,
+            ),
+            (api(413, "request_too_large", "Request too large"), ContextTooLong),
+            (api(400, KIND_CONTEXT, "anything at all"), ContextTooLong),
+            (
+                api(400, inv, "This model's maximum context length is 128000 tokens."),
+                ContextTooLong,
+            ),
+            (stream(KIND_CONTEXT, "Too long."), ContextTooLong),
+            (stream(inv, "prompt is too long"), ContextTooLong),
+            // An image, as each provider says it.
+            (
+                api(400, inv, "messages.2.content.0.content.1.image.source.base64: too big"),
+                ImageRejected,
+            ),
+            (api(400, inv, "Could not process image"), ImageRejected),
+            (api(400, inv, "Invalid image_url: unsupported format"), ImageRejected),
+            // Words that used to be read as "image" or as a sign-in problem and are neither.
+            (
+                api(400, inv, "tools.3.custom.name: media_player is not a valid tool name"),
+                InvalidRequest,
+            ),
+            (
+                api(400, inv, "messages.4: the file /work/image.png was named twice"),
+                InvalidRequest,
+            ),
+            (api(500, "api_error", "image service down"), Transient),
+            (api(529, "overloaded_error", "busy"), Transient),
+            // Status and type decide the rest.
+            (api(401, "authentication_error", "bad key"), Auth),
+            (api(403, "http_error", "prompt is too long"), Auth),
+            (api(400, openai_chat::KIND_NO_CREDITS, "out of credits"), Credits),
+            (api(400, openai_chat::KIND_MODEL, "no such model"), ModelUnavailable),
+            (api(429, "rate_limit_error", "slow down"), RateLimited),
+            (api(404, "not_found_error", "nothing here"), Other),
+            (stream("overloaded_error", "busy"), Transient),
+            (stream("rate_limit_error", "slow"), RateLimited),
+            (stream("unknown", "image"), Other),
+            (LlmError::Transport("reset".into()), Transient),
+            (LlmError::Config("no key".into()), Other),
+        ];
+        for (e, want) in cases {
+            assert_eq!(e.class(), want, "{e}");
+        }
+        // The old predicates agree with the class.
+        assert!(api(400, inv, "Could not process image").is_image_rejection());
+        assert!(!api(400, inv, "a tool named media_player").is_image_rejection());
+        assert!(stream(KIND_CONTEXT, "x").is_request_rejection());
+    }
 }
