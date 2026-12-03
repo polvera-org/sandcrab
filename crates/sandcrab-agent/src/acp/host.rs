@@ -82,7 +82,8 @@ impl SandboxHost {
     /// `.env` file is looked for.
     ///
     /// A provider that cannot be settled for another reason than a missing key (an unknown
-    /// name, no base URL, no model) is an error here: no session could ever work.
+    /// name, no base URL, no model) is an error here: no session could ever work. So is
+    /// `codex`.
     pub fn new(cli: Cli, args: &AcpArgs) -> anyhow::Result<Self> {
         if !args.fake_executor && cli.backend.is_none() {
             anyhow::bail!(
@@ -99,6 +100,21 @@ impl SandboxHost {
             .sessions_dir
             .clone()
             .or_else(|| state_root.as_deref().map(crate::store::sessions_dir));
+        // `codex` reuses the ChatGPT sign-in the Codex CLI stored, behind an opt-in that a
+        // person gives on a command line, run by run. A host program that starts this
+        // process is not that person: refused here, whatever the flags say.
+        let named = cli.provider.or_else(|| {
+            env(provider::PROVIDER_ENV).and_then(|v| provider::parse_provider(&v).ok())
+        });
+        if named == Some(ProviderArg::Codex) {
+            anyhow::bail!(
+                "provider codex is not available in ACP mode: it reuses the Codex CLI's \
+                 ChatGPT sign-in, which is an opt-in for interactive use of the command line \
+                 only. Use provider openai with an API key ({}=openai, {})",
+                provider::PROVIDER_ENV,
+                provider::OPENAI_KEY_ENV
+            );
+        }
         let provider = match provider::resolve(&cli.provider_request(), &env) {
             Err(ResolveError::Invalid(e)) => anyhow::bail!("{e}"),
             other => other,
@@ -256,7 +272,7 @@ impl Host for SandboxHost {
     fn models(&self) -> Vec<String> {
         let first = self.default_model();
         let mut out = vec![first.clone()];
-        if matches!(&self.provider, Ok(p) if p.provider.wire() == WireApi::AnthropicMessages) {
+        if matches!(&self.provider, Ok(p) if p.wire == WireApi::AnthropicMessages) {
             out.extend(
                 KNOWN_MODELS
                     .into_iter()

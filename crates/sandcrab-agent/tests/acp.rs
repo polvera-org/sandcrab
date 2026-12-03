@@ -1867,6 +1867,67 @@ fn an_openai_compatible_provider_is_selected_by_the_environment() {
     assert_eq!(b.finish().0, 0);
 }
 
+/// `openai` is the Responses API with `OPENAI_API_KEY`: selected by the same variables, and
+/// the request goes to `/responses`.
+#[test]
+fn the_openai_provider_speaks_the_responses_api() {
+    const KEY: &str = "sk-openai-very-secret";
+    let dirs = Dirs::new();
+    let model = Model::start(vec![Step::Raw(
+        include_str!("fixtures/openai-responses/synthetic/final_text.sse").to_owned(),
+    )]);
+    let base = format!("{}/v1", model.url);
+    let env = [
+        ("CRABAGENT_PROVIDER", "openai"),
+        ("CRABAGENT_BASE_URL", base.as_str()),
+        ("CRABAGENT_MODEL", "gpt-fixture"),
+        ("OPENAI_API_KEY", KEY),
+    ];
+    let mut a = Agent::spawn_env(&dirs, &env, &["--mode", "auto"]);
+    a.initialize();
+    let sid = a.new_session(&dirs);
+    let r = a.call(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "what is there?"}]}),
+    );
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    let said: String = a
+        .updates()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "agent_message_chunk")
+        .filter_map(|u| u["content"]["text"].as_str())
+        .collect();
+    assert!(said.contains("`/work` holds"), "{said}");
+    let heads = model.heads();
+    assert!(
+        heads[0].starts_with("post /v1/responses "),
+        "{}",
+        heads[0].lines().next().unwrap_or("")
+    );
+    assert!(heads[0].contains(&format!("authorization: bearer {KEY}")));
+    assert_eq!(model.bodies()[0]["model"], "gpt-fixture");
+    let (code, stderr, seen) = a.finish();
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.contains("provider openai"), "{stderr}");
+    assert!(!stderr.contains(KEY) && !format!("{seen:?}").contains(KEY));
+
+    // Without its key: the error names OPENAI_API_KEY.
+    let mut a = Agent::spawn_env(&dirs, &env[..3], &[]);
+    a.initialize();
+    let r = a.call(
+        "session/new",
+        json!({"cwd": dirs.path("work"), "mcpServers": []}),
+    );
+    assert_eq!(r["error"]["code"], -32000, "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("OPENAI_API_KEY")
+    );
+    assert_eq!(a.finish().0, 0);
+}
+
 /// A provider that can never work is said at once, on stderr, not session by session.
 #[test]
 fn a_provider_that_cannot_be_settled_ends_the_process_with_the_reason() {
@@ -1884,6 +1945,20 @@ fn a_provider_that_cannot_be_settled_ends_the_process_with_the_reason() {
             "has no default model",
         ),
         (vec![("CRABAGENT_PROVIDER", "bedrock")], "unknown provider"),
+        // Its opt-in is a flag for a person at a command line; a host cannot give it.
+        (
+            vec![("CRABAGENT_PROVIDER", "codex"), ("HOME", "/nonexistent")],
+            "provider codex is not available in ACP mode",
+        ),
+        (
+            vec![
+                ("CRABAGENT_PROVIDER", "openai"),
+                ("OPENAI_API_KEY", "k"),
+                ("CRABAGENT_MODEL", "m"),
+                ("CRABAGENT_WIRE_API", "chat"),
+            ],
+            "speaks the responses API only",
+        ),
         (
             vec![("ANTHROPIC_API_KEY", "k"), ("OPENROUTER_API_KEY", "k")],
             "more than one API key",

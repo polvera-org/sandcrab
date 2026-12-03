@@ -617,9 +617,10 @@ secret on the command line needs only `crabagent acp`:
 
 | Variable | Meaning |
 | :--- | :--- |
-| `CRABAGENT_PROVIDER` | `anthropic`, `openai-compatible`, `opencode` or `openrouter`. Unset: the one of `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` that is set |
+| `CRABAGENT_PROVIDER` | `anthropic`, `openai-compatible`, `opencode`, `openrouter` or `openai` (the OpenAI API over Responses). Not `codex`: see below. Unset: the one of `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` that is set |
 | `CRABAGENT_BASE_URL` | The provider's API base URL. Required for `openai-compatible` (it ends with the version segment, `.../v1`); the presets have their own. Needs a named provider. For `anthropic`, `ANTHROPIC_BASE_URL` is read too |
-| `CRABAGENT_API_KEY_ENV` | The **name** of the variable that holds the API key. Default by provider: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` (`openai-compatible`), `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` |
+| `CRABAGENT_API_KEY_ENV` | The **name** of the variable that holds the API key. Default by provider: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` (`openai-compatible` and `openai`), `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` |
+| `CRABAGENT_WIRE_API` | `openai-compatible` only: `chat` (default) or `responses` |
 | the key variable | The API key itself. Needed to open a session, except for `openai-compatible` when no key variable is named (a local server) |
 | `CRABAGENT_MODEL` | The model a new session starts with. Required for every provider but `anthropic` (`claude-sonnet-5-5`) |
 | `CRABAGENT_ECHO_REASONING` | OpenAI-compatible providers: `1` sends the model's reasoning back with its earlier messages, `0` does not. Default: on for `openrouter` |
@@ -658,6 +659,7 @@ What happens when the provider cannot be settled:
 | Problem | Result |
 | :--- | :--- |
 | The key variable is unset or empty, or no provider is named and no key is set | The process runs. `session/new`, `session/resume` and `session/load` fail with `-32000`, `Authentication required: <VAR> is not set in the agent's environment (the key for provider <name>)`: the variable named is the one this process reads |
+| Provider `codex`, with or without `--allow-codex-token-reuse`: it reuses the Codex CLI's ChatGPT sign-in, and its opt-in is for a person at a command line, not for a host program | The process exits with code 1 and says to use `openai` with an API key |
 | Anything else: an unknown provider, a base URL without a provider, `openai-compatible` without a base URL, no model where there is no default, more than one hosted key and no `CRABAGENT_PROVIDER` | The process exits with code 1 and the reason on stderr, before it reads a message: no session could work |
 
 The chosen provider, base URL, model and the **name** of the key variable are printed once
