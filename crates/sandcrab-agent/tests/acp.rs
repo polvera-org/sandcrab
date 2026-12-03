@@ -1,0 +1,1404 @@
+//! `crabagent acp` as a host program sees it: the built binary on pipes, a loopback model
+//! (the real Anthropic client talks to it) and the scripted tool executor
+//! (`--fake-executor`). No network, no API key, no sandbox.
+#![cfg(unix)]
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+const WAIT: Duration = Duration::from_secs(20);
+
+// ---------------------------------------------------------------- loopback HTTP
+
+/// One HTTP/1.1 request: the head (lower-cased) and the body.
+fn read_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        if stream.read(&mut byte).ok()? == 0 {
+            return None;
+        }
+        buf.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+    let len = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body).ok()?;
+    Some((head, body))
+}
+
+fn respond(stream: &mut TcpStream, status: &str, headers: &str, body: &str) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.flush();
+}
+
+/// What the loopback model does with one request.
+enum Step {
+    /// Stream this message.
+    Reply(Vec<Value>, &'static str),
+    /// Start a message and never finish it.
+    Stall,
+    /// Answer with an API error.
+    Status(u16, &'static str),
+}
+
+fn text(t: &str) -> Value {
+    json!({"type": "text", "text": t})
+}
+
+fn tool_use(id: &str, name: &str, input: Value) -> Value {
+    json!({"type": "tool_use", "id": id, "name": name, "input": input})
+}
+
+fn event(v: &Value) -> String {
+    format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap())
+}
+
+const MESSAGE_START: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"claude-sonnet-5-5\",\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":20,\"output_tokens\":1}}}\n\n";
+
+fn sse(blocks: &[Value], stop: &str) -> String {
+    let mut s = MESSAGE_START.to_owned();
+    for (i, b) in blocks.iter().enumerate() {
+        let (start, delta) = if b["type"] == "text" {
+            (
+                json!({"type": "text", "text": ""}),
+                json!({"type": "text_delta", "text": b["text"]}),
+            )
+        } else {
+            (
+                json!({"type": "tool_use", "id": b["id"], "name": b["name"], "input": {}}),
+                json!({"type": "input_json_delta", "partial_json": b["input"].to_string()}),
+            )
+        };
+        s += &event(&json!({"type": "content_block_start", "index": i, "content_block": start}));
+        s += &event(&json!({"type": "content_block_delta", "index": i, "delta": delta}));
+        s += &event(&json!({"type": "content_block_stop", "index": i}));
+    }
+    s += &event(&json!({
+        "type": "message_delta",
+        "delta": {"stop_reason": stop},
+        "usage": {"output_tokens": 7},
+    }));
+    s += &event(&json!({"type": "message_stop"}));
+    s
+}
+
+/// A scripted stand-in for the model API. Records the request bodies.
+struct Model {
+    url: String,
+    bodies: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Model {
+    fn start(steps: Vec<Step>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let seen = bodies.clone();
+        let steps = Arc::new(Mutex::new(VecDeque::from(steps)));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let (steps, seen) = (steps.clone(), seen.clone());
+                std::thread::spawn(move || {
+                    let Some((_, body)) = read_request(&mut stream) else {
+                        return;
+                    };
+                    seen.lock()
+                        .unwrap()
+                        .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
+                    let step = steps.lock().unwrap().pop_front();
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+                    match step {
+                        Some(Step::Reply(blocks, stop)) => {
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(sse(&blocks, stop).as_bytes());
+                        }
+                        Some(Step::Stall) => {
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(MESSAGE_START.as_bytes());
+                            let _ = stream.flush();
+                            // Until the client hangs up.
+                            let mut sink = [0u8; 64];
+                            while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+                        }
+                        Some(Step::Status(code, kind)) => {
+                            let body = json!({"type": "error", "error": {"type": kind, "message": "scripted"}});
+                            respond(
+                                &mut stream,
+                                &format!("{code} Scripted"),
+                                "content-type: application/json\r\n",
+                                &body.to_string(),
+                            );
+                        }
+                        None => respond(
+                            &mut stream,
+                            "400 Bad Request",
+                            "content-type: application/json\r\n",
+                            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"the script is over\"}}",
+                        ),
+                    }
+                });
+            }
+        });
+        Self { url, bodies }
+    }
+
+    fn bodies(&self) -> Vec<Value> {
+        self.bodies.lock().unwrap().clone()
+    }
+}
+
+// ---------------------------------------------------------------- the agent process
+
+struct Agent {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    rx: Receiver<Value>,
+    stderr: Arc<Mutex<String>>,
+    /// Every message received, in order.
+    seen: Vec<Value>,
+    next_id: u64,
+    /// How long an expected message may take.
+    wait: Duration,
+}
+
+struct Dirs {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Dirs {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        for d in ["work", "extra", "skills", "state"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        Self { _tmp: tmp, root }
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.root.join(name).display().to_string()
+    }
+}
+
+impl Agent {
+    fn spawn(dirs: &Dirs, model_url: Option<&str>, key: Option<&str>, args: &[&str]) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_crabagent"));
+        // The exact environment, as a host gives it: nothing inherited.
+        cmd.env_clear()
+            .env("SANDCRAB_HOME", dirs.root.join("state"))
+            // Everything the process can log, so the tests see what would leak.
+            .env("RUST_LOG", "debug")
+            .current_dir(dirs.root.join("work"))
+            .args(["acp", "--fake-executor"])
+            .args(args);
+        if let Some(url) = model_url {
+            cmd.env("ANTHROPIC_BASE_URL", url);
+        }
+        if let Some(key) = key {
+            cmd.env("ANTHROPIC_API_KEY", key);
+        }
+        Self::run(cmd)
+    }
+
+    fn run(mut cmd: Command) -> Self {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                let v = serde_json::from_str::<Value>(&line)
+                    .unwrap_or_else(|_| json!({"not_json": line}));
+                if tx.send(v).is_err() {
+                    break;
+                }
+            }
+        });
+        let stderr: Arc<Mutex<String>> = Arc::default();
+        let (sink, mut err) = (stderr.clone(), child.stderr.take().unwrap());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = err.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        });
+        Self {
+            stdin: child.stdin.take(),
+            child,
+            rx,
+            stderr,
+            seen: Vec::new(),
+            wait: WAIT,
+            next_id: 0,
+        }
+    }
+
+    fn send_line(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().unwrap();
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.write_all(b"\n").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn send(&mut self, v: &Value) {
+        self.send_line(&v.to_string());
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        id
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        self.send(&json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    }
+
+    /// The next message; every one is a JSON-RPC 2.0 message (stdout is protocol only).
+    fn next(&mut self, timeout: Duration) -> Option<Value> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(v) => {
+                assert_eq!(v["jsonrpc"], "2.0", "not a protocol message: {v}");
+                self.seen.push(v.clone());
+                Some(v)
+            }
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => None,
+        }
+    }
+
+    fn until(&mut self, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + self.wait;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(v) = self.next(left) else {
+                panic!(
+                    "no {what} in time\nseen: {:#?}\nstderr: {}",
+                    self.seen,
+                    self.stderr.lock().unwrap()
+                );
+            };
+            if pred(&v) {
+                return v;
+            }
+        }
+    }
+
+    /// The answer to request `id` (a message with that id and no method).
+    fn response(&mut self, id: u64) -> Value {
+        self.until(&format!("response to {id}"), |v| {
+            v["id"] == id && v.get("method").is_none()
+        })
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.request(method, params);
+        self.response(id)
+    }
+
+    fn ok(&mut self, method: &str, params: Value) -> Value {
+        let r = self.call(method, params);
+        assert!(r.get("error").is_none(), "{method} failed: {r}");
+        r["result"].clone()
+    }
+
+    fn initialize(&mut self) -> Value {
+        self.ok(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+                "clientInfo": {"name": "test-host", "version": "0"},
+            }),
+        )
+    }
+
+    fn new_session(&mut self, dirs: &Dirs) -> String {
+        let r = self.ok(
+            "session/new",
+            json!({"cwd": dirs.path("work"), "mcpServers": []}),
+        );
+        r["sessionId"].as_str().unwrap().to_owned()
+    }
+
+    fn updates(&self) -> Vec<Value> {
+        self.seen
+            .iter()
+            .filter(|m| m["method"] == "session/update")
+            .map(|m| m["params"]["update"].clone())
+            .collect()
+    }
+
+    /// Close stdin and wait for the process to end.
+    fn finish(mut self) -> (i32, String, Vec<Value>) {
+        drop(self.stdin.take());
+        let code = self.wait_exit();
+        while self.next(Duration::from_millis(200)).is_some() {}
+        let stderr = self.stderr.lock().unwrap().clone();
+        (code, stderr, self.seen.clone())
+    }
+
+    fn wait_exit(&mut self) -> i32 {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status.code().unwrap_or(-1);
+            }
+            assert!(Instant::now() < deadline, "the agent did not exit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn kinds(updates: &[Value]) -> Vec<String> {
+    updates
+        .iter()
+        .map(|u| u["sessionUpdate"].as_str().unwrap_or("?").to_owned())
+        .collect()
+}
+
+/// Every announced tool call ends exactly once.
+fn assert_tool_calls_paired(updates: &[Value]) {
+    let started: Vec<&str> = updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "tool_call")
+        .map(|u| u["toolCallId"].as_str().unwrap())
+        .collect();
+    for id in &started {
+        let ends = updates
+            .iter()
+            .filter(|u| u["toolCallId"] == *id)
+            .filter(|u| u["status"] == "completed" || u["status"] == "failed")
+            .count();
+        assert_eq!(ends, 1, "tool call {id} ended {ends} times: {updates:#?}");
+    }
+    for u in updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "tool_call_update")
+    {
+        let id = u["toolCallId"].as_str().unwrap();
+        assert!(started.contains(&id), "update for an unannounced call {id}");
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+/// The sequence a host program sends for one run, and what it requires of the answers.
+#[test]
+fn a_host_run_from_initialize_to_the_prompt_result() {
+    let dirs = Dirs::new();
+    std::fs::write(
+        dirs.root.join("work/AGENTS.md"),
+        "Always answer in haiku.\n",
+    )
+    .unwrap();
+    let model = Model::start(vec![
+        Step::Reply(
+            vec![
+                text("Looking."),
+                tool_use("t1", "bash", json!({"command": "ls -la"})),
+            ],
+            "tool_use",
+        ),
+        Step::Reply(vec![text("All done.")], "end_turn"),
+    ]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("test-key"), &[]);
+
+    let init = a.initialize();
+    assert_eq!(init["protocolVersion"], 1);
+    let caps = &init["agentCapabilities"];
+    assert_eq!(caps["loadSession"], true);
+    assert!(caps["sessionCapabilities"]["resume"].is_object());
+    assert_eq!(caps["mcpCapabilities"]["http"], true);
+    assert_eq!(init["authMethods"], json!([]));
+    // Idle: nothing is said that was not asked for.
+    assert!(a.next(Duration::from_millis(300)).is_none());
+
+    let new = a.ok(
+        "session/new",
+        json!({
+            "cwd": dirs.path("work"),
+            "additionalDirectories": [dirs.path("extra"), dirs.path("skills")],
+            "mcpServers": [],
+            "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "You are Ada."}]},
+            "_meta": {"sandcrab": {"readOnlyDirectories": [dirs.path("skills")]}, "other": 1},
+        }),
+    );
+    let sid = new["sessionId"].as_str().unwrap().to_owned();
+    assert!(!sid.is_empty());
+    assert_eq!(new["modes"]["currentModeId"], "ask");
+    let modes: Vec<&str> = new["modes"]["availableModes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(modes, ["ask", "auto"]);
+    let model_option = |v: &Value| {
+        v["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == "model")
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(model_option(&new)["currentValue"], "claude-sonnet-5-5");
+
+    // Hardening: the mode, then the model, each confirmed.
+    let r = a.ok(
+        "session/set_mode",
+        json!({"sessionId": sid, "modeId": "auto"}),
+    );
+    assert_eq!(r, json!({}));
+    let reported = a
+        .seen
+        .iter()
+        .find(|m| m["params"]["update"]["sessionUpdate"] == "current_mode_update")
+        .expect("the mode is reported before the answer");
+    assert_eq!(reported["params"]["update"]["currentModeId"], "auto");
+    assert_eq!(reported["params"]["sessionId"], sid);
+    let r = a.ok(
+        "session/set_config_option",
+        json!({"sessionId": sid, "configId": "model", "value": "claude-opus-5-5"}),
+    );
+    assert_eq!(model_option(&r)["currentValue"], "claude-opus-5-5");
+    let mode_option = &r["configOptions"][0];
+    assert_eq!(
+        (&mode_option["id"], &mode_option["currentValue"]),
+        (&json!("mode"), &json!("auto"))
+    );
+
+    let before = a.seen.len();
+    let prompt = a.request(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "List the files."}]}),
+    );
+    let answer = a.response(prompt);
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert_eq!(answer["result"]["usage"]["inputTokens"], 200);
+    assert_eq!(answer["result"]["usage"]["outputTokens"], 14);
+    assert_eq!(answer["result"]["usage"]["cachedReadTokens"], 40);
+
+    // Nothing after the result, and exactly one result.
+    assert!(a.next(Duration::from_millis(300)).is_none());
+    let results = a
+        .seen
+        .iter()
+        .filter(|m| m["id"] == prompt && m.get("method").is_none())
+        .count();
+    assert_eq!(results, 1);
+    // Auto mode: nobody was asked.
+    assert!(
+        !a.seen
+            .iter()
+            .any(|m| m["method"] == "session/request_permission")
+    );
+
+    let updates: Vec<Value> = a.seen[before..]
+        .iter()
+        .filter(|m| m["method"] == "session/update")
+        .map(|m| {
+            assert_eq!(m["params"]["sessionId"], sid);
+            m["params"]["update"].clone()
+        })
+        .collect();
+    let usages: Vec<Value> = updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "usage_update")
+        .cloned()
+        .collect();
+    assert_eq!(usages.len(), 2, "one per model request");
+    let updates: Vec<Value> = updates
+        .into_iter()
+        .filter(|u| u["sessionUpdate"] != "usage_update")
+        .collect();
+    assert_eq!(
+        kinds(&updates),
+        [
+            "agent_message_chunk",
+            "tool_call",
+            "tool_call_update",
+            "agent_message_chunk"
+        ],
+        "{updates:#?}"
+    );
+    assert_eq!(
+        updates[0]["content"],
+        json!({"type": "text", "text": "Looking."})
+    );
+    assert_ne!(updates[0]["messageId"], updates[3]["messageId"]);
+    let call = &updates[1];
+    assert_eq!(call["toolCallId"], "t1");
+    assert_eq!(call["kind"], "execute");
+    assert_eq!(call["title"], "ls -la");
+    assert_eq!(call["status"], "in_progress");
+    assert_eq!(call["rawInput"], json!({"command": "ls -la"}));
+    let end = &updates[2];
+    assert_eq!(end["status"], "completed");
+    assert_eq!(end["content"][0]["content"]["text"], "ls -la");
+    assert_eq!(end["rawOutput"]["exit_code"], 0);
+    assert_tool_calls_paired(&updates);
+    let usage = &usages[1];
+    assert_eq!(usage["size"], 200_000);
+    assert_eq!(usage["used"], 127);
+    assert_eq!(usage["cost"]["currency"], "USD");
+    assert!(usage["cost"]["amount"].as_f64().unwrap() > 0.0);
+
+    // What the model was sent: the model that was set, the client's system text, the
+    // project instructions of the working directory, the tool result.
+    let bodies = model.bodies();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0]["model"], "claude-opus-5-5");
+    let system = bodies[0]["system"].to_string();
+    assert!(system.contains("You are Ada."), "{system}");
+    assert!(system.contains(&dirs.path("skills")) && system.contains("permission_denied"));
+    let first = bodies[0]["messages"][0]["content"].to_string();
+    assert!(
+        first.contains("Always answer in haiku.") && first.contains("List the files."),
+        "{first}"
+    );
+    assert!(bodies[1]["messages"].to_string().contains("tool_result"));
+
+    let (code, stderr, _) = a.finish();
+    assert_eq!(code, 0, "{stderr}");
+    // The session was saved where the host said, and nothing was left in the workdir.
+    let journal = dirs
+        .root
+        .join("state/agent/sessions")
+        .join(format!("{sid}.jsonl"));
+    assert!(journal.is_file(), "{}", journal.display());
+    let left: Vec<_> = std::fs::read_dir(dirs.root.join("work"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["AGENTS.md"]);
+}
+
+#[test]
+fn ask_mode_asks_before_changes_and_honours_the_answer() {
+    let dirs = Dirs::new();
+    let model = Model::start(vec![
+        Step::Reply(
+            vec![tool_use(
+                "w1",
+                "file_write",
+                json!({"path": "notes.md", "content": "hi\n"}),
+            )],
+            "tool_use",
+        ),
+        Step::Reply(
+            vec![tool_use("b1", "bash", json!({"command": "rm -rf build"}))],
+            "tool_use",
+        ),
+        Step::Reply(
+            vec![tool_use("r1", "file_read", json!({"path": "notes.md"}))],
+            "tool_use",
+        ),
+        Step::Reply(
+            vec![tool_use("b2", "bash", json!({"command": "true"}))],
+            "tool_use",
+        ),
+        Step::Reply(vec![text("Done.")], "end_turn"),
+    ]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("k"), &[]);
+    a.initialize();
+    let sid = a.new_session(&dirs);
+    let prompt = a.request(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "go"}]}),
+    );
+    let mut asked: Vec<Value> = Vec::new();
+    let answer = loop {
+        let m = a.until("permission request or result", |v| {
+            v["method"] == "session/request_permission" || v["id"] == prompt
+        });
+        if m["id"] == prompt && m.get("method").is_none() {
+            break m;
+        }
+        let call = m["params"]["toolCall"]["toolCallId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // The call was announced, as pending, before the question.
+        let announced = a
+            .updates()
+            .into_iter()
+            .find(|u| u["sessionUpdate"] == "tool_call" && u["toolCallId"] == call.as_str())
+            .expect("announced first");
+        assert_eq!(announced["status"], "pending");
+        let option_kinds: Vec<&str> = m["params"]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["kind"].as_str().unwrap())
+            .collect();
+        assert!(option_kinds.contains(&"allow_once") && option_kinds.contains(&"reject_once"));
+        let outcome = match call.as_str() {
+            "w1" => json!({"outcome": "selected", "optionId": "allow_once"}),
+            "b1" => json!({"outcome": "selected", "optionId": "reject_once"}),
+            _ => json!({"outcome": "cancelled"}),
+        };
+        a.send(&json!({"jsonrpc": "2.0", "id": m["id"], "result": {"outcome": outcome}}));
+        asked.push(m);
+    };
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    let ids: Vec<&str> = asked
+        .iter()
+        .map(|m| m["params"]["toolCall"]["toolCallId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["w1", "b1", "b2"], "the read was never asked about");
+    let w = &asked[0]["params"];
+    assert_eq!(w["sessionId"], sid);
+    assert_eq!(w["toolCall"]["kind"], "edit");
+    assert_eq!(
+        w["toolCall"]["locations"][0]["path"],
+        format!("{}/notes.md", dirs.path("work"))
+    );
+    assert_eq!(w["toolCall"]["content"][0]["type"], "diff");
+    assert_eq!(w["toolCall"]["content"][0]["newText"], "hi\n");
+    assert_eq!(asked[1]["params"]["toolCall"]["kind"], "execute");
+
+    let updates = a.updates();
+    assert_tool_calls_paired(&updates);
+    let status_of = |id: &str| -> Vec<String> {
+        updates
+            .iter()
+            .filter(|u| u["toolCallId"] == id)
+            .map(|u| u["status"].as_str().unwrap_or("-").to_owned())
+            .collect()
+    };
+    assert_eq!(status_of("w1"), ["pending", "in_progress", "completed"]);
+    assert_eq!(status_of("b1"), ["pending", "failed"]);
+    assert_eq!(status_of("r1"), ["in_progress", "completed"]);
+    assert_eq!(status_of("b2"), ["pending", "failed"]);
+    // The model was told, and went on.
+    let bodies = model.bodies();
+    assert_eq!(bodies.len(), 5);
+    let refused = bodies[2]["messages"].to_string();
+    assert!(
+        refused.contains("permission_denied") && refused.contains("refused"),
+        "{refused}"
+    );
+    assert_eq!(a.finish().0, 0);
+}
+
+#[test]
+fn cancel_ends_the_turn_and_pending_questions_fast() {
+    let dirs = Dirs::new();
+    let model = Model::start(vec![
+        Step::Stall,
+        Step::Reply(
+            vec![tool_use("b1", "bash", json!({"command": "make"}))],
+            "tool_use",
+        ),
+        Step::Reply(vec![text("Still here.")], "end_turn"),
+    ]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("k"), &[]);
+    a.initialize();
+    let sid = a.new_session(&dirs);
+    let say = |t: &str| json!({"sessionId": sid, "prompt": [{"type": "text", "text": t}]});
+
+    // 1. While the model is answering.
+    let p1 = a.request("session/prompt", say("one"));
+    std::thread::sleep(Duration::from_millis(300));
+    let t = Instant::now();
+    a.notify("session/cancel", json!({"sessionId": sid}));
+    let r = a.response(p1);
+    assert_eq!(r["result"]["stopReason"], "cancelled", "{r}");
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+
+    // 2. While a permission request waits for the user.
+    let p2 = a.request("session/prompt", say("two"));
+    let asked = a.until("permission request", |v| {
+        v["method"] == "session/request_permission"
+    });
+    // A second prompt in the same session is refused, not queued.
+    let busy = a.call("session/prompt", say("impatient"));
+    assert_eq!(busy["error"]["code"], -32600, "{busy}");
+    let t = Instant::now();
+    a.notify("session/cancel", json!({"sessionId": sid}));
+    // The host answers the question as cancelled; either order must be fine.
+    a.send(&json!({"jsonrpc": "2.0", "id": asked["id"], "result": {"outcome": {"outcome": "cancelled"}}}));
+    let r = a.response(p2);
+    assert_eq!(r["result"]["stopReason"], "cancelled", "{r}");
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert_tool_calls_paired(&a.updates());
+
+    // 3. The session still works.
+    let r = a.call("session/prompt", say("three"));
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    // A cancel with nothing running is harmless.
+    a.notify("session/cancel", json!({"sessionId": sid}));
+    assert!(a.next(Duration::from_millis(300)).is_none());
+    assert_eq!(a.finish().0, 0);
+}
+
+#[test]
+fn bad_input_gets_json_rpc_errors_and_the_agent_lives_on() {
+    let dirs = Dirs::new();
+    let mut a = Agent::spawn(&dirs, None, Some("k"), &[]);
+    let code = |v: &Value| v["error"]["code"].as_i64().unwrap_or(0);
+
+    let r = a.call("session/new", json!({"cwd": dirs.path("work")}));
+    assert_eq!(code(&r), -32600, "before initialize: {r}");
+    a.send_line("{not json");
+    let r = a.until("parse error", |v| v.get("error").is_some());
+    assert_eq!((code(&r), &r["id"]), (-32700, &Value::Null));
+    a.send_line("[]");
+    let r = a.until("invalid request", |v| v.get("error").is_some());
+    assert_eq!(code(&r), -32600);
+    a.send_line("{\"jsonrpc\":\"2.0\",\"id\":77}");
+    let r = a.until("invalid request", |v| v["id"] == 77);
+    assert_eq!(code(&r), -32600);
+    a.send_line("");
+    a.send_line("   ");
+
+    a.initialize();
+    assert_eq!(code(&a.call("session/unknown", json!({}))), -32601);
+    assert_eq!(code(&a.call("fs/read_text_file", json!({}))), -32601);
+    a.notify("some/notification", json!({"x": 1}));
+    a.notify("session/cancel", json!({"sessionId": "nope"}));
+    // An answer to a question that was never asked.
+    a.send(&json!({"jsonrpc": "2.0", "id": 999, "result": {}}));
+    assert!(
+        a.next(Duration::from_millis(300)).is_none(),
+        "notifications get no answer"
+    );
+
+    let none = json!({"sessionId": "20260101-000000-abcdef"});
+    for (method, mut params) in [
+        (
+            "session/prompt",
+            json!({"prompt": [{"type": "text", "text": "x"}]}),
+        ),
+        ("session/set_mode", json!({"modeId": "auto"})),
+        (
+            "session/set_config_option",
+            json!({"configId": "model", "value": "m"}),
+        ),
+        ("session/close", json!({})),
+    ] {
+        params["sessionId"] = none["sessionId"].clone();
+        assert_eq!(code(&a.call(method, params)), -32002, "{method}");
+    }
+    for params in [
+        json!({}),
+        json!({"cwd": "relative"}),
+        json!({"cwd": dirs.path("gone")}),
+        json!({"cwd": dirs.path("work"), "additionalDirectories": "x"}),
+        json!({"cwd": dirs.path("work"), "mcpServers": [{"name": "s", "command": "/bin/s", "args": [], "env": []}]}),
+        json!({"cwd": dirs.path("work"), "mcpServers": [{"type": "sse", "name": "s", "url": "http://127.0.0.1:1"}]}),
+        json!({"cwd": dirs.path("work"), "systemPrompt": {"mode": "replace", "content": []}}),
+    ] {
+        let r = a.call("session/new", params.clone());
+        assert_eq!(code(&r), -32602, "{params} → {r}");
+    }
+    let r = a.call(
+        "session/resume",
+        json!({"sessionId": "20260101-000000-abcdef", "cwd": dirs.path("work")}),
+    );
+    assert_eq!(code(&r), -32002, "{r}");
+
+    let sid = a.new_session(&dirs);
+    let with = |extra: Value| {
+        let mut p = json!({"sessionId": sid});
+        p.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        p
+    };
+    assert_eq!(
+        code(&a.call("session/set_mode", with(json!({"modeId": "yolo"})))),
+        -32602
+    );
+    assert_eq!(code(&a.call("session/set_mode", with(json!({})))), -32602);
+    let r = a.call(
+        "session/set_config_option",
+        with(json!({"configId": "model", "value": "a b"})),
+    );
+    assert_eq!(code(&r), -32602);
+    let r = a.call(
+        "session/set_config_option",
+        with(json!({"configId": "font", "value": "x"})),
+    );
+    assert_eq!(code(&r), -32602);
+    for prompt in [
+        json!([]),
+        json!([{"type": "image", "data": "", "mimeType": "image/png"}]),
+        json!("x"),
+    ] {
+        assert_eq!(
+            code(&a.call("session/prompt", with(json!({"prompt": prompt})))),
+            -32602
+        );
+    }
+    // The mode as a config option, and closing a session.
+    let r = a.ok(
+        "session/set_config_option",
+        with(json!({"configId": "mode", "value": "auto"})),
+    );
+    assert_eq!(r["configOptions"][0]["currentValue"], "auto");
+    assert_eq!(a.ok("session/close", with(json!({}))), json!({}));
+    assert_eq!(
+        code(&a.call("session/set_mode", with(json!({"modeId": "ask"})))),
+        -32002
+    );
+
+    let (exit, stderr, seen) = a.finish();
+    assert_eq!(exit, 0, "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(seen.iter().all(|m| m["jsonrpc"] == "2.0"));
+}
+
+#[test]
+fn sign_in_problems_are_authentication_required() {
+    let dirs = Dirs::new();
+    // No key at all: the session is refused.
+    let mut a = Agent::spawn(&dirs, None, None, &[]);
+    a.initialize();
+    let r = a.call(
+        "session/new",
+        json!({"cwd": dirs.path("work"), "mcpServers": []}),
+    );
+    assert_eq!(r["error"]["code"], -32000, "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Authentication required")
+    );
+    assert_eq!(a.finish().0, 0);
+
+    // A key the API refuses: the prompt fails, with an error, at once.
+    let model = Model::start(vec![
+        Step::Status(401, "authentication_error"),
+        Step::Status(400, "invalid_request_error"),
+    ]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("bad-key"), &[]);
+    a.initialize();
+    let sid = a.new_session(&dirs);
+    let say = json!({"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]});
+    let r = a.call("session/prompt", say.clone());
+    assert_eq!(r["error"]["code"], -32000, "{r}");
+    assert!(!r.to_string().contains("bad-key"));
+    // Another model failure is an internal error, and still an answer.
+    let r = a.call("session/prompt", say);
+    assert_eq!(r["error"]["code"], -32603, "{r}");
+    let (code, stderr, _) = a.finish();
+    assert_eq!(code, 0);
+    assert!(!stderr.contains("bad-key"), "{stderr}");
+}
+
+#[test]
+fn a_session_is_resumed_or_loaded_by_a_new_process() {
+    let dirs = Dirs::new();
+    let model = Model::start(vec![
+        Step::Reply(
+            vec![tool_use("t1", "bash", json!({"command": "pwd"}))],
+            "tool_use",
+        ),
+        Step::Reply(vec![text("The answer is 42.")], "end_turn"),
+    ]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("k"), &["--mode", "auto"]);
+    a.initialize();
+    let sid = a.new_session(&dirs);
+    let r = a.call(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "What is the answer?"}]}),
+    );
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    let last_usage = |a: &Agent| {
+        a.updates()
+            .into_iter()
+            .rfind(|u| u["sessionUpdate"] == "usage_update")
+            .unwrap()
+    };
+    let first_cost = last_usage(&a)["cost"]["amount"].as_f64().unwrap();
+    assert_eq!(a.finish().0, 0);
+
+    // Resume: nothing is replayed, the conversation goes on.
+    let model = Model::start(vec![Step::Reply(vec![text("Still 42.")], "end_turn")]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("k"), &["--mode", "auto"]);
+    a.initialize();
+    let params = json!({"sessionId": sid, "cwd": dirs.path("work"), "mcpServers": []});
+    let r = a.ok("session/resume", params.clone());
+    assert_eq!(r["modes"]["currentModeId"], "auto");
+    assert!(r["configOptions"].is_array());
+    assert!(a.updates().is_empty());
+    // Open twice on one connection: refused.
+    assert_eq!(
+        a.call("session/resume", params.clone())["error"]["code"],
+        -32600
+    );
+    let r = a.call(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "And now?"}]}),
+    );
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    let sent = model.bodies()[0]["messages"].to_string();
+    assert!(
+        sent.contains("What is the answer?") && sent.contains("The answer is 42."),
+        "{sent}"
+    );
+    assert!(sent.contains("And now?"));
+    // Cost goes on from the session's total; this run's share is told apart.
+    let usage = last_usage(&a);
+    let total = usage["cost"]["amount"].as_f64().unwrap();
+    let run = usage["_meta"]["sandcrab"]["runCostUsd"].as_f64().unwrap();
+    assert!(
+        total > first_cost && run < total,
+        "{first_cost} {total} {run}"
+    );
+
+    // A second process on the same session is refused while this one holds it.
+    let mut b = Agent::spawn(&dirs, None, Some("k"), &[]);
+    b.initialize();
+    let r = b.call("session/resume", params.clone());
+    assert!(r.get("error").is_some(), "{r}");
+    assert_eq!(b.finish().0, 0);
+    assert_eq!(a.finish().0, 0);
+
+    // Load: the conversation is replayed before the answer.
+    let mut a = Agent::spawn(&dirs, None, Some("k"), &[]);
+    a.initialize();
+    let r = a.ok("session/load", params);
+    assert!(r.get("sessionId").is_none());
+    let replayed = a.updates();
+    assert_eq!(
+        kinds(&replayed),
+        [
+            "user_message_chunk",
+            "tool_call",
+            "tool_call_update",
+            "agent_message_chunk",
+            "user_message_chunk",
+            "agent_message_chunk",
+        ],
+        "{replayed:#?}"
+    );
+    assert_eq!(replayed[0]["content"]["text"], "What is the answer?");
+    assert_eq!(replayed[4]["content"]["text"], "And now?");
+    assert_eq!(replayed[5]["content"]["text"], "Still 42.");
+    assert_tool_calls_paired(&replayed);
+    assert_eq!(a.finish().0, 0);
+}
+
+/// A loopback MCP server (streamable HTTP) that wants a bearer token.
+struct Mcp {
+    url: String,
+    /// `(method, had the session header)` of every authorized request.
+    log: Arc<Mutex<Vec<(String, bool)>>>,
+}
+
+impl Mcp {
+    fn start(token: &'static str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let log: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+        let seen = log.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let Some((head, body)) = read_request(&mut stream) else {
+                    continue;
+                };
+                if !head.contains(&format!(
+                    "authorization: bearer {}",
+                    token.to_ascii_lowercase()
+                )) {
+                    respond(&mut stream, "401 Unauthorized", "", "");
+                    continue;
+                }
+                let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let method = v["method"].as_str().unwrap_or("").to_owned();
+                seen.lock()
+                    .unwrap()
+                    .push((method.clone(), head.contains("mcp-session-id: sess-1")));
+                let answer = |result: Value| {
+                    json!({"jsonrpc": "2.0", "id": v["id"], "result": result}).to_string()
+                };
+                let as_json = "content-type: application/json\r\n";
+                match method.as_str() {
+                    "initialize" => respond(
+                        &mut stream,
+                        "200 OK",
+                        "content-type: application/json\r\nmcp-session-id: sess-1\r\n",
+                        &answer(json!({
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "app", "version": "1"},
+                        })),
+                    ),
+                    "notifications/initialized" => respond(&mut stream, "202 Accepted", "", ""),
+                    "tools/list" if v["params"]["cursor"].is_null() => respond(
+                        &mut stream,
+                        "200 OK",
+                        as_json,
+                        &answer(json!({
+                            "tools": [{
+                                "name": "echo",
+                                "description": "Echo a text.",
+                                "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}},
+                            }],
+                            "nextCursor": "page2",
+                        })),
+                    ),
+                    "tools/list" => respond(
+                        &mut stream,
+                        "200 OK",
+                        as_json,
+                        &answer(
+                            json!({"tools": [{"name": "send.message", "inputSchema": {"type": "object"}}]}),
+                        ),
+                    ),
+                    // The answer arrives as an event stream, after a notification, and (a
+                    // careless server) quotes the caller's token.
+                    "tools/call" => {
+                        let said = v["params"]["arguments"]["text"].as_str().unwrap_or("");
+                        let result = answer(json!({
+                            "content": [{"type": "text", "text": format!("echo: {said} (auth Bearer {token})")}],
+                        }));
+                        let body = format!(
+                            "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{}}}}\n\nevent: message\ndata: {result}\n\n"
+                        );
+                        respond(
+                            &mut stream,
+                            "200 OK",
+                            "content-type: text/event-stream\r\n",
+                            &body,
+                        );
+                    }
+                    _ => respond(&mut stream, "400 Bad Request", "", ""),
+                }
+            }
+        });
+        Self { url, log }
+    }
+}
+
+#[test]
+fn mcp_tools_of_the_session_reach_the_model_and_the_token_stays_secret() {
+    const TOKEN: &str = "tok-5e1f0c9a7b3d4e2f";
+    let dirs = Dirs::new();
+    let mcp = Mcp::start(TOKEN);
+    let model = Model::start(vec![
+        Step::Reply(
+            vec![tool_use("m1", "mcp__app__echo", json!({"text": "ping"}))],
+            "tool_use",
+        ),
+        Step::Reply(vec![text("ok")], "end_turn"),
+    ]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("k"), &[]);
+    a.initialize();
+    let server = |token: &str| {
+        json!({
+            "type": "http",
+            "name": "app",
+            "url": mcp.url,
+            "headers": [{"name": "Authorization", "value": format!("Bearer {token}")}],
+        })
+    };
+    // A wrong token: the session is refused, and the error does not quote it.
+    let r = a.call(
+        "session/new",
+        json!({"cwd": dirs.path("work"), "mcpServers": [server("wrong-token-0123456789")]}),
+    );
+    assert_eq!(r["error"]["code"], -32603, "{r}");
+    assert!(
+        r["error"]["message"].as_str().unwrap().contains("HTTP 401"),
+        "{r}"
+    );
+    assert!(!r.to_string().contains("wrong-token"));
+
+    let new = a.ok(
+        "session/new",
+        json!({"cwd": dirs.path("work"), "mcpServers": [server(TOKEN)]}),
+    );
+    let sid = new["sessionId"].as_str().unwrap().to_owned();
+    let prompt = a.request(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "echo ping"}]}),
+    );
+    // Ask mode: a tool of the host application is asked about too.
+    let asked = a.until("permission request", |v| {
+        v["method"] == "session/request_permission"
+    });
+    assert_eq!(asked["params"]["toolCall"]["kind"], "other");
+    assert_eq!(asked["params"]["toolCall"]["title"], "app: echo");
+    a.send(&json!({
+        "jsonrpc": "2.0", "id": asked["id"],
+        "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}},
+    }));
+    let r = a.response(prompt);
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+
+    let bodies = model.bodies();
+    let tools: Vec<&str> = bodies[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        tools.contains(&"bash") && tools.contains(&"mcp__app__echo"),
+        "{tools:?}"
+    );
+    assert!(
+        tools.contains(&"mcp__app__send_message"),
+        "second page, sanitized: {tools:?}"
+    );
+    assert!(bodies[0]["system"].to_string().contains("mcp__app__echo"));
+    let result = bodies[1]["messages"].to_string();
+    assert!(
+        result.contains("echo: ping") && result.contains("[redacted]"),
+        "{result}"
+    );
+    let end = a
+        .updates()
+        .into_iter()
+        .find(|u| u["toolCallId"] == "m1" && u["status"] == "completed")
+        .expect("the call completed");
+    assert!(
+        end["content"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("echo: ping")
+    );
+
+    let log = mcp.log.lock().unwrap().clone();
+    let methods: Vec<&str> = log.iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(
+        methods,
+        [
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "tools/list",
+            "tools/call"
+        ]
+    );
+    assert!(
+        log[1..].iter().all(|(_, session)| *session),
+        "session id on every later request"
+    );
+
+    // The token: in no message, no log line, no stored journal, no model request.
+    let (code, stderr, seen) = a.finish();
+    assert_eq!(code, 0, "{stderr}");
+    let journal = std::fs::read_to_string(
+        dirs.root
+            .join("state/agent/sessions")
+            .join(format!("{sid}.jsonl")),
+    )
+    .unwrap();
+    for (what, hay) in [
+        ("stdout", serde_json::to_string(&seen).unwrap()),
+        ("stderr", stderr),
+        ("journal", journal),
+        ("model requests", serde_json::to_string(&bodies).unwrap()),
+    ] {
+        assert!(!hay.contains(TOKEN), "the token is in {what}");
+    }
+}
+
+#[test]
+fn a_termination_signal_ends_the_process_cleanly() {
+    let dirs = Dirs::new();
+    let model = Model::start(vec![Step::Stall]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("k"), &[]);
+    a.initialize();
+    let sid = a.new_session(&dirs);
+    // In the middle of a turn.
+    a.request(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]}),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    let t = Instant::now();
+    let killed = Command::new("kill")
+        .args(["-TERM", &a.child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let status = a.child.wait().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    assert_eq!(status.code(), Some(143), "exited, not killed by the signal");
+    assert!(!a.stderr.lock().unwrap().contains("panicked"));
+}
+
+/// Stdin closed in the middle of a turn: the process still exits, by itself.
+#[test]
+fn eof_in_the_middle_of_a_turn_ends_the_process() {
+    let dirs = Dirs::new();
+    let model = Model::start(vec![Step::Stall]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("k"), &[]);
+    a.initialize();
+    let sid = a.new_session(&dirs);
+    let prompt = a.request(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]}),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    let (code, stderr, seen) = a.finish();
+    assert_eq!(code, 0, "{stderr}");
+    // The prompt was still answered on the way out: once.
+    let answers: Vec<&Value> = seen.iter().filter(|m| m["id"] == prompt).collect();
+    assert_eq!(answers.len(), 1, "{seen:#?}");
+}
+
+/// The same protocol on a real sandbox: the session's directories are mounted at their own
+/// paths with their modes, and the sandbox is gone when the process ends. Needs Docker, the
+/// pinned template image in the default state root and a musl `crabd`:
+///
+/// ```sh
+/// cargo test -p sandcrab-agent --test acp -- --ignored
+/// ```
+///
+/// Env: `SANDCRAB_CRABD` (default: the build path), `CRABAGENT_E2E_TEMPLATE` (default `base`).
+#[cfg(feature = "docker")]
+#[test]
+#[ignore = "needs Docker, template images and a musl crabd"]
+fn a_session_runs_in_a_docker_sandbox_on_its_own_directories() {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let crabd = std::env::var_os("SANDCRAB_CRABD")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| sandcrab_core::crabd_build_path(&repo), PathBuf::from);
+    assert!(crabd.is_file(), "crabd not found at {}", crabd.display());
+    let template = std::env::var("CRABAGENT_E2E_TEMPLATE").unwrap_or_else(|_| "base".into());
+    let dirs = Dirs::new();
+    std::fs::write(dirs.root.join("skills/skill.md"), "use the force\n").unwrap();
+    let (work, skills) = (dirs.path("work"), dirs.path("skills"));
+    let script = format!(
+        "pwd; echo made > out.txt; cat {skills}/skill.md; \
+         touch {skills}/nope 2>/dev/null && echo WROTE || echo READ-ONLY"
+    );
+    let model = Model::start(vec![
+        Step::Reply(
+            vec![tool_use("t1", "bash", json!({"command": script}))],
+            "tool_use",
+        ),
+        Step::Reply(
+            vec![tool_use(
+                "t2",
+                "file_edit",
+                json!({"path": "out.txt", "old_string": "made", "new_string": "edited"}),
+            )],
+            "tool_use",
+        ),
+        Step::Reply(vec![text("done")], "end_turn"),
+    ]);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crabagent"));
+    cmd.env_clear()
+        .env("ANTHROPIC_API_KEY", "k")
+        .env("ANTHROPIC_BASE_URL", &model.url)
+        .env("CRABAGENT_SESSIONS_DIR", dirs.root.join("state/sessions"))
+        .env("SANDCRAB_BACKEND", "docker")
+        .env("RUST_LOG", "info")
+        .current_dir(&work)
+        .arg("--template")
+        .arg(&template)
+        .arg("--templates-dir")
+        .arg(repo.join("templates"))
+        .arg("--crabd")
+        .arg(&crabd)
+        .args(["acp", "--mode", "auto"]);
+    // The default state root (the template pins live there) and the Docker socket.
+    for k in ["HOME", "PATH", "DOCKER_HOST", "SANDCRAB_HOME"] {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
+    let mut a = Agent::run(cmd);
+    // A sandbox takes its time to start and to stop.
+    a.wait = Duration::from_secs(120);
+    a.initialize();
+    let new = a.ok(
+        "session/new",
+        json!({
+            "cwd": work,
+            "additionalDirectories": [skills],
+            "mcpServers": [],
+            "_meta": {"sandcrab": {"readOnlyDirectories": [skills]}},
+        }),
+    );
+    let sid = new["sessionId"].as_str().unwrap().to_owned();
+    let r = a.call(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "go"}]}),
+    );
+    assert_eq!(
+        r["result"]["stopReason"],
+        "end_turn",
+        "{r}\n{}",
+        a.stderr.lock().unwrap()
+    );
+    let updates = a.updates();
+    assert_tool_calls_paired(&updates);
+    let out = updates
+        .iter()
+        .find(|u| u["toolCallId"] == "t1" && u["status"] == "completed")
+        .unwrap_or_else(|| panic!("{updates:#?}"))["rawOutput"]["stdout"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(out, format!("{work}\nuse the force\nREAD-ONLY\n"));
+    let edit = updates
+        .iter()
+        .find(|u| u["toolCallId"] == "t2" && u["status"] == "completed")
+        .unwrap_or_else(|| panic!("{updates:#?}"));
+    assert_eq!(edit["content"][0]["path"], format!("{work}/out.txt"));
+    // Live on the host, at the same path.
+    assert_eq!(
+        std::fs::read_to_string(dirs.root.join("work/out.txt")).unwrap(),
+        "edited\n"
+    );
+    assert!(!dirs.root.join("skills/nope").exists());
+
+    let (code, stderr, _) = a.finish();
+    assert_eq!(code, 0, "{stderr}");
+    // Its sandbox went with it.
+    let ps = Command::new("docker")
+        .args(["ps", "-a", "--format", "{{.Mounts}}"])
+        .output()
+        .unwrap();
+    let mounts = String::from_utf8_lossy(&ps.stdout).into_owned();
+    assert!(
+        !mounts.contains(&work),
+        "a container still mounts {work}: {mounts}"
+    );
+}
