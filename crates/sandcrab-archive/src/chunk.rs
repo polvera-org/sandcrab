@@ -5,39 +5,18 @@
 //! connection without the end chunk, and the receiver treats that as a failed transfer:
 //! [`ChunkReader`] returns an error, never a clean end of stream.
 //!
-//! Blocking `Read` / `Write` adapters, plus the two header functions for callers that frame
-//! on an async connection themselves.
+//! Blocking `Read` / `Write` adapters. The constants and the two header functions are the
+//! protocol crate's, re-exported here: there is one definition of the framing.
 
 use std::io::{self, Read, Write};
 
-/// Most payload bytes of one chunk (256 KiB).
-pub const MAX_CHUNK_LEN: usize = 256 * 1024;
-/// Bytes of a chunk header.
-pub const CHUNK_HEADER_LEN: usize = 4;
-/// The chunk that ends an archive.
-pub const END_CHUNK: [u8; CHUNK_HEADER_LEN] = [0; CHUNK_HEADER_LEN];
+/// The framing constants and header functions: the wire's own (`sandcrab_protocol::sync`).
+pub use sandcrab_protocol::sync::{
+    CHUNK_HEADER_LEN, ChunkError, END_CHUNK, MAX_CHUNK_LEN, encode_chunk_header, parse_chunk_header,
+};
 
-/// Header of a data chunk of `len` bytes (`1..=MAX_CHUNK_LEN`).
-pub fn encode_chunk_header(len: usize) -> io::Result<[u8; CHUNK_HEADER_LEN]> {
-    match u32::try_from(len) {
-        Ok(n) if len != 0 && len <= MAX_CHUNK_LEN => Ok(n.to_be_bytes()),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("chunk of {len} bytes (must be 1 to {MAX_CHUNK_LEN})"),
-        )),
-    }
-}
-
-/// Payload length a header announces; `None` is the end chunk. Over-long chunks are refused.
-pub fn decode_chunk_header(header: [u8; CHUNK_HEADER_LEN]) -> io::Result<Option<usize>> {
-    let len = usize::try_from(u32::from_be_bytes(header)).unwrap_or(usize::MAX);
-    if len > MAX_CHUNK_LEN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("chunk of {len} bytes is over the limit of {MAX_CHUNK_LEN}"),
-        ));
-    }
-    Ok((len != 0).then_some(len))
+fn bad_chunk(e: ChunkError, kind: io::ErrorKind) -> io::Error {
+    io::Error::new(kind, e.to_string())
 }
 
 fn truncated() -> io::Error {
@@ -67,8 +46,10 @@ impl<W: Write> ChunkWriter<W> {
         if self.buf.is_empty() {
             return Ok(());
         }
-        self.inner
-            .write_all(&encode_chunk_header(self.buf.len())?)?;
+        self.inner.write_all(
+            &encode_chunk_header(self.buf.len())
+                .map_err(|e| bad_chunk(e, io::ErrorKind::InvalidInput))?,
+        )?;
         self.inner.write_all(&self.buf)?;
         self.buf.clear();
         Ok(())
@@ -151,7 +132,9 @@ impl<R: Read> Read for ChunkReader<R> {
                     e
                 }
             })?;
-            match decode_chunk_header(header)? {
+            match parse_chunk_header(header)
+                .map_err(|e| bad_chunk(e, io::ErrorKind::InvalidData))?
+            {
                 Some(len) => self.remaining = len,
                 None => {
                     self.finished = true;
@@ -257,9 +240,9 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(encode_chunk_header(MAX_CHUNK_LEN + 1).is_err());
         assert!(encode_chunk_header(0).is_err());
-        assert_eq!(decode_chunk_header(END_CHUNK).unwrap(), None);
+        assert_eq!(parse_chunk_header(END_CHUNK).unwrap(), None);
         assert_eq!(
-            decode_chunk_header(encode_chunk_header(MAX_CHUNK_LEN).unwrap()).unwrap(),
+            parse_chunk_header(encode_chunk_header(MAX_CHUNK_LEN).unwrap()).unwrap(),
             Some(MAX_CHUNK_LEN)
         );
     }

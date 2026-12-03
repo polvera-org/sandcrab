@@ -9,7 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-# Format constants only (`init::archive`).
+# Format constants (`init::archive`) and the chunk framing and ignore caps (`sync`).
 sandcrab-protocol.workspace = true
 flate2.workspace = true
 globset = "0.4"

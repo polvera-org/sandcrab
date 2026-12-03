@@ -16,10 +16,8 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
 use crate::{Error, Result};
 
-/// Most patterns one set may hold.
-pub const MAX_IGNORE_PATTERNS: usize = 256;
-/// Longest pattern, in bytes.
-pub const MAX_IGNORE_PATTERN_LEN: usize = 1024;
+/// Most patterns one set may hold, and the longest pattern in bytes: the wire's caps.
+pub use sandcrab_protocol::sync::{MAX_IGNORE_PATTERN_LEN, MAX_IGNORE_PATTERNS};
 
 /// A compiled list of ignore patterns.
 #[derive(Debug, Clone)]

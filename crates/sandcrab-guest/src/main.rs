@@ -4,10 +4,13 @@
 //! crabd serve (--unix <path> | --tcp <addr> | --vsock <port> | --ws <addr>)
 //!             [--default-cwd /workspace]
 //!             [--auth-token-file <path>] [--forward-port <port>]... [--max-forward-conns N]
+//!             [--sync-root <path>]...
 //! crabd relay --tcp <addr> --unix <path>   # TCP -> Unix socket pump (Docker TCP transport)
 //! crabd init        # PID 1 of a microVM (also selected automatically when PID == 1)
 //! crabd supervise   # started by `serve` for each `process.open`; not for humans
 //! crabd probe       # the self-test's in-sandbox half
+//! crabd prepare --config <file>   # root, cloud sandboxes: sync roots, then `serve --ws` as the user
+//! crabd seal <path>...            # root: bind-remount a synced read-only mount read-only
 //! crabd net-deny    # Docker backend helper: unreachable routes for link-local, then exit
 //! ```
 //!
@@ -91,6 +94,17 @@ struct ServeArgs {
     /// file (64 hex digits). The file is deleted after it is read, when possible.
     #[arg(long, value_name = "PATH")]
     auth_token_file: Option<PathBuf>,
+
+    /// Serve `workspace.import` / `workspace.export` for this directory and everything
+    /// beneath it. Repeatable; absolute. Without it no path can be synced.
+    #[arg(long = "sync-root", value_name = "PATH")]
+    sync_roots: Vec<PathBuf>,
+
+    /// Run as a daemon started by `crabd prepare`: leave the caller's session (`setsid`),
+    /// and once the listener is bound write `ready` on stdout, then point stdout at
+    /// /dev/null.
+    #[arg(long, hide = true)]
+    detach: bool,
 }
 
 #[derive(Debug, Args)]
@@ -155,6 +169,10 @@ fn main() -> ExitCode {
     match args.get(1).and_then(|a| a.to_str()) {
         Some("supervise") => return sandcrab_guest::supervise::main(),
         Some("probe") => return sandcrab_guest::probe::main(&args[2..]),
+        // Both run as root and keep their privileges: `prepare` starts `serve`, which sets
+        // `no_new_privs` on itself.
+        Some("prepare") => return sandcrab_guest::prepare::main(&args[2..]),
+        Some("seal") => return sandcrab_guest::prepare::seal_main(&args[2..]),
         Some("net-deny") => return net_deny(),
         _ => {}
     }
@@ -216,6 +234,10 @@ async fn cli_main() -> ExitCode {
 }
 
 async fn serve(args: ServeArgs) -> std::io::Result<()> {
+    if args.detach {
+        rustix::process::setsid()?;
+    }
+    let detach = args.detach;
     let ctx = Arc::new(ToolContext::new(args.default_cwd));
     if !ctx.default_cwd.is_dir() {
         warn!(default_cwd = %ctx.default_cwd.display(), "default cwd is not an existing directory");
@@ -235,6 +257,7 @@ async fn serve(args: ServeArgs) -> std::io::Result<()> {
     config.supervisor.max_processes = args.max_processes as usize;
     config.forwards.ports = args.forward_ports;
     config.forwards.max_conns = args.max_forward_conns as usize;
+    config.sync.roots = args.sync_roots;
     config.shutdown_grace = Duration::from_millis(args.shutdown_grace_ms);
     if let Some(path) = &args.auth_token_file {
         config.auth = Some(AuthConfig::new(sandcrab_guest::auth::load_token_file(
@@ -250,6 +273,15 @@ async fn serve(args: ServeArgs) -> std::io::Result<()> {
         endpoint = %server.endpoint(),
         "crabd listening"
     );
+    if detach {
+        // `crabd prepare` waits for this line, and for nothing after it.
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        out.write_all(sandcrab_guest::prepare::READY_LINE.as_bytes())?;
+        out.flush()?;
+        let null = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
+        rustix::stdio::dup2_stdout(&null)?;
+    }
     server.run(shutdown).await
 }
 

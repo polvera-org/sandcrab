@@ -42,6 +42,13 @@
 //! [`crate::forward`]; like a tunnel it gives back its `max_connections` slot, and the
 //! forward caps bound it instead. `forward.stats` is an ordinary method.
 //!
+//! # Workspace sync
+//!
+//! A connection whose **first** frame is `workspace.import` or `workspace.export` is served
+//! by [`crate::sync`]: ack, the archive in chunks, one final frame. Like a tunnel it gives
+//! back its `max_connections` slot; [`SyncConfig::max_syncs`] bounds it instead. Only paths
+//! beneath [`SyncConfig::roots`] (`--sync-root`) are served.
+//!
 //! # Shutdown
 //!
 //! [`Server::run`] takes a shutdown future (normally [`shutdown_signal`]). When it fires the
@@ -99,8 +106,8 @@ use std::{
 use sandcrab_protocol::{
     Call, FileIdentity, FrameError, FsIdentityParams, FsIdentityResult, HelloParams, HelloResult,
     METHOD_FORWARD_ACCEPT, METHOD_FORWARD_LISTEN, METHOD_PROCESS_OPEN, METHOD_TUNNEL_OPEN,
-    PROTOCOL_VERSION, PingResult, ProtocolError, Reply, RpcMessage, RpcRequest, RpcResponse,
-    TOOL_NAMES, encode_frame, features,
+    METHOD_WORKSPACE_EXPORT, METHOD_WORKSPACE_IMPORT, PROTOCOL_VERSION, PingResult, ProtocolError,
+    Reply, RpcMessage, RpcRequest, RpcResponse, TOOL_NAMES, encode_frame, features,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
@@ -117,6 +124,7 @@ use crate::{
     forward::{self, ForwardConfig, ForwardListeners, ForwardService},
     preauth::{PendingEnd, PendingQueue, PendingTicket, RateLimitedLog},
     supervise::{self, SupervisorConfig},
+    sync::{self, SyncConfig, SyncService},
     tools,
     tunnel::{self, TunnelConfig, TunnelService},
     ws::{self, WsConfig},
@@ -158,6 +166,8 @@ pub struct ServerConfig {
     pub forwards: ForwardConfig,
     /// Timing of the WebSocket transport ([`ListenAddr::Ws`]).
     pub ws: WsConfig,
+    /// `workspace.import` / `workspace.export`: the sync roots and their caps.
+    pub sync: SyncConfig,
 }
 
 impl ServerConfig {
@@ -174,6 +184,7 @@ impl ServerConfig {
             supervisor: SupervisorConfig::default(),
             forwards: ForwardConfig::default(),
             ws: WsConfig::default(),
+            sync: SyncConfig::default(),
         }
     }
 }
@@ -276,6 +287,7 @@ pub fn hello_features() -> Vec<String> {
         features::PROCESS_OPEN.to_owned(),
         features::FORWARD.to_owned(),
         tree_kill.to_owned(),
+        features::WORKSPACE_SYNC.to_owned(),
     ]
 }
 
@@ -386,6 +398,7 @@ pub struct Server {
     config: ServerConfig,
     forwards: Arc<ForwardService>,
     forward_listeners: ForwardListeners,
+    sync: Arc<SyncService>,
 }
 
 impl Server {
@@ -402,6 +415,7 @@ impl Server {
                  be at least 1",
             ));
         }
+        let sync = Arc::new(SyncService::new(config.sync.clone())?);
         // Forward ports first: a port that cannot be bound fails the start.
         let (forwards, forward_listeners) = ForwardService::bind(config.forwards.clone()).await?;
         let listener = match &config.listen {
@@ -440,6 +454,7 @@ impl Server {
             config,
             forwards,
             forward_listeners,
+            sync,
         })
     }
 
@@ -477,6 +492,7 @@ impl Server {
             config,
             forwards,
             forward_listeners,
+            sync,
         } = self;
         let handler = tool_handler(Arc::clone(&ctx), Arc::clone(&forwards));
         let mut forward_ports = JoinSet::new();
@@ -560,6 +576,7 @@ impl Server {
                 ctx: Arc::clone(&ctx),
                 supervisor: Arc::clone(&supervisor),
                 forwards: Arc::clone(&forwards),
+                sync: Arc::clone(&sync),
                 authenticated: None,
             };
             match conn {
@@ -674,6 +691,8 @@ pub struct ConnConfig {
     pub supervisor: Arc<SupervisorConfig>,
     /// For `forward.listen` / `forward.accept` connections.
     pub forwards: Arc<ForwardService>,
+    /// For `workspace.import` / `workspace.export` connections.
+    pub sync: Arc<SyncService>,
     /// Set to `true` once the connection has authenticated (the WebSocket pump reads it).
     pub authenticated: Option<Arc<AtomicBool>>,
 }
@@ -754,8 +773,8 @@ pub enum ConnSlot {
 }
 
 /// Serve an accepted connection: authenticate it (when configured), then a raw tunnel if
-/// its first frame is `tunnel.open`, a supervised process if it is `process.open`, else frame
-/// mode ([`serve_connection`]). `slot` is the
+/// its first frame is `tunnel.open`, a supervised process if it is `process.open`, a forward
+/// or a workspace sync if it is one of their verbs, else frame mode ([`serve_connection`]). `slot` is the
 /// claim on a `max_connections` permit (taken only after `auth`, see [`ConnSlot`]); a tunnel
 /// releases the permit once it has its own slot.
 pub async fn serve_stream<S>(
@@ -776,6 +795,7 @@ pub async fn serve_stream<S>(
         ctx,
         supervisor,
         forwards,
+        sync,
         authenticated,
     } = cfg;
     debug!(%peer, "connection opened");
@@ -860,6 +880,14 @@ pub async fn serve_stream<S>(
         }
         return;
     }
+    if let Ok(Some(payload)) = &first
+        && let Some(req) = sync::as_sync_verb(payload)
+    {
+        drop(conn_slot);
+        sync.serve(stream, req, stop, &peer).await;
+        debug!(%peer, "sync connection closed");
+        return;
+    }
     let (rd, wr) = tokio::io::split(stream);
     serve_frames(rd, wr, Some(first), handler, max_inflight, stop, peer).await;
     drop(conn_slot);
@@ -937,6 +965,8 @@ async fn serve_frames<R, W>(
                     METHOD_PROCESS_OPEN,
                     METHOD_FORWARD_LISTEN,
                     METHOD_FORWARD_ACCEPT,
+                    METHOD_WORKSPACE_IMPORT,
+                    METHOD_WORKSPACE_EXPORT,
                 ]
                 .contains(&req.method.as_str()) =>
             {

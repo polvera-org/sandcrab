@@ -19,6 +19,11 @@
 //!   whose connections the host routes.
 //! - [`supervise`] — `process.open` / `process.cancel` and `crabd supervise`, the per-program
 //!   supervisor that owns the connection and stops the program's whole tree.
+//! - [`sync`] — `workspace.import` / `workspace.export`: one directory tree in or out as an
+//!   archive, beneath the `--sync-root` paths only, through `sandcrab-archive`.
+//! - [`prepare`] — `crabd prepare` and `crabd seal`: the privileged lifecycle steps of a
+//!   sandbox whose provider starts nothing (make the sync roots, start `serve` as the sandbox
+//!   user; bind-remount a read-only mount).
 //! - [`proctree`] — the process tree of a supervisor, read from `/proc`.
 //! - [`probe`] — `crabd probe`, the self-test's in-sandbox half: one check, one JSON line.
 //! - [`vsock`] — AF_VSOCK listener (Linux only).
@@ -32,11 +37,13 @@ pub mod forward;
 pub mod hardening;
 pub mod init;
 pub mod preauth;
+pub mod prepare;
 pub mod probe;
 pub mod proctree;
 pub mod relay;
 pub mod server;
 pub mod supervise;
+pub mod sync;
 pub mod tools;
 pub mod tunnel;
 pub mod vsock;
@@ -45,6 +52,7 @@ pub mod ws;
 pub use auth::AuthConfig;
 pub use context::{Limits, ToolContext};
 pub use server::{ListenAddr, Server, ServerConfig};
+pub use sync::SyncConfig;
 pub use tunnel::TunnelConfig;
 
 /// `crabd` build version reported by `hello`.

@@ -264,9 +264,9 @@ async fn hello_reports_features_and_refuses_another_version() {
     assert!(!id.is_empty());
     let again = call(&t, "hello", json!({})).await;
     assert_eq!(result_of(&again)["start_id"], json!(id));
-    // The sync verbs are not served yet, so the feature is not listed.
+    // The sync verbs are served (beneath `--sync-root` paths only).
     assert!(
-        !features.contains(&"workspace.sync".to_owned()),
+        features.contains(&"workspace.sync".to_owned()),
         "{features:?}"
     );
 
