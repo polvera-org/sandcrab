@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use sandcrab_agent::engine::compact::{COMPACT_PROMPT, SUMMARY_OPEN};
+use sandcrab_agent::engine::compact::{COMPACT_PROMPT, CONTINUE_NOTE, SUMMARY_OPEN};
 use sandcrab_agent::engine::exec::fake::FakeExecutor;
 use sandcrab_agent::engine::{
     self, CompactReason, EngineConfig, EngineHandle, Event, EventKind, Events, Notice, TurnOutcome,
@@ -181,6 +181,9 @@ async fn a_conversation_near_the_window_is_compacted_and_resumes_compacted() {
     // the summary with the user's words.
     assert_eq!(reqs[3].len(), 1);
     let blocks = reqs[3][0]["content"].as_array().unwrap();
+    // The turn was in the middle of its work: the request ends with the note to go on.
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[2], text(CONTINUE_NOTE));
     assert_eq!(blocks[0], text(INSTRUCTIONS));
     assert_eq!(blocks[0], reqs[0][0]["content"][0]);
     let summary = blocks[1]["text"].as_str().unwrap();
@@ -389,6 +392,12 @@ async fn compaction_on_request() {
     r.engine.compact().unwrap();
     r.until(|k| matches!(k, EventKind::Compacted { .. })).await;
     assert_eq!(r.compactions(), [CompactReason::Manual]);
+    // Nothing is running: no note that would make the model act without being asked.
+    assert!(
+        !serde_json::to_string(&r.history().await)
+            .unwrap()
+            .contains("harness_note")
+    );
     // The summary, and the last answer as it was.
     let history = r.history().await;
     assert_eq!(history.len(), 2);
@@ -600,5 +609,104 @@ async fn a_prompt_stops_at_its_token_wall_time_and_retry_caps() {
         Vec::new(),
     ));
     assert!(matches!(r.turn("go").await, TurnOutcome::Failed(_)));
+    r.close().await;
+}
+
+/// Found live: after a compaction in the middle of a turn the model saw a summary and one
+/// last tool result, reported on that result and stopped, with most of the task open. The
+/// request after such a compaction now ends with the harness's note to continue, after the
+/// last tool result; a compaction at the start of a turn carries no such note; and the
+/// time a compaction takes is its own timing mark, not harness overhead.
+#[tokio::test]
+async fn a_mid_turn_compaction_tells_the_model_to_go_on_and_a_turn_boundary_one_does_not() {
+    let mut last = said("All twelve read.");
+    // The provider's count after the first turn is past the threshold again.
+    last.usage.input_tokens = 7_000;
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        call("t1", "cat file01.txt"),
+        call_after("t2", "cat file02.txt", 3_000),
+        call_after("t3", "cat file03.txt", 5_800),
+        said("6. Done so far: file01, file02. Remaining: file03 to file12. Next step: file03."),
+        call("t4", "cat file04.txt"),
+        last,
+        said("6. Done so far: all twelve files. Remaining: nothing. Next step: none."),
+        said("You are welcome."),
+    ]));
+    let exec = printing(3_000);
+    let mut cfg = EngineConfig::new(llm.clone(), exec.clone(), "sys", Vec::new());
+    cfg.context.window = Some(10_000);
+    cfg.context.reserve_output = 2_000;
+    let mut r = Rig::start(cfg);
+
+    assert_eq!(
+        r.turn("Read file01.txt to file12.txt, one per step.").await,
+        TurnOutcome::Done
+    );
+    assert_eq!(r.compactions(), [CompactReason::Auto]);
+    // The model went on with the work after the compaction.
+    assert_eq!(exec.calls().len(), 4);
+    let reqs = llm.requests();
+    assert_eq!(reqs.len(), 6);
+    assert_eq!(reqs[3].last().unwrap()["content"], COMPACT_PROMPT);
+    // The request after the compaction: the summary, the last round as it was, and after
+    // its tool result the note. Nothing follows the note.
+    let after = &reqs[4];
+    assert_sendable(after);
+    assert_eq!(after.len(), 3);
+    assert!(
+        after[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Next step: file03.")
+    );
+    assert_eq!(after[1]["content"][0]["id"], "t3");
+    let tail = after[2]["content"].as_array().unwrap();
+    assert_eq!(tail.len(), 2);
+    assert_eq!(tail[0]["tool_use_id"], "t3");
+    assert_eq!(tail[1], text(CONTINUE_NOTE));
+
+    // The compaction's time is in its own mark, on the step it preceded.
+    let timings = r
+        .seen
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::TurnFinished { timings, .. } => Some(timings.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let marks: Vec<bool> = timings.steps.iter().map(|s| s.compaction_us > 0).collect();
+    assert_eq!(marks, [false, false, false, true, false]);
+    let s = &timings.steps[3];
+    assert!(
+        s.overhead_us() + s.compaction_us + s.model_us() + s.tools_us() <= s.end_us - s.start_us
+    );
+    assert_eq!(timings.compaction_us(), s.compaction_us);
+
+    // The next prompt arrives with the conversation over the threshold: it is compacted
+    // before the first request of the turn. The user speaks last; no note.
+    assert_eq!(r.turn("thanks").await, TurnOutcome::Done);
+    assert_eq!(r.compactions(), [CompactReason::Auto, CompactReason::Auto]);
+    let reqs = llm.requests();
+    let after = reqs.last().unwrap();
+    assert_sendable(after);
+    assert!(
+        !serde_json::to_string(after)
+            .unwrap()
+            .contains("harness_note"),
+        "{after:?}"
+    );
+    let last = after.last().unwrap();
+    assert_eq!(last["role"], "user");
+    let said_last = match &last["content"] {
+        Value::String(s) => s.clone(),
+        blocks => blocks.as_array().unwrap().last().unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    };
+    assert_eq!(said_last, "thanks");
+    // The note of the first compaction was never taken for words of the user.
+    let summary = after[0]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(summary.matches("<user_message>").count(), 1, "{summary}");
     r.close().await;
 }
