@@ -200,7 +200,7 @@ impl ResponsesAccumulator {
                 let id = [&item["call_id"], &item["id"]]
                     .into_iter()
                     .find_map(|v| v.as_str().filter(|s| !s.is_empty()))
-                    .map_or_else(|| format!("call_{index}"), str::to_owned);
+                    .map_or_else(|| crate::llm::synthetic_call_id(index), str::to_owned);
                 (
                     json!({
                         "type": "tool_use",
@@ -795,6 +795,19 @@ mod tests {
             {"type": "function_call", "call_id": "c2", "name": "list_dir", "arguments": ""}]))])
         .unwrap();
         assert_eq!(r.content[0], tool_use("c2", "list_dir", json!({})));
+        // A call without any id gets one that no other response of the session has.
+        let anonymous = || {
+            feed(&[completed(json!([
+                {"type": "function_call", "name": "list_dir", "arguments": ""}]))])
+            .unwrap()
+            .content[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let (a, b) = (anonymous(), anonymous());
+        assert!(a.starts_with("call_"), "{a}");
+        assert_ne!(a, b, "synthetic ids repeat across responses");
     }
 
     #[test]

@@ -297,6 +297,16 @@ impl LlmError {
     }
 }
 
+/// An id for a tool call whose server sent none. The engine pairs a result with its call by
+/// this id, a front end keys its tool-call updates by it, and both live for the whole
+/// session: so it carries random bits and never repeats (`call_<12 hex>_<block>`), where a
+/// plain `call_<block>` came back on every response.
+#[must_use]
+pub fn synthetic_call_id(block: usize) -> String {
+    let salt = uuid::Uuid::new_v4().simple().to_string();
+    format!("call_{}_{block}", &salt[..12])
+}
+
 /// Which provider a client talks to, for the session record. Never a credential.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderId {
