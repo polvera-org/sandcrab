@@ -1,0 +1,55 @@
+: recorded from OpenRouter /chat/completions on 2026-12-03, model anthropic/claude-haiku-5.5; sanitized: response ids,
+: provider names, timestamps and signatures replaced, tool-call ids renumbered
+
+: OPENROUTER PROCESSING
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":"I'm comparing 9","reasoning_details":[{"type":"reasoning.text","text":"I'm comparing 9","format":"anthropic-claude-v1","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":".9 and 9.11","reasoning_details":[{"type":"reasoning.text","text":".9 and 9.11","format":"anthropic-claude-v1","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" by tre","reasoning_details":[{"type":"reasoning.text","text":" by tre","format":"anthropic-claude-v1","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":"ating ","reasoning_details":[{"type":"reasoning.text","text":"ating ","format":"anthropic-claude-v1","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":"9.9 as 9.","reasoning_details":[{"type":"reasoning.text","text":"9.9 as 9.","format":"anthropic-claude-v1","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":"90, which","reasoning_details":[{"type":"reasoning.text","text":"90, which","format":"anthropic-claude-v1","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" is cl","reasoning_details":[{"type":"reasoning.text","text":" is cl","format":"anthropic-claude-v1","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":"early b","reasoning_details":[{"type":"reasoning.text","text":"early b","format":"anthropic-claude-v1","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":"igger than 9.11.","reasoning_details":[{"type":"reasoning.text","text":"igger than 9.11.","format":"anthropic-claude-v1","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" So","reasoning_details":[{"type":"reasoning.text","text":" So","format":"anthropic-claude-v1","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" the","reasoning_details":[{"type":"reasoning.text","text":" the","format":"anthropic-claude-v1","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" answer is 9.9,","reasoning_details":[{"type":"reasoning.text","text":" answer is 9.9,","format":"anthropic-claude-v1","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" and I'll keep it to","reasoning_details":[{"type":"reasoning.text","text":" and I'll keep it to","format":"anthropic-claude-v1","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" one word.","reasoning_details":[{"type":"reasoning.text","text":" one word.","format":"anthropic-claude-v1","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":"\n\n","reasoning_details":[{"type":"reasoning.text","text":"\n\n","format":"anthropic-claude-v1","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning_details":[{"type":"reasoning.text","signature":"c2lnbmF0dXJlLWZpeHR1cmU=","format":"anthropic-claude-v1","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"Com","role":"assistant"},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"paring 9.90","role":"assistant"},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":" and 9.11 dig","role":"assistant"},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"it by digit, 9.","role":"assistant"},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"9 is larger.","role":"assistant"},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"\n\n**9.9**","role":"assistant"},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":null},"finish_reason":"stop","native_finish_reason":"end_turn"}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","service_tier":null,"choices":[{"index":0,"delta":{"content":"","role":"assistant"},"finish_reason":"stop","native_finish_reason":"end_turn"}],"usage":{"prompt_tokens":35,"completion_tokens":78,"total_tokens":113,"cost":4.25e-05,"is_byok":false,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0,"audio_tokens":0,"video_tokens":0},"cost_details":{"upstream_inference_cost":4.25e-05,"upstream_inference_prompt_cost":3.5e-06,"upstream_inference_completions_cost":3.9e-05},"completion_tokens_details":{"reasoning_tokens":40,"image_tokens":0,"audio_tokens":0}}}
+
+data: [DONE]
+

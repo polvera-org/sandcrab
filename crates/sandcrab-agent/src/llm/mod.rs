@@ -1,8 +1,12 @@
 //! LLM client abstraction. [`anthropic::AnthropicClient`] talks to the Anthropic Messages
-//! API (streaming); [`fake::ScriptedLlm`] replays a script for tests.
+//! API (streaming); [`openai_chat::OpenAiChatClient`] talks to any OpenAI-compatible Chat
+//! Completions server and translates at its boundary; [`fake::ScriptedLlm`] replays a
+//! script for tests. [`provider`] picks one and holds the credential.
 
 pub mod anthropic;
 pub mod fake;
+pub mod openai_chat;
+pub mod provider;
 pub mod sse;
 
 use std::collections::HashMap;
@@ -24,6 +28,10 @@ pub struct Usage {
     pub cache_creation_input_tokens: u64,
     #[serde(default)]
     pub cache_read_input_tokens: u64,
+    /// What the server says the response cost, in billionths of a US dollar, when it says
+    /// so (OpenRouter's `usage.cost`). Preferred over the price table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_nanousd: Option<u64>,
 }
 
 impl Usage {
@@ -32,6 +40,9 @@ impl Usage {
         self.output_tokens += o.output_tokens;
         self.cache_creation_input_tokens += o.cache_creation_input_tokens;
         self.cache_read_input_tokens += o.cache_read_input_tokens;
+        if self.cost_nanousd.is_some() || o.cost_nanousd.is_some() {
+            self.cost_nanousd = Some(self.cost_nanousd.unwrap_or(0) + o.cost_nanousd.unwrap_or(0));
+        }
     }
 
     /// Overwrite the fields present (and numeric) in an API `usage` object. Streaming
@@ -212,14 +223,14 @@ impl Drop for LlmStream {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LlmError {
-    #[error("Anthropic API error (HTTP {status}, {kind}): {message}")]
+    #[error("API error (HTTP {status}, {kind}): {message}")]
     Api {
         status: u16,
         kind: String,
         message: String,
         retry_after: Option<Duration>,
     },
-    #[error("Anthropic stream error ({kind}): {message}")]
+    #[error("API stream error ({kind}): {message}")]
     StreamApi { kind: String, message: String },
     #[error("network error: {0}")]
     Transport(String),
@@ -234,7 +245,11 @@ impl LlmError {
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Api { status, .. } => matches!(status, 408 | 409 | 429) || *status >= 500,
+            // An account without credits answers 429 on some servers: waiting does not help.
+            Self::Api { status, kind, .. } => {
+                kind != openai_chat::KIND_NO_CREDITS
+                    && (matches!(status, 408 | 409 | 429) || *status >= 500)
+            }
             Self::StreamApi { kind, .. } => matches!(
                 kind.as_str(),
                 "overloaded_error" | "api_error" | "rate_limit_error"
@@ -277,10 +292,24 @@ impl LlmError {
     }
 }
 
+/// Which provider a client talks to, for the session record. Never a credential.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderId {
+    /// `anthropic`, `openai-compatible`, `opencode`, `openrouter`; empty for a test double.
+    pub name: String,
+    pub base_url: String,
+}
+
 /// The only boundary between the agent loop and a model provider.
 pub trait LlmClient: Send + Sync {
     /// Model id requests are sent with.
     fn model(&self) -> &str;
+
+    /// The provider behind this client. Histories are not portable between providers, so a
+    /// resumed session checks it.
+    fn provider(&self) -> ProviderId {
+        ProviderId::default()
+    }
 
     /// Send one request. The response arrives as a stream of events, each block as soon as
     /// it is finished; retries happen inside and show up as [`LlmEvent::Retry`]. Must be

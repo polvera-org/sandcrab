@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::sse::{MessageAccumulator, SseParser};
-use super::{EventSink, LlmClient, LlmError, LlmEvent, LlmStream, Request, Response};
+use super::{EventSink, LlmClient, LlmError, LlmEvent, LlmStream, ProviderId, Request, Response};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 pub const API_VERSION: &str = "2026-10-21";
@@ -286,6 +286,13 @@ impl AnthropicClient {
 impl LlmClient for AnthropicClient {
     fn model(&self) -> &str {
         &self.cfg.model
+    }
+
+    fn provider(&self) -> ProviderId {
+        ProviderId {
+            name: "anthropic".into(),
+            base_url: self.cfg.base_url.clone(),
+        }
     }
 
     fn send(&self, req: &Request<'_>) -> LlmStream {

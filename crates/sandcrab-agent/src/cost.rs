@@ -45,6 +45,11 @@ pub fn price_for(model: &str) -> Option<Price> {
 
 #[must_use]
 pub fn cost(model: &str, u: &Usage) -> Option<f64> {
+    // What the server charged beats what a price table predicts.
+    if let Some(n) = u.cost_nanousd {
+        #[allow(clippy::cast_precision_loss)]
+        return Some(n as f64 / 1e9);
+    }
     let p = price_for(model)?;
     let m = 1_000_000.0;
     #[allow(clippy::cast_precision_loss)]
@@ -142,11 +147,27 @@ mod tests {
             output_tokens: 100_000,
             cache_creation_input_tokens: 1_000_000,
             cache_read_input_tokens: 10_000_000,
+            cost_nanousd: None,
         };
         // 2 + 1 + 2.5 + 1.0
         let c = cost("claude-sonnet-5-5", &u).unwrap();
         assert!((c - 6.5).abs() < 1e-9, "{c}");
         assert!(cost("fake-model", &u).is_none());
+        // A cost reported by the server wins, also for a model without a price.
+        let reported = Usage {
+            cost_nanousd: Some(41_600),
+            ..u
+        };
+        for model in ["claude-sonnet-5-5", "openai/gpt-5.4-nano"] {
+            let c = cost(model, &reported).unwrap();
+            assert!((c - 0.000_041_6).abs() < 1e-12, "{c}");
+        }
+        let mut sum = reported;
+        sum.add(&reported);
+        assert_eq!(sum.cost_nanousd, Some(83_200));
+        let mut plain = u;
+        plain.add(&u);
+        assert_eq!(plain.cost_nanousd, None);
     }
 
     #[test]

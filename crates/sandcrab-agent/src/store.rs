@@ -156,6 +156,13 @@ pub struct SessionHeader {
     /// When the session was created.
     pub ts: String,
     pub model: String,
+    /// The provider the session runs on (`anthropic`, `opencode`, ...). Empty in journals
+    /// written before it was recorded (those ran on Anthropic) and for test doubles.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+    /// The provider's base URL. Never a credential.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_url: String,
     /// The system prompt of the first run (a resume writes its own prompt, not this one).
     pub system: String,
     pub spec: SessionSpec,
@@ -169,9 +176,19 @@ impl SessionHeader {
             id: id.to_owned(),
             ts: now_ts(),
             model: model.to_owned(),
+            provider: String::new(),
+            base_url: String::new(),
             system: system.to_owned(),
             spec,
         }
+    }
+
+    /// Record which provider the session runs on.
+    #[must_use]
+    pub fn with_provider(mut self, name: &str, base_url: &str) -> Self {
+        self.provider = name.to_owned();
+        self.base_url = base_url.to_owned();
+        self
     }
 }
 

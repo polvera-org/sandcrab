@@ -1,0 +1,11 @@
+: recorded from OpenRouter /chat/completions on 2026-12-03, model openai/gpt-5.4-nano; sanitized: response ids,
+: provider names, timestamps and signatures replaced, tool-call ids renumbered
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"openai/gpt-5.4-nano","provider":"<provider>","choices":[{"index":0,"delta":{"content":"ok","role":"assistant"},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"openai/gpt-5.4-nano","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant"},"finish_reason":"stop","native_finish_reason":"completed"}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"openai/gpt-5.4-nano","provider":"<provider>","service_tier":"default","choices":[{"index":0,"delta":{"content":"","role":"assistant"},"finish_reason":"stop","native_finish_reason":"completed"}],"usage":{"prompt_tokens":7021,"completion_tokens":5,"total_tokens":7026,"cost":0.00016629,"is_byok":false,"prompt_tokens_details":{"cached_tokens":6912,"cache_write_tokens":0,"audio_tokens":0,"video_tokens":0},"cost_details":{"upstream_inference_cost":0.00016629,"upstream_inference_prompt_cost":0.00016004,"upstream_inference_completions_cost":6.25e-06},"completion_tokens_details":{"reasoning_tokens":0,"image_tokens":0,"audio_tokens":0}}}
+
+data: [DONE]
+
