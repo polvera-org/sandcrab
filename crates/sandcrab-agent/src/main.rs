@@ -3,11 +3,15 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use sandcrab_agent::cli::Cli;
+use sandcrab_agent::cli::{Cli, Command};
 
 fn main() -> ExitCode {
     let started = std::time::Instant::now();
     let cli = Cli::parse();
+    // The orphan watcher of `crabagent acp`: no logging, no runtime until there is work.
+    if let Some(Command::ReapOnExit(args)) = &cli.command {
+        return ExitCode::from(sandcrab_agent::acp::reaper::run(&cli, args));
+    }
     let filter = match cli.verbose {
         // The "disk_mb not enforced" warning is part of the session's backend warning line.
         0 => "warn,sandcrab_backend_docker::disk_limit=off",

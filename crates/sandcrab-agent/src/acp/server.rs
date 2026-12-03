@@ -5,7 +5,7 @@
 //! place to run tools, the session store's directory) comes from a [`Host`]. The binary
 //! serves stdin / stdout on a sandbox host; tests serve an in-memory pipe on a scripted one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -15,7 +15,8 @@ use async_trait::async_trait;
 use sandcrab_sdk::ToolDefinition;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::watch;
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinSet;
 
 use super::conn::Conn;
 use super::llm::SwitchLlm;
@@ -40,6 +41,14 @@ pub const PROTOCOL_VERSION: u64 = 1;
 pub const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// How long a closing session may take to destroy its sandbox before the process moves on.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long closing every session may take when the connection ends, all of them together.
+/// Shorter than the process's exit bound ([`crate::session::TERMINATE_BOUND`]), so that
+/// what follows (the last messages, the host's own cleanup) still fits.
+pub const SHUTDOWN_BOUND: Duration = Duration::from_secs(5);
+/// How long the client has to read the last messages once everything is closed.
+pub const WRITER_DRAIN_BOUND: Duration = Duration::from_secs(2);
+/// Most lines held for a session that is still being loaded.
+const HELD_MAX: usize = 256;
 
 /// One directory of a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +199,9 @@ pub struct ServerOptions {
     /// How long one call of an MCP tool may take.
     pub mcp_call_timeout: Duration,
     pub process_start: Option<Instant>,
+    /// Notified (one permit) when the read loop has ended and the sessions are being
+    /// closed, whatever ended it: the caller's exit bound starts there.
+    pub ending: Option<Arc<Notify>>,
 }
 
 impl Default for ServerOptions {
@@ -201,6 +213,7 @@ impl Default for ServerOptions {
             mcp_connect_timeout: mcp::CONNECT_TIMEOUT,
             mcp_call_timeout: mcp::CALL_TIMEOUT,
             process_start: None,
+            ending: None,
         }
     }
 }
@@ -243,8 +256,26 @@ impl Session {
     }
 }
 
+/// Put `ev` at the end of `backlog`. A text or thinking delta that follows one of the same
+/// kind becomes part of it: while the client does not read, what waits here grows by the
+/// model's text, not by one queued message per token.
+fn push_coalesced(backlog: &mut VecDeque<EventKind>, ev: EventKind) {
+    match (backlog.back_mut(), ev) {
+        (Some(EventKind::TextDelta { text: held }), EventKind::TextDelta { text })
+        | (Some(EventKind::ThinkingDelta { text: held }), EventKind::ThinkingDelta { text }) => {
+            held.push_str(&text);
+        }
+        (_, ev) => backlog.push_back(ev),
+    }
+}
+
 /// Reads the engine's events for one session: updates out, the prompt's answer at the end
 /// of each turn.
+///
+/// Events are taken from the engine as they come and passed on only while the outgoing
+/// queue has room ([`Conn::ready`]): a client that stops reading stdout slows this session
+/// down to its pace instead of growing the queue. What waits meanwhile is held here,
+/// deltas merged ([`push_coalesced`]), in order.
 async fn pump(
     session: Arc<Session>,
     mut events: Events,
@@ -253,11 +284,25 @@ async fn pump(
     mut mapper: Mapper,
     closed: watch::Sender<bool>,
 ) {
-    while let Some(ev) = events.recv().await {
-        for u in mapper.updates(&ev.kind, &|tool| gate.asks(tool)) {
+    let mut backlog: VecDeque<EventKind> = VecDeque::new();
+    let mut ended = false;
+    loop {
+        let kind = tokio::select! {
+            biased;
+            () = conn.ready(), if !backlog.is_empty() => backlog.pop_front().expect("not empty"),
+            ev = events.recv(), if !ended => {
+                match ev {
+                    Some(ev) => push_coalesced(&mut backlog, ev.kind),
+                    None => ended = true,
+                }
+                continue;
+            }
+            else => break,
+        };
+        for u in mapper.updates(&kind, &|tool| gate.asks(tool)) {
             conn.update(&session.id, u);
         }
-        match ev.kind {
+        match kind {
             // Only now may the call ask for permission: the client knows about it.
             EventKind::ToolCallStarted { id, .. } => gate.announced().insert(&id),
             EventKind::ToolCallFinished { outcome, .. } => gate.announced().remove(&outcome.id),
@@ -422,57 +467,38 @@ fn session_system_prompt(
     s
 }
 
-struct Server {
+/// The open sessions of the connection.
+#[derive(Default)]
+struct Sessions {
+    open: HashMap<String, Arc<Session>>,
+    /// The connection is ending: a session that finishes opening now is closed at once.
+    ending: bool,
+}
+
+/// What the read loop and the tasks that open and close sessions share.
+struct Shared {
     conn: Conn,
     host: Arc<dyn Host>,
     opts: ServerOptions,
-    initialized: bool,
-    sessions: HashMap<String, Arc<Session>>,
+    sessions: Mutex<Sessions>,
 }
 
-impl Server {
+fn blocking_failed(e: &tokio::task::JoinError) -> RpcError {
+    RpcError::internal(format!("an internal task failed: {e}"))
+}
+
+impl Shared {
     fn session(&self, params: &Value) -> Result<Arc<Session>, RpcError> {
         let Some(id) = params["sessionId"].as_str() else {
             return Err(RpcError::invalid_params("`sessionId` is missing"));
         };
         self.sessions
+            .lock()
+            .expect("lock")
+            .open
             .get(id)
             .cloned()
             .ok_or_else(|| RpcError::not_found(format!("no open session `{id}`")))
-    }
-
-    fn initialize(&mut self, params: &Value) -> Result<Value, RpcError> {
-        if !params["protocolVersion"].is_u64() {
-            return Err(RpcError::invalid_params(
-                "`protocolVersion` must be an integer",
-            ));
-        }
-        self.initialized = true;
-        let stored = self.host.sessions_dir().is_some();
-        let mut session_caps = json!({
-            "close": {},
-            "additionalDirectories": {},
-            "systemPrompt": {},
-        });
-        if stored {
-            session_caps["resume"] = json!({});
-        }
-        // The client's version when we speak it, else ours: version 1 is the only one.
-        Ok(json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "agentCapabilities": {
-                "loadSession": stored,
-                "promptCapabilities": {"image": false, "audio": false, "embeddedContext": true},
-                "mcpCapabilities": {"http": true, "sse": false},
-                "sessionCapabilities": session_caps,
-            },
-            "agentInfo": {
-                "name": "crabagent",
-                "title": "Sandcrab coding agent",
-                "version": env!("CARGO_PKG_VERSION"),
-            },
-            "authMethods": [],
-        }))
     }
 
     fn state_of(&self, s: &Session) -> Value {
@@ -482,7 +508,14 @@ impl Server {
         })
     }
 
-    async fn open(&mut self, how: Open, params: &Value) -> Result<Value, RpcError> {
+    /// Open a session. Runs as a task of its own ([`Server::start_open`]): connecting MCP
+    /// servers, reading a journal and waiting for the host can take long, and the
+    /// connection goes on reading meanwhile.
+    ///
+    /// The task is dropped when the connection ends. Nothing it has started outlives that:
+    /// MCP sessions are per request, a journal lock goes with its file, and whatever the
+    /// host has opened is closed by the host's own shutdown.
+    async fn open(self: Arc<Self>, how: Open, params: Value) -> Result<Value, RpcError> {
         let Some(cwd) = params["cwd"].as_str() else {
             return Err(RpcError::invalid_params("`cwd` is missing"));
         };
@@ -492,7 +525,6 @@ impl Server {
             &meta["readOnlyDirectories"],
             "_meta.sandcrab.readOnlyDirectories",
         )?;
-        let dirs = plan_dirs(cwd, &additional, &read_only)?;
         let appended = appended_system_prompt(&params["systemPrompt"])?;
         let mut servers = Vec::new();
         for s in params["mcpServers"]
@@ -502,29 +534,50 @@ impl Server {
         {
             servers.push(HttpServer::from_acp(s).map_err(RpcError::invalid_params)?);
         }
+        let stored_id = match how {
+            Open::New => None,
+            Open::Load | Open::Resume => match params["sessionId"].as_str() {
+                Some(id) => Some(id.to_owned()),
+                None => return Err(RpcError::invalid_params("`sessionId` is missing")),
+            },
+        };
 
+        // File system work, off the runtime: the directories, the stored session (a journal
+        // can hold megabytes of images) and the project's instruction files.
         // The stored session first: a wrong id must not cost a sandbox.
         let sessions_dir = self.host.sessions_dir();
-        let loaded = match how {
-            Open::New => None,
-            Open::Load | Open::Resume => {
-                let Some(id) = params["sessionId"].as_str() else {
-                    return Err(RpcError::invalid_params("`sessionId` is missing"));
-                };
-                if self.sessions.contains_key(id) {
-                    return Err(RpcError::invalid_request(format!(
-                        "session `{id}` is already open on this connection"
-                    )));
+        let (cwd, dir) = (cwd.to_owned(), sessions_dir.clone());
+        let files = tokio::task::spawn_blocking(move || {
+            let dirs = plan_dirs(&cwd, &additional, &read_only)?;
+            let loaded = match stored_id {
+                None => None,
+                Some(id) => {
+                    let Some(dir) = &dir else {
+                        return Err(RpcError::not_found("sessions are not saved on this host"));
+                    };
+                    if !store::valid_session_id(&id) {
+                        return Err(store_error(&StoreError::BadId(id)));
+                    }
+                    let path = store::journal_path(dir, &id);
+                    if !path.is_file() {
+                        return Err(store_error(&StoreError::NotFound(id)));
+                    }
+                    // Locked, then read: nothing another process wrote is cut off.
+                    Some(SessionWriter::resume_locked(&path).map_err(|e| store_error(&e))?)
                 }
-                let Some(dir) = &sessions_dir else {
-                    return Err(RpcError::not_found("sessions are not saved on this host"));
-                };
-                let loaded = store::load_id(dir, id).map_err(|e| store_error(&e))?;
-                let writer = SessionWriter::resume(&loaded.path, loaded.valid_len)
-                    .map_err(|e| store_error(&e))?;
-                Some((loaded, writer))
-            }
-        };
+            };
+            let roots: Vec<(PathBuf, String)> = dirs
+                .all
+                .iter()
+                .map(|d| (d.path.clone(), d.path.display().to_string()))
+                .collect();
+            let found = instructions::load(&roots);
+            Ok((dirs, loaded, found))
+        })
+        .await
+        .map_err(|e| blocking_failed(&e))?;
+        let (dirs, loaded, found) = files?;
+
         let id = match &loaded {
             Some((l, _)) => l.header.id.clone(),
             None => store::new_session_id(),
@@ -609,12 +662,6 @@ impl Server {
                 })
                 .collect(),
         };
-        let roots: Vec<(PathBuf, String)> = dirs
-            .all
-            .iter()
-            .map(|d| (d.path.clone(), d.path.display().to_string()))
-            .collect();
-        let found = instructions::load(&roots);
         for s in &found.skipped {
             tracing::warn!(session = %id, "project instructions not loaded: {s}");
         }
@@ -676,6 +723,16 @@ impl Server {
                 }
             }
         }
+        // A load replays the conversation before it answers, at the pace the client reads.
+        let skip = |t: &str| t == RESUME_NOTE || t.starts_with("<project_instructions>");
+        for u in map::replay(&history, &cwd, &mcp_names, &skip) {
+            self.conn.ready().await;
+            self.conn.update(&id, u);
+        }
+        drop(history);
+
+        // From here to the session being in the table nothing waits: a task dropped in
+        // between (the connection ends) would leave an engine nobody closes.
         let (engine, events) = engine::start(cfg);
         let (closed_tx, closed_rx) = watch::channel(false);
         let session = Arc::new(Session {
@@ -687,11 +744,6 @@ impl Server {
             closed: closed_rx,
         });
         let mapper = Mapper::new(cwd.clone(), prior).with_mcp_names(mcp_names.clone());
-        // A load replays the conversation before it answers.
-        let skip = |t: &str| t == RESUME_NOTE || t.starts_with("<project_instructions>");
-        for u in map::replay(&history, &cwd, &mcp_names, &skip) {
-            self.conn.update(&id, u);
-        }
         tokio::spawn(pump(
             session.clone(),
             events,
@@ -704,7 +756,22 @@ impl Server {
         if how == Open::New {
             state["sessionId"] = json!(id);
         }
-        self.sessions.insert(id, session);
+        let ending = {
+            let mut sessions = self.sessions.lock().expect("lock");
+            if !sessions.ending {
+                sessions.open.insert(id.clone(), session.clone());
+            }
+            sessions.ending
+        };
+        if ending {
+            let _ = session.engine.close();
+            let me = self.clone();
+            tokio::spawn(async move {
+                session.wait_closed().await;
+                me.host.release(&session.id).await;
+            });
+            return Err(RpcError::internal("the agent is shutting down"));
+        }
         Ok(state)
     }
 
@@ -793,90 +860,256 @@ impl Server {
     /// `$/cancel_request`: only a running prompt can be cancelled.
     fn cancel_request(&self, params: &Value) {
         let wanted = &params["requestId"];
-        for s in self.sessions.values() {
+        let all: Vec<Arc<Session>> = {
+            let sessions = self.sessions.lock().expect("lock");
+            sessions.open.values().cloned().collect()
+        };
+        for s in all {
             let hit = s.turn.lock().expect("lock").active.as_ref() == Some(wanted);
             if hit {
                 let _ = s.engine.cancel();
             }
         }
     }
+}
 
-    async fn close(&mut self, params: &Value) -> Result<Value, RpcError> {
-        let session = self.session(params)?;
-        self.sessions.remove(&session.id);
-        let _ = session.engine.close();
-        session.wait_closed().await;
-        self.host.release(&session.id).await;
-        Ok(json!({}))
+/// The read loop's side of the connection.
+///
+/// Requests are answered in the order they arrive, with two exceptions that would hold up
+/// everything behind them: opening a session (`session/new`, `session/load`,
+/// `session/resume`) and closing one run as tasks and answer when they are done. While one
+/// is under way the loop goes on reading, so a `session/cancel`, a permission answer or a
+/// request for another session is not kept waiting.
+///
+/// Order within one session is kept. A session that is being loaded or resumed has an id
+/// the client already knows: messages that name it are held until it is open (or failed)
+/// and handled then, in the order they came. A new session has no id before its answer.
+/// After `session/close` the session is gone at once: a later message for it is answered
+/// "no open session" without waiting for the sandbox to be destroyed.
+struct Server {
+    shared: Arc<Shared>,
+    initialized: bool,
+    /// Sessions being loaded or resumed, each with the lines that arrived for it meanwhile.
+    opening: HashMap<String, Vec<Vec<u8>>>,
+    /// Tasks that open a session. Dropped when the connection ends.
+    opens: JoinSet<()>,
+    /// Tasks that close a session. Waited for when the connection ends.
+    closes: JoinSet<()>,
+    /// A stored session finished opening (or failed to): its held lines can go on.
+    opened_tx: mpsc::UnboundedSender<String>,
+}
+
+impl Server {
+    fn initialize(&mut self, params: &Value) -> Result<Value, RpcError> {
+        if !params["protocolVersion"].is_u64() {
+            return Err(RpcError::invalid_params(
+                "`protocolVersion` must be an integer",
+            ));
+        }
+        self.initialized = true;
+        let stored = self.shared.host.sessions_dir().is_some();
+        let mut session_caps = json!({
+            "close": {},
+            "additionalDirectories": {},
+            "systemPrompt": {},
+        });
+        if stored {
+            session_caps["resume"] = json!({});
+        }
+        // The client's version when we speak it, else ours: version 1 is the only one.
+        Ok(json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "agentCapabilities": {
+                "loadSession": stored,
+                "promptCapabilities": {"image": false, "audio": false, "embeddedContext": true},
+                "mcpCapabilities": {"http": true, "sse": false},
+                "sessionCapabilities": session_caps,
+            },
+            "agentInfo": {
+                "name": "crabagent",
+                "title": "Sandcrab coding agent",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "authMethods": [],
+        }))
     }
 
-    async fn request(&mut self, id: &Value, method: &str, params: &Value) {
+    /// Start opening a session; the task answers request `id`.
+    fn start_open(&mut self, id: &Value, how: Open, params: &Value) -> Result<(), RpcError> {
+        let stored = match how {
+            Open::New => None,
+            Open::Load | Open::Resume => {
+                let Some(sid) = params["sessionId"].as_str() else {
+                    return Err(RpcError::invalid_params("`sessionId` is missing"));
+                };
+                let open = self.shared.sessions.lock().expect("lock");
+                if open.open.contains_key(sid) || self.opening.contains_key(sid) {
+                    return Err(RpcError::invalid_request(format!(
+                        "session `{sid}` is already open on this connection"
+                    )));
+                }
+                Some(sid.to_owned())
+            }
+        };
+        if let Some(sid) = &stored {
+            self.opening.insert(sid.clone(), Vec::new());
+        }
+        let (shared, id, params) = (self.shared.clone(), id.clone(), params.clone());
+        let opened = self.opened_tx.clone();
+        self.opens.spawn(async move {
+            let result = shared.clone().open(how, params).await;
+            shared.conn.respond(&id, result);
+            if let Some(sid) = stored {
+                let _ = opened.send(sid);
+            }
+        });
+        Ok(())
+    }
+
+    /// A stored session is open (or failed to open): handle what arrived for it meanwhile.
+    fn finish_open(&mut self, session: &str) {
+        for line in self.opening.remove(session).unwrap_or_default() {
+            self.handle(&line);
+        }
+    }
+
+    /// Close a session; a task answers request `id` once its sandbox is destroyed.
+    fn start_close(&mut self, id: &Value, params: &Value) -> Result<(), RpcError> {
+        let session = self.shared.session(params)?;
+        self.shared
+            .sessions
+            .lock()
+            .expect("lock")
+            .open
+            .remove(&session.id);
+        let _ = session.engine.close();
+        let (shared, id) = (self.shared.clone(), id.clone());
+        self.closes.spawn(async move {
+            session.wait_closed().await;
+            shared.host.release(&session.id).await;
+            shared.conn.respond(&id, Ok(json!({})));
+        });
+        Ok(())
+    }
+
+    fn request(&mut self, id: &Value, method: &str, params: &Value) {
         if !self.initialized && method != "initialize" {
             let e = RpcError::invalid_request(
                 "the connection is not initialized: send `initialize` first",
             );
-            self.conn.respond(id, Err(e));
+            self.shared.conn.respond(id, Err(e));
             return;
         }
+        // `Ok(None)`: the answer is sent later (by a task, or when the turn ends).
+        let later =
+            |r: Result<(), RpcError>| -> Result<Option<Value>, RpcError> { r.map(|()| None) };
+        let shared = self.shared.clone();
         let result = match method {
-            "initialize" => self.initialize(params),
-            "session/new" => self.open(Open::New, params).await,
-            "session/load" => self.open(Open::Load, params).await,
-            "session/resume" => self.open(Open::Resume, params).await,
-            "session/set_mode" => self.session(params).and_then(|s| {
+            "initialize" => self.initialize(params).map(Some),
+            "session/new" => later(self.start_open(id, Open::New, params)),
+            "session/load" => later(self.start_open(id, Open::Load, params)),
+            "session/resume" => later(self.start_open(id, Open::Resume, params)),
+            "session/set_mode" => shared.session(params).and_then(|s| {
                 let Some(mode) = params["modeId"].as_str() else {
                     return Err(RpcError::invalid_params("`modeId` is missing"));
                 };
-                self.set_mode(&s, mode).map(|()| json!({}))
+                shared.set_mode(&s, mode).map(|()| Some(json!({})))
             }),
-            "session/set_config_option" => self.set_config_option(params),
-            "session/prompt" => match self.prompt(id, params) {
-                // Answered when the turn ends.
-                Ok(()) => return,
-                Err(e) => Err(e),
-            },
+            "session/set_config_option" => shared.set_config_option(params).map(Some),
+            "session/prompt" => later(shared.prompt(id, params)),
             "session/cancel" => {
-                self.cancel(params);
-                Ok(Value::Null)
+                shared.cancel(params);
+                Ok(Some(Value::Null))
             }
-            "session/close" => self.close(params).await,
+            "session/close" => later(self.start_close(id, params)),
             other => Err(RpcError::method_not_found(other)),
         };
-        self.conn.respond(id, result);
+        match result {
+            Ok(None) => {}
+            Ok(Some(v)) => self.shared.conn.respond(id, Ok(v)),
+            Err(e) => self.shared.conn.respond(id, Err(e)),
+        }
     }
 
     fn notification(&self, method: &str, params: &Value) {
         match method {
-            "session/cancel" => self.cancel(params),
-            "$/cancel_request" => self.cancel_request(params),
+            "session/cancel" => self.shared.cancel(params),
+            "$/cancel_request" => self.shared.cancel_request(params),
             // A notification nobody knows is ignored, as JSON-RPC asks.
             other => tracing::debug!("ignored notification `{other}`"),
         }
     }
 
-    async fn handle(&mut self, line: &[u8]) {
+    /// The lines held for the session `params` names, when that session is still opening.
+    fn held_for(&mut self, params: &Value) -> Option<&mut Vec<Vec<u8>>> {
+        self.opening.get_mut(params["sessionId"].as_str()?)
+    }
+
+    fn handle(&mut self, line: &[u8]) {
         match rpc::parse(line) {
-            Incoming::Request { id, method, params } => self.request(&id, &method, &params).await,
-            Incoming::Notification { method, params } => self.notification(&method, &params),
+            Incoming::Request { id, method, params } => {
+                // A second load of the same session is refused at once, not held.
+                let opens = matches!(method.as_str(), "session/load" | "session/resume");
+                if !opens
+                    && let Some(held) = self.held_for(&params)
+                    && held.len() < HELD_MAX
+                {
+                    held.push(line.to_vec());
+                    return;
+                }
+                self.request(&id, &method, &params);
+            }
+            Incoming::Notification { method, params } => {
+                if let Some(held) = self.held_for(&params)
+                    && held.len() < HELD_MAX
+                {
+                    held.push(line.to_vec());
+                    return;
+                }
+                self.notification(&method, &params);
+            }
             Incoming::Response { id, result } => {
-                if !self.conn.resolve(&id, result) {
+                if !self.shared.conn.resolve(&id, result) {
                     tracing::debug!("an answer to a request nobody waits for");
                 }
             }
-            Incoming::Invalid { id, error } => self.conn.respond(&id, Err(error)),
+            Incoming::Invalid { id, error } => self.shared.conn.respond(&id, Err(error)),
         }
     }
 
-    /// End every session: cancel what runs, destroy the sandboxes.
+    /// End every session: cancel what runs, destroy the sandboxes. All at the same time and
+    /// within [`SHUTDOWN_BOUND`] in all: what is not done by then is left to the host's own
+    /// shutdown (and the process's exit bound), not waited for session by session.
     async fn shutdown(&mut self) {
-        self.conn.close_pending();
-        let sessions: Vec<Arc<Session>> = self.sessions.drain().map(|(_, s)| s).collect();
+        let conn = &self.shared.conn;
+        conn.close_pending();
+        let sessions: Vec<Arc<Session>> = {
+            let mut s = self.shared.sessions.lock().expect("lock");
+            s.ending = true;
+            s.open.drain().map(|(_, s)| s).collect()
+        };
+        // Sessions still opening: dropped (see `Shared::open`).
+        self.opens.abort_all();
         for s in &sessions {
             let _ = s.engine.close();
         }
-        for s in &sessions {
-            s.wait_closed().await;
-            self.host.release(&s.id).await;
+        let mut ending = JoinSet::new();
+        for s in sessions {
+            let host = self.shared.host.clone();
+            ending.spawn(async move {
+                s.wait_closed().await;
+                host.release(&s.id).await;
+            });
+        }
+        let closes = &mut self.closes;
+        let all = async {
+            while ending.join_next().await.is_some() {}
+            while closes.join_next().await.is_some() {}
+        };
+        if tokio::time::timeout(SHUTDOWN_BOUND, all).await.is_err() {
+            tracing::warn!(
+                "closing the sessions took more than {SHUTDOWN_BOUND:?}; going on without"
+            );
         }
     }
 }
@@ -887,14 +1120,25 @@ enum Frame {
     Eof,
 }
 
+/// A line that is still arriving. Kept between calls of [`read_frame`], so that a call
+/// that is dropped half-way (the read loop also waits for other things) loses nothing.
+#[derive(Default)]
+struct Partial {
+    buf: Vec<u8>,
+    over: bool,
+}
+
 /// The next line, without its newline. A line longer than `max` is read to its end and
-/// reported, not kept.
-async fn read_frame<R: AsyncBufRead + Unpin>(r: &mut R, max: usize) -> std::io::Result<Frame> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut over = false;
+/// reported, not kept. Cancel safe: what was read of an unfinished line stays in `partial`.
+async fn read_frame<R: AsyncBufRead + Unpin>(
+    r: &mut R,
+    max: usize,
+    partial: &mut Partial,
+) -> std::io::Result<Frame> {
     loop {
         let avail = r.fill_buf().await?;
         if avail.is_empty() {
+            let Partial { buf, over } = std::mem::take(partial);
             return Ok(match (over, buf.is_empty()) {
                 (true, _) => Frame::TooLong,
                 (false, true) => Frame::Eof,
@@ -905,16 +1149,17 @@ async fn read_frame<R: AsyncBufRead + Unpin>(r: &mut R, max: usize) -> std::io::
             Some(i) => (i + 1, true),
             None => (avail.len(), false),
         };
-        if !over {
-            if buf.len() + take > max {
-                over = true;
-                buf = Vec::new();
+        if !partial.over {
+            if partial.buf.len() + take > max {
+                partial.over = true;
+                partial.buf = Vec::new();
             } else {
-                buf.extend_from_slice(&avail[..take]);
+                partial.buf.extend_from_slice(&avail[..take]);
             }
         }
         r.consume(take);
         if done {
+            let Partial { mut buf, over } = std::mem::take(partial);
             if over {
                 return Ok(Frame::TooLong);
             }
@@ -927,9 +1172,25 @@ async fn read_frame<R: AsyncBufRead + Unpin>(r: &mut R, max: usize) -> std::io::
     }
 }
 
+/// What the read loop waits for.
+enum Next {
+    Shutdown,
+    Frame(std::io::Result<Frame>),
+    /// A stored session finished opening.
+    Opened(String),
+    /// A task ended; nothing to do but to forget it.
+    Reaped,
+}
+
 /// Serve one client: newline-delimited JSON-RPC 2.0 on `reader` / `writer`, until the
 /// reader ends or `shutdown` resolves. Every session is closed (its sandbox destroyed)
-/// before this returns. Only protocol messages are written to `writer`.
+/// before this returns, or [`SHUTDOWN_BOUND`] has passed. Only protocol messages are
+/// written to `writer`.
+///
+/// Bounded in memory and in time towards a client that does not read: at most
+/// [`super::conn::QUEUE_MAX`] messages wait for the writer; while they do, no further line
+/// is read from `reader` and no further event is passed on (see [`pump`]). At the end the
+/// writer gets [`WRITER_DRAIN_BOUND`] to write what is queued, then it is dropped.
 pub async fn serve<R, W>(
     mut reader: R,
     mut writer: W,
@@ -942,7 +1203,8 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let (conn, mut out) = Conn::new();
-    let write = tokio::spawn(async move {
+    let written = conn.clone();
+    let mut write = tokio::spawn(async move {
         while let Some(message) = out.recv().await {
             // The end mark ([`Conn::finish`]): everything before it has been written.
             if message.is_null() {
@@ -954,25 +1216,49 @@ where
                 // The client is gone; what is still queued has nobody to read it.
                 break;
             }
+            written.written();
         }
+        written.writer_gone();
     });
+    let ending = opts.ending.clone();
+    let (opened_tx, mut opened_rx) = mpsc::unbounded_channel();
     let mut server = Server {
-        conn: conn.clone(),
-        host,
-        opts,
+        shared: Arc::new(Shared {
+            conn: conn.clone(),
+            host,
+            opts,
+            sessions: Mutex::default(),
+        }),
         initialized: false,
-        sessions: HashMap::new(),
+        opening: HashMap::new(),
+        opens: JoinSet::new(),
+        closes: JoinSet::new(),
+        opened_tx,
     };
+    let mut partial = Partial::default();
     tokio::pin!(shutdown);
     let end = loop {
-        let frame = tokio::select! {
+        let next = tokio::select! {
             biased;
-            () = &mut shutdown => break ServeEnd::Shutdown,
-            f = read_frame(&mut reader, MAX_LINE_BYTES) => f,
+            () = &mut shutdown => Next::Shutdown,
+            Some(session) = opened_rx.recv() => Next::Opened(session),
+            Some(_) = server.opens.join_next() => Next::Reaped,
+            Some(_) = server.closes.join_next() => Next::Reaped,
+            // The next line is read once the answers to the earlier ones have room.
+            f = async {
+                conn.ready().await;
+                read_frame(&mut reader, MAX_LINE_BYTES, &mut partial).await
+            } => Next::Frame(f),
         };
-        let line = match frame {
-            Ok(Frame::Line(l)) => l,
-            Ok(Frame::TooLong) => {
+        let line = match next {
+            Next::Shutdown => break ServeEnd::Shutdown,
+            Next::Opened(session) => {
+                server.finish_open(&session);
+                continue;
+            }
+            Next::Reaped => continue,
+            Next::Frame(Ok(Frame::Line(l))) => l,
+            Next::Frame(Ok(Frame::TooLong)) => {
                 let e = RpcError::new(
                     rpc::PARSE_ERROR,
                     format!("Parse error: a line is longer than {MAX_LINE_BYTES} bytes"),
@@ -980,8 +1266,8 @@ where
                 conn.respond(&Value::Null, Err(e));
                 continue;
             }
-            Ok(Frame::Eof) => break ServeEnd::Eof,
-            Err(e) => {
+            Next::Frame(Ok(Frame::Eof)) => break ServeEnd::Eof,
+            Next::Frame(Err(e)) => {
                 tracing::warn!("reading the client's messages: {e}");
                 break ServeEnd::Eof;
             }
@@ -989,18 +1275,28 @@ where
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        tokio::select! {
-            biased;
-            () = &mut shutdown => break ServeEnd::Shutdown,
-            () = server.handle(&line) => {}
-        }
+        server.handle(&line);
     };
+    // From here on the caller's exit bound runs, whatever ended the loop.
+    if let Some(ending) = ending {
+        ending.notify_one();
+    }
     server.shutdown().await;
     drop(server);
     // Everything queued is written before the writer stops. Not by dropping the queue's
-    // senders: a tool call that was cut off may still hold one.
+    // senders: a tool call that was cut off may still hold one. And not for ever: a client
+    // that holds its end open without reading must not keep this from returning.
     conn.finish();
-    let _ = write.await;
+    if tokio::time::timeout(WRITER_DRAIN_BOUND, &mut write)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            "the client did not read the last messages within {WRITER_DRAIN_BOUND:?}; \
+             they are dropped"
+        );
+        write.abort();
+    }
     end
 }
 
@@ -1104,13 +1400,62 @@ mod tests {
         let data = b"one\r\n\ntwo-is-too-long\nthree\nlast".to_vec();
         let mut r = tokio::io::BufReader::with_capacity(4, &data[..]);
         let mut seen = Vec::new();
+        let mut partial = Partial::default();
         loop {
-            match read_frame(&mut r, 8).await.unwrap() {
+            match read_frame(&mut r, 8, &mut partial).await.unwrap() {
                 Frame::Line(l) => seen.push(String::from_utf8(l).unwrap()),
                 Frame::TooLong => seen.push("<too long>".into()),
                 Frame::Eof => break,
             }
         }
         assert_eq!(seen, ["one", "", "<too long>", "three", "last"]);
+    }
+
+    /// L9: the read loop waits for several things at once, so a read that is dropped
+    /// half-way through a line must not lose what it had.
+    #[tokio::test]
+    async fn a_read_that_is_dropped_half_way_loses_nothing() {
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let mut r = tokio::io::BufReader::with_capacity(4, rx);
+        let mut partial = Partial::default();
+        tx.write_all(b"{\"a\":").await.unwrap();
+        let cut = tokio::time::timeout(
+            Duration::from_millis(50),
+            read_frame(&mut r, 64, &mut partial),
+        )
+        .await;
+        assert!(cut.is_err(), "the line is not complete yet");
+        tx.write_all(b"1}\n").await.unwrap();
+        match read_frame(&mut r, 64, &mut partial).await.unwrap() {
+            Frame::Line(l) => assert_eq!(l, b"{\"a\":1}"),
+            _ => panic!("not a line"),
+        }
+    }
+
+    /// L10: deltas that wait for a client that does not read become one.
+    #[test]
+    fn waiting_deltas_are_merged_by_kind_and_keep_their_order() {
+        let mut b = VecDeque::new();
+        let text = |t: &str| EventKind::TextDelta { text: t.into() };
+        let think = |t: &str| EventKind::ThinkingDelta { text: t.into() };
+        for ev in [
+            think("a"),
+            think("b"),
+            text("c"),
+            text("d"),
+            think("e"),
+            text("f"),
+        ] {
+            push_coalesced(&mut b, ev);
+        }
+        let seen: Vec<String> = b
+            .iter()
+            .map(|e| match e {
+                EventKind::TextDelta { text } => format!("text:{text}"),
+                EventKind::ThinkingDelta { text } => format!("think:{text}"),
+                _ => "other".into(),
+            })
+            .collect();
+        assert_eq!(seen, ["think:ab", "text:cd", "think:e", "text:f"]);
     }
 }

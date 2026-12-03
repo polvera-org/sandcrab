@@ -1568,6 +1568,12 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
         let args = args.clone();
         return crate::acp::main(cli, args, started).await;
     }
+    if let Some(Command::ReapOnExit(args)) = &cli.command {
+        // Normally handled before the runtime starts (`main.rs`).
+        let (cli, args) = (cli.clone(), args.clone());
+        let code = tokio::task::spawn_blocking(move || crate::acp::reaper::run(&cli, &args));
+        return Ok(code.await.unwrap_or(1));
+    }
     if cli.command == Some(Command::Sessions) {
         let state = match &cli.state_dir {
             Some(d) => d.clone(),
