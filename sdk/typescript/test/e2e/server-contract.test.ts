@@ -26,20 +26,25 @@ describe(`server contract on a real server (${BACKEND})`, { skip: SKIP, timeout:
     assert.equal(caps.supports_forwards, true);
 
     // An SDK that needs a newer server: connect resolves, nothing starts, the reason names both.
-    const needsNewer = await connectClient({ socketPath: server.socketPath, reconnect: false }, { minServerVersion: "1.1" });
+    // The versions follow the server's (1.0 when this was written, 1.1 since synced mounts).
+    const [major, minor] = API_VERSION.split(".").map(Number) as [number, number];
+    const newer = `${major}.${minor + 1}`;
+    const dots = (v: string): string => v.replace(".", "\\.");
+    const needsNewer = await connectClient({ socketPath: server.socketPath, reconnect: false }, { minServerVersion: newer });
     t.after(() => needsNewer.close());
     assert.equal(needsNewer.connected, false);
     const snap = needsNewer.capabilitiesSnapshot(TEMPLATE);
     assert.equal(snap.isolation.ok, false);
-    assert.match(snap.isolation.reason ?? "", /1\.0.*1\.1.*upgrade the server/);
+    assert.match(snap.isolation.reason ?? "", new RegExp(`${dots(API_VERSION)}.*${dots(newer)}.*upgrade the server`));
     const exit = await needsNewer.sandbox("00000000-0000-4000-8000-000000000000").spawn({ argv: ["/bin/true"], env: {} }).exit;
     assert.equal(exit.unavailable, true);
 
     // An SDK of another major: the server answers UNSUPPORTED_VERSION.
-    const otherMajor = await connectClient({ socketPath: server.socketPath, reconnect: false }, { apiVersion: "2.0", minServerVersion: "2.0" });
+    const other = `${major + 1}.0`;
+    const otherMajor = await connectClient({ socketPath: server.socketPath, reconnect: false }, { apiVersion: other, minServerVersion: other });
     t.after(() => otherMajor.close());
     assert.equal(otherMajor.connected, false);
-    assert.match(otherMajor.capabilitiesSnapshot(TEMPLATE).isolation.reason ?? "", /speaks API 1\.0, this SDK speaks 2\.0/);
+    assert.match(otherMajor.capabilitiesSnapshot(TEMPLATE).isolation.reason ?? "", new RegExp(`speaks API ${dots(API_VERSION)}, this SDK speaks ${dots(other)}`));
   });
 
   test("a peer whose uid is not allowed gets UNAUTHORIZED", async (t) => {
