@@ -9,7 +9,7 @@
 //! - [`preauth`] — the pre-authentication budget (evict-oldest queue, short deadline).
 //! - [`relay`] — `crabd relay`, the TCP → Unix-socket pump of the Docker TCP transport.
 //! - [`codec`] — async adapter over the protocol crate's synchronous frame helpers.
-//! - [`server`] — listeners (UDS / TCP / vsock), per-connection request multiplexing,
+//! - [`server`] — listeners (UDS / TCP / vsock / WebSocket), per-connection request multiplexing,
 //!   `hello` / `ping`, graceful shutdown.
 //! - [`context`] — [`ToolContext`] shared by every tool call (default cwd, limits, processes).
 //! - [`hardening`] — `no_new_privs` for `crabd serve` and everything it spawns.
@@ -22,6 +22,7 @@
 //! - [`proctree`] — the process tree of a supervisor, read from `/proc`.
 //! - [`probe`] — `crabd probe`, the self-test's in-sandbox half: one check, one JSON line.
 //! - [`vsock`] — AF_VSOCK listener (Linux only).
+//! - [`ws`] — the WebSocket transport (`serve --ws`): HTTP upgrade and the byte-stream pump.
 //! - [`init`] — `crabd init`, PID 1 of a microVM (control port, mounts, workspace export).
 
 pub mod auth;
@@ -39,6 +40,7 @@ pub mod supervise;
 pub mod tools;
 pub mod tunnel;
 pub mod vsock;
+pub mod ws;
 
 pub use auth::AuthConfig;
 pub use context::{Limits, ToolContext};

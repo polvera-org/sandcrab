@@ -54,6 +54,12 @@ grep-regex = "0.1"
 grep-matcher = "0.1"
 # guest-vsock-init deps (rustix "fs" above is also used by init::export)
 tar = { version = "0.4", default-features = false }
+# guest-ws deps (`crabd serve --ws`). No TLS and no `handshake` feature: TLS ends at the
+# provider's proxy and the upgrade is answered in `ws.rs`, which keeps `http` and `url` out.
+tokio-tungstenite = { version = "0.30", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+httparse = "1"
+sha1_smol = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # guest-vsock-init deps

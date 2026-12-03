@@ -275,7 +275,7 @@ flowchart TB
 | Crate | Role |
 | --- | --- |
 | [`sandcrab-protocol`](crates/sandcrab-protocol/) | Framing, JSON-RPC envelope, typed tool params / results, JSON Schemas |
-| [`sandcrab-guest`](crates/sandcrab-guest/) (`crabd`) | Guest daemon: the tools, `--unix` / `--tcp` / `--vsock`, PID 1 mode and guest hardening for microVMs, `crabd relay` |
+| [`sandcrab-guest`](crates/sandcrab-guest/) (`crabd`) | Guest daemon: the tools, `--unix` / `--tcp` / `--vsock` / `--ws`, PID 1 mode and guest hardening for microVMs, `crabd relay` |
 | [`sandcrab-core`](crates/sandcrab-core/) | `RuntimeBackend`, `SandboxManager`, `WorkspaceRegistry`, `TemplateRegistry`, crabd client |
 | [`sandcrab-backend-docker`](crates/sandcrab-backend-docker/) | Docker backend (hardened containers, shared kernel) |
 | [`sandcrab-rootfs`](crates/sandcrab-rootfs/) | Shared microVM rootfs pipeline (OCI image → read-only ext4 with `crabd`), arch-aware, stamped cache |

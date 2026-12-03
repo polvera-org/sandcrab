@@ -72,6 +72,12 @@
 //!   warning when it is unauthenticated).
 //! - vsock (Firecracker, Linux only): `VMADDR_CID_ANY:<port>` via [`crate::vsock`]. The
 //!   only peer is the VMM's host-side socket, so there is no extra authentication.
+//! - WebSocket (cloud sandboxes, [`crate::ws`]): a TCP listener that upgrades on `/crabd`
+//!   and then carries the same byte stream in binary messages. The port is reachable from
+//!   the internet, so [`Server::bind`] refuses it without [`ServerConfig::auth`]. The upgrade
+//!   runs inside the connection's pre-auth place, and a peer that never authenticates is
+//!   dropped without a closing handshake. Like vsock it has no half-close, so tunnels end on
+//!   target EOF.
 
 use std::{
     future::Future,
@@ -83,7 +89,10 @@ use std::{
     },
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -106,10 +115,11 @@ use crate::{
     auth::{self, AuthConfig},
     codec,
     forward::{self, ForwardConfig, ForwardListeners, ForwardService},
-    preauth::{PendingQueue, PendingTicket, RateLimitedLog},
+    preauth::{PendingEnd, PendingQueue, PendingTicket, RateLimitedLog},
     supervise::{self, SupervisorConfig},
     tools,
     tunnel::{self, TunnelConfig, TunnelService},
+    ws::{self, WsConfig},
 };
 
 /// Where the server listens.
@@ -121,6 +131,9 @@ pub enum ListenAddr {
     Tcp(String),
     /// virtio-vsock port (Linux only).
     Vsock(u32),
+    /// WebSocket on TCP `host:port`, path `/crabd` (see [`crate::ws`]). Needs
+    /// [`ServerConfig::auth`].
+    Ws(String),
 }
 
 /// Server tuning.
@@ -143,6 +156,8 @@ pub struct ServerConfig {
     pub supervisor: SupervisorConfig,
     /// Forward ports (`--forward-port`) and their caps.
     pub forwards: ForwardConfig,
+    /// Timing of the WebSocket transport ([`ListenAddr::Ws`]).
+    pub ws: WsConfig,
 }
 
 impl ServerConfig {
@@ -158,6 +173,7 @@ impl ServerConfig {
             max_pending: crate::preauth::DEFAULT_PENDING,
             supervisor: SupervisorConfig::default(),
             forwards: ForwardConfig::default(),
+            ws: WsConfig::default(),
         }
     }
 }
@@ -303,6 +319,7 @@ enum Listener {
     Tcp(TcpListener),
     #[cfg(target_os = "linux")]
     Vsock(crate::vsock::VsockListener, u32),
+    Ws(TcpListener),
 }
 
 enum Conn {
@@ -310,6 +327,8 @@ enum Conn {
     Tcp(TcpStream, SocketAddr),
     #[cfg(target_os = "linux")]
     Vsock(crate::vsock::VsockStream, String),
+    /// Not upgraded yet.
+    Ws(TcpStream, SocketAddr),
 }
 
 impl Conn {
@@ -319,16 +338,20 @@ impl Conn {
             Self::Tcp(..) => "tcp",
             #[cfg(target_os = "linux")]
             Self::Vsock(_, p) => p,
+            Self::Ws(..) => "ws",
         }
     }
 }
 
 impl Listener {
-    fn is_vsock(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        return matches!(self, Self::Vsock(..));
-        #[cfg(not(target_os = "linux"))]
-        false
+    /// Transports that cannot close one direction only (vsock bridges, WebSocket).
+    fn drops_half_close(&self) -> bool {
+        match self {
+            Self::Ws(_) => true,
+            #[cfg(target_os = "linux")]
+            Self::Vsock(..) => true,
+            _ => false,
+        }
     }
 
     async fn accept(&self) -> io::Result<Conn> {
@@ -338,6 +361,11 @@ impl Listener {
                 let (s, peer) = listener.accept().await?;
                 s.set_nodelay(true)?;
                 Ok(Conn::Tcp(s, peer))
+            }
+            Self::Ws(listener) => {
+                let (s, peer) = listener.accept().await?;
+                s.set_nodelay(true)?;
+                Ok(Conn::Ws(s, peer))
             }
             #[cfg(target_os = "linux")]
             Self::Vsock(listener, _) => {
@@ -395,6 +423,16 @@ impl Server {
             ListenAddr::Vsock(port) => Listener::Vsock(crate::vsock::bind(*port)?, *port),
             #[cfg(not(target_os = "linux"))]
             ListenAddr::Vsock(port) => return Err(crate::vsock::unsupported(*port)),
+            ListenAddr::Ws(addr) => {
+                // The port is public (a provider's port URL): the token is the only guard.
+                if config.auth.is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "the WebSocket transport needs an auth token (--auth-token-file)",
+                    ));
+                }
+                Listener::Ws(TcpListener::bind(addr).await?)
+            }
         };
         Ok(Self {
             listener,
@@ -405,11 +443,12 @@ impl Server {
         })
     }
 
-    /// Bound TCP address (useful with port `0`), `None` for other transports.
+    /// Bound TCP address of the TCP or WebSocket transport (useful with port `0`), `None`
+    /// for the others.
     #[must_use]
     pub fn tcp_addr(&self) -> Option<SocketAddr> {
         match &self.listener {
-            Listener::Tcp(l) => l.local_addr().ok(),
+            Listener::Tcp(l) | Listener::Ws(l) => l.local_addr().ok(),
             _ => None,
         }
     }
@@ -424,6 +463,9 @@ impl Server {
                 .map_or_else(|_| "tcp:?".to_owned(), |a| format!("tcp:{a}")),
             #[cfg(target_os = "linux")]
             Listener::Vsock(_, port) => format!("vsock:{port}"),
+            Listener::Ws(l) => l
+                .local_addr()
+                .map_or_else(|_| "ws:?".to_owned(), |a| format!("ws://{a}{}", ws::PATH)),
         }
     }
 
@@ -440,11 +482,15 @@ impl Server {
         let mut forward_ports = JoinSet::new();
         forwards.serve_ports(forward_listeners, &mut forward_ports);
         let supervisor = Arc::new(config.supervisor.clone());
-        // vsock bridges drop half-close: end tunnels on target EOF (see `crate::tunnel`).
+        // vsock bridges and WebSockets drop half-close: end tunnels on target EOF (see
+        // `crate::tunnel`).
         let tunnel_config = TunnelConfig {
-            close_on_target_eof: config.tunnels.close_on_target_eof || listener.is_vsock(),
+            close_on_target_eof: config.tunnels.close_on_target_eof || listener.drops_half_close(),
             ..config.tunnels
         };
+        // The pumps of WebSocket connections. They outlive their connection's task: a
+        // process connection belongs to its supervisor after the handover.
+        let pumps = Arc::new(Mutex::new(JoinSet::new()));
         let tunnels = Arc::new(TunnelService::new(tunnel_config));
         let auth = config.auth.clone().map(Arc::new);
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -462,6 +508,7 @@ impl Server {
 
         loop {
             while conns.try_join_next().is_some() {}
+            while lock(&pumps).try_join_next().is_some() {}
             // Unauthenticated transports take their slot before accepting (backpressure via
             // the accept backlog). Authenticated ones accept at once and take it after `auth`.
             let permit = if auth.is_none() {
@@ -513,8 +560,16 @@ impl Server {
                 ctx: Arc::clone(&ctx),
                 supervisor: Arc::clone(&supervisor),
                 forwards: Arc::clone(&forwards),
+                authenticated: None,
             };
             match conn {
+                Conn::Ws(s, peer) => {
+                    let ws_cfg = config.ws.clone();
+                    let pumps = Arc::clone(&pumps);
+                    conns.spawn(async move {
+                        serve_ws(s, conn_cfg, stop, peer.to_string(), permit, ws_cfg, pumps).await;
+                    })
+                }
                 Conn::Unix(s) => conns.spawn(async move {
                     serve_stream(s, conn_cfg, stop, "unix".into(), permit).await;
                 }),
@@ -548,6 +603,21 @@ impl Server {
         }
         ctx.processes.shutdown().await;
         ctx.supervisors.shutdown(config.shutdown_grace).await;
+        // Every inner side is closed now. Let the pumps send what is left and close.
+        let mut pumps = std::mem::take(&mut *lock(&pumps));
+        let closing = config.ws.close_grace + Duration::from_secs(2);
+        if tokio::time::timeout(closing, async {
+            while pumps.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            warn!(
+                connections = pumps.len(),
+                "WebSocket connections did not close in time; dropping them"
+            );
+            pumps.shutdown().await;
+        }
         if let ListenAddr::Unix(path) = &config.listen {
             match std::fs::remove_file(path) {
                 Ok(()) => {}
@@ -604,6 +674,72 @@ pub struct ConnConfig {
     pub supervisor: Arc<SupervisorConfig>,
     /// For `forward.listen` / `forward.accept` connections.
     pub forwards: Arc<ForwardService>,
+    /// Set to `true` once the connection has authenticated (the WebSocket pump reads it).
+    pub authenticated: Option<Arc<AtomicBool>>,
+}
+
+/// The pumps of the WebSocket connections of one [`Server`].
+type Pumps = Arc<Mutex<JoinSet<()>>>;
+
+fn lock(pumps: &Pumps) -> std::sync::MutexGuard<'_, JoinSet<()>> {
+    pumps
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Serve an accepted WebSocket connection: answer the upgrade inside the connection's
+/// pre-auth place, then serve the inner end of a socket pair like any other connection while
+/// a pump carries its bytes ([`crate::ws`]).
+async fn serve_ws(
+    tcp: TcpStream,
+    mut cfg: ConnConfig,
+    mut stop: watch::Receiver<bool>,
+    peer: String,
+    mut slot: ConnSlot,
+    ws_cfg: WsConfig,
+    pumps: Pumps,
+) {
+    let upgrade = async {
+        match &mut slot {
+            ConnSlot::AfterAuth { ticket, .. } => {
+                ticket.run(ws_cfg.handshake_timeout, ws::accept(tcp)).await
+            }
+            ConnSlot::Held(_) => tokio::time::timeout(ws_cfg.handshake_timeout, ws::accept(tcp))
+                .await
+                .map_err(|_| PendingEnd::TimedOut),
+        }
+    };
+    let upgraded = tokio::select! {
+        biased;
+        _ = stop.wait_for(|s| *s) => return,
+        u = upgrade => u,
+    };
+    let socket = match upgraded {
+        Ok(Ok(socket)) => socket,
+        Ok(Err(e)) => {
+            cfg.refusals
+                .warn(&peer, &format!("WebSocket upgrade refused ({e}); closed"));
+            return;
+        }
+        Err(end) => {
+            cfg.refusals.warn(
+                &peer,
+                &format!("connection dropped before its WebSocket upgrade ({end:?})"),
+            );
+            return;
+        }
+    };
+    let (inner, outer) = match UnixStream::pair() {
+        Ok(pair) => pair,
+        Err(e) => {
+            warn!(%peer, error = %e, "no socket pair for a WebSocket connection");
+            return;
+        }
+    };
+    let authenticated = Arc::new(AtomicBool::new(false));
+    cfg.authenticated = Some(Arc::clone(&authenticated));
+    lock(&pumps).spawn(ws::pump(socket, outer, ws_cfg, authenticated, peer.clone()));
+    serve_stream(inner, cfg, stop, peer, slot).await;
 }
 
 /// A connection's claim on [`ServerConfig::max_connections`].
@@ -640,6 +776,7 @@ pub async fn serve_stream<S>(
         ctx,
         supervisor,
         forwards,
+        authenticated,
     } = cfg;
     debug!(%peer, "connection opened");
     let mut slot = slot;
@@ -659,7 +796,12 @@ pub async fn serve_stream<S>(
             },
         };
         match verdict {
-            Ok(Ok(())) => debug!(%peer, "connection authenticated"),
+            Ok(Ok(())) => {
+                if let Some(flag) = &authenticated {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                debug!(%peer, "connection authenticated");
+            }
             Ok(Err(why)) => {
                 refusals.warn(
                     &peer,
