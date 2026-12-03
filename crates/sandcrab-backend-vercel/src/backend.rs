@@ -748,6 +748,16 @@ impl RuntimeBackend for VercelBackend {
         let crabd = self.crabd_bytes().await?;
         let client = &self.shared.client;
 
+        // Windows in which a sandbox exists at the provider and nothing here tracks it
+        // (review L2): this future dropped while the create is in flight; a 5xx answer to a
+        // create that went through; and `Shared::remove` when both stop and delete fail. None
+        // of them leaks for good, because the create request itself carries the name
+        // (`sc-<instance>-<id>`) and the instance tag: whatever exists is found by
+        // `reap_orphans` at the next start of a server on this state directory, and until
+        // then the provider stops it at the session timeout (TTL + `TIMEOUT_MARGIN`). The
+        // cost is bounded spend, never an unbounded or unfindable sandbox. A reap while the
+        // server runs would close the windows sooner; it has to know the creates in flight
+        // first (ROADMAP).
         let started = Instant::now();
         let created = match client.create(&plan.create).await {
             Ok(created) => created,
