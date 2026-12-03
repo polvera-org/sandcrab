@@ -112,25 +112,37 @@ jobs:
     env:
       SANDCRAB_CRABD: ${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/crabd
     steps:
-      # KVM on standard hosted Linux runners works but is not a documented guarantee: fail fast
-      # with a clear message instead of failing deep inside a test.
+      # KVM on standard hosted Linux runners works but is not a documented guarantee. The nightly
+      # run skips the job with a warning on a runner without it; a dispatched run fails fast with a
+      # clear message instead of failing deep inside a test.
       - name: Enable /dev/kvm
+        id: kvm
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
             | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           if ! test -r /dev/kvm || ! test -w /dev/kvm; then
-            echo "::error title=No KVM::/dev/kvm is missing or not read-writable on this runner; Firecracker e2e cannot run here."
             ls -l /dev/kvm || true
+            # The nightly run lands on whatever hosted runner is free; one without KVM is not a
+            # failure of the code. A run that asked for Firecracker by name still fails.
+            if [ "${{ github.event_name }}" = schedule ]; then
+              echo "::warning title=No KVM::/dev/kvm is missing on this runner; Firecracker e2e skipped tonight."
+              echo ok=false >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error title=No KVM::/dev/kvm is missing or not read-writable on this runner; Firecracker e2e cannot run here."
             exit 1
           fi
+          echo ok=true >> "$GITHUB_OUTPUT"
           ls -l /dev/kvm
           grep -cE 'vmx|svm' /proc/cpuinfo
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.kvm.outputs.ok == 'true'
         with:
           persist-credentials: false
       - name: Free disk space
+        if: steps.kvm.outputs.ok == 'true'
         run: |
           df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
@@ -138,6 +150,7 @@ jobs:
       # rustup ships on GitHub-hosted runners; `rustup toolchain install` with no argument installs
       # what rust-toolchain.toml pins (stable + rustfmt + clippy).
       - name: Install Rust toolchain
+        if: steps.kvm.outputs.ok == 'true'
         run: |
           rustup toolchain install && rustc --version
           rustup target add x86_64-unknown-linux-musl
@@ -145,43 +158,49 @@ jobs:
       # pipeline then uses its helper-container strategy (Docker), else fakeroot. nftables + iproute2:
       # scripts/fc-net-setup.sh.
       - name: Install system tools
+        if: steps.kvm.outputs.ok == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools e2fsprogs fakeroot nftables iproute2
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.kvm.outputs.ok == 'true'
         with:
           shared-key: e2e-firecracker
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build static crabd
+        if: steps.kvm.outputs.ok == 'true'
         id: crabd
         run: scripts/build-crabd.sh x86_64
       # Rootfs images are built from these on first spawn (cached in ~/.sandcrab/cache).
       - name: Build + pin template images
+        if: steps.kvm.outputs.ok == 'true'
         id: templates
         run: templates/build.sh base python-dev ts-dev
       # Same as scripts/fetch-artifacts.sh, but in the dev profile so it shares the test build.
       # Downloads + SHA-256-verifies the pinned kernel and firecracker into ~/.sandcrab/cache.
       - name: Fetch pinned Firecracker artifacts
+        if: steps.kvm.outputs.ok == 'true'
         id: artifacts
         run: cargo run --locked -p sandcrab-backend-firecracker --bin sandcrab-fc-fetch
       # Tap pool + `inet sandcrab` nftables table for the `unrestricted` tests. Passwordless sudo
       # is available on hosted runners; the runner is ephemeral, so no --persist / --uninstall.
       - name: Tap pool + egress policy
+        if: steps.kvm.outputs.ok == 'true'
         id: net
         run: sudo scripts/fc-net-setup.sh --user "$USER" --count 8
 
       - name: firecracker artifacts fetch test
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.kvm.outputs.ok == 'true' }}
         run: >-
           cargo test --locked -p sandcrab-backend-firecracker --lib --
           --ignored --exact artifacts::tests::fetch_real_artifacts
       - name: sandcrab-backend-firecracker firecracker_kvm
-        if: ${{ !cancelled() && steps.crabd.outcome == 'success' && steps.templates.outcome == 'success' && steps.artifacts.outcome == 'success' && steps.net.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.kvm.outputs.ok == 'true' && steps.crabd.outcome == 'success' && steps.templates.outcome == 'success' && steps.artifacts.outcome == 'success' && steps.net.outcome == 'success' }}
         run: >-
           cargo test --locked -p sandcrab-backend-firecracker --test firecracker_kvm --
           --ignored --nocapture --test-threads=1
       - name: sandcrab-sdk e2e suite (firecracker)
-        if: ${{ !cancelled() && steps.crabd.outcome == 'success' && steps.templates.outcome == 'success' && steps.artifacts.outcome == 'success' && steps.net.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.kvm.outputs.ok == 'true' && steps.crabd.outcome == 'success' && steps.templates.outcome == 'success' && steps.artifacts.outcome == 'success' && steps.net.outcome == 'success' }}
         env:
           SANDCRAB_E2E_BACKEND: firecracker
         run: >-
@@ -191,7 +210,7 @@ jobs:
       # crabd's vsock listener over the host's vsock_loopback transport. The module may not ship
       # with the runner's kernel: skip (with a notice) rather than fail when it cannot be loaded.
       - name: sandcrab-guest vsock loopback
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.kvm.outputs.ok == 'true' }}
         run: |
           if ! sudo modprobe vsock_loopback; then
             echo "::notice title=vsock_loopback unavailable::kernel module not loadable on this runner; skipping sandcrab-guest vsock test"
