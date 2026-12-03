@@ -10,8 +10,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use sandcrab_core::{
-    AsyncStream, BackendKind, ForwardTarget, PublishedPort, Result, SandboxError, SandboxId,
-    SandboxInfo, TimingMarks,
+    AsyncStream, BackendKind, DestroyOptions, ForwardTarget, PublishedPort, Result, SandboxError,
+    SandboxId, SandboxInfo, SyncOutOptions, SyncReport, TimingMarks,
 };
 use sandcrab_protocol::{
     BashParams, BashResult, DownloadParams, DownloadResult, FileDeleteParams, FileDeleteResult,
@@ -35,6 +35,39 @@ use crate::process::{ExecOutput, OutputStream, Process, ProcessSpec};
 pub struct Sandbox {
     inner: sandcrab_core::Sandbox,
     detached: bool,
+    hooks: BackendHooks,
+}
+
+/// What a backend must hear from the SDK, because core does not tell it. One field per
+/// backend that needs it; empty for the others.
+#[derive(Clone, Default)]
+pub(crate) struct BackendHooks {
+    /// The provider session must be extended before a TTL is.
+    #[cfg(feature = "vercel")]
+    pub(crate) vercel: Option<sandcrab_backend_vercel::VercelBackend>,
+}
+
+impl BackendHooks {
+    /// Change the TTL of `sandbox`: the backend first, where it has a lifetime of its own to
+    /// extend, then the manager. When the backend refuses, the old TTL stays.
+    // Without a backend that has a hook, nothing here awaits.
+    #[allow(clippy::unused_async)]
+    pub(crate) async fn set_ttl(
+        &self,
+        sandbox: &sandcrab_core::Sandbox,
+        ttl: Option<Duration>,
+    ) -> Result<()> {
+        // A zero TTL is core's to refuse, and a destroyed sandbox core's to report, before
+        // the backend is asked for anything.
+        if ttl.is_some_and(|d| d.is_zero()) || sandbox.is_destroyed() {
+            return sandbox.set_ttl(ttl);
+        }
+        #[cfg(feature = "vercel")]
+        if let Some(vercel) = &self.vercel {
+            vercel.set_ttl(sandbox.id(), ttl).await?;
+        }
+        sandbox.set_ttl(ttl)
+    }
 }
 
 impl std::fmt::Debug for Sandbox {
@@ -69,6 +102,7 @@ impl Sandbox {
         Self {
             inner,
             detached: false,
+            hooks: BackendHooks::default(),
         }
     }
 
@@ -77,7 +111,13 @@ impl Sandbox {
         Self {
             inner,
             detached: true,
+            hooks: BackendHooks::default(),
         }
+    }
+
+    pub(crate) fn with_hooks(mut self, hooks: BackendHooks) -> Self {
+        self.hooks = hooks;
+        self
     }
 
     #[must_use]
@@ -146,8 +186,25 @@ impl Sandbox {
 
     /// Change the time-to-live: the sandbox now expires `ttl` from now (`None`: never). A
     /// long run renews its TTL this way.
-    pub fn set_ttl(&self, ttl: Option<Duration>) -> Result<()> {
-        self.inner.set_ttl(ttl)
+    ///
+    /// On the vercel backend the provider session is extended first, which is a call to the
+    /// provider: `None` is refused there (a session cannot be unbounded), as is a TTL past
+    /// the session limit, and the old TTL then stays. Do not change the TTL of such a sandbox
+    /// through [`Self::core`]: the provider would stop it at the old time.
+    pub async fn set_ttl(&self, ttl: Option<Duration>) -> Result<()> {
+        self.hooks.set_ttl(&self.inner, ttl).await
+    }
+
+    // ---- synced mounts -------------------------------------------------------------
+
+    /// Copy read-write synced mounts back to their host directories, now, and keep running.
+    /// Synced mounts exist on a backend without live mounts (vercel; Firecracker copies its
+    /// workspaces itself, at destroy only). The report lists each mount: one that failed or
+    /// whose host tree changed (a conflict) leaves its host directory untouched and does not
+    /// undo another's commit; [`SyncReport::into_result`] turns any into an error. One sync
+    /// per sandbox at a time. A sandbox without synced mounts answers an empty report.
+    pub async fn sync_out(&self, options: SyncOutOptions) -> Result<SyncReport> {
+        self.inner.sync_out(options).await
     }
 
     // ---- processes -----------------------------------------------------------------
@@ -235,9 +292,23 @@ impl Sandbox {
         tool_definitions()
     }
 
-    /// Tear down (idempotent); returns the final timing marks.
+    /// Tear down (idempotent); returns the final timing marks. Read-write synced mounts are
+    /// copied back first: [`Self::destroy_with`] with the default options.
     pub async fn destroy(self) -> Result<TimingMarks> {
-        self.inner.destroy().await
+        self.destroy_with(DestroyOptions::default()).await
+    }
+
+    /// Tear down (idempotent) with a choice about the synced mounts. With
+    /// [`sandcrab_core::DestroySync::Required`], the default, every read-write synced mount
+    /// is copied back first; if one cannot be, the destroy fails with
+    /// [`SandboxError::SyncFailed`] and **the sandbox stays** until its TTL, because it
+    /// holds the only copy of the work ([`crate::Sandcrab::sandbox`] gives a handle to it
+    /// again). [`DestroyOptions::skip_sync`] destroys without copying anything back.
+    pub async fn destroy_with(mut self, options: DestroyOptions) -> Result<TimingMarks> {
+        let result = self.inner.destroy_with(options).await;
+        // A sandbox kept for its work is not destroyed again, in the background, on drop.
+        self.detached = result.is_err();
+        result
     }
 
     // ---- generic calls -------------------------------------------------------------

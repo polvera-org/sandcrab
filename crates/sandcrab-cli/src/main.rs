@@ -19,6 +19,8 @@ mod run;
 mod selftest;
 mod server;
 mod util;
+#[cfg(feature = "vercel")]
+mod vercel;
 mod workspace;
 
 use std::path::PathBuf;
@@ -39,6 +41,8 @@ use crate::args::{BackendArg, SpawnArgs, parse_backend};
                   Firecracker (`--backend firecracker`, Linux) is hardware isolated and needs a \
                   read-writable /dev/kvm. libkrun (`--backend libkrun`, Apple Silicon macOS and \
                   Linux) is hardware isolated and needs `sandcrab libkrun install`. \
+                  Vercel Sandbox (`--backend vercel`) runs each sandbox in a provider microVM \
+                  and copies mounts in and back; it needs `--vercel-config` and a provider token. \
                   `sandcrab doctor` checks every backend's prerequisites. A backend that cannot \
                   start is an error: sandcrab never falls back to another one."
 )]
@@ -63,7 +67,7 @@ pub struct Global {
     pub templates_dirs: Vec<PathBuf>,
 
     /// Runtime backend (explicit; no fallback): docker | firecracker (Linux builds) |
-    /// libkrun (macOS aarch64 and Linux builds).
+    /// libkrun (macOS aarch64 and Linux builds) | vercel.
     #[arg(long, global = true, env = "SANDCRAB_BACKEND", value_parser = parse_backend)]
     pub backend: Option<BackendArg>,
 
@@ -89,6 +93,19 @@ pub struct Global {
     #[arg(long, global = true)]
     pub libkrun_tsi: bool,
 
+    /// vercel backend: TOML file with the `[vercel]` table (team_id, project_id, token_file,
+    /// region, max_session_secs, crabd = "upload" with crabd_path and crabd_sha256,
+    /// `[vercel.images]`). Other tables in the file are not read, so a server config works.
+    /// Default: <state root>/vercel.toml. The token comes from `token_file` (mode 0600), else
+    /// SANDCRAB_VERCEL_TOKEN; never from a flag.
+    #[arg(
+        long,
+        global = true,
+        env = "SANDCRAB_VERCEL_CONFIG",
+        value_name = "FILE"
+    )]
+    pub vercel_config: Option<PathBuf>,
+
     /// Machine-readable JSON output.
     #[arg(long, global = true)]
     pub json: bool,
@@ -103,7 +120,9 @@ pub enum Commands {
     /// Check the host: crabd, Docker, template images + pins, Firecracker prerequisites
     /// (/dev/kvm, pinned artifacts, rootfs cache, tap pool), libkrun prerequisites (hypervisor,
     /// signed helper, pinned libraries, mke2fs, workspace case sensitivity; reaps orphaned
-    /// libkrun run dirs of dead processes), state dir.
+    /// libkrun run dirs of dead processes), the vercel backend when it is configured (config,
+    /// token and project with one list call to the provider, crabd pin, an image per
+    /// template), state dir.
     Doctor {
         /// Remove orphaned sandcrab containers — only this user's, for this state dir, whose
         /// sandcrab process is gone — and Firecracker run dirs of dead sandcrab processes,

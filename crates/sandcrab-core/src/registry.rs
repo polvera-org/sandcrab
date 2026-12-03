@@ -706,9 +706,14 @@ impl WorkspaceRegistry {
     }
 
     /// Bump the generation after an out-of-band change (e.g. a committed sync-back).
+    ///
+    /// A committed copy back swaps a `ManagedDir` for the staged tree, so its identity is
+    /// recorded again here, as it is when the lease ends: a sync-out on demand leaves the
+    /// sandbox running, and the host must be able to read what it just received.
     pub fn bump_generation(&self, r: &WorkspaceRef) -> Result<u64> {
         self.inner.with_db(true, |db| {
             let ws = find(db, r)?;
+            refresh_managed_identity(ws);
             touch(ws);
             Ok(ws.generation)
         })
@@ -1275,6 +1280,41 @@ mod tests {
         f.reg.register_host_dir("wrap", &outer_parent).unwrap();
         assert!(managed.root_identity.is_some());
         assert!(f.reg.get(&proj()).unwrap().root_identity.is_some());
+    }
+
+    /// A sync-out on demand commits by swapping a managed directory while the read-write
+    /// lease is still held. The host reads the workspace right after it.
+    #[test]
+    fn a_managed_dir_swapped_by_a_commit_is_readable_once_the_generation_is_bumped() {
+        let f = fixture();
+        let ws = f.reg.create("scratch").unwrap();
+        let scratch = WorkspaceRef::from("scratch");
+        f.reg.put_file(&scratch, "a.txt", b"old").unwrap();
+        let lease = f
+            .reg
+            .lease(&scratch, MountMode::ReadWrite, SandboxId::new())
+            .unwrap();
+
+        // What a commit does: the staged tree takes the directory's place.
+        let data = ws.backing.path().to_path_buf();
+        let staged = data.with_file_name("staged");
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("a.txt"), b"new").unwrap();
+        fs::rename(&data, data.with_file_name("old")).unwrap();
+        fs::rename(&staged, &data).unwrap();
+        assert_root_changed(f.reg.read_file(&scratch, "a.txt"), "read before the bump");
+
+        let before = f.reg.get(&scratch).unwrap().generation;
+        assert_eq!(f.reg.bump_generation(&scratch).unwrap(), before + 1);
+        assert_eq!(f.reg.read_file(&scratch, "a.txt").unwrap(), b"new");
+        drop(lease);
+        assert_eq!(f.reg.read_file(&scratch, "a.txt").unwrap(), b"new");
+
+        // A host directory is never re-recorded: a bump does not bless a swapped one.
+        fs::rename(&f.host, f.host.with_file_name("moved")).unwrap();
+        fs::create_dir(&f.host).unwrap();
+        f.reg.bump_generation(&proj()).unwrap();
+        assert_root_changed(f.reg.read_file(&proj(), "secret"), "host dir after a bump");
     }
 
     fn assert_root_changed<T: std::fmt::Debug>(r: Result<T>, what: &str) {

@@ -20,11 +20,15 @@ firecracker = ["dep:sandcrab-backend-firecracker"]
 # no link-time dependency. The dependency only exists on macOS aarch64 and Linux: elsewhere the
 # feature compiles to nothing (`--backend libkrun` is then a "not compiled in" error).
 libkrun = ["dep:sandcrab-backend-libkrun"]
+# Vercel Sandbox cloud backend (one provider microVM per sandbox; mounts are synced, never
+# live). Off by default, every target. Selected only with `.vercel(config)`: never a fallback.
+vercel = ["dep:sandcrab-backend-vercel"]
 
 [dependencies]
 sandcrab-core.workspace = true
 sandcrab-protocol.workspace = true
 sandcrab-backend-docker = { workspace = true, optional = true }
+sandcrab-backend-vercel = { workspace = true, optional = true }
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
@@ -43,6 +47,10 @@ sandcrab-backend-libkrun = { workspace = true, optional = true }
 
 [dev-dependencies]
 sandcrab-core = { workspace = true, features = ["test-util"] }
+# The fake provider and its in-process `crabd` guest, for `tests/vercel_fake.rs` (compiled
+# only with `--features vercel`).
+sandcrab-backend-vercel = { workspace = true, features = ["test-util"] }
+sha2.workspace = true
 tempfile.workspace = true
 
 [lints]

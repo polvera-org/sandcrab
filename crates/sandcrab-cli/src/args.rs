@@ -20,7 +20,13 @@ pub enum BackendArg {
         any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
     ))]
     Libkrun,
+    /// Vercel Sandbox: one provider microVM per sandbox, mounts synced; needs `--vercel-config`.
+    #[cfg(feature = "vercel")]
+    Vercel,
 }
+
+/// Is the vercel backend compiled into this binary?
+pub const VERCEL_COMPILED: bool = cfg!(feature = "vercel");
 
 /// Is the firecracker backend compiled into this binary?
 pub const FIRECRACKER_COMPILED: bool = cfg!(all(feature = "firecracker", target_os = "linux"));
@@ -40,6 +46,7 @@ pub fn compiled_backends() -> String {
         (cfg!(feature = "docker"), "docker"),
         (FIRECRACKER_COMPILED, "firecracker"),
         (LIBKRUN_COMPILED, "libkrun"),
+        (VERCEL_COMPILED, "vercel"),
     ]
     .into_iter()
     .filter_map(|(on, n)| on.then_some(n))
@@ -80,6 +87,14 @@ pub fn parse_backend(s: &str) -> Result<BackendArg, String> {
         "libkrun" | "krun" => Err(format!(
             "backend `{s}` is not compiled into this build (macOS aarch64 and Linux only, \
              cargo feature `libkrun`; available: {})",
+            compiled_backends()
+        )),
+        #[cfg(feature = "vercel")]
+        "vercel" => Ok(BackendArg::Vercel),
+        #[cfg(not(feature = "vercel"))]
+        "vercel" => Err(format!(
+            "backend `{s}` is not compiled into this build (cargo feature `vercel`; \
+             available: {})",
             compiled_backends()
         )),
         "cloud-hypervisor" => Err(format!(
@@ -193,6 +208,15 @@ pub struct SpawnArgs {
     /// Sandbox TTL in seconds (0 = none). Default 1800, or none with `--keep`.
     #[arg(long)]
     pub ttl: Option<u64>,
+
+    /// vCPUs, instead of the template's. The vercel backend takes 1 or an even number.
+    #[arg(long)]
+    pub vcpu: Option<u32>,
+
+    /// Memory in MiB, instead of the template's. The vercel backend takes exactly 2048 per
+    /// vCPU and refuses anything else.
+    #[arg(long, value_name = "MIB")]
+    pub memory_mb: Option<u64>,
 }
 
 impl SpawnArgs {
@@ -207,6 +231,8 @@ impl SpawnArgs {
         for p in &self.ports {
             c = c.port(*p);
         }
+        c.resources.vcpu = self.vcpu;
+        c.resources.memory_mb = self.memory_mb;
         c.ttl_secs = match self.ttl {
             Some(0) => None,
             Some(s) => Some(s),
@@ -283,6 +309,14 @@ mod tests {
             let e = parse_backend("libkrun").unwrap_err();
             assert!(e.contains("not compiled"), "{e}");
         }
+        if VERCEL_COMPILED {
+            #[cfg(feature = "vercel")]
+            assert_eq!(parse_backend("vercel").unwrap(), BackendArg::Vercel);
+            assert!(compiled_backends().contains("vercel"));
+        } else {
+            let e = parse_backend("vercel").unwrap_err();
+            assert!(e.contains("not compiled"), "{e}");
+        }
         let e = parse_backend("cloud-hypervisor").unwrap_err();
         assert!(e.contains("not compiled"), "{e}");
         assert!(parse_backend("qemu").unwrap_err().contains("unknown"));
@@ -356,6 +390,14 @@ mod tests {
         assert_eq!(c.network.unwrap().policy, NetworkPolicy::Unrestricted);
         assert_eq!(c.ttl_secs, Some(sandcrab_sdk::core::DEFAULT_TTL_SECS));
         assert_eq!(t.s.to_config(true).ttl_secs, None);
+        // The template's resources unless asked otherwise.
+        assert_eq!((c.resources.vcpu, c.resources.memory_mb), (None, None));
+        let t = T::try_parse_from(["t", "--vcpu", "2", "--memory-mb", "4096"]).unwrap();
+        let c = t.s.to_config(false);
+        assert_eq!(
+            (c.resources.vcpu, c.resources.memory_mb),
+            (Some(2), Some(4096))
+        );
 
         assert!(T::try_parse_from(["t", "-m", "bad"]).is_err());
         assert!(T::try_parse_from(["t", "-e", "NOEQ"]).is_err());

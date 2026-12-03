@@ -92,6 +92,9 @@ pub fn backend_builder(g: &Global) -> anyhow::Result<(SandcrabBuilder, Vec<PathB
     if g.libkrun_tsi && !is_libkrun(backend) {
         bail!("--libkrun-tsi only applies to --backend libkrun");
     }
+    if g.vercel_config.is_some() && !is_vercel(backend) {
+        bail!("--vercel-config only applies to --backend vercel");
+    }
     let mut builder = Sandcrab::builder();
     #[allow(unused_mut)]
     let mut dirs = Vec::new();
@@ -132,6 +135,13 @@ pub fn backend_builder(g: &Global) -> anyhow::Result<(SandcrabBuilder, Vec<PathB
             dirs.push(config.run_dir.clone());
             builder = builder.libkrun(config);
         }
+        #[cfg(feature = "vercel")]
+        BackendArg::Vercel => {
+            // The `[vercel]` table, loaded and validated here so a wrong file is named.
+            // The token is loaded at build; nothing calls the provider before a spawn.
+            let (config, _) = crate::vercel::config(g)?;
+            builder = builder.vercel(config);
+        }
     }
     Ok((builder, dirs))
 }
@@ -148,6 +158,17 @@ pub fn backend_name(b: BackendArg) -> &'static str {
             any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
         ))]
         BackendArg::Libkrun => "libkrun",
+        #[cfg(feature = "vercel")]
+        BackendArg::Vercel => "vercel",
+    }
+}
+
+#[allow(clippy::unnecessary_wraps, unreachable_patterns)]
+fn is_vercel(b: BackendArg) -> bool {
+    match b {
+        #[cfg(feature = "vercel")]
+        BackendArg::Vercel => true,
+        _ => false,
     }
 }
 

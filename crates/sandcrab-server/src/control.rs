@@ -645,6 +645,7 @@ async fn set_ttl(
     shared
         .sandcrab
         .set_ttl(sid, ttl)
+        .await
         .map_err(|e| map_err(e, ""))?;
     info_of(shared, peer, &p.sandbox_id).await
 }

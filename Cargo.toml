@@ -34,6 +34,7 @@ sandcrab-backend-docker = { path = "crates/sandcrab-backend-docker" }
 sandcrab-rootfs = { path = "crates/sandcrab-rootfs" }
 sandcrab-backend-firecracker = { path = "crates/sandcrab-backend-firecracker" }
 sandcrab-backend-libkrun = { path = "crates/sandcrab-backend-libkrun" }
+sandcrab-backend-vercel = { path = "crates/sandcrab-backend-vercel" }
 sandcrab-sdk = { path = "crates/sandcrab-sdk" }
 sandcrab-server = { path = "crates/sandcrab-server", default-features = false }
 

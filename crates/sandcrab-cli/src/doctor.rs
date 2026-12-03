@@ -524,6 +524,14 @@ pub async fn doctor(
         Status::Info,
         "libkrun: not compiled into this build (macOS aarch64 and Linux only)",
     );
+    #[cfg(feature = "vercel")]
+    crate::vercel::doctor(g, &mut r).await;
+    #[cfg(not(feature = "vercel"))]
+    r.add(
+        "vercel",
+        Status::Info,
+        "vercel: not compiled into this build (cargo feature `vercel`)",
+    );
     state_dir(g, &mut r, fix);
     if let Some((g, c)) = &server {
         server_checks(g, c, &mut r);

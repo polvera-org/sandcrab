@@ -195,7 +195,7 @@ steps:
     title: "sandcrab-sdk feature vercel and .vercel(config), Sandbox::sync_out and destroy_with; CLI --backend vercel, doctor checks (token, project, images); crabagent passes the feature through"
     depends_on: [vercel-backend]
     artifacts: [crates/sandcrab-sdk/src, crates/sandcrab-sdk/Cargo.toml, crates/sandcrab-cli/src, crates/sandcrab-cli/Cargo.toml, crates/sandcrab-agent/Cargo.toml]
-    status: todo
+    status: done
     notes: >-
       Acceptance: the SDK's backend-neutral suite passes on the fake provider; no code path picks a backend the
       caller did not name; doctor reports a missing token and a missing image by name. Verify: cargo test
