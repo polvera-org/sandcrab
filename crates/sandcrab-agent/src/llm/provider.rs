@@ -1,21 +1,25 @@
 //! Provider selection: which wire API, which base URL, which credential, which model.
 //!
-//! Two wire APIs are implemented, each behind [`LlmClient`]: the Anthropic Messages API
-//! ([`super::anthropic`]) and OpenAI-compatible Chat Completions ([`super::openai_chat`]).
-//! A named preset (`opencode`) is a wire API plus defaults. Nothing here is a fallback:
-//! the provider is named, or inferred from the single key that is set, and the choice is
-//! printed.
+//! Three wire APIs are implemented, each behind [`LlmClient`]: the Anthropic Messages API
+//! ([`super::anthropic`]), OpenAI-compatible Chat Completions ([`super::openai_chat`]) and
+//! the OpenAI Responses API ([`super::openai_responses`]). A named preset (`opencode`,
+//! `openai`) is a wire API plus defaults. Nothing here is a fallback: the provider is
+//! named, or inferred from the single key that is set, and the choice is printed.
 //!
-//! Credentials go through [`TokenSource`], so a client never holds a bare string and a
-//! later source that refreshes (an OAuth login) plugs in without touching the clients'
-//! callers or the engine.
+//! Credentials go through [`TokenSource`], so a client never holds a bare string, and a
+//! source that refreshes ([`super::codex_auth::CodexAuth`]) plugs in without touching the
+//! clients' callers or the engine.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use super::anthropic::{self, AnthropicClient, AnthropicConfig};
+use super::codex_auth::{self, CodexAuth};
 use super::openai_chat::{OpenAiChatClient, OpenAiChatConfig};
+use super::openai_responses::request::Instructions;
+use super::openai_responses::{OpenAiResponsesClient, OpenAiResponsesConfig};
 use super::{LlmClient, LlmError};
 
 pub const PROVIDER_ENV: &str = "CRABAGENT_PROVIDER";
@@ -24,6 +28,8 @@ pub const API_KEY_ENV_ENV: &str = "CRABAGENT_API_KEY_ENV";
 pub const MODEL_ENV: &str = "CRABAGENT_MODEL";
 pub const ECHO_REASONING_ENV: &str = "CRABAGENT_ECHO_REASONING";
 pub const CACHE_CONTROL_ENV: &str = "CRABAGENT_CACHE_CONTROL";
+pub const WIRE_API_ENV: &str = "CRABAGENT_WIRE_API";
+pub const REASONING_SUMMARY_ENV: &str = "CRABAGENT_REASONING_SUMMARY";
 
 pub const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 pub const OPENCODE_KEY_ENV: &str = "OPENCODE_API_KEY";
@@ -37,6 +43,22 @@ pub const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 
 /// OpenRouter, OpenAI Chat Completions.
 pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+
+/// The OpenAI API, Responses (`<base>/responses`).
+pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+/// The ChatGPT-backed endpoint the Codex CLI calls with a ChatGPT sign-in (Responses).
+pub const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
+
+/// The flag that allows `--provider codex`.
+pub const CODEX_OPT_IN_FLAG: &str = "--allow-codex-token-reuse";
+/// Why `--provider codex` needs [`CODEX_OPT_IN_FLAG`]: the finding of the terms research
+/// (`docs/design/agent-providers.md`), in one paragraph.
+pub const CODEX_TERMS_FINDING: &str = "OpenAI's published terms do not allow it: the route \
+they offer to other clients is Sign in with ChatGPT with the client's own registration \
+(tokens obtained \"only through OpenAI's supported sign-in flow\", no impersonating \
+\"another application\", and \"do not point it at ChatGPT's backend-api endpoints\"), and \
+the Terms of Use forbid circumventing restrictions. The account holder risks rate limits, \
+suspension or loss of the ChatGPT account";
 
 const REDACTED: &str = "<redacted>";
 
@@ -82,6 +104,19 @@ pub trait TokenSource: Send + Sync + std::fmt::Debug {
 
     /// Where the credential comes from, for messages (`$OPENCODE_API_KEY`). Never the value.
     fn origin(&self) -> String;
+
+    /// Request headers that belong to the credential handed out last and are not secret
+    /// (an account id). Read after [`TokenSource::token`].
+    fn headers(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// The server answered 401 to `rejected`. `Ok(true)`: another credential is available
+    /// now (it was refreshed), so the request is worth one more attempt. A fixed key has
+    /// nothing to renew.
+    async fn renew_rejected(&self, _rejected: &Secret) -> Result<bool, LlmError> {
+        Ok(false)
+    }
 }
 
 /// A fixed API key.
@@ -117,6 +152,27 @@ impl TokenSource for StaticKey {
 pub enum WireApi {
     AnthropicMessages,
     OpenAiChat,
+    OpenAiResponses,
+}
+
+impl WireApi {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AnthropicMessages => "messages",
+            Self::OpenAiChat => "chat",
+            Self::OpenAiResponses => "responses",
+        }
+    }
+}
+
+/// A `--wire-api` value: which API an `openai-compatible` server is spoken to in.
+pub fn parse_wire_api(s: &str) -> Result<WireApi, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "chat" | "chat-completions" | "chat_completions" => Ok(WireApi::OpenAiChat),
+        "responses" => Ok(WireApi::OpenAiResponses),
+        other => Err(format!("unknown wire API `{other}` (chat|responses)")),
+    }
 }
 
 /// A `--provider` value.
@@ -130,6 +186,11 @@ pub enum ProviderArg {
     Opencode,
     /// OpenRouter: OpenAI-compatible, with its base URL and key variable; needs a model.
     Openrouter,
+    /// The OpenAI API over Responses, with a static API key; needs a model.
+    Openai,
+    /// The ChatGPT-backed Responses endpoint with the sign-in the Codex CLI stored. Only
+    /// behind [`CODEX_OPT_IN_FLAG`].
+    Codex,
 }
 
 /// The hosted providers a lone key can select, with the variable that selects each.
@@ -139,7 +200,7 @@ const HOSTED: [(ProviderArg, &str); 3] = [
     (ProviderArg::Openrouter, OPENROUTER_KEY_ENV),
 ];
 
-const PROVIDER_NAMES: &str = "anthropic|openai-compatible|opencode|openrouter";
+const PROVIDER_NAMES: &str = "anthropic|openai-compatible|opencode|openrouter|openai|codex";
 
 impl ProviderArg {
     #[must_use]
@@ -149,14 +210,19 @@ impl ProviderArg {
             Self::OpenAiCompatible => "openai-compatible",
             Self::Opencode => "opencode",
             Self::Openrouter => "openrouter",
+            Self::Openai => "openai",
+            Self::Codex => "codex",
         }
     }
 
+    /// The wire API the provider speaks (for `openai-compatible`: unless `--wire-api` says
+    /// otherwise).
     #[must_use]
     pub fn wire(self) -> WireApi {
         match self {
             Self::Anthropic => WireApi::AnthropicMessages,
             Self::OpenAiCompatible | Self::Opencode | Self::Openrouter => WireApi::OpenAiChat,
+            Self::Openai | Self::Codex => WireApi::OpenAiResponses,
         }
     }
 
@@ -165,7 +231,8 @@ impl ProviderArg {
     pub fn default_key_env(self) -> &'static str {
         match self {
             Self::Anthropic => ANTHROPIC_KEY_ENV,
-            Self::OpenAiCompatible => OPENAI_KEY_ENV,
+            // `codex` reads no key at all (see `key_required`).
+            Self::OpenAiCompatible | Self::Openai | Self::Codex => OPENAI_KEY_ENV,
             Self::Opencode => OPENCODE_KEY_ENV,
             Self::Openrouter => OPENROUTER_KEY_ENV,
         }
@@ -178,6 +245,8 @@ impl ProviderArg {
             Self::OpenAiCompatible => None,
             Self::Opencode => Some(OPENCODE_BASE_URL),
             Self::Openrouter => Some(OPENROUTER_BASE_URL),
+            Self::Openai => Some(OPENAI_BASE_URL),
+            Self::Codex => Some(CODEX_BASE_URL),
         }
     }
 
@@ -185,21 +254,28 @@ impl ProviderArg {
     pub fn default_model(self) -> Option<&'static str> {
         match self {
             Self::Anthropic => Some(anthropic::DEFAULT_MODEL),
-            Self::OpenAiCompatible | Self::Opencode | Self::Openrouter => None,
+            Self::OpenAiCompatible
+            | Self::Opencode
+            | Self::Openrouter
+            | Self::Openai
+            | Self::Codex => None,
         }
     }
 
-    /// A local server may need no key; the hosted providers always do.
+    /// A local server may need no key and `codex` uses a stored sign-in; the other hosted
+    /// providers always need theirs.
     #[must_use]
     pub fn key_required(self) -> bool {
-        !matches!(self, Self::OpenAiCompatible)
+        !matches!(self, Self::OpenAiCompatible | Self::Codex)
     }
 }
 
 pub fn parse_provider(s: &str) -> Result<ProviderArg, String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "anthropic" => Ok(ProviderArg::Anthropic),
-        "openai-compatible" | "openai_compatible" | "openai" => Ok(ProviderArg::OpenAiCompatible),
+        "openai-compatible" | "openai_compatible" => Ok(ProviderArg::OpenAiCompatible),
+        "openai" => Ok(ProviderArg::Openai),
+        "codex" => Ok(ProviderArg::Codex),
         "opencode" => Ok(ProviderArg::Opencode),
         "openrouter" => Ok(ProviderArg::Openrouter),
         other => Err(format!("unknown provider `{other}` ({PROVIDER_NAMES})")),
@@ -213,18 +289,25 @@ pub struct ProviderRequest<'a> {
     pub base_url: Option<&'a str>,
     pub model: Option<&'a str>,
     pub api_key_env: Option<&'a str>,
+    /// `--wire-api`: only `openai-compatible` has a choice.
+    pub wire_api: Option<WireApi>,
+    /// [`CODEX_OPT_IN_FLAG`] was given.
+    pub allow_codex_token_reuse: bool,
 }
 
 /// A provider with every choice made.
 #[derive(Debug, Clone)]
 pub struct ResolvedProvider {
     pub provider: ProviderArg,
+    pub wire: WireApi,
     pub base_url: String,
     pub model: String,
     /// The variable the key was read from.
     pub key_env: String,
-    /// `None` only for `openai-compatible` without a key (a local server).
+    /// `None` only for `openai-compatible` without a key (a local server) and for `codex`.
     pub key: Option<Secret>,
+    /// `codex` only: the file the Codex CLI stored its sign-in in. Not read here.
+    pub codex_auth_file: Option<PathBuf>,
     /// The provider was not named: it follows from the one key that is set.
     pub inferred: bool,
 }
@@ -233,10 +316,18 @@ impl ResolvedProvider {
     /// One line for the start of a session. Never contains the key.
     #[must_use]
     pub fn notice(&self) -> String {
-        let key = if self.key.is_some() {
+        let key = if let Some(f) = &self.codex_auth_file {
+            format!("the Codex CLI's ChatGPT sign-in from {}", f.display())
+        } else if self.key.is_some() {
             format!("key from ${}", self.key_env)
         } else {
             "no key".to_owned()
+        };
+        // Said only where there is a choice.
+        let wire = if self.provider == ProviderArg::OpenAiCompatible {
+            format!(" ({} API)", self.wire.name())
+        } else {
+            String::new()
         };
         let why = if self.inferred {
             format!(" (chosen because only ${} is set)", self.key_env)
@@ -244,7 +335,7 @@ impl ResolvedProvider {
             String::new()
         };
         format!(
-            "provider {}{why}: {}, model {}, {key}",
+            "provider {}{wire}{why}: {}, model {}, {key}",
             self.provider.name(),
             self.base_url,
             self.model
@@ -258,7 +349,8 @@ impl ResolvedProvider {
 /// Precedence, each on its own: a flag, then its `CRABAGENT_*` variable, then the
 /// provider's default. Without a named provider: the one of `ANTHROPIC_API_KEY` /
 /// `OPENCODE_API_KEY` / `OPENROUTER_API_KEY` that is set; more than one set is an error,
-/// never a silent pick.
+/// never a silent pick. `openai` and `codex` are never inferred: `OPENAI_API_KEY` is set
+/// on many machines for other tools.
 pub fn resolve(
     req: &ProviderRequest<'_>,
     lookup: &dyn Fn(&str) -> Option<String>,
@@ -316,11 +408,58 @@ pub fn resolve(
         }
     };
 
+    let wire_named = match req.wire_api {
+        Some(w) => Some(w),
+        None => match get(WIRE_API_ENV) {
+            Some(v) => Some(parse_wire_api(&v).map_err(|e| format!("{WIRE_API_ENV}: {e}"))?),
+            None => None,
+        },
+    };
+    let wire = match wire_named {
+        Some(w) if provider == ProviderArg::OpenAiCompatible => w,
+        Some(w) if w != provider.wire() => {
+            return Err(format!(
+                "provider {} speaks the {} API only: --wire-api (or {WIRE_API_ENV}) is a choice \
+                 for --provider openai-compatible",
+                provider.name(),
+                provider.wire().name()
+            ));
+        }
+        _ => provider.wire(),
+    };
+
     let key_env_named = flag(req.api_key_env).or_else(|| get(API_KEY_ENV_ENV));
+    let mut codex_auth_file = None;
+    if provider == ProviderArg::Codex {
+        if !req.allow_codex_token_reuse {
+            return Err(format!(
+                "provider codex reuses the ChatGPT sign-in that the Codex CLI stored. \
+                 {CODEX_TERMS_FINDING}. To use it anyway, pass {CODEX_OPT_IN_FLAG}; otherwise \
+                 use --provider openai with an API key"
+            ));
+        }
+        if key_env_named.is_some() {
+            return Err(format!(
+                "provider codex reads the Codex CLI's sign-in, not a key variable: drop \
+                 --api-key-env / {API_KEY_ENV_ENV}"
+            ));
+        }
+        codex_auth_file = Some(codex_auth::auth_file(lookup).ok_or_else(|| {
+            format!(
+                "provider codex: neither {} nor HOME is set, so the Codex sign-in cannot be \
+                 found",
+                codex_auth::CODEX_HOME_ENV
+            )
+        })?);
+    }
     let key_env = key_env_named
         .clone()
         .unwrap_or_else(|| provider.default_key_env().to_owned());
-    let key = get(&key_env).map(Secret::new);
+    let key = if provider == ProviderArg::Codex {
+        None
+    } else {
+        get(&key_env).map(Secret::new)
+    };
     if key.is_none() && (provider.key_required() || key_env_named.is_some()) {
         return Err(format!(
             "{key_env} is not set (the key for provider {}): export it or put it in a .env file",
@@ -361,10 +500,12 @@ pub fn resolve(
 
     Ok(ResolvedProvider {
         provider,
+        wire,
         base_url,
         model,
         key_env,
         key,
+        codex_auth_file,
         inferred,
     })
 }
@@ -372,17 +513,19 @@ pub fn resolve(
 /// Request options that are not part of the provider choice.
 #[derive(Debug, Clone, Default)]
 pub struct ClientOptions {
-    /// `None`: the Anthropic client's default; not sent at all on the OpenAI-compatible path.
+    /// `None`: the Anthropic client's default; not sent at all on the OpenAI paths.
     pub max_tokens: Option<u32>,
     pub effort: Option<String>,
     /// Anthropic only: the server-side refusal fallback.
     pub fallback: bool,
-    /// OpenAI-compatible only: send stored reasoning back with assistant messages. `None`:
-    /// the provider's default ([`echo_reasoning_default`]).
+    /// OpenAI paths only: send stored reasoning back with assistant messages. `None`: the
+    /// default ([`echo_reasoning_default`] on Chat Completions; on on Responses).
     pub echo_reasoning: Option<bool>,
     /// OpenAI-compatible only: send `cache_control` breakpoints. `None`: the provider's
     /// default ([`cache_control_default`]).
     pub cache_control: Option<bool>,
+    /// Responses only: ask for reasoning summaries. `None`: on.
+    pub reasoning_summary: Option<bool>,
 }
 
 /// OpenRouter documents that reasoning must be passed back unchanged for tool-calling
@@ -404,7 +547,7 @@ pub fn build_client(
     p: &ResolvedProvider,
     opts: &ClientOptions,
 ) -> Result<Arc<dyn LlmClient>, LlmError> {
-    match p.provider.wire() {
+    match p.wire {
         WireApi::AnthropicMessages => {
             let key = p.key.as_ref().map_or("", Secret::expose);
             let mut cfg = AnthropicConfig::new(key, &p.model);
@@ -419,7 +562,49 @@ pub fn build_client(
         WireApi::OpenAiChat => Ok(Arc::new(OpenAiChatClient::new(openai_chat_config(
             p, opts,
         ))?)),
+        WireApi::OpenAiResponses => Ok(Arc::new(OpenAiResponsesClient::new(
+            openai_responses_config(p, opts)?,
+        )?)),
     }
+}
+
+/// The Responses client configuration of a resolved provider: the preset's defaults, then
+/// what the options say.
+pub fn openai_responses_config(
+    p: &ResolvedProvider,
+    opts: &ClientOptions,
+) -> Result<OpenAiResponsesConfig, LlmError> {
+    let mut cfg = OpenAiResponsesConfig::new(&p.base_url, &p.model);
+    cfg.provider = p.provider.name().to_owned();
+    cfg.token = match &p.codex_auth_file {
+        Some(file) => Some(Arc::new(CodexAuth::new(file)?) as Arc<dyn TokenSource>),
+        None => p.key.clone().map(|k| {
+            Arc::new(StaticKey::new(k, format!("${}", p.key_env))) as Arc<dyn TokenSource>
+        }),
+    };
+    cfg.effort.clone_from(&opts.effort);
+    cfg.echo_reasoning = opts.echo_reasoning.unwrap_or(true);
+    cfg.reasoning_summary = opts.reasoning_summary.unwrap_or(true);
+    cfg.max_output_tokens = opts.max_tokens;
+    // One id per session: the cache key, and on the ChatGPT-backed endpoint the session.
+    let session = uuid::Uuid::new_v4().to_string();
+    match p.provider {
+        ProviderArg::Openai => cfg.prompt_cache_key = Some(session),
+        ProviderArg::Codex => {
+            // What the Codex client sends there, under this client's own name: the prompt
+            // as a developer message, no output limit, the session in headers.
+            cfg.instructions = Instructions::DeveloperMessage;
+            cfg.max_output_tokens = None;
+            cfg.extra_headers = vec![
+                ("originator".to_owned(), "crabagent".to_owned()),
+                ("session-id".to_owned(), session.clone()),
+            ];
+            cfg.prompt_cache_key = Some(session);
+        }
+        // A compatible server is sent nothing it may not know.
+        _ => {}
+    }
+    Ok(cfg)
 }
 
 /// The Chat Completions client configuration of a resolved provider: the preset's defaults,
@@ -556,6 +741,7 @@ mod tests {
             base_url: Some("https://flag.example/v1"),
             model: Some("flag-model"),
             api_key_env: Some("MY_KEY"),
+            ..ProviderRequest::default()
         };
         let p = resolve(&r, &env(&vars)).unwrap();
         assert_eq!(p.base_url, "https://flag.example/v1");
@@ -569,6 +755,7 @@ mod tests {
             base_url: Some("http://127.0.0.1:1/v1"),
             model: Some("m"),
             api_key_env: Some("NOPE"),
+            ..ProviderRequest::default()
         };
         let e = resolve(&r, &env(&vars)).unwrap_err();
         assert!(e.contains("NOPE is not set"), "{e}");
@@ -606,7 +793,7 @@ mod tests {
             provider: Some(ProviderArg::OpenAiCompatible),
             base_url: Some("localhost:11434"),
             model: Some("m"),
-            api_key_env: None,
+            ..ProviderRequest::default()
         };
         assert!(resolve(&r, &none).unwrap_err().contains("http://"));
         // Hosted providers always need their key.
@@ -649,14 +836,14 @@ mod tests {
 
     #[test]
     fn preset_defaults_for_reasoning_and_cache_breakpoints() {
-        use ProviderArg::{Anthropic, OpenAiCompatible, Opencode, Openrouter};
+        use ProviderArg::{Anthropic, Codex, OpenAiCompatible, Openai, Opencode, Openrouter};
         assert!(echo_reasoning_default(Openrouter));
         assert!(cache_control_default(
             Openrouter,
             "anthropic/claude-haiku-5.5"
         ));
         assert!(!cache_control_default(Openrouter, "openai/gpt-5.4-nano"));
-        for p in [Anthropic, OpenAiCompatible, Opencode] {
+        for p in [Anthropic, OpenAiCompatible, Opencode, Openai, Codex] {
             assert!(!echo_reasoning_default(p), "{p:?}");
             assert!(
                 !cache_control_default(p, "anthropic/claude-haiku-5.5"),
@@ -703,13 +890,227 @@ mod tests {
             ProviderArg::OpenAiCompatible,
             ProviderArg::Opencode,
             ProviderArg::Openrouter,
+            ProviderArg::Openai,
+            ProviderArg::Codex,
         ] {
             assert_eq!(parse_provider(p.name()).unwrap(), p);
         }
+        // `openai` is the OpenAI API (Responses), no longer another name for a compatible
+        // Chat Completions server.
+        assert_eq!(parse_provider("OpenAI").unwrap(), ProviderArg::Openai);
         assert_eq!(
-            parse_provider("OpenAI").unwrap(),
+            parse_provider("openai_compatible").unwrap(),
             ProviderArg::OpenAiCompatible
         );
         assert!(parse_provider("rig").is_err());
+        assert_eq!(
+            parse_wire_api("Responses").unwrap(),
+            WireApi::OpenAiResponses
+        );
+        assert_eq!(parse_wire_api("chat").unwrap(), WireApi::OpenAiChat);
+        assert!(parse_wire_api("messages").is_err());
+    }
+
+    #[test]
+    fn openai_is_responses_with_a_key_and_is_never_inferred() {
+        let vars = [(OPENAI_KEY_ENV, KEY)];
+        // The key alone selects nothing: many machines have it for other tools.
+        let e = resolve(&req(None), &env(&vars)).unwrap_err();
+        assert!(e.contains("no API key"), "{e}");
+        let both = [(OPENAI_KEY_ENV, KEY), (ANTHROPIC_KEY_ENV, "sk-ant-x")];
+        let p = resolve(&req(None), &env(&both)).unwrap();
+        assert_eq!(p.provider, ProviderArg::Anthropic);
+
+        let e = resolve(&req(Some(ProviderArg::Openai)), &env(&vars)).unwrap_err();
+        assert!(e.contains("no default model"), "{e}");
+        let r = ProviderRequest {
+            provider: Some(ProviderArg::Openai),
+            model: Some("gpt-example"),
+            ..ProviderRequest::default()
+        };
+        let e = resolve(&r, &env(&[])).unwrap_err();
+        assert!(e.contains("OPENAI_API_KEY is not set"), "{e}");
+        let p = resolve(&r, &env(&vars)).unwrap();
+        assert_eq!(p.wire, WireApi::OpenAiResponses);
+        assert_eq!(p.base_url, OPENAI_BASE_URL);
+        assert!(p.codex_auth_file.is_none());
+        let n = p.notice();
+        assert!(
+            n.contains("provider openai:") && n.contains("key from $OPENAI_API_KEY"),
+            "{n}"
+        );
+        assert!(!format!("{p:?} {n}").contains(KEY));
+
+        let opts = ClientOptions {
+            max_tokens: Some(4096),
+            effort: Some("high".into()),
+            ..ClientOptions::default()
+        };
+        let cfg = openai_responses_config(&p, &opts).unwrap();
+        assert_eq!(cfg.provider, "openai");
+        assert_eq!(cfg.instructions, Instructions::Field);
+        assert!(cfg.echo_reasoning && cfg.reasoning_summary);
+        assert_eq!(cfg.max_output_tokens, Some(4096));
+        assert_eq!(cfg.effort.as_deref(), Some("high"));
+        assert!(cfg.prompt_cache_key.is_some() && cfg.extra_headers.is_empty());
+        assert!(!format!("{cfg:?}").contains(KEY));
+        let off = ClientOptions {
+            echo_reasoning: Some(false),
+            reasoning_summary: Some(false),
+            ..ClientOptions::default()
+        };
+        let cfg = openai_responses_config(&p, &off).unwrap();
+        assert!(!cfg.echo_reasoning && !cfg.reasoning_summary);
+
+        // The journal records this name and URL; a resume on another provider is refused.
+        let c = build_client(&p, &ClientOptions::default()).unwrap();
+        assert_eq!(c.provider().name, "openai");
+        assert_eq!(c.provider().base_url, OPENAI_BASE_URL);
+        assert_eq!(c.model(), "gpt-example");
+
+        // Its wire API is fixed.
+        let chat = ProviderRequest {
+            wire_api: Some(WireApi::OpenAiChat),
+            ..r
+        };
+        let e = resolve(&chat, &env(&vars)).unwrap_err();
+        assert!(e.contains("speaks the responses API only"), "{e}");
+        let same = ProviderRequest {
+            wire_api: Some(WireApi::OpenAiResponses),
+            ..r
+        };
+        assert!(resolve(&same, &env(&vars)).is_ok());
+    }
+
+    #[test]
+    fn a_compatible_server_can_be_spoken_to_in_responses() {
+        let r = ProviderRequest {
+            provider: Some(ProviderArg::OpenAiCompatible),
+            base_url: Some("http://127.0.0.1:8000/v1"),
+            model: Some("local"),
+            ..ProviderRequest::default()
+        };
+        let none = env(&[]);
+        let p = resolve(&r, &none).unwrap();
+        assert_eq!(p.wire, WireApi::OpenAiChat);
+        assert!(p.notice().contains("openai-compatible (chat API)"));
+
+        let responses = ProviderRequest {
+            wire_api: Some(WireApi::OpenAiResponses),
+            ..r
+        };
+        let p = resolve(&responses, &none).unwrap();
+        assert_eq!(p.wire, WireApi::OpenAiResponses);
+        assert!(p.notice().contains("openai-compatible (responses API)"));
+        assert!(p.key.is_none());
+        let cfg = openai_responses_config(&p, &ClientOptions::default()).unwrap();
+        // Nothing a compatible server may not know: no cache key, no extra header.
+        assert!(cfg.token.is_none() && cfg.prompt_cache_key.is_none());
+        assert!(cfg.extra_headers.is_empty());
+        let c = build_client(&p, &ClientOptions::default()).unwrap();
+        assert_eq!(c.provider().name, "openai-compatible");
+
+        // The variable works like the flag; the flag wins.
+        let vars = [(WIRE_API_ENV, "responses")];
+        assert_eq!(
+            resolve(&r, &env(&vars)).unwrap().wire,
+            WireApi::OpenAiResponses
+        );
+        let chat = ProviderRequest {
+            wire_api: Some(WireApi::OpenAiChat),
+            ..r
+        };
+        assert_eq!(
+            resolve(&chat, &env(&vars)).unwrap().wire,
+            WireApi::OpenAiChat
+        );
+        let e = resolve(&r, &env(&[(WIRE_API_ENV, "grpc")])).unwrap_err();
+        assert!(
+            e.contains("CRABAGENT_WIRE_API") && e.contains("chat|responses"),
+            "{e}"
+        );
+        // Not a choice for a provider with one wire API.
+        let anthropic = ProviderRequest {
+            provider: Some(ProviderArg::Anthropic),
+            wire_api: Some(WireApi::OpenAiResponses),
+            ..ProviderRequest::default()
+        };
+        let e = resolve(&anthropic, &env(&[(ANTHROPIC_KEY_ENV, "k")])).unwrap_err();
+        assert!(e.contains("speaks the messages API only"), "{e}");
+    }
+
+    #[test]
+    fn codex_needs_the_opt_in_and_reads_no_key() {
+        let vars = [("HOME", "/home/dev"), (OPENAI_KEY_ENV, KEY)];
+        let r = ProviderRequest {
+            provider: Some(ProviderArg::Codex),
+            model: Some("gpt-example"),
+            ..ProviderRequest::default()
+        };
+        // Without the flag: refused, with the finding and the way on.
+        let e = resolve(&r, &env(&vars)).unwrap_err();
+        assert!(
+            e.contains("published terms do not allow")
+                && e.contains(CODEX_OPT_IN_FLAG)
+                && e.contains("--provider openai"),
+            "{e}"
+        );
+        let allowed = ProviderRequest {
+            allow_codex_token_reuse: true,
+            ..r
+        };
+        let p = resolve(&allowed, &env(&vars)).unwrap();
+        assert_eq!(p.wire, WireApi::OpenAiResponses);
+        assert_eq!(p.base_url, CODEX_BASE_URL);
+        // The API key in the environment is not read on this path.
+        assert!(p.key.is_none());
+        assert_eq!(
+            p.codex_auth_file.as_deref(),
+            Some(std::path::Path::new("/home/dev/.codex/auth.json"))
+        );
+        let n = p.notice();
+        assert!(
+            n.contains("provider codex:") && n.contains("/home/dev/.codex/auth.json"),
+            "{n}"
+        );
+        let with_home = [
+            ("HOME", "/home/dev"),
+            (codex_auth::CODEX_HOME_ENV, "/srv/codex"),
+        ];
+        let p2 = resolve(&allowed, &env(&with_home)).unwrap();
+        assert_eq!(
+            p2.codex_auth_file.as_deref(),
+            Some(std::path::Path::new("/srv/codex/auth.json"))
+        );
+        assert!(resolve(&allowed, &env(&[])).unwrap_err().contains("HOME"));
+        let keyed = ProviderRequest {
+            api_key_env: Some("OPENAI_API_KEY"),
+            ..allowed
+        };
+        let e = resolve(&keyed, &env(&vars)).unwrap_err();
+        assert!(e.contains("not a key variable"), "{e}");
+
+        // Built without touching the file; what the preset sends is fixed here.
+        let opts = ClientOptions {
+            max_tokens: Some(4096),
+            ..ClientOptions::default()
+        };
+        let cfg = openai_responses_config(&p, &opts).unwrap();
+        assert_eq!(cfg.provider, "codex");
+        assert_eq!(cfg.instructions, Instructions::DeveloperMessage);
+        assert_eq!(cfg.max_output_tokens, None, "not a field of this endpoint");
+        let header = |name: &str| {
+            cfg.extra_headers
+                .iter()
+                .find(|(h, _)| h == name)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(header("originator").as_deref(), Some("crabagent"));
+        assert_eq!(header("session-id"), cfg.prompt_cache_key);
+        let origin = cfg.token.as_ref().unwrap().origin();
+        assert!(origin.contains("/home/dev/.codex/auth.json"), "{origin}");
+        let c = build_client(&p, &ClientOptions::default()).unwrap();
+        assert_eq!(c.provider().name, "codex");
+        assert_eq!(c.provider().base_url, CODEX_BASE_URL);
     }
 }

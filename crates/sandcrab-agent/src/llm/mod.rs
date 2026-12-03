@@ -6,8 +6,10 @@
 //! policy they share.
 
 pub mod anthropic;
+pub mod codex_auth;
 pub mod fake;
 pub mod openai_chat;
+pub mod openai_responses;
 pub mod provider;
 pub mod retry;
 pub mod sse;
