@@ -5,7 +5,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/polvera-org/sandcrab/main/scripts/install.sh | sh
 #
 # Environment:
-#   SANDCRAB_VERSION       release to install, e.g. 0.1.0 (default: the latest published release)
+#   SANDCRAB_VERSION       release to install, e.g. 0.2.0 (default: the latest published release)
 #   SANDCRAB_HOME          state dir (default: ~/.sandcrab); the release lands in $SANDCRAB_HOME/dist
 #   SANDCRAB_BIN_DIR       where to link sandcrab, crabagent and sandcrab-krun (default: ~/.local/bin)
 #   SANDCRAB_INSTALL_FROM  a local directory holding the archive and SHA256SUMS, instead of

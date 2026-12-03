@@ -64,19 +64,19 @@ Each archive is `sandcrab-<version>-<target>.tar.gz` with a `.sha256` next to it
 `scripts/fetch-libkrun.sh` and, on Linux, `scripts/fc-net-setup.sh`.
 
 The `publish` job then checks every `.sha256`, writes a combined `SHA256SUMS` and creates a
-**draft** release with generated notes. The tag must match the workspace version (`v0.1.0` ↔
-`0.1.0`), or the build fails.
+**draft** release with generated notes. The tag must match the workspace version (`v0.2.0` ↔
+`0.2.0`), or the build fails.
 
 To cut a release:
 
 1. Bump the workspace version in `Cargo.toml`, update `CHANGELOG.md`, merge to `main`.
-2. Tag and push: `git tag v0.1.0 && git push origin v0.1.0`.
+2. Tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
 3. Wait for the workflow, then open the draft on GitHub, check the assets and notes, and
    publish it by hand.
 
 Details:
 
-- A tag with a `-` in it (`v0.2.0-rc.1`) makes a **prerelease**.
+- A tag with a `-` in it (`v0.3.0-rc.1`) makes a **prerelease**.
 - Re-running the workflow updates a draft's assets. It refuses to touch a release that is
   already published.
 - **`workflow_dispatch`** builds the archives and uploads them as workflow artifacts (kept 14
@@ -89,7 +89,7 @@ Details:
 ```sh
 scripts/package-release.sh aarch64-apple-darwin --dry-run   # print the plan, build nothing
 scripts/package-release.sh aarch64-apple-darwin             # -> target/dist/
-scripts/package-release.sh x86_64-unknown-linux-gnu --out dist --expect-version 0.1.0
+scripts/package-release.sh x86_64-unknown-linux-gnu --out dist --expect-version 0.2.0
 ```
 
 It needs the rustup targets `<target>` and `<arch>-unknown-linux-musl`, and `musl-tools` on

@@ -9,7 +9,7 @@ Running the server: [docs/server.md](../../docs/server.md). Wire reference:
 [docs/protocol.md](../../docs/protocol.md#server-api-client--sandcrab-server).
 
 Until the package is on a registry, install the built tarball (`pnpm pack` in this directory, or
-the release artifact): `npm install ./sandcrab-sdk-0.1.0.tgz`.
+the release artifact): `npm install ./sandcrab-sdk-0.2.0.tgz`.
 
 ## Connect
 

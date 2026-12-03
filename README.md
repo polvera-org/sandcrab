@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/polvera-org/sandcrab/main/scripts/i
 
 [`scripts/install.sh`](scripts/install.sh) downloads the latest release for your architecture, verifies it against
 the release's `SHA256SUMS`, unpacks it under `~/.sandcrab/dist` and links the binaries into `~/.local/bin`. It needs
-no root. `SANDCRAB_VERSION=0.1.0` pins a version. The macOS binaries are ad-hoc signed, not notarized:
+no root. `SANDCRAB_VERSION=0.2.0` pins a version. The macOS binaries are ad-hoc signed, not notarized:
 they run when installed this way; an archive downloaded with a browser needs `xattr -dr com.apple.quarantine .` first.
 Host setup for each backend: [docs/hosting.md](docs/hosting.md).
 

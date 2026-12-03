@@ -1,6 +1,6 @@
 {
   "name": "@sandcrab/sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "TypeScript client for sandcrab-server: sandboxes, processes with exact argv and env, forwards.",
   "license": "Apache-2.0",
   "repository": {

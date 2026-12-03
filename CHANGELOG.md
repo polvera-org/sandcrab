@@ -4,25 +4,44 @@ All notable changes to Sandcrab. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-03
+
+Two tracks: the first cloud backend (Vercel Sandbox) with synced mounts, protocol 0.4 and server API 1.1; and
+`crabagent` grown from a test harness into a coding agent with several model providers, an Agent Client Protocol mode,
+MCP tools, cancellation that reaches the sandbox, sessions that resume, and context management.
+
 ### Breaking changes (upgrade notes)
+
+Stop every running `sandcrab`, `crabagent` and bench process before upgrading, then:
 
 - **Protocol 0.4.** Host and `crabd` must come from the same build: a 0.4 host refuses a 0.3 `crabd` and the other
   way round. Rebuild `crabd` (`scripts/build-crabd.sh`); microVM rootfs images are rebuilt on first use (their cache
   key includes the `crabd` digest). Template images carry no `crabd` and need no rebuild.
+- **Server API 1.1 is additive.** It only adds to 1.0: a 1.1 server serves 1.0 clients, and the TypeScript SDK 0.2.0
+  still works with a 1.0 server (without synced mounts).
 - **`Sandbox::set_ttl` and `Sandcrab::set_ttl` (Rust SDK) are `async`**: add `.await`. On the vercel backend the call
   extends the provider session before the new TTL counts.
 - **Struct literals of `WorkspaceMount`, `HostMount` and `BackendCapabilities`** need the new fields (`sync`,
-  `delivery`; `supports_sync`). The server API is not broken: 1.1 only adds to 1.0, and a 1.1 server serves 1.0 clients.
+  `delivery`; `supports_sync`).
+- **`crabagent --provider openai` is now the OpenAI API preset** (Responses API at `https://api.openai.com/v1`). It
+  used to be another spelling of `openai-compatible`; use `--provider openai-compatible --base-url ...` for any other
+  OpenAI-compatible server.
+- **`crabagent`'s `bash` stops everything it started when the command exits**, not only its process group: a
+  background or `setsid` child no longer outlives the call. Use `process_start` for programs that should stay.
+- **Session journal format 2.** Sessions written by 0.2.0 are refused by older `crabagent` builds; 0.2.0 still reads
+  format 1. The `--transcript` log is gone: the journal replaces it.
+- **Synced mounts on vercel are served to the server's own uid only**: run one `sandcrab server` per user.
 
-### Added
+### Cloud backend: Vercel Sandbox
 - **Vercel Sandbox backend** (`sandcrab-backend-vercel`, `--backend vercel`, SDK feature `vercel`, `backend = "vercel"`
   in the server config): the first cloud backend. One provider microVM per sandbox, driven by an owned REST client;
   the same `crabd` protocol over a WebSocket on the sandbox's public port, guarded by a 256-bit token per sandbox.
   Egress is denied in the create call; `egress_restricted` is enforced by the provider's domain allowlist (Rust SDK
   only). Orphans are reaped by name prefix. Reports `hardware_isolated: true`, `multi_tenant_safe: true`,
   `supports_host_dir_mounts: false`, `supports_sync: true`. Never a fallback. No forwards, no published ports and no
-  self-test in this version. **Verified in `crabd` upload mode only** (`crabd = "upload"` on the provider's managed
-  image; a spawn takes 5.8 to 8.2 s there); image mode is built but no image has been pushed yet. Guide:
+  self-test in this version. Verified live in both `crabd` modes: `upload` on the provider's managed image (a spawn
+  takes 5.8 to 8.2 s) and `image` (the default) with the `base` template pushed by `templates/push-vercel.sh` (2.6 to
+  3.8 s), both through a relay; the 2 s spawn target without a relay is not shown yet. Guide:
   [docs/cloud-vercel.md](docs/cloud-vercel.md); design as built:
   [docs/design/cloud-backend-vercel.md](docs/design/cloud-backend-vercel.md).
 - **Synced mounts.** A host folder is copied into the sandbox at spawn and copied back on demand and at destroy, on
@@ -34,6 +53,48 @@ All notable changes to Sandcrab. The format follows [Keep a Changelog](https://k
   directions are treated as hostile: traversal, absolute paths, hard links, special files, setuid bits and a symlinked
   parent are refused; long-name entries over the path limit, pax and GNU sparse entries are refused at the header;
   every byte counts against the limits before it is buffered.
+- `sandcrab doctor --backend vercel` (`vercel:*` checks: config, `crabd` pin, token, project, images, session limit)
+  and `--vercel-config`. A manual, approval-gated workflow for the live e2e (`e2e-vercel.yml`); the TypeScript SDK's
+  unit tests and its vercel e2e on a fake provider in CI.
+
+### Agent harness: crabagent
+- **Model providers** behind one `LlmClient` boundary, each an owned client (no provider SDK): the Anthropic Messages
+  API, OpenAI Chat Completions and the OpenAI Responses API. `--provider anthropic | openai-compatible | openrouter |
+  opencode | openai | codex`, presets with their own base URL and key variable, `--base-url`, `--api-key-env`,
+  `--wire-api responses`. `codex` (reuse of a ChatGPT sign-in) is refused unless `--allow-codex-token-reuse`. Recorded
+  OpenRouter streams are replayed in tests; reasoning details and server-reported cost are kept. Guide:
+  [docs/crabagent.md](docs/crabagent.md#model-providers); design: [docs/design/agent-providers.md](docs/design/agent-providers.md).
+- **A session engine** (`engine`): one task per session owns the history and the sandbox; operations in, ordered events
+  out; timing marks (`--timings`). `--rw` / `--ro` host mounts.
+- **Sessions that resume**: an append-only journal per session under `<state root>/agent/sessions/`, written every step,
+  so a killed process resumes mid-turn. `crabagent sessions`, `--resume <id>`, `--continue`; a resume runs in a new
+  sandbox with the stored mounts and refuses different ones unless `--override-mounts`. The provider is recorded; a
+  resume on another provider is refused. `AGENTS.md` / `CLAUDE.md` of mounted host directories are loaded into the
+  first user message.
+- **`crabagent acp`**: an Agent Client Protocol server on stdin / stdout, one sandbox per session (started in the
+  background), permission requests, modes and config options, the same provider selection as the command line. Every
+  way out is bounded at 8 s; a hidden `reap-on-exit` watcher removes the Docker sandboxes of a killed agent, and a new
+  `crabagent acp` removes what a predecessor left.
+- **MCP tools** from the host (streamable HTTP client), named and marked with the host's own names in ACP, bounded tool
+  definitions, never proxied. Interop is tested against the official TypeScript SDK server. MCP tools run from the
+  agent process on the host, not through `crabd` (a documented exception to invariant 2: they are the host's own tools,
+  reached with the host's token); every sandbox tool still goes through `crabd`.
+- **Cancellation reaches the sandbox**: a cancelled turn stops a running `bash` (SIGTERM, 500 ms, SIGKILL to its process
+  tree, through `crabd`'s process API) and returns its partial output; pending permission requests and MCP calls are
+  dropped (the MCP server is sent `notifications/cancelled`).
+- **Context management**: a context window per model family (`--context-window`), a meter from the provider's own
+  counts, result caps (96 KiB per tool result, a quarter of the window per round), automatic compaction at 80%
+  (`--compact-at`, `--context-reserve`) and `/compact`, with the user's own words kept by the harness; a "too long"
+  answer compacts and retries once. Per-prompt limits: `--max-turns`, `--max-retries`, `--max-wall-secs`,
+  `--max-turn-tokens`, `--max-turn-cost`, `--loop-limit`.
+- Review fixes ([docs/reviews/agent-harness-review.md](docs/reviews/agent-harness-review.md)): model clients follow no
+  redirect, bound what a server sends and redact Anthropic errors; a `.env` file cannot send an exported key to another
+  base URL; instruction files are opened below the verified directory without following links; a journal is resumed
+  under its lock and only a torn tail is cut; model failures are classified from status and error type.
+- Docker backend: owner labels carry the owner process's start time, so a reused pid no longer keeps an orphan;
+  `ReapScope::OwnerGone` removes the containers of one owner.
+
+### Protocol and server API
 - **Protocol 0.4**: the connection verbs `workspace.import` and `workspace.export`, the `hello` feature
   `workspace.sync` and `start_id`. `crabd serve --ws` (WebSocket listener, token required, pings), `crabd prepare`
   and `crabd seal` for cloud sandboxes.
@@ -47,9 +108,8 @@ All notable changes to Sandcrab. The format follows [Keep a Changelog](https://k
 - **TypeScript SDK on API 1.1**: synced mounts with `ignore`, `sandbox.sync()`, `destroy({ sync })`, `mountsLive` /
   `mountsSynced`, `SyncFailedError`, `ConnectionLostError` (code `SANDBOX_CONNECTION_LOST`). A 1.0 server is still
   served, without synced mounts.
-- `sandcrab doctor --backend vercel` (`vercel:*` checks: config, `crabd` pin, token, project, images, session limit)
-  and `--vercel-config`. A manual, approval-gated workflow for the live e2e (`e2e-vercel.yml`); the TypeScript SDK's
-  unit tests and its vercel e2e on a fake provider in CI.
+
+### Other
 - `scripts/install.sh`: installs a release on Linux (x86_64, arm64) and macOS arm64. Verifies the archive
   against the release's `SHA256SUMS` and `crabd` against `crabd.sha256`, unpacks under `~/.sandcrab/dist`, links the
   binaries into `~/.local/bin`. No root. `SANDCRAB_INSTALL_FROM` installs from a local directory.
