@@ -35,14 +35,15 @@ use self::host::SandboxHost;
 use self::map::Mode;
 use self::server::{Host, ServeEnd, ServerOptions};
 use crate::cli::{AcpArgs, Cli};
+use crate::session::{EXIT_CLEANUP_BOUND, TERMINATE_BOUND};
 
-/// Resolves with the number of the first SIGTERM, SIGINT or SIGHUP.
+/// Resolves with the number of the first SIGTERM, SIGINT, SIGHUP or SIGQUIT.
 async fn terminated(got: Arc<AtomicI32>) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let (tx, mut rx) = tokio::sync::mpsc::channel::<i32>(1);
-        for sig in [15, 2, 1] {
+        for sig in [15, 2, 1, 3] {
             match signal(SignalKind::from_raw(sig)) {
                 Ok(mut stream) => {
                     let tx = tx.clone();
@@ -93,7 +94,16 @@ pub async fn main(cli: Cli, args: AcpArgs, started: Instant) -> anyhow::Result<u
     let on_signal = {
         let (host, signal, destroying) = (host.clone(), signal.clone(), destroying.clone());
         async move {
-            terminated(signal).await;
+            terminated(signal.clone()).await;
+            // The same bound as the command line: whatever a backend does, the process is
+            // gone `TERMINATE_BOUND` after the signal.
+            tokio::spawn(async move {
+                tokio::time::sleep(TERMINATE_BOUND).await;
+                eprintln!(
+                    "warning: sandbox cleanup not finished after {TERMINATE_BOUND:?}; exiting"
+                );
+                std::process::exit(128 + signal.load(Ordering::Relaxed));
+            });
             let all = tokio::spawn(async move { host.shutdown().await });
             *destroying.lock().expect("lock") = Some(all);
         }
@@ -110,7 +120,14 @@ pub async fn main(cli: Cli, args: AcpArgs, started: Instant) -> anyhow::Result<u
     if let Some(all) = destroying {
         let _ = all.await;
     }
-    host.shutdown().await;
+    // Each session's engine has destroyed its own sandbox, in bounded time; this waits for
+    // a teardown still under way.
+    if tokio::time::timeout(EXIT_CLEANUP_BOUND, host.shutdown())
+        .await
+        .is_err()
+    {
+        eprintln!("warning: sandbox cleanup not finished after {EXIT_CLEANUP_BOUND:?}; exiting");
+    }
     match end {
         ServeEnd::Eof => Ok(0),
         // Not a return: a read of stdin that is still blocked would keep the runtime from

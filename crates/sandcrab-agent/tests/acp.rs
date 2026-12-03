@@ -1542,6 +1542,68 @@ fn a_session_runs_in_a_docker_sandbox_on_its_own_directories() {
     assert!(left.is_empty(), "a container still mounts {work}: {left:?}");
 }
 
+/// `session/cancel` reaches the sandbox: the command that was running is stopped there, not
+/// just forgotten here, and the session goes on.
+#[cfg(feature = "docker")]
+#[test]
+#[ignore = "needs Docker, template images and a musl crabd"]
+fn session_cancel_stops_the_command_in_the_docker_sandbox() {
+    let dirs = Dirs::new();
+    let work = dirs.path("work");
+    let _cleanup = docker::Cleanup(work.clone());
+    let count = "cat /proc/[0-9]*/comm 2>/dev/null | grep -c '^sleep$'; true";
+    let model = Model::start(vec![
+        Step::Reply(
+            vec![tool_use("t1", "bash", json!({"command": "echo up"}))],
+            "tool_use",
+        ),
+        Step::Reply(
+            vec![tool_use("t2", "bash", json!({"command": "sleep 31337"}))],
+            "tool_use",
+        ),
+        // The next prompt.
+        Step::Reply(
+            vec![tool_use("t3", "bash", json!({"command": count}))],
+            "tool_use",
+        ),
+        Step::Reply(vec![text("done")], "end_turn"),
+    ]);
+    let mut a = docker::agent(&dirs, &model.url, Some(&dirs.root.join("state")));
+    a.initialize();
+    let sid = a.new_session(&dirs);
+    let say = json!({"sessionId": sid, "prompt": [{"type": "text", "text": "go"}]});
+    let prompt = a.request("session/prompt", say.clone());
+    a.until("start of the long command", |m| {
+        let u = &m["params"]["update"];
+        u["toolCallId"] == "t2" && u["sessionUpdate"] == "tool_call"
+    });
+    // Let it really start in the guest.
+    std::thread::sleep(Duration::from_secs(2));
+    let t = Instant::now();
+    a.notify("session/cancel", json!({"sessionId": sid}));
+    let r = a.response(prompt);
+    let took = t.elapsed();
+    eprintln!("session/cancel to the prompt answer: {took:?}");
+    assert_eq!(r["result"]["stopReason"], "cancelled", "{r}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert_tool_calls_paired(&a.updates());
+
+    let r = a.call("session/prompt", say);
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    let out = a
+        .updates()
+        .iter()
+        .find(|u| u["toolCallId"] == "t3" && u["status"] == "completed")
+        .unwrap_or_else(|| panic!("{:#?}", a.updates()))["rawOutput"]["stdout"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(out.trim(), "0", "a `sleep` is still running in the sandbox");
+    let (code, stderr, _) = a.finish();
+    assert_eq!(code, 0, "{stderr}");
+    assert!(docker::containers_mounting(&work).is_empty());
+}
+
 /// What a host does to stop the agent: SIGTERM, in the middle of a turn. The sandbox is
 /// destroyed before the process ends, and the process ends soon.
 #[cfg(feature = "docker")]
