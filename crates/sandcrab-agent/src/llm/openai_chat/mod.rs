@@ -25,7 +25,7 @@ use self::stream::ChatAccumulator;
 use super::anthropic::{MAX_ATTEMPTS, backoff};
 use super::provider::{Secret, TokenSource};
 use super::sse::SseParser;
-use super::{EventSink, LlmClient, LlmError, LlmEvent, LlmStream, Request, Response};
+use super::{EventSink, LlmClient, LlmError, LlmEvent, LlmStream, ProviderId, Request, Response};
 
 /// The error kind of an account without credits or over its budget. Never retried.
 pub const KIND_NO_CREDITS: &str = "insufficient_credits";
@@ -45,8 +45,9 @@ pub struct OpenAiChatConfig {
     pub max_tokens: Option<u32>,
     /// The engine's effort; sent as `reasoning_effort` (`xhigh` / `max` become `high`).
     pub effort: Option<String>,
-    /// Send stored reasoning back with assistant messages (some servers require it for
-    /// tool-calling turns, others reject it).
+    /// Send stored reasoning back with assistant messages: `reasoning_details` unchanged
+    /// where the server sent them, else the text in the field it arrived in. Some servers
+    /// require it for tool-calling turns, others reject it.
     pub echo_reasoning: bool,
     /// Send `cache_control` breakpoints on the system prompt and the last message.
     pub cache_control: bool,
@@ -125,11 +126,12 @@ fn error_body(v: &Value) -> ErrorBody {
 
 /// Request fields and headers this client sends that a compatible server may not know,
 /// with what to do about each.
-const OPTIONAL_FIELDS: [(&str, &str); 6] = [
+const OPTIONAL_FIELDS: [(&str, &str); 7] = [
     ("reasoning_effort", "run without --effort"),
-    ("cache_control", "run without --cache-control"),
+    ("cache_control", "run with --cache-control=false"),
     ("max_tokens", "run without --max-tokens"),
-    ("reasoning_content", "run without --echo-reasoning"),
+    ("reasoning_details", "run with --echo-reasoning=false"),
+    ("reasoning_content", "run with --echo-reasoning=false"),
     (
         "stream_options",
         "this server does not report usage in streams",
@@ -512,6 +514,13 @@ impl OpenAiChatClient {
 impl LlmClient for OpenAiChatClient {
     fn model(&self) -> &str {
         &self.cfg.model
+    }
+
+    fn provider(&self) -> ProviderId {
+        ProviderId {
+            name: self.cfg.provider.clone(),
+            base_url: self.cfg.base_url.clone(),
+        }
     }
 
     fn send(&self, req: &Request<'_>) -> LlmStream {

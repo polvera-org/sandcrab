@@ -738,6 +738,9 @@ fn usage_since(now: &Usage, before: &Usage) -> Usage {
         cache_read_input_tokens: now
             .cache_read_input_tokens
             .saturating_sub(before.cache_read_input_tokens),
+        cost_nanousd: now
+            .cost_nanousd
+            .map(|n| n.saturating_sub(before.cost_nanousd.unwrap_or(0))),
     }
 }
 

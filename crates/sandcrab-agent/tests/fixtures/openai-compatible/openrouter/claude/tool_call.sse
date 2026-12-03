@@ -1,0 +1,17 @@
+: recorded from OpenRouter /chat/completions on 2026-12-03, model anthropic/claude-haiku-5.5; sanitized: response ids,
+: provider names, timestamps and signatures replaced, tool-call ids renumbered
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":null,"role":"assistant","tool_calls":[{"index":0,"id":"call_fixture_1","type":"function","function":{"name":"bash","arguments":""}}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":null,"role":"assistant","tool_calls":[{"index":0,"function":{"arguments":""}}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":null,"role":"assistant","tool_calls":[{"index":0,"function":{"arguments":"{\"command\": \"ls /work"}}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":null,"role":"assistant","tool_calls":[{"index":0,"function":{"arguments":"\"}"}}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant"},"finish_reason":"tool_calls","native_finish_reason":"tool_use"}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"anthropic/claude-haiku-5.5","provider":"<provider>","service_tier":"default","choices":[{"index":0,"delta":{"content":"","role":"assistant"},"finish_reason":"tool_calls","native_finish_reason":"tool_use"}],"usage":{"prompt_tokens":455,"completion_tokens":49,"total_tokens":504,"cost":7e-05,"is_byok":false,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0,"audio_tokens":0,"video_tokens":0},"cost_details":{"upstream_inference_cost":7e-05,"upstream_inference_prompt_cost":4.55e-05,"upstream_inference_completions_cost":2.45e-05},"completion_tokens_details":{"reasoning_tokens":0,"image_tokens":0,"audio_tokens":0}}}
+
+data: [DONE]
+

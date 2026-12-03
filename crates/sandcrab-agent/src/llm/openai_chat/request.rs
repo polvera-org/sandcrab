@@ -9,7 +9,7 @@
 //! | user `tool_result` block | `role: "tool"`, `tool_call_id`, text `content`; its images move to a following user message |
 //! | assistant `text` blocks | `content` (joined) |
 //! | assistant `tool_use` blocks | `tool_calls[]`, `arguments` as a JSON string |
-//! | assistant `thinking` block | dropped; with `echo_reasoning`, sent in the field it arrived in |
+//! | assistant `thinking` block | dropped; with `echo_reasoning`, its `reasoning_details` unchanged, else its text in the field it arrived in |
 //! | other assistant blocks (`redacted_thinking`, `fallback`, server tools) | dropped |
 
 use serde_json::{Map, Value, json};
@@ -153,6 +153,7 @@ fn assistant_message(content: &Value, echo_reasoning: bool, out: &mut Vec<Value>
     let mut text = Vec::new();
     let mut calls = Vec::new();
     let mut reasoning: Option<(String, String)> = None;
+    let mut details = Vec::new();
     for b in blocks {
         match b["type"].as_str() {
             Some("text") => {
@@ -173,6 +174,9 @@ fn assistant_message(content: &Value, echo_reasoning: bool, out: &mut Vec<Value>
                 },
             })),
             Some("thinking") if echo_reasoning => {
+                if let Some(d) = b["reasoning_details"].as_array() {
+                    details.extend(d.iter().cloned());
+                }
                 let t = b["thinking"].as_str().unwrap_or_default();
                 let field = b["reasoning_field"]
                     .as_str()
@@ -201,7 +205,11 @@ fn assistant_message(content: &Value, echo_reasoning: bool, out: &mut Vec<Value>
     if !calls.is_empty() {
         m.insert("tool_calls".into(), Value::Array(calls));
     }
-    if let Some((field, t)) = reasoning.filter(|(_, t)| !t.is_empty()) {
+    if !details.is_empty() {
+        // The structured form carries what the plain text cannot (signatures, encrypted
+        // reasoning): it goes back as it came, in order, instead of the text.
+        m.insert("reasoning_details".into(), Value::Array(details));
+    } else if let Some((field, t)) = reasoning.filter(|(_, t)| !t.is_empty()) {
         m.insert(field, Value::String(t));
     }
     out.push(Value::Object(m));
@@ -366,6 +374,31 @@ mod tests {
         let m = messages("", &h, true);
         assert_eq!(m[0]["reasoning_content"], "ab");
         assert_eq!(m[0]["content"], Value::Null);
+        // Structured details go back as they came, in order, instead of the text.
+        let h = [json!({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "a", "reasoning_field": "reasoning", "reasoning_details": [
+                {"type": "reasoning.text", "text": "a", "signature": "s1", "index": 0},
+            ]},
+            {"type": "text", "text": "between"},
+            {"type": "thinking", "thinking": "", "reasoning_field": "reasoning", "reasoning_details": [
+                {"type": "reasoning.encrypted", "data": "QUJD", "index": 1},
+            ]},
+            {"type": "tool_use", "id": "c", "name": "bash", "input": {}},
+        ]})];
+        let m = messages("", &h, true);
+        assert_eq!(
+            m[0]["reasoning_details"],
+            json!([
+                {"type": "reasoning.text", "text": "a", "signature": "s1", "index": 0},
+                {"type": "reasoning.encrypted", "data": "QUJD", "index": 1},
+            ])
+        );
+        assert!(m[0].get("reasoning").is_none());
+        assert!(
+            messages("", &h, false)[0]
+                .get("reasoning_details")
+                .is_none()
+        );
         // An assistant turn of reasoning alone has nothing to send.
         let h = [json!({"role": "assistant", "content": [{"type": "thinking", "thinking": "a"}]})];
         assert!(messages("", &h, false).is_empty());

@@ -1,0 +1,27 @@
+: recorded from OpenRouter /chat/completions on 2026-12-03, model deepseek/deepseek-v4.1-flash; sanitized: response ids,
+: provider names, timestamps and signatures replaced, tool-call ids renumbered
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":"The","reasoning_details":[{"type":"reasoning.text","text":"The","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" user wants me to run ls","reasoning_details":[{"type":"reasoning.text","text":" user wants me to run ls","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" /work with","reasoning_details":[{"type":"reasoning.text","text":" /work with","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" bash","reasoning_details":[{"type":"reasoning.text","text":" bash","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" tool. Let me do that","reasoning_details":[{"type":"reasoning.text","text":" tool. Let me do that","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":".","reasoning_details":[{"type":"reasoning.text","text":".","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","choices":[{"index":0,"delta":{"content":null,"role":"assistant","tool_calls":[{"index":0,"id":"call_fixture_1","type":"function","function":{"name":"bash","arguments":""}}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","choices":[{"index":0,"delta":{"content":null,"role":"assistant","tool_calls":[{"index":0,"function":{"arguments":"{\"command\": \"ls /work"}}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","choices":[{"index":0,"delta":{"content":null,"role":"assistant","tool_calls":[{"index":0,"function":{"arguments":"\"}"}}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":null},"finish_reason":"tool_calls","native_finish_reason":"tool_calls"}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","service_tier":null,"choices":[{"index":0,"delta":{"content":"","role":"assistant"},"finish_reason":"tool_calls","native_finish_reason":"tool_calls"}],"usage":{"prompt_tokens":350,"completion_tokens":58,"total_tokens":408,"cost":0.00010653,"is_byok":false,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0,"audio_tokens":0,"video_tokens":0},"cost_details":{"upstream_inference_cost":0.00010653,"upstream_inference_prompt_cost":6.825e-05,"upstream_inference_completions_cost":3.828e-05},"completion_tokens_details":{"reasoning_tokens":18,"image_tokens":0,"audio_tokens":0}}}
+
+data: [DONE]
+

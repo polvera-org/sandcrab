@@ -1,4 +1,5 @@
-//! The client over real HTTP against a loopback server: no network, no key.
+//! The client over real HTTP against a loopback server that replays recorded streams: no
+//! network, no key.
 
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -6,14 +7,22 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::*;
 use crate::llm::provider::StaticKey;
 
-const PARALLEL: &str =
-    include_str!("../../../tests/fixtures/openai-compatible/parallel_tool_calls.sse");
-const FINAL_TEXT: &str = include_str!("../../../tests/fixtures/openai-compatible/final_text.sse");
-const REASONING: &str =
-    include_str!("../../../tests/fixtures/openai-compatible/reasoning_content.sse");
+/// Recorded from OpenRouter on 2026-12-03 (see the first lines of each file), sanitized.
+macro_rules! recorded {
+    ($path:literal) => {
+        include_str!(concat!(
+            "../../../tests/fixtures/openai-compatible/openrouter/",
+            $path
+        ))
+    };
+}
+
+/// Hand-written: OpenRouter streams `reasoning`, other servers `reasoning_content`.
+const REASONING_CONTENT: &str =
+    include_str!("../../../tests/fixtures/openai-compatible/synthetic/reasoning_content.sse");
 
 /// Lower case: request heads are compared in lower case.
-const KEY: &str = "oc_sk_test-secret-0123456789";
+const KEY: &str = "sk-or-v1-test-secret-0123456789";
 
 struct Canned {
     status: u16,
@@ -39,7 +48,7 @@ fn error(status: u16, headers: &'static str, body: &str) -> Canned {
 }
 
 /// A loopback HTTP server that answers one request per connection with the next canned
-/// response (a 200 body in two parts); returns its base URL (with `/v1`) and, once all are
+/// response (the body in two parts); returns its base URL (with `/v1`) and, once all are
 /// served, the requests it received: lower-cased head and JSON body.
 async fn serve(responses: Vec<Canned>) -> (String, tokio::task::JoinHandle<Vec<(String, Value)>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -88,18 +97,22 @@ async fn serve(responses: Vec<Canned>) -> (String, tokio::task::JoinHandle<Vec<(
     (url, served)
 }
 
-fn client(base_url: &str, key: Option<&str>) -> OpenAiChatClient {
-    let mut cfg = OpenAiChatConfig::new(base_url, "example-model");
-    cfg.provider = "opencode".into();
+fn config(base_url: &str, model: &str, key: Option<&str>) -> OpenAiChatConfig {
+    let mut cfg = OpenAiChatConfig::new(base_url, model);
+    cfg.provider = "openrouter".into();
     cfg.token = key.map(|k| {
-        Arc::new(StaticKey::new(Secret::new(k), "$OPENCODE_API_KEY")) as Arc<dyn TokenSource>
+        Arc::new(StaticKey::new(Secret::new(k), "$OPENROUTER_API_KEY")) as Arc<dyn TokenSource>
     });
-    OpenAiChatClient::new(cfg).unwrap()
+    cfg
+}
+
+fn client(base_url: &str, key: Option<&str>) -> OpenAiChatClient {
+    OpenAiChatClient::new(config(base_url, "example-model", key)).unwrap()
 }
 
 fn tool_defs() -> Vec<Value> {
     vec![
-        json!({"name": "bash", "description": "Run a command",
+        json!({"name": "bash", "description": "Run a shell command",
                "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}),
         json!({"name": "file_read", "description": "Read a file",
                "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}),
@@ -111,7 +124,7 @@ async fn drain(mut stream: LlmStream) -> (String, Vec<String>, Result<Response, 
     let mut debug = String::new();
     let mut names = Vec::new();
     while let Some(ev) = stream.next().await {
-        debug.push_str(&format!("{ev:?}\n"));
+        debug += &format!("{ev:?}\n");
         match ev {
             Ok(LlmEvent::Done(r)) => return (debug, names, Ok(*r)),
             Ok(ev) => names.push(match ev {
@@ -133,25 +146,42 @@ async fn drain(mut stream: LlmStream) -> (String, Vec<String>, Result<Response, 
     panic!("the stream ended without a result");
 }
 
-/// A whole tool-calling exchange: the first request carries the tools, the answer streams
-/// two parallel calls; the second request carries the assistant message and both tool
-/// results in Chat Completions shape, and the answer is text.
+/// What the engine does after a response that calls tools: echo the assistant content and
+/// answer every call.
+fn answer_tools(history: &mut Vec<Value>, resp: &Response, output: &str) {
+    history.push(json!({"role": "assistant", "content": resp.content}));
+    let results: Vec<Value> = resp
+        .content
+        .iter()
+        .filter(|b| b["type"] == "tool_use")
+        .map(|b| json!({"type": "tool_result", "tool_use_id": b["id"], "content": output}))
+        .collect();
+    history.push(json!({"role": "user", "content": results}));
+}
+
+/// A whole recorded exchange replayed through the client: the request with tools, the
+/// streamed tool call, the follow-up request carrying the call and its result in Chat
+/// Completions shape, and the final text.
 #[tokio::test]
-async fn a_tool_turn_round_trips_in_chat_shape() {
-    let (url, served) = serve(vec![sse(PARALLEL), sse(FINAL_TEXT)]).await;
+async fn a_recorded_tool_turn_round_trips_in_chat_shape() {
+    let (url, served) = serve(vec![
+        sse(recorded!("gpt/tool_call.sse")),
+        sse(recorded!("gpt/tool_result_followup.sse")),
+    ])
+    .await;
     let c = client(&url, Some(KEY));
     let tools = tool_defs();
-    let mut history = vec![json!({"role": "user", "content": "what is in /work?"})];
+    let mut history =
+        vec![json!({"role": "user", "content": "Run `ls /work` with the bash tool."})];
 
     let req = Request {
-        system: "You are a coding agent.",
+        system: "You are a coding agent. Use the tools.",
         tools: &tools,
         messages: &history,
     };
     let first_body = c.build_body(&req);
     let (debug1, mut names, resp) = drain(c.send(&req)).await;
     let resp = resp.unwrap();
-    assert_eq!(names[..3], ["sent", "first_byte", "started"]);
     names.dedup();
     assert_eq!(
         names,
@@ -159,33 +189,28 @@ async fn a_tool_turn_round_trips_in_chat_shape() {
             "sent",
             "first_byte",
             "started",
-            "start:0:text",
-            "text",
-            "stop:0",
-            "start:1:tool_use",
-            "start:2:tool_use",
-            "stop:1",
-            "stop:2",
+            "start:0:tool_use",
+            "stop:0"
         ]
     );
     assert_eq!(resp.stop_reason.as_deref(), Some("tool_use"));
     assert_eq!(
-        resp.content[1]["input"],
-        json!({"command": "ls -la /work", "timeout_ms": 5000})
+        resp.content,
+        [
+            json!({"type": "tool_use", "id": "call_fixture_1", "name": "bash",
+                "input": {"command": "ls /work"}})
+        ]
     );
-    assert_eq!(resp.content[2]["input"], json!({"path": "/work/README.md"}));
-    assert_eq!(resp.usage.cache_read_input_tokens, 1000);
-    assert_eq!(resp.usage.input_tokens, 200);
-    assert_eq!(resp.usage.output_tokens, 45);
+    assert_eq!(resp.model, "openai/gpt-5.4-nano");
+    assert_eq!(
+        (resp.usage.input_tokens, resp.usage.output_tokens),
+        (83, 20)
+    );
+    assert_eq!(resp.usage.cost_nanousd, Some(41_600));
 
-    // What the engine does next: echo the assistant content, answer both calls.
-    history.push(json!({"role": "assistant", "content": resp.content}));
-    history.push(json!({"role": "user", "content": [
-        {"type": "tool_result", "tool_use_id": "call_a1", "content": "a.png\nb.txt"},
-        {"type": "tool_result", "tool_use_id": "call_b2", "is_error": true, "content": "no such file"},
-    ]}));
+    answer_tools(&mut history, &resp, "a.png\nb.txt");
     let req = Request {
-        system: "You are a coding agent.",
+        system: "You are a coding agent. Use the tools.",
         tools: &tools,
         messages: &history,
     };
@@ -194,8 +219,9 @@ async fn a_tool_turn_round_trips_in_chat_shape() {
     assert_eq!(resp.stop_reason.as_deref(), Some("end_turn"));
     assert_eq!(
         resp.content,
-        [json!({"type": "text", "text": "There are two files: a.png and b.txt."})]
+        [json!({"type": "text", "text": "`ls /work` output:\n```\na.png\nb.txt\n```"})]
     );
+    assert_eq!(resp.usage.cost_nanousd, Some(48_800));
 
     let seen = served.await.unwrap();
     let (head, body) = &seen[0];
@@ -206,51 +232,138 @@ async fn a_tool_turn_round_trips_in_chat_shape() {
     );
     assert!(head.contains("accept: text/event-stream"));
     assert!(head.contains("content-type: application/json"));
-    // Nothing Anthropic-specific leaves on this path.
-    assert!(
-        !head.contains("x-api-key") && !head.contains("anthropic-"),
-        "{head}"
-    );
+    // Nothing Anthropic-specific, and no other provider's header, leaves on this path.
+    for foreign in ["x-api-key", "anthropic-", "x-opencode-session"] {
+        assert!(!head.contains(foreign), "{foreign}: {head}");
+    }
     assert_eq!(body, &first_body);
     assert_eq!(body["model"], "example-model");
     assert_eq!(body["stream_options"]["include_usage"], true);
     assert_eq!(
         body["messages"][0],
-        json!({"role": "system", "content": "You are a coding agent."})
+        json!({"role": "system", "content": "You are a coding agent. Use the tools."})
     );
     assert_eq!(body["tools"][1]["function"]["name"], "file_read");
     assert!(!body.to_string().contains("cache_control"));
 
     let (_, body) = &seen[1];
-    let m = body["messages"].as_array().unwrap();
-    let roles: Vec<&str> = m.iter().map(|m| m["role"].as_str().unwrap()).collect();
-    assert_eq!(roles, ["system", "user", "assistant", "tool", "tool"]);
-    assert_eq!(m[2]["content"], "I'll check both.");
-    assert_eq!(m[2]["tool_calls"][0]["id"], "call_a1");
-    assert_eq!(m[2]["tool_calls"][1]["function"]["name"], "file_read");
-    let args = m[2]["tool_calls"][0]["function"]["arguments"]
-        .as_str()
-        .unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(args).unwrap(),
-        json!({"command": "ls -la /work", "timeout_ms": 5000})
+        body["messages"],
+        json!([
+            {"role": "system", "content": "You are a coding agent. Use the tools."},
+            {"role": "user", "content": "Run `ls /work` with the bash tool."},
+            {"role": "assistant", "content": null, "tool_calls": [{
+                "id": "call_fixture_1", "type": "function",
+                "function": {"name": "bash", "arguments": "{\"command\":\"ls /work\"}"},
+            }]},
+            {"role": "tool", "tool_call_id": "call_fixture_1", "content": "a.png\nb.txt"},
+        ])
     );
-    assert_eq!(
-        m[3],
-        json!({"role": "tool", "tool_call_id": "call_a1", "content": "a.png\nb.txt"})
-    );
-    assert_eq!(m[4]["tool_call_id"], "call_b2");
 
-    // The key is in the request and nowhere else.
+    // The key is in the request header and nowhere else.
     let shown = format!("{debug1}{debug2}{c:?}{:?}", c.config());
     assert!(!shown.contains(KEY), "{shown}");
     assert!(!seen.iter().any(|(_, b)| b.to_string().contains(KEY)));
 }
 
+/// A recorded reasoning model over two tool-calling steps: with the echo on (the
+/// `openrouter` default) its `reasoning_details` go back exactly as they arrived, merged;
+/// with it off, nothing of the reasoning is sent. Cache breakpoints ride on the same
+/// requests when they are on.
 #[tokio::test]
-async fn reasoning_streams_as_thinking_and_stays_home_by_default() {
-    let (url, served) = serve(vec![sse(REASONING), sse(FINAL_TEXT), sse(FINAL_TEXT)]).await;
-    let c = client(&url, None);
+async fn recorded_reasoning_details_go_back_unchanged_when_echoed() {
+    let (url, served) = serve(vec![
+        sse(recorded!("deepseek/tool_call.sse")),
+        sse(recorded!("deepseek/tool_result_followup.sse")),
+        sse(recorded!("deepseek/tool_result_followup.sse")),
+    ])
+    .await;
+    let mut cfg = config(&url, "deepseek/deepseek-v4.1-flash", None);
+    cfg.echo_reasoning = true;
+    cfg.cache_control = true;
+    let echoing = OpenAiChatClient::new(cfg.clone()).unwrap();
+    cfg.echo_reasoning = false;
+    cfg.cache_control = false;
+    let silent = OpenAiChatClient::new(cfg).unwrap();
+
+    let tools = tool_defs();
+    let mut history =
+        vec![json!({"role": "user", "content": "Run `ls /work` with the bash tool."})];
+    let req = Request {
+        system: "sys",
+        tools: &tools,
+        messages: &history,
+    };
+    let (_, mut names, resp) = drain(echoing.send(&req)).await;
+    let resp = resp.unwrap();
+    names.dedup();
+    assert_eq!(
+        names[3..],
+        [
+            "start:0:thinking",
+            "thinking",
+            "stop:0",
+            "start:1:tool_use",
+            "stop:1"
+        ]
+    );
+    let thought = "The user wants me to run ls /work with bash tool. Let me do that.";
+    let details =
+        json!([{"type": "reasoning.text", "text": thought, "format": "unknown", "index": 0}]);
+    assert_eq!(resp.content[0]["reasoning_details"], details);
+
+    answer_tools(&mut history, &resp, "a.png\nb.txt");
+    let req = Request {
+        system: "sys",
+        tools: &tools,
+        messages: &history,
+    };
+    let resp = drain(echoing.send(&req)).await.2.unwrap();
+    assert_eq!(resp.stop_reason.as_deref(), Some("end_turn"));
+    assert_eq!(resp.content[0]["type"], "thinking");
+    assert_eq!(
+        resp.content[1]["text"],
+        "`/work` contains two entries:\n\n- `a.png`\n- `b.txt`"
+    );
+    drain(silent.send(&req)).await.2.unwrap();
+
+    let seen = served.await.unwrap();
+    // No key configured: no Authorization header at all.
+    assert!(!seen[0].0.contains("authorization"), "{}", seen[0].0);
+
+    let m = seen[1].1["messages"].as_array().unwrap();
+    let assistant = &m[2];
+    assert_eq!(assistant["reasoning_details"], details);
+    assert!(assistant.get("reasoning").is_none(), "one form, not both");
+    assert_eq!(assistant["tool_calls"][0]["id"], "call_fixture_1");
+    assert_eq!(assistant["content"], Value::Null);
+    // Breakpoints: the system prompt and the end of the history.
+    assert_eq!(m[0]["content"][0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(m[3]["role"], "tool");
+    assert_eq!(m[3]["content"][0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(m[3]["content"][0]["text"], "a.png\nb.txt");
+
+    let body = &seen[2].1;
+    let assistant = &body["messages"][2];
+    assert!(assistant.get("reasoning_details").is_none() && assistant.get("reasoning").is_none());
+    assert_eq!(assistant["tool_calls"][0]["id"], "call_fixture_1");
+    assert!(!body.to_string().contains("cache_control"));
+}
+
+/// A server that streams `reasoning_content` (synthetic): shown as thinking, and echoed in
+/// that same field when asked.
+#[tokio::test]
+async fn reasoning_content_is_echoed_in_its_own_field() {
+    let (url, served) = serve(vec![
+        sse(REASONING_CONTENT),
+        sse(recorded!("gpt/tool_result_followup.sse")),
+    ])
+    .await;
+    let mut cfg = config(&url, "m", None);
+    cfg.echo_reasoning = true;
+    cfg.extra_headers
+        .push(("x-opencode-session".into(), "ses_test".into()));
+    let c = OpenAiChatClient::new(cfg).unwrap();
     let mut history = vec![json!({"role": "user", "content": "hi"})];
     let req = Request {
         system: "s",
@@ -271,9 +384,6 @@ async fn reasoning_streams_as_thinking_and_stays_home_by_default() {
             "stop:1"
         ]
     );
-    assert_eq!(resp.content[0]["type"], "thinking");
-    assert_eq!(resp.content[0]["reasoning_field"], "reasoning_content");
-
     history.push(json!({"role": "assistant", "content": resp.content}));
     history.push(json!({"role": "user", "content": "again"}));
     let req = Request {
@@ -282,26 +392,15 @@ async fn reasoning_streams_as_thinking_and_stays_home_by_default() {
         messages: &history,
     };
     drain(c.send(&req)).await.2.unwrap();
-    // The same history through a client that echoes reasoning.
-    let mut cfg = c.config().clone();
-    cfg.echo_reasoning = true;
-    cfg.extra_headers
-        .push(("x-opencode-session".into(), "ses_test".into()));
-    let echoing = OpenAiChatClient::new(cfg).unwrap();
-    drain(echoing.send(&req)).await.2.unwrap();
 
     let seen = served.await.unwrap();
-    // No key configured: no Authorization header at all.
-    assert!(!seen[0].0.contains("authorization"), "{}", seen[0].0);
-    let plain = &seen[1].1["messages"][2];
-    assert_eq!(plain["content"], "Hello!");
-    assert!(plain.get("reasoning_content").is_none());
-    let echoed = &seen[2].1["messages"][2];
+    let echoed = &seen[1].1["messages"][2];
+    assert_eq!(echoed["content"], "Hello!");
     assert_eq!(
         echoed["reasoning_content"],
         "The user wants a greeting. Keep it short."
     );
-    assert!(seen[2].0.contains("x-opencode-session: ses_test"));
+    assert!(seen[1].0.contains("x-opencode-session: ses_test"));
 }
 
 fn assert_no_key(e: &LlmError) {
@@ -309,14 +408,19 @@ fn assert_no_key(e: &LlmError) {
     assert!(!shown.contains(KEY), "{shown}");
 }
 
+/// Error answers. The unknown-model body is recorded; the others are written from the
+/// providers' documented shapes (no recording exists).
 #[tokio::test]
 async fn http_errors_map_to_actionable_errors() {
     let (url, served) = serve(vec![
+        error(400, "", recorded!("error_unknown_model.json")),
         // A server that echoes the key it was given.
         error(
             401,
             "",
-            &format!(r#"{{"error":{{"message":"Incorrect API key provided: {KEY}","type":"invalid_request_error","code":"invalid_api_key"}}}}"#),
+            &format!(
+                r#"{{"error":{{"message":"Incorrect API key provided: {KEY}","type":"invalid_request_error","code":"invalid_api_key"}}}}"#
+            ),
         ),
         error(
             402,
@@ -342,6 +446,22 @@ async fn http_errors_map_to_actionable_errors() {
         messages: &[json!({"role": "user", "content": "hi"})],
     };
 
+    // Recorded: OpenRouter answers an unknown model with HTTP 400 and a numeric code.
+    let (_, names, res) = drain(c.send(&req)).await;
+    let e = res.unwrap_err();
+    assert_eq!(names, ["sent"], "not retried");
+    assert!(
+        matches!(&e, LlmError::Api { status: 400, kind, .. } if kind == KIND_MODEL),
+        "{e}"
+    );
+    assert!(
+        e.to_string()
+            .contains("model `example-model` is not available at http://127.0.0.1")
+            && e.to_string().contains("--model")
+            && e.to_string().contains("is not a valid model ID"),
+        "{e}"
+    );
+
     let (debug, names, res) = drain(c.send(&req)).await;
     let e = res.unwrap_err();
     assert_eq!(names, ["sent"], "not retried");
@@ -351,7 +471,7 @@ async fn http_errors_map_to_actionable_errors() {
     );
     let msg = e.to_string();
     assert!(
-        msg.contains("$OPENCODE_API_KEY") && msg.contains("<redacted>"),
+        msg.contains("$OPENROUTER_API_KEY") && msg.contains("<redacted>"),
         "{msg}"
     );
     assert_no_key(&e);
@@ -372,12 +492,6 @@ async fn http_errors_map_to_actionable_errors() {
         matches!(&e, LlmError::Api { status: 404, kind, .. } if kind == KIND_MODEL),
         "{e}"
     );
-    assert!(
-        e.to_string()
-            .contains("model `example-model` is not available")
-            && e.to_string().contains("--model"),
-        "{e}"
-    );
 
     let e = drain(c.send(&req)).await.2.unwrap_err();
     assert!(e.is_request_rejection());
@@ -387,7 +501,7 @@ async fn http_errors_map_to_actionable_errors() {
         "{e}"
     );
     assert_no_key(&e);
-    assert_eq!(served.await.unwrap().len(), 4);
+    assert_eq!(served.await.unwrap().len(), 5);
 }
 
 /// 429 with `Retry-After`: announced, waited, sent again with the same bytes.
@@ -399,7 +513,7 @@ async fn rate_limits_are_retried_after_the_given_wait() {
             "retry-after: 0\r\n",
             r#"{"error":{"message":"Rate limit reached","type":"rate_limit_error"}}"#,
         ),
-        sse(FINAL_TEXT),
+        sse(recorded!("claude/tool_result_followup.sse")),
     ])
     .await;
     let c = client(&url, Some(KEY));
@@ -409,9 +523,14 @@ async fn rate_limits_are_retried_after_the_given_wait() {
         messages: &[json!({"role": "user", "content": "hi"})],
     };
     let (debug, names, res) = drain(c.send(&req)).await;
-    assert_eq!(res.unwrap().stop_reason.as_deref(), Some("end_turn"));
+    let resp = res.unwrap();
+    assert_eq!(resp.stop_reason.as_deref(), Some("end_turn"));
+    assert_eq!(
+        resp.content[0]["text"],
+        "The `ls /work` command returned two files: `a.png` and `b.txt`."
+    );
     assert_eq!(names[..3], ["sent", "retry:1:0", "sent"]);
-    assert!(debug.contains("rate_limit_error") && debug.contains("rate limited by opencode"));
+    assert!(debug.contains("rate_limit_error") && debug.contains("rate limited by openrouter"));
     assert!(!debug.contains(KEY));
     let seen = served.await.unwrap();
     assert_eq!(seen[0].1, seen[1].1);
@@ -455,13 +574,10 @@ fn error_bodies_of_every_shape_classify() {
 
     // Model errors: by code, by wording, as 400 or 404.
     for (status, body) in [
+        (400, recorded!("error_unknown_model.json")),
         (
             404,
             r#"{"error":{"message":"No endpoints found for vendor/model.","code":404}}"#,
-        ),
-        (
-            400,
-            r#"{"error":{"message":"vendor/model is not a valid model ID","code":400}}"#,
         ),
         (400, r#"{"error":{"message":"x","code":"model_not_found"}}"#),
         (
@@ -483,6 +599,13 @@ fn error_bodies_of_every_shape_classify() {
         "{e}"
     );
 
+    // Seen live from OpenRouter for a key it does not recognize.
+    let e = api(
+        401,
+        r#"{"error":{"message":"Missing Authentication header","code":401}}"#,
+    );
+    assert_eq!(kind(&e), "authentication_error");
+    assert!(e.to_string().contains("$OPENROUTER_API_KEY"), "{e}");
     // 403 without a credit problem; no key configured.
     let e = api(403, r#"{"error":"forbidden"}"#);
     assert_eq!(kind(&e), "permission_error");
@@ -508,7 +631,12 @@ fn error_bodies_of_every_shape_classify() {
         400,
         r#"{"error":{"message":"messages.3.content.0.cache_control: Extra inputs are not permitted"}}"#,
     );
-    assert!(e.to_string().contains("run without --cache-control"), "{e}");
+    assert!(e.to_string().contains("--cache-control=false"), "{e}");
+    let e = api(
+        400,
+        r#"{"error":{"message":"Unknown field: reasoning_details"}}"#,
+    );
+    assert!(e.to_string().contains("--echo-reasoning=false"), "{e}");
     // An image refusal is still seen as one by the engine.
     let e = api(
         400,
@@ -562,7 +690,14 @@ fn config_is_checked_and_shows_no_key() {
     assert!(OpenAiChatClient::new(OpenAiChatConfig::new("http://localhost:1/v1", " ")).is_err());
     let c = client("http://127.0.0.1:1/v1/", Some(KEY));
     assert_eq!(c.url(), "http://127.0.0.1:1/v1/chat/completions");
+    assert_eq!(
+        c.provider(),
+        ProviderId {
+            name: "openrouter".into(),
+            base_url: "http://127.0.0.1:1/v1/".into(),
+        }
+    );
     let shown = format!("{c:?}");
     assert!(!shown.contains(KEY), "{shown}");
-    assert!(shown.contains("<redacted>") && shown.contains("$OPENCODE_API_KEY"));
+    assert!(shown.contains("<redacted>") && shown.contains("$OPENROUTER_API_KEY"));
 }

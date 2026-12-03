@@ -1,0 +1,43 @@
+: recorded from OpenRouter /chat/completions on 2026-12-03, model deepseek/deepseek-v4.1-flash; sanitized: response ids,
+: provider names, timestamps and signatures replaced, tool-call ids renumbered
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":"We","reasoning_details":[{"type":"reasoning.text","text":"We","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" need answer one","reasoning_details":[{"type":"reasoning.text","text":" need answer one","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" word. Need compare","reasoning_details":[{"type":"reasoning.text","text":" word. Need compare","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" 9.","reasoning_details":[{"type":"reasoning.text","text":" 9.","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":"11 vs 9.9","reasoning_details":[{"type":"reasoning.text","text":"11 vs 9.9","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":". 9.9 =","reasoning_details":[{"type":"reasoning.text","text":". 9.9 =","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" 9.90, greater","reasoning_details":[{"type":"reasoning.text","text":" 9.90, greater","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" than 9.11.","reasoning_details":[{"type":"reasoning.text","text":" than 9.11.","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" Answer \"","reasoning_details":[{"type":"reasoning.text","text":" Answer \"","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":"9.9\" one","reasoning_details":[{"type":"reasoning.text","text":"9.9\" one","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" word? User asks which","reasoning_details":[{"type":"reasoning.text","text":" word? User asks which","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" is larger.","reasoning_details":[{"type":"reasoning.text","text":" is larger.","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" Think","reasoning_details":[{"type":"reasoning.text","text":" Think","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" then answer in","reasoning_details":[{"type":"reasoning.text","text":" then answer in","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" one word. Need only","reasoning_details":[{"type":"reasoning.text","text":" one word. Need only","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":" word. \n","reasoning_details":[{"type":"reasoning.text","text":" word. \n","format":"unknown","index":0}]},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","choices":[{"index":0,"delta":{"content":"9.9","role":"assistant"},"finish_reason":null,"native_finish_reason":null}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","choices":[{"index":0,"delta":{"content":"","role":"assistant","reasoning":null},"finish_reason":"stop","native_finish_reason":"stop"}]}
+
+data: {"id":"<id>","object":"chat.completion.chunk","created":0,"model":"deepseek/deepseek-v4.1-flash","provider":"<provider>","system_fingerprint":"<system_fingerprint>","service_tier":null,"choices":[{"index":0,"delta":{"content":"","role":"assistant"},"finish_reason":"stop","native_finish_reason":"stop"}],"usage":{"prompt_tokens":52,"completion_tokens":67,"total_tokens":119,"cost":9.6e-05,"is_byok":false,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0,"audio_tokens":0,"video_tokens":0},"cost_details":{"upstream_inference_cost":9.6e-05,"upstream_inference_prompt_cost":1.56e-05,"upstream_inference_completions_cost":8.04e-05},"completion_tokens_details":{"reasoning_tokens":62,"image_tokens":0,"audio_tokens":0}}}
+
+data: [DONE]
+

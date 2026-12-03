@@ -32,7 +32,6 @@ pub const OPENAI_KEY_ENV: &str = "OPENAI_API_KEY";
 
 /// OpenCode Console, pay-as-you-go, OpenAI Chat Completions (`<base>/chat/completions`).
 pub const OPENCODE_BASE_URL: &str = "https://opencode.ai/inference/openai/v1";
-pub const OPENCODE_DEFAULT_MODEL: &str = anthropic::DEFAULT_MODEL;
 /// OpenCode Console routes a conversation (and its prompt cache) by this header.
 pub const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 
@@ -186,8 +185,7 @@ impl ProviderArg {
     pub fn default_model(self) -> Option<&'static str> {
         match self {
             Self::Anthropic => Some(anthropic::DEFAULT_MODEL),
-            Self::OpenAiCompatible | Self::Openrouter => None,
-            Self::Opencode => Some(OPENCODE_DEFAULT_MODEL),
+            Self::OpenAiCompatible | Self::Opencode | Self::Openrouter => None,
         }
     }
 
@@ -379,11 +377,26 @@ pub struct ClientOptions {
     pub effort: Option<String>,
     /// Anthropic only: the server-side refusal fallback.
     pub fallback: bool,
-    /// OpenAI-compatible only: send stored reasoning back with assistant messages.
-    pub echo_reasoning: bool,
-    /// OpenAI-compatible only: send `cache_control` breakpoints (servers that route to
-    /// models with explicit prompt caching).
-    pub cache_control: bool,
+    /// OpenAI-compatible only: send stored reasoning back with assistant messages. `None`:
+    /// the provider's default ([`echo_reasoning_default`]).
+    pub echo_reasoning: Option<bool>,
+    /// OpenAI-compatible only: send `cache_control` breakpoints. `None`: the provider's
+    /// default ([`cache_control_default`]).
+    pub cache_control: Option<bool>,
+}
+
+/// OpenRouter documents that reasoning must be passed back unchanged for tool-calling
+/// continuity; other servers differ, so they get it only on request.
+#[must_use]
+pub fn echo_reasoning_default(provider: ProviderArg) -> bool {
+    provider == ProviderArg::Openrouter
+}
+
+/// Explicit cache breakpoints are accepted by OpenRouter for Anthropic models (seen live);
+/// elsewhere they are sent only on request.
+#[must_use]
+pub fn cache_control_default(provider: ProviderArg, model: &str) -> bool {
+    provider == ProviderArg::Openrouter && model.starts_with("anthropic/")
 }
 
 /// The client for a resolved provider. The engine only ever sees the [`LlmClient`].
@@ -403,25 +416,38 @@ pub fn build_client(
             cfg.base_url.clone_from(&p.base_url);
             Ok(Arc::new(AnthropicClient::new(cfg)?))
         }
-        WireApi::OpenAiChat => {
-            let mut cfg = OpenAiChatConfig::new(&p.base_url, &p.model);
-            cfg.provider = p.provider.name().to_owned();
-            cfg.token = p.key.clone().map(|k| {
-                Arc::new(StaticKey::new(k, format!("${}", p.key_env))) as Arc<dyn TokenSource>
-            });
-            cfg.max_tokens = opts.max_tokens;
-            cfg.effort.clone_from(&opts.effort);
-            cfg.echo_reasoning = opts.echo_reasoning;
-            cfg.cache_control = opts.cache_control;
-            if p.provider == ProviderArg::Opencode {
-                cfg.extra_headers.push((
-                    OPENCODE_SESSION_HEADER.to_owned(),
-                    format!("ses_{}", uuid::Uuid::new_v4().simple()),
-                ));
-            }
-            Ok(Arc::new(OpenAiChatClient::new(cfg)?))
-        }
+        WireApi::OpenAiChat => Ok(Arc::new(OpenAiChatClient::new(openai_chat_config(
+            p, opts,
+        ))?)),
     }
+}
+
+/// The Chat Completions client configuration of a resolved provider: the preset's defaults,
+/// then what the options say.
+#[must_use]
+pub fn openai_chat_config(p: &ResolvedProvider, opts: &ClientOptions) -> OpenAiChatConfig {
+    let mut cfg = OpenAiChatConfig::new(&p.base_url, &p.model);
+    cfg.provider = p.provider.name().to_owned();
+    cfg.token = p
+        .key
+        .clone()
+        .map(|k| Arc::new(StaticKey::new(k, format!("${}", p.key_env))) as Arc<dyn TokenSource>);
+    cfg.max_tokens = opts.max_tokens;
+    cfg.effort.clone_from(&opts.effort);
+    cfg.echo_reasoning = opts
+        .echo_reasoning
+        .unwrap_or_else(|| echo_reasoning_default(p.provider));
+    cfg.cache_control = opts
+        .cache_control
+        .unwrap_or_else(|| cache_control_default(p.provider, &p.model));
+    // The session id header is OpenCode's own: no other provider is sent it.
+    if p.provider == ProviderArg::Opencode {
+        cfg.extra_headers.push((
+            OPENCODE_SESSION_HEADER.to_owned(),
+            format!("ses_{}", uuid::Uuid::new_v4().simple()),
+        ));
+    }
+    cfg
 }
 
 #[cfg(test)]
@@ -453,11 +479,18 @@ mod tests {
         assert_eq!(p.base_url, anthropic::DEFAULT_BASE_URL);
         assert_eq!(p.model, anthropic::DEFAULT_MODEL);
 
-        let p = resolve(&req(None), &env(&[(OPENCODE_KEY_ENV, KEY)])).unwrap();
+        // Only anthropic has a default model.
+        let e = resolve(&req(None), &env(&[(OPENCODE_KEY_ENV, KEY)])).unwrap_err();
+        assert!(e.contains("provider opencode has no default model"), "{e}");
+        let with_model = ProviderRequest {
+            model: Some("kimi-k3"),
+            ..ProviderRequest::default()
+        };
+        let p = resolve(&with_model, &env(&[(OPENCODE_KEY_ENV, KEY)])).unwrap();
         assert_eq!(p.provider, ProviderArg::Opencode);
         assert!(p.inferred);
         assert_eq!(p.base_url, OPENCODE_BASE_URL);
-        assert_eq!(p.model, OPENCODE_DEFAULT_MODEL);
+        assert_eq!(p.model, "kimi-k3");
         let n = p.notice();
         assert!(
             n.contains("provider opencode")
@@ -472,14 +505,18 @@ mod tests {
             e.contains("more than one API key") && e.contains("--provider anthropic|opencode"),
             "{e}"
         );
-        let p = resolve(&req(Some(ProviderArg::Opencode)), &env(&both)).unwrap();
+        let opencode = ProviderRequest {
+            provider: Some(ProviderArg::Opencode),
+            ..with_model
+        };
+        let p = resolve(&opencode, &env(&both)).unwrap();
         assert_eq!(p.provider, ProviderArg::Opencode);
         assert!(!p.inferred);
         let with_env = [both[0], both[1], (PROVIDER_ENV, "anthropic")];
         let p = resolve(&req(None), &env(&with_env)).unwrap();
         assert_eq!(p.provider, ProviderArg::Anthropic);
         // The flag beats the variable.
-        let p = resolve(&req(Some(ProviderArg::Opencode)), &env(&with_env)).unwrap();
+        let p = resolve(&opencode, &env(&with_env)).unwrap();
         assert_eq!(p.provider, ProviderArg::Opencode);
 
         // OpenRouter: its key selects it, and it has no default model.
@@ -591,7 +628,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_key_is_in_no_debug_output() {
-        let p = resolve(&req(None), &env(&[(OPENCODE_KEY_ENV, KEY)])).unwrap();
+        let r = ProviderRequest {
+            model: Some("m"),
+            ..ProviderRequest::default()
+        };
+        let p = resolve(&r, &env(&[(OPENCODE_KEY_ENV, KEY)])).unwrap();
         let shown = format!("{p:?} {:?} {}", p.key, p.notice());
         assert!(!shown.contains(KEY), "{shown}");
         assert!(shown.contains(REDACTED));
@@ -604,6 +645,55 @@ mod tests {
             Secret::new(KEY).redact(&format!("bad key {KEY}!")),
             "bad key <redacted>!"
         );
+    }
+
+    #[test]
+    fn preset_defaults_for_reasoning_and_cache_breakpoints() {
+        use ProviderArg::{Anthropic, OpenAiCompatible, Opencode, Openrouter};
+        assert!(echo_reasoning_default(Openrouter));
+        assert!(cache_control_default(
+            Openrouter,
+            "anthropic/claude-haiku-5.5"
+        ));
+        assert!(!cache_control_default(Openrouter, "openai/gpt-5.4-nano"));
+        for p in [Anthropic, OpenAiCompatible, Opencode] {
+            assert!(!echo_reasoning_default(p), "{p:?}");
+            assert!(
+                !cache_control_default(p, "anthropic/claude-haiku-5.5"),
+                "{p:?}"
+            );
+        }
+        // The session id header is OpenCode's own: no other preset sends it.
+        let vars = [(OPENROUTER_KEY_ENV, KEY), (OPENCODE_KEY_ENV, KEY)];
+        for (provider, id) in [(Openrouter, "openrouter"), (Opencode, "opencode")] {
+            let r = ProviderRequest {
+                provider: Some(provider),
+                model: Some("anthropic/claude-haiku-5.5"),
+                ..ProviderRequest::default()
+            };
+            let p = resolve(&r, &env(&vars)).unwrap();
+            let c = build_client(&p, &ClientOptions::default()).unwrap();
+            assert_eq!(c.provider().name, id);
+            assert_eq!(c.provider().base_url, p.base_url);
+            let cfg = openai_chat_config(&p, &ClientOptions::default());
+            let sends_session = cfg
+                .extra_headers
+                .iter()
+                .any(|(h, v)| h == OPENCODE_SESSION_HEADER && v.starts_with("ses_"));
+            assert_eq!(sends_session, provider == Opencode);
+            assert_eq!(cfg.extra_headers.len(), usize::from(provider == Opencode));
+            assert_eq!(cfg.cache_control, provider == Openrouter);
+            assert_eq!(cfg.echo_reasoning, provider == Openrouter);
+            // The flags override either way.
+            let flipped = ClientOptions {
+                echo_reasoning: Some(provider != Openrouter),
+                cache_control: Some(provider != Openrouter),
+                ..ClientOptions::default()
+            };
+            let cfg = openai_chat_config(&p, &flipped);
+            assert_eq!(cfg.cache_control, provider != Openrouter);
+            assert_eq!(cfg.echo_reasoning, provider != Openrouter);
+        }
     }
 
     #[test]

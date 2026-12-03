@@ -28,6 +28,10 @@ pub struct Usage {
     pub cache_creation_input_tokens: u64,
     #[serde(default)]
     pub cache_read_input_tokens: u64,
+    /// What the server says the response cost, in billionths of a US dollar, when it says
+    /// so (OpenRouter's `usage.cost`). Preferred over the price table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_nanousd: Option<u64>,
 }
 
 impl Usage {
@@ -36,6 +40,9 @@ impl Usage {
         self.output_tokens += o.output_tokens;
         self.cache_creation_input_tokens += o.cache_creation_input_tokens;
         self.cache_read_input_tokens += o.cache_read_input_tokens;
+        if self.cost_nanousd.is_some() || o.cost_nanousd.is_some() {
+            self.cost_nanousd = Some(self.cost_nanousd.unwrap_or(0) + o.cost_nanousd.unwrap_or(0));
+        }
     }
 
     /// Overwrite the fields present (and numeric) in an API `usage` object. Streaming
@@ -285,10 +292,24 @@ impl LlmError {
     }
 }
 
+/// Which provider a client talks to, for the session record. Never a credential.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderId {
+    /// `anthropic`, `openai-compatible`, `opencode`, `openrouter`; empty for a test double.
+    pub name: String,
+    pub base_url: String,
+}
+
 /// The only boundary between the agent loop and a model provider.
 pub trait LlmClient: Send + Sync {
     /// Model id requests are sent with.
     fn model(&self) -> &str;
+
+    /// The provider behind this client. Histories are not portable between providers, so a
+    /// resumed session checks it.
+    fn provider(&self) -> ProviderId {
+        ProviderId::default()
+    }
 
     /// Send one request. The response arrives as a stream of events, each block as soon as
     /// it is finished; retries happen inside and show up as [`LlmEvent::Retry`]. Must be

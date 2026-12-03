@@ -4,9 +4,11 @@
 //! | --- | --- |
 //! | `delta.content` | `text` block, [`LlmEvent::TextDelta`] |
 //! | `delta.reasoning_content` / `delta.reasoning` | `thinking` block (no signature; `reasoning_field` records the name), [`LlmEvent::ThinkingDelta`] |
+//! | `delta.reasoning_details[]` pieces | merged by `index` into the block's `reasoning_details`, kept opaque for the echo |
 //! | `delta.tool_calls[i]` (`id`, `function.name`, `function.arguments` pieces) | one `tool_use` block per `index`, `input` parsed when the message finishes |
 //! | `finish_reason` `stop` / `tool_calls` / `length` / `content_filter` | `stop_reason` `end_turn` / `tool_use` / `max_tokens` / `refusal` |
-//! | `usage.prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens` | `input_tokens` (uncached), `output_tokens`, `cache_read_input_tokens` |
+//! | `usage.prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens` / `cache_write_tokens` | `input_tokens` (uncached), `output_tokens`, `cache_read_input_tokens` / `cache_creation_input_tokens` |
+//! | `usage.cost` (US dollars) | `cost_nanousd` |
 //! | `{"error": {...}}` chunk | [`LlmError::StreamApi`] |
 
 use serde_json::{Map, Value, json};
@@ -38,6 +40,44 @@ pub fn usage(v: &Value) -> Usage {
         output_tokens: n(&v["completion_tokens"]),
         cache_creation_input_tokens: written,
         cache_read_input_tokens: cached,
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        cost_nanousd: v["cost"]
+            .as_f64()
+            .filter(|c| c.is_finite() && *c >= 0.0)
+            .map(|c| (c * 1e9).round() as u64),
+    }
+}
+
+/// Merge streamed `reasoning_details` pieces into the block's list: pieces with the same
+/// `index` and `type` are one entry whose text fields grow; everything else is kept as sent.
+fn merge_details(block: &mut Value, pieces: &[Value]) {
+    let Some(obj) = block.as_object_mut() else {
+        return;
+    };
+    let list = obj
+        .entry("reasoning_details")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let Value::Array(list) = list else { return };
+    for piece in pieces {
+        let same = |e: &&mut Value| {
+            !piece["index"].is_null() && e["index"] == piece["index"] && e["type"] == piece["type"]
+        };
+        match (list.iter_mut().find(same), piece.as_object()) {
+            (Some(entry), Some(fields)) => {
+                for (k, v) in fields {
+                    match (entry.get_mut(k), v) {
+                        (Some(Value::String(have)), Value::String(more))
+                            if matches!(k.as_str(), "text" | "summary" | "data") =>
+                        {
+                            have.push_str(more);
+                        }
+                        (_, Value::Null) => {}
+                        _ => entry[k] = v.clone(),
+                    }
+                }
+            }
+            _ => list.push(piece.clone()),
+        }
     }
 }
 
@@ -227,6 +267,13 @@ impl ChatAccumulator {
                 break;
             }
         }
+        if let Some(pieces) = delta["reasoning_details"]
+            .as_array()
+            .filter(|p| !p.is_empty())
+        {
+            let i = self.open(Open::Thinking, "reasoning", sink);
+            merge_details(&mut self.resp.content[i], pieces);
+        }
         if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
             let i = self.open(Open::Text, "", sink);
             append(&mut self.resp.content[i], "text", t);
@@ -311,12 +358,24 @@ mod tests {
     use super::*;
     use crate::llm::NoopSink;
 
-    const PARALLEL: &str =
-        include_str!("../../../tests/fixtures/openai-compatible/parallel_tool_calls.sse");
-    const REASONING: &str =
-        include_str!("../../../tests/fixtures/openai-compatible/reasoning_content.sse");
-    const REASONING_ALT: &str =
-        include_str!("../../../tests/fixtures/openai-compatible/reasoning_field.sse");
+    /// Recorded from OpenRouter (see the first lines of each file), sanitized.
+    macro_rules! recorded {
+        ($path:literal) => {
+            include_str!(concat!(
+                "../../../tests/fixtures/openai-compatible/openrouter/",
+                $path
+            ))
+        };
+    }
+    /// Hand-written, for what no recording covers.
+    macro_rules! synthetic {
+        ($path:literal) => {
+            include_str!(concat!(
+                "../../../tests/fixtures/openai-compatible/synthetic/",
+                $path
+            ))
+        };
+    }
 
     #[derive(Default)]
     struct Rec(Vec<String>, Vec<Value>);
@@ -327,7 +386,7 @@ mod tests {
                 LlmEvent::TextDelta(t) => self.0.push(format!("text:{t}")),
                 LlmEvent::ThinkingDelta(t) => self.0.push(format!("think:{t}")),
                 LlmEvent::BlockStart { index, kind } => {
-                    self.0.push(format!("start:{index}:{kind}"))
+                    self.0.push(format!("start:{index}:{kind}"));
                 }
                 LlmEvent::BlockStop { index, block, .. } => {
                     self.0.push(format!("stop:{index}"));
@@ -338,33 +397,96 @@ mod tests {
         }
     }
 
-    /// Two parallel calls whose argument pieces are split mid-token, at every chunk size.
+    fn tool_use(id: &str, name: &str, input: Value) -> Value {
+        json!({"type": "tool_use", "id": id, "name": name, "input": input})
+    }
+
+    /// Recorded tool calls of three model families assemble to the same blocks, whatever
+    /// the chunking: one call, and two parallel calls.
     #[test]
-    fn parallel_tool_calls_assemble_at_any_chunking() {
+    fn recorded_tool_calls_assemble_at_any_chunking() {
+        let ls = tool_use("call_fixture_1", "bash", json!({"command": "ls /work"}));
+        let read = tool_use(
+            "call_fixture_2",
+            "file_read",
+            json!({"path": "/work/README.md"}),
+        );
+        for (name, body) in [
+            ("gpt", recorded!("gpt/tool_call.sse")),
+            ("claude", recorded!("claude/tool_call.sse")),
+            ("deepseek", recorded!("deepseek/tool_call.sse")),
+        ] {
+            for chunk in [1, 7, 64, 100_000] {
+                let mut rec = Rec::default();
+                let r = parse_stream(body.as_bytes(), chunk, &mut rec).unwrap();
+                assert_eq!(r.stop_reason.as_deref(), Some("tool_use"), "{name}");
+                assert_eq!(r.content.last(), Some(&ls), "{name}");
+                assert!(r.invalid_tool_inputs.is_empty(), "{name}");
+                assert_eq!(rec.1, r.content, "{name}: finished blocks are the message");
+                assert_eq!(r.id, "<id>");
+            }
+        }
+        for (name, body, text) in [
+            ("gpt", recorded!("gpt/parallel_tool_calls.sse"), None),
+            ("claude", recorded!("claude/parallel_tool_calls.sse"), None),
+            (
+                "deepseek",
+                recorded!("deepseek/parallel_tool_calls.sse"),
+                Some("I'll call both tools at once.\n\n"),
+            ),
+        ] {
+            for chunk in [1, 7, 64, 100_000] {
+                let mut rec = Rec::default();
+                let r = parse_stream(body.as_bytes(), chunk, &mut rec).unwrap();
+                assert_eq!(r.stop_reason.as_deref(), Some("tool_use"), "{name}");
+                let mut want = vec![ls.clone(), read.clone()];
+                if let Some(t) = text {
+                    want.insert(0, json!({"type": "text", "text": t}));
+                }
+                assert_eq!(r.content, want, "{name}");
+                assert_eq!(rec.1, r.content, "{name}");
+            }
+        }
+        // The model named in the stream is the one that served.
+        let r = parse_stream(
+            recorded!("gpt/tool_call.sse").as_bytes(),
+            512,
+            &mut NoopSink,
+        )
+        .unwrap();
+        assert_eq!(r.model, "openai/gpt-5.4-nano");
+        assert_eq!(
+            r.usage,
+            Usage {
+                input_tokens: 83,
+                output_tokens: 20,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                cost_nanousd: Some(41_600),
+            }
+        );
+    }
+
+    /// Argument pieces of two calls arriving interleaved (synthetic: no recording has it).
+    #[test]
+    fn interleaved_tool_calls_assemble() {
         for chunk in [1, 7, 64, 100_000] {
             let mut rec = Rec::default();
-            let r = parse_stream(PARALLEL.as_bytes(), chunk, &mut rec).unwrap();
+            let body = synthetic!("interleaved_tool_calls.sse");
+            let r = parse_stream(body.as_bytes(), chunk, &mut rec).unwrap();
             assert_eq!(r.id, "chatcmpl-fixture-1");
-            assert_eq!(r.model, "example-model");
-            assert_eq!(r.stop_reason.as_deref(), Some("tool_use"));
-            assert_eq!(r.content.len(), 3, "{:?}", r.content);
             assert_eq!(
-                r.content[0],
-                json!({"type": "text", "text": "I'll check both."})
+                r.content,
+                [
+                    json!({"type": "text", "text": "I'll check both."}),
+                    tool_use(
+                        "call_a1",
+                        "bash",
+                        json!({"command": "ls -la /work", "timeout_ms": 5000})
+                    ),
+                    tool_use("call_b2", "file_read", json!({"path": "/work/README.md"})),
+                ]
             );
-            assert_eq!(
-                r.content[1],
-                json!({"type": "tool_use", "id": "call_a1", "name": "bash",
-                       "input": {"command": "ls -la /work", "timeout_ms": 5000}})
-            );
-            assert_eq!(
-                r.content[2],
-                json!({"type": "tool_use", "id": "call_b2", "name": "file_read",
-                       "input": {"path": "/work/README.md"}})
-            );
-            assert!(r.invalid_tool_inputs.is_empty());
-            // Finished blocks are the message's blocks, in order.
-            assert_eq!(rec.1, r.content);
             let mut names = rec.0.clone();
             names.retain(|n| !n.starts_with("text:"));
             assert_eq!(
@@ -379,44 +501,173 @@ mod tests {
                     "stop:2"
                 ]
             );
-            // prompt 1200 of which 1000 cached.
-            assert_eq!(
-                r.usage,
-                Usage {
-                    input_tokens: 200,
-                    output_tokens: 45,
-                    cache_creation_input_tokens: 0,
-                    cache_read_input_tokens: 1000,
-                }
-            );
+            assert_eq!(r.usage.input_tokens, 200);
+            assert_eq!(r.usage.cache_read_input_tokens, 1000);
+            assert_eq!(r.usage.cost_nanousd, None);
         }
     }
 
+    /// Recorded usage: automatic caching (OpenAI family), cache writes and reads through
+    /// `cache_control` parts (Claude), and the server's own cost.
     #[test]
-    fn reasoning_becomes_a_thinking_block_under_either_name() {
-        for (body, field) in [
-            (REASONING, "reasoning_content"),
-            (REASONING_ALT, "reasoning"),
-        ] {
+    fn recorded_usage_reports_cache_writes_reads_and_cost() {
+        let usage = |body: &str| {
+            parse_stream(body.as_bytes(), 4096, &mut NoopSink)
+                .unwrap()
+                .usage
+        };
+        let u = usage(recorded!("claude/cache_first.sse"));
+        assert_eq!(
+            u,
+            Usage {
+                input_tokens: 11,
+                output_tokens: 4,
+                cache_creation_input_tokens: 12_614,
+                cache_read_input_tokens: 0,
+                cost_nanousd: Some(1_579_850),
+            }
+        );
+        assert_eq!(u.prompt_tokens(), 12_625);
+        let u = usage(recorded!("claude/cache_second.sse"));
+        assert_eq!(
+            (
+                u.input_tokens,
+                u.cache_creation_input_tokens,
+                u.cache_read_input_tokens,
+                u.cost_nanousd
+            ),
+            (11, 0, 12_614, Some(129_240))
+        );
+        let u = usage(recorded!("gpt/cache_first.sse"));
+        assert_eq!((u.input_tokens, u.cache_read_input_tokens), (7021, 0));
+        let u = usage(recorded!("gpt/cache_second.sse"));
+        assert_eq!(
+            (u.input_tokens, u.cache_read_input_tokens, u.cost_nanousd),
+            (109, 6912, Some(166_290))
+        );
+    }
+
+    /// Recorded reasoning: `delta.reasoning` for display, `delta.reasoning_details` merged
+    /// into one opaque entry (the signature arrives in a piece of its own).
+    #[test]
+    fn recorded_reasoning_is_shown_and_kept_whole() {
+        let thought = "I'm comparing 9.9 and 9.11 by treating 9.9 as 9.90, which is clearly \
+                       bigger than 9.11. So the answer is 9.9, and I'll keep it to one word.\n\n";
+        for chunk in [3, 100_000] {
             let mut rec = Rec::default();
-            let r = parse_stream(body.as_bytes(), 13, &mut rec).unwrap();
+            let body = recorded!("claude/reasoning.sse");
+            let r = parse_stream(body.as_bytes(), chunk, &mut rec).unwrap();
             assert_eq!(
-                r.content[0],
-                json!({"type": "thinking", "thinking": "The user wants a greeting. Keep it short.",
-                       "reasoning_field": field}),
-                "{field}"
+                r.content,
+                [
+                    json!({
+                        "type": "thinking",
+                        "thinking": thought,
+                        "reasoning_field": "reasoning",
+                        "reasoning_details": [{
+                            "type": "reasoning.text",
+                            "text": thought,
+                            "format": "anthropic-claude-v1",
+                            "index": 0,
+                            "signature": "c2lnbmF0dXJlLWZpeHR1cmU=",
+                        }],
+                    }),
+                    json!({
+                        "type": "text",
+                        "text": "Comparing 9.90 and 9.11 digit by digit, 9.9 is larger.\n\n**9.9**",
+                    }),
+                ]
             );
-            assert_eq!(r.content[1], json!({"type": "text", "text": "Hello!"}));
             assert_eq!(r.stop_reason.as_deref(), Some("end_turn"));
-            let thought: String = rec
+            let shown: String = rec
                 .0
                 .iter()
                 .filter_map(|e| e.strip_prefix("think:"))
                 .collect();
-            assert_eq!(thought, "The user wants a greeting. Keep it short.");
-            assert!(rec.0.contains(&"start:0:thinking".to_owned()));
-            assert_eq!(r.usage.output_tokens, 21);
+            assert_eq!(shown, thought);
+            assert_eq!(rec.1, r.content);
         }
+
+        // A reasoning model that calls a tool: thinking, then the call.
+        let r = parse_stream(
+            recorded!("deepseek/tool_call.sse").as_bytes(),
+            50,
+            &mut NoopSink,
+        )
+        .unwrap();
+        let kinds: Vec<&str> = r
+            .content
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["thinking", "tool_use"]);
+        let thought = "The user wants me to run ls /work with bash tool. Let me do that.";
+        assert_eq!(r.content[0]["thinking"], thought);
+        assert_eq!(
+            r.content[0]["reasoning_details"],
+            json!([{"type": "reasoning.text", "text": thought, "format": "unknown", "index": 0}])
+        );
+
+        // Cut by the token limit while still reasoning: no text, `max_tokens`.
+        let r = parse_stream(
+            recorded!("deepseek/cache_first.sse").as_bytes(),
+            50,
+            &mut NoopSink,
+        )
+        .unwrap();
+        assert_eq!(r.stop_reason.as_deref(), Some("max_tokens"));
+        assert_eq!(r.content.len(), 1);
+        assert_eq!(r.content[0]["type"], "thinking");
+    }
+
+    /// `reasoning_content` (synthetic: OpenRouter sends `reasoning`).
+    #[test]
+    fn reasoning_content_is_a_thinking_block_too() {
+        let mut rec = Rec::default();
+        let body = synthetic!("reasoning_content.sse");
+        let r = parse_stream(body.as_bytes(), 13, &mut rec).unwrap();
+        assert_eq!(
+            r.content[0],
+            json!({"type": "thinking", "thinking": "The user wants a greeting. Keep it short.",
+                   "reasoning_field": "reasoning_content"})
+        );
+        assert_eq!(r.content[1], json!({"type": "text", "text": "Hello!"}));
+        assert!(rec.0.contains(&"start:0:thinking".to_owned()));
+        assert_eq!(r.usage.output_tokens, 21);
+    }
+
+    #[test]
+    fn reasoning_details_merge_by_index_and_type() {
+        let mut block = json!({"type": "thinking", "thinking": ""});
+        merge_details(
+            &mut block,
+            &[json!({"type": "reasoning.text", "text": "a", "index": 0, "signature": null})],
+        );
+        merge_details(
+            &mut block,
+            &[
+                json!({"type": "reasoning.text", "text": "b", "index": 0}),
+                json!({"type": "reasoning.encrypted", "data": "QUJD", "index": 1, "id": "r1"}),
+            ],
+        );
+        merge_details(
+            &mut block,
+            &[
+                json!({"type": "reasoning.text", "signature": "sig", "index": 0}),
+                json!({"type": "reasoning.encrypted", "data": "REVG", "index": 1}),
+                json!({"type": "reasoning.summary", "summary": "no index"}),
+                json!({"type": "reasoning.summary", "summary": "kept apart"}),
+            ],
+        );
+        assert_eq!(
+            block["reasoning_details"],
+            json!([
+                {"type": "reasoning.text", "text": "ab", "index": 0, "signature": "sig"},
+                {"type": "reasoning.encrypted", "data": "QUJDREVG", "index": 1, "id": "r1"},
+                {"type": "reasoning.summary", "summary": "no index"},
+                {"type": "reasoning.summary", "summary": "kept apart"},
+            ])
+        );
     }
 
     fn feed(chunks: &[Value]) -> Result<Response, LlmError> {
@@ -501,15 +752,22 @@ mod tests {
 
         let u = usage(&json!({"prompt_tokens": 100, "completion_tokens": 7}));
         assert_eq!(
-            (u.input_tokens, u.output_tokens, u.cache_read_input_tokens),
-            (100, 7, 0)
+            (
+                u.input_tokens,
+                u.output_tokens,
+                u.cache_read_input_tokens,
+                u.cost_nanousd
+            ),
+            (100, 7, 0, None)
         );
         let u = usage(
             &json!({"prompt_tokens": 100, "completion_tokens": 7, "prompt_cache_hit_tokens": 60}),
         );
         assert_eq!((u.input_tokens, u.cache_read_input_tokens), (40, 60));
-        let u = usage(&json!({"prompt_tokens": 100, "completion_tokens": 7,
-            "prompt_tokens_details": {"cached_tokens": 50, "cache_write_tokens": 30}}));
+        let u = usage(
+            &json!({"prompt_tokens": 100, "completion_tokens": 7, "cost": 0.0000416,
+            "prompt_tokens_details": {"cached_tokens": 50, "cache_write_tokens": 30}}),
+        );
         assert_eq!(
             (
                 u.input_tokens,
@@ -519,5 +777,7 @@ mod tests {
             (20, 30, 50)
         );
         assert_eq!(u.prompt_tokens(), 100);
+        assert_eq!(u.cost_nanousd, Some(41_600));
+        assert_eq!(usage(&json!({"cost": -1.0})).cost_nanousd, None);
     }
 }
