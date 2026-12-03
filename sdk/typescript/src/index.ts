@@ -12,12 +12,12 @@ export function connect(o: ConnectOptions): Promise<SandcrabClient> {
 
 export { MIN_SERVER_API_VERSION } from "./client.ts";
 export type { ConnectOptions, SandboxDestroyedEvent, SandcrabClient, ServerShutdownEvent } from "./client.ts";
-export { AbortedError, ConnectionError, errorName, InvalidSpecError, SandcrabError, ServerError } from "./errors.ts";
+export { AbortedError, ConnectionError, ConnectionLostError, errorName, InvalidSpecError, SandcrabError, ServerError, SyncFailedError } from "./errors.ts";
 export type { ExecOptions, ExecOutput } from "./exec.ts";
 export type { ForwardSpec } from "./forwards.ts";
 export { API_VERSION } from "./generated/api.ts";
 export type { Capabilities, ErrorData, SandboxInfo, SelftestReport } from "./generated/api.ts";
 export type * as wire from "./generated/api.ts";
 export type { ProcessBase, ProcessExit, ProcessHandle, SpawnOptions } from "./process.ts";
-export type { Labels, Sandbox, SandboxSpec } from "./sandbox.ts";
-export type { CapabilitiesSnapshot } from "./selftest.ts";
+export type { DestroyOptions, Labels, MountSyncReport, Sandbox, SandboxMount, SandboxMountSpec, SandboxSpec, SyncOptions, SyncReport } from "./sandbox.ts";
+export type { CapabilitiesSnapshot, ServerCapabilities } from "./selftest.ts";

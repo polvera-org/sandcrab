@@ -28,7 +28,7 @@ test("create sends the spec in wire form and resolves mount paths", async (t) =>
     tmpExec: true,
     tmpSizeMb: 64,
   });
-  assert.deepEqual(sandbox.mounts, [{ path: asked, resolvedPath: resolved, mode: "rw" }]);
+  assert.deepEqual(sandbox.mounts, [{ path: asked, resolvedPath: resolved, mode: "rw", delivery: "live" }]);
   assert.deepEqual(server.calls.at(-1), {
     method: "sandbox.create",
     params: {
