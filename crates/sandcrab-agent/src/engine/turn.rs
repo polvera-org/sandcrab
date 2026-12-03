@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use super::exec::ToolExecutor;
+use super::exec::{ToolCallRef, ToolExecutor};
 use super::history::{
     History, count_images, echo_content, replace_images, short, strip_thinking_from,
 };
@@ -640,7 +640,11 @@ impl Session {
                 let (id, name, input) = (id.clone(), name.clone(), input.clone());
                 set.spawn(async move {
                     let start = Instant::now();
-                    let reply = exec.dispatch(&name, input.clone()).await;
+                    let call = ToolCallRef {
+                        id: &id,
+                        name: &name,
+                    };
+                    let reply = exec.dispatch_call(call, input.clone()).await;
                     let mut o =
                         ToolOutcome::from_dispatch(&id, &name, input, reply, start.elapsed());
                     attach_media(&*exec, &mut o).await;
