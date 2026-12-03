@@ -29,6 +29,7 @@ behaviour. `sandcrab tools schema` prints the JSON Schema of every tool's input 
 - [Forwards: `forward.listen`, `forward.accept`, `forward.stats`](#forwards-forwardlisten-forwardaccept-forwardstats)
 - [`fs.identity`](#fsidentity)
 - [Workspace sync: `workspace.import` and `workspace.export`](#workspace-sync-workspaceimport-and-workspaceexport)
+- [`crabd prepare` and `crabd seal`](#crabd-prepare-and-crabd-seal)
 - [`init.*` control contract (microVMs)](#init-control-contract-microvms)
 - [Archive format `sandcrab-tar-v1`](#archive-format-sandcrab-tar-v1)
 - [Server API (client ↔ `sandcrab server`)](#server-api-client--sandcrab-server)
@@ -132,8 +133,8 @@ does not list a feature answers its methods `-32601`.
 
 Since 0.4, `"workspace.sync"` in `features` says that this `crabd` serves
 [`workspace.import` and `workspace.export`](#workspace-sync-workspaceimport-and-workspaceexport). A host
-needs it only when a sandbox has synced mounts. The types are part of protocol 0.4; a `crabd`
-lists the feature only when it serves the verbs.
+needs it only when a sandbox has synced mounts. `crabd` 0.4 always lists it; which paths it
+serves is set by `--sync-root` (none by default, so every path is refused until one is given).
 
 `start_id` (0.4) identifies one run of the daemon: 128 random bits in hex, chosen once when
 `crabd serve` starts and the same on every connection. A host that reconnects compares it with
@@ -434,7 +435,8 @@ The same frames run over every transport.
 `crabd serve` flags: `--default-cwd` (default `/workspace`), `--max-connections` (64),
 `--max-inflight` (64), `--max-tunnels` (64), `--max-processes` (64, protocol 0.3),
 `--forward-port <p>` (repeatable, protocol 0.3), `--max-forward-conns` (256, protocol 0.3),
-`--shutdown-grace-ms` (10 000),
+`--sync-root <path>` (repeatable, protocol 0.4: the directories `workspace.import` and
+`workspace.export` may touch), `--shutdown-grace-ms` (10 000),
 `--auth-token-file` (none). On SIGTERM / SIGINT it stops
 accepting, lets in-flight requests finish within the grace period, kills background
 process groups and removes the Unix socket. Logs go to stderr (`RUST_LOG`, default `info`).
@@ -735,11 +737,11 @@ export (guest to host)
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `guest_path` | string | required | Absolute, no NUL, no `.` or `..` component, not `/`. It must lie beneath a sync root the daemon was started with. For an import it must be absent or an empty directory |
+| `guest_path` | string | required | Absolute, no NUL, no `.` or `..` component, not `/`. It must be a sync root the daemon was started with (`crabd serve --sync-root`), or lie beneath one; no component beneath the root may be a symlink. For an import it must be absent (it is then created) or an empty directory; for an export it must be a directory |
 | `mode` | `"rw"` or `"ro"` | `"rw"` | Import only. `ro` marks a tree the backend seals read-only after the import, in a separate privileged step; the import itself writes the tree either way |
-| `owner` | `{uid, gid}` | the daemon's user | Import only. Numeric owner of everything created |
+| `owner` | `{uid, gid}` | the daemon's user | Import only. Numeric owner of everything created, the target included. Another user than the daemon's needs a daemon that may `chown` (root); otherwise the import fails and is undone |
 | `compression` | `"none"` or `"gzip"` | `"none"` | How the chunks carry the archive: the tar stream as is, or one gzip stream of it |
-| `ignore` | string[] | `[]` | Export only. Glob patterns matched against the path relative to `guest_path`; a trailing `/` means the directory and everything in it. At most 1024 patterns of at most 4096 bytes |
+| `ignore` | string[] | `[]` | Export only. Glob patterns matched against the path relative to `guest_path`; a trailing `/` means the directory and everything in it. At most 256 patterns of at most 1024 bytes (`sync::MAX_IGNORE_PATTERNS`, `sync::MAX_IGNORE_PATTERN_LEN`), relative (no leading `/`) |
 | `limits` | `{max_bytes?, max_entries?, max_file_bytes?}` | 2 GiB, 200 000, 1 GiB | Bounds on the uncompressed tree: bytes of file content, entries, bytes of one file. Each at least 1. The sender checks them before the first byte and the receiver checks them again |
 
 Unknown params fields are rejected (`-32602`); acks and final frames accept unknown fields.
@@ -748,22 +750,81 @@ Unknown params fields are rejected (`-32602`); acks and final frames accept unkn
 **Chunks.** After the ack the archive travels as chunks, not frames: a `u32` big-endian
 length, then that many bytes, at most 256 KiB (`sync::MAX_CHUNK_LEN`). Length 0 ends the
 archive (`sync::END_CHUNK`); the end is in the stream because a WebSocket transport has no
-half-close. Chunk boundaries mean nothing. A header over the limit is a protocol error and
-the receiver closes the connection.
+half-close. Chunk boundaries mean nothing. A header over the limit is a protocol error: the
+receiver fails the sync and closes the connection (`crabd` sends its error final frame
+first). `sandcrab-archive` re-exports these constants and functions; there is one definition.
 
 **Final frame.** One ordinary [frame](#framing) after the end chunk: a second response to
 the `id` of the opening request, carrying a `result` or an `error`. The connection carries
-nothing after it. On an import the guest may send an error final frame before the end chunk
-(it refused the archive) and then closes; the host stops sending.
+nothing after it; `crabd` closes it. On an import the guest may send an error final frame
+before the end chunk (it refused the archive): the host must be ready to read a frame while
+it still sends, and stops sending. `crabd` then reads and drops what still arrives for up to
+2 s, so the frame is not lost to a reset, and closes.
 
 **Failure.** A sender that fails mid-way closes the connection. A receiver treats a missing
 end chunk or a missing final frame as a failed sync, whatever arrived before. Nothing is
-resumed: a new sync starts on a new connection.
+resumed: a new sync starts on a new connection. So an export whose packing fails after the
+ack ends without a final frame, and an import whose connection ends, or carries no byte for
+120 s, is dropped without one.
 
-Errors use the existing codes: `-32602` for bad params, `-32003 PATH_NOT_ALLOWED` for a path
-outside the sync roots, `-32006 TOO_LARGE` (`{size, limit}`) for a tree or file over a byte
-limit, `-32011 LIMIT_EXCEEDED` (`{what: "entries", limit}`) for too many entries, and
-`-32001 EXECUTION_FAILED` for a refused archive, a target that is not empty and I/O errors.
+**What `crabd` guarantees.**
+
+- An import goes through `sandcrab_archive::unpack_safe` only (the rules of
+  [`sandcrab-tar-v1`](#archive-format-sandcrab-tar-v1) consumers), then checks the gzip
+  trailer and the end chunk. Modes are kept as sent (permission bits only); setuid and setgid
+  bits reject the archive.
+- A refused or interrupted import leaves the target as it was: emptied, and removed when the
+  import created it. It can be tried again.
+- An export packs what the stat-only pre-check counted: ignored paths, sockets, FIFOs,
+  devices and other filesystems are in neither. Symlinks are stored, never followed.
+- At most 8 sync connections at once; they do not count against `--max-connections`. Two
+  syncs never overlap on a path: a second one of the same directory, of one above it or of
+  one beneath it is refused while the first runs.
+- `mode: "ro"` changes nothing in the import. The backend seals the tree afterwards with
+  [`crabd seal`](#crabd-prepare-and-crabd-seal).
+
+**Errors.** Before the ack, one error frame and the connection closes:
+
+| Code | When |
+| --- | --- |
+| `-32602 INVALID_PARAMS` | Bad or unknown params, a bad `ignore` pattern |
+| `-32003 PATH_NOT_ALLOWED` | `guest_path` is not at or beneath a sync root, or passes through a symlink |
+| `-32004 NOT_FOUND` | Export: `guest_path` does not exist |
+| `-32006 TOO_LARGE` (`{size, limit}`) | Export: the tree, or its largest file, is over a byte limit |
+| `-32011 LIMIT_EXCEEDED` (`{what, limit}`) | Export: more entries than `max_entries` (`what: "entries"`). Either verb: too many syncs at once (`what: "syncs"`) |
+| `-32001 EXECUTION_FAILED` | Import: the target is not empty or not a directory. Either verb: a sync of an overlapping path is in progress, an I/O error |
+| `-32600 INVALID_REQUEST` | The verb was not the first frame of its connection |
+
+After the ack of an import, the final frame is `-32001 EXECUTION_FAILED` for every refused
+archive: a rule of the unpacker, a limit (the receiver's check has no structured code), a
+bad chunk header, a gzip error, data after the archive, or an owner that cannot be set.
+
+## `crabd prepare` and `crabd seal`
+
+Two commands of the `crabd` binary, not frames. A backend whose provider starts no program of
+ours (a cloud sandbox) runs them through the provider's exec API, as root. They are the only
+programs it runs that way.
+
+`crabd prepare --config <file>` reads a `PrepareConfig` (JSON, `sandcrab_protocol::prepare`):
+
+| Field | Meaning |
+| --- | --- |
+| `user?` | `{uid, gid, home?, name?}`: who `crabd serve` and every tool process run as. Default: the caller of `sudo` (`SUDO_UID`, `SUDO_GID`), else the user `prepare` runs as |
+| `listen` | `<ip>:<port>` for `crabd serve --ws` |
+| `auth_token_file` | The token file. Given to the user with mode `0600`; `serve` deletes it after reading |
+| `default_cwd` | `--default-cwd`; created for the user when missing |
+| `sync_roots?` | One `--sync-root` each. Created owned by the user; one that exists must be an empty directory |
+| `env?` | Environment of `serve` and the tools, over `PATH`, `HOME`, `USER`, `LOGNAME`. Nothing of the caller's environment is kept |
+| `log_file?` | Log of `serve`. Default `/tmp/crabd-serve.log`, mode `0600` |
+
+It starts `crabd serve` in its own session, waits until the listener is bound (at most 10 s),
+prints `{"serve_pid", "uid", "gid"}` on stdout and exits 0. Any failure exits 1 with the reason
+on stderr, including the end of the log when `serve` did not come up.
+
+`crabd seal <path>...` makes each directory read-only for every user: a bind mount over
+itself, remounted `ro,nosuid,nodev` (and `noexec` where it already was). A write then fails
+with `EROFS`. The backend runs it after the import of a read-only mount and before the first
+tool call. Undoing it needs `CAP_SYS_ADMIN`. Linux only.
 
 ## `init.*` control contract (microVMs)
 
@@ -826,7 +887,7 @@ Producers (`crabd`):
   setgid dropped; mtime kept; uid/gid informational only;
 - one filesystem only (nested mounts skipped); `lost+found` at the root is skipped.
 
-Consumers (`sandcrab_core::archive::unpack_safe`) reject absolute or `..` paths, hard
+Consumers (`sandcrab_archive::unpack_safe`, on the host and in `crabd`) reject absolute or `..` paths, hard
 links, devices / FIFOs, setuid / setgid bits, writes through a symlink, duplicate entries,
 a missing end-of-archive marker, and archives over the size or entry limits.
 
