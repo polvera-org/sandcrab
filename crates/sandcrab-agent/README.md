@@ -42,11 +42,13 @@ crabagent --provider openai-compatible --base-url http://127.0.0.1:11434/v1 --mo
 
 | Variable | |
 | --- | --- |
-| `CRABAGENT_PROVIDER` | `anthropic`, `openai-compatible`, `opencode`, `openrouter` (flag: `--provider`) |
+| `CRABAGENT_PROVIDER` | `anthropic`, `openai-compatible`, `opencode`, `openrouter`, `openai`, `codex` (flag: `--provider`) |
+| `CRABAGENT_WIRE_API` | `chat` or `responses`, for `openai-compatible` (flag: `--wire-api`) |
+| `CRABAGENT_REASONING_SUMMARY` | `0`: do not ask for reasoning summaries on the Responses API |
 | `CRABAGENT_BASE_URL` | API base URL (flag: `--base-url`); needs a provider |
 | `CRABAGENT_API_KEY_ENV` | Name of the variable that holds the key (flag: `--api-key-env`) |
 | `CRABAGENT_MODEL` | Model id (flag: `--model`); required for every provider but `anthropic` |
-| `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY` | The default key variable of `anthropic`, `opencode`, `openrouter`, `openai-compatible` |
+| `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY` | The default key variable of `anthropic`, `opencode`, `openrouter`, and of `openai` and `openai-compatible` |
 | `CRABAGENT_ECHO_REASONING`, `CRABAGENT_CACHE_CONTROL` | `1` / `0` for `--echo-reasoning` / `--cache-control` |
 
 Precedence, for each setting on its own: the flag, then its `CRABAGENT_*` variable, then the
@@ -64,7 +66,16 @@ Checked live against OpenRouter on 2026-12-03 (streamed and parallel tool calls,
 cache reads, cache writes and cost, reasoning fields, the unknown-model error); the recorded
 responses are replayed by the tests. OpenCode Console is built from its documentation and
 not verified; neither is a real `crabagent` run end to end on this path.
-`scripts/gateway-probe.sh` checks a server and records sanitized fixtures. Translation
+`scripts/gateway-probe.sh` checks a server and records sanitized fixtures.
+
+`--provider openai` speaks the OpenAI Responses API with `OPENAI_API_KEY` (also
+`--provider openai-compatible --wire-api responses` for another server): function calls,
+encrypted reasoning items sent back by default. It is built from the documentation and
+tested on synthetic fixtures only, **not verified live**; `scripts/responses-probe.sh` is
+there for that check. `--provider codex` would reuse the ChatGPT sign-in stored by the
+official `codex login`; OpenAI's published terms do not allow that, so it is refused
+without `--allow-codex-token-reuse` (see
+[docs/design/agent-providers.md](../../docs/design/agent-providers.md)). Translation
 table, what degrades, error mapping and the full verification table:
 [docs/crabagent.md](../../docs/crabagent.md#model-providers).
 
@@ -167,7 +178,9 @@ error or lost sandbox) and `130` on Ctrl-C.
 | `--port <n>` | none | Publish a guest port on host loopback. Repeatable. |
 | `-e KEY=VALUE` | none | Sandbox environment variable. |
 | `--backend docker\|libkrun\|firecracker` | none | Backend; always explicit (no default, no fallback). `libkrun`: macOS Apple Silicon and Linux; `firecracker`: Linux. Also `SANDCRAB_BACKEND`. The old `--allow-insecure` / `SANDCRAB_ALLOW_INSECURE` opt-in is a deprecated no-op. |
-| `--provider anthropic\|openai-compatible\|opencode\|openrouter` | the one whose key is set | Model provider. Also `CRABAGENT_PROVIDER`. |
+| `--provider anthropic\|openai-compatible\|opencode\|openrouter\|openai\|codex` | the one whose key is set (never `openai` or `codex`) | Model provider. Also `CRABAGENT_PROVIDER`. |
+| `--wire-api chat\|responses` | `chat` | `openai-compatible` only. Also `CRABAGENT_WIRE_API`. |
+| `--allow-codex-token-reuse` | off | Allows `--provider codex` (the Codex CLI's stored ChatGPT sign-in). Not allowed by OpenAI's published terms: see the docs. |
 | `--base-url <url>` | provider's | API base URL; needs a provider. Also `CRABAGENT_BASE_URL`. |
 | `--api-key-env <VAR>` | provider's | Variable that holds the key. Also `CRABAGENT_API_KEY_ENV`. |
 | `--model` | `claude-sonnet-5-5` on `anthropic`; required otherwise | Also `CRABAGENT_MODEL`. |

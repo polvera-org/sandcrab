@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use super::retry::pause_or_fail;
+pub use super::retry::{MAX_ATTEMPTS, backoff};
 use super::sse::{MessageAccumulator, SseParser};
 use super::{EventSink, LlmClient, LlmError, LlmEvent, LlmStream, ProviderId, Request, Response};
 
@@ -14,7 +16,6 @@ pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 pub const API_VERSION: &str = "2026-10-21";
 pub const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
 pub const DEFAULT_MAX_TOKENS: u32 = 64_000;
-pub const MAX_ATTEMPTS: u32 = 6;
 
 const BETA_THINKING_UPDATES: &str = "thinking-display-updates-2026-08-18";
 const BETA_FALLBACK: &str = "server-side-fallback-2026-07-01";
@@ -244,17 +245,6 @@ pub fn api_error(status: u16, body: &str, retry_after: Option<Duration>) -> LlmE
     }
 }
 
-/// Exponential backoff: 1, 2, 4, 8, 16 s (+ up to 25% jitter), capped at 60 s.
-#[must_use]
-pub fn backoff(attempt: u32) -> Duration {
-    let base = 2f64.powi(attempt.saturating_sub(1).min(6) as i32).min(60.0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let jitter = f64::from(nanos % 1000) / 1000.0 * 0.25 * base;
-    Duration::from_secs_f64(base + jitter)
-}
-
 impl AnthropicClient {
     /// One request with retries: a failed attempt that may be retried is announced with
     /// [`LlmEvent::Retry`] (its partial output is void) and sent again with the same bytes.
@@ -268,16 +258,7 @@ impl AnthropicClient {
             attempt += 1;
             match self.send_once(body, sink).await {
                 Ok(r) => return Ok(r),
-                Err(e) if e.is_retryable() && attempt < MAX_ATTEMPTS => {
-                    let wait = e.retry_after().unwrap_or_else(|| backoff(attempt));
-                    sink.on_event(LlmEvent::Retry {
-                        attempt,
-                        wait,
-                        reason: e.to_string(),
-                    });
-                    tokio::time::sleep(wait).await;
-                }
-                Err(e) => return Err(e),
+                Err(e) => pause_or_fail(e, attempt, sink).await?,
             }
         }
     }
@@ -536,12 +517,5 @@ mod tests {
         assert!(!e.is_retryable());
         assert_eq!(e.retry_after(), Some(Duration::from_secs(3)));
         assert!(e.to_string().contains("not json"));
-    }
-
-    #[test]
-    fn backoff_grows_and_caps() {
-        assert!(backoff(1) >= Duration::from_secs(1) && backoff(1) < Duration::from_secs(2));
-        assert!(backoff(3) >= Duration::from_secs(4));
-        assert!(backoff(20) <= Duration::from_secs(75));
     }
 }

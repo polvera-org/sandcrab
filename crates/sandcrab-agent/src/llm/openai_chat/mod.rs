@@ -8,9 +8,9 @@
 //! comes back as a `thinking` block without a signature and is not sent back unless
 //! `echo_reasoning` is on.
 //!
-//! Layout for the next client (OpenAI Responses with an OAuth login): a sibling module with
-//! its own `request` / `stream` pair, the shared [`SseParser`], [`backoff`], the error
-//! helpers here, and a [`TokenSource`] that refreshes.
+//! The Responses client ([`super::openai_responses`]) is the sibling of this module: its own
+//! `request` / `stream` pair, the shared [`SseParser`] and retry policy, and the error
+//! helpers here.
 
 pub mod request;
 pub mod stream;
@@ -22,8 +22,8 @@ use serde_json::Value;
 
 use self::request::BodyOptions;
 use self::stream::ChatAccumulator;
-use super::anthropic::{MAX_ATTEMPTS, backoff};
 use super::provider::{Secret, TokenSource};
+use super::retry::pause_or_fail;
 use super::sse::SseParser;
 use super::{EventSink, LlmClient, LlmError, LlmEvent, LlmStream, ProviderId, Request, Response};
 
@@ -87,6 +87,11 @@ pub struct ErrorContext<'a> {
     pub base_url: &'a str,
     /// Where the key came from (`$OPENCODE_API_KEY`), if there is one.
     pub key_origin: Option<&'a str>,
+    /// What the client appends to the base URL (`/chat/completions`).
+    pub path: &'a str,
+    /// Request fields this client sends that a server may not know, each with what to do
+    /// about it.
+    pub optional_fields: &'a [(&'a str, &'a str)],
 }
 
 /// The parts of an error body, whichever of the common shapes it has:
@@ -126,7 +131,7 @@ fn error_body(v: &Value) -> ErrorBody {
 
 /// Request fields and headers this client sends that a compatible server may not know,
 /// with what to do about each.
-const OPTIONAL_FIELDS: [(&str, &str); 7] = [
+pub const OPTIONAL_FIELDS: [(&str, &str); 7] = [
     ("reasoning_effort", "run without --effort"),
     ("cache_control", "run with --cache-control=false"),
     ("max_tokens", "run without --max-tokens"),
@@ -245,9 +250,10 @@ pub fn api_error(
         (
             "not_found_error".to_owned(),
             format!(
-                "nothing answers at {}/chat/completions: check --base-url (it ends with the \
-                 version segment, e.g. /v1) and --model `{}`",
+                "nothing answers at {}{}: check --base-url (it ends with the version segment, \
+                 e.g. /v1) and --model `{}`",
                 ctx.base_url.trim_end_matches('/'),
+                ctx.path,
                 ctx.model
             ),
         )
@@ -259,7 +265,7 @@ pub fn api_error(
     } else if matches!(status, 400 | 422) {
         // Name what was refused: the server's `param`, or a field of ours it mentions.
         let named = b.param.clone().map(|p| (p, None)).or_else(|| {
-            OPTIONAL_FIELDS
+            ctx.optional_fields
                 .iter()
                 .find(|(f, _)| words.contains(f))
                 .map(|(f, advice)| ((*f).to_owned(), Some(*advice)))
@@ -268,7 +274,7 @@ pub fn api_error(
             Some((field, advice)) => {
                 let advice = advice
                     .or_else(|| {
-                        OPTIONAL_FIELDS
+                        ctx.optional_fields
                             .iter()
                             .find(|(f, _)| field.contains(f))
                             .map(|(_, a)| *a)
@@ -327,7 +333,7 @@ pub fn stream_error(chunk: &Value) -> LlmError {
 }
 
 /// Replace the credential wherever a server echoed it into an error.
-fn redact(e: LlmError, secret: Option<&Secret>) -> LlmError {
+pub(crate) fn redact(e: LlmError, secret: Option<&Secret>) -> LlmError {
     let Some(s) = secret else { return e };
     match e {
         LlmError::Api {
@@ -447,6 +453,8 @@ impl OpenAiChatClient {
                 model: &self.cfg.model,
                 base_url: &self.cfg.base_url,
                 key_origin: origin.as_deref(),
+                path: "/chat/completions",
+                optional_fields: &OPTIONAL_FIELDS,
             };
             return Err(api_error(status.as_u16(), &text, retry_after, &ctx));
         }
@@ -496,16 +504,7 @@ impl OpenAiChatClient {
                 .map_err(|e| redact(e, secret.as_ref()));
             match res {
                 Ok(r) => return Ok(r),
-                Err(e) if e.is_retryable() && attempt < MAX_ATTEMPTS => {
-                    let wait = e.retry_after().unwrap_or_else(|| backoff(attempt));
-                    sink.on_event(LlmEvent::Retry {
-                        attempt,
-                        wait,
-                        reason: e.to_string(),
-                    });
-                    tokio::time::sleep(wait).await;
-                }
-                Err(e) => return Err(e),
+                Err(e) => pause_or_fail(e, attempt, sink).await?,
             }
         }
     }

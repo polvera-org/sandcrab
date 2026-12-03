@@ -542,6 +542,8 @@ fn ctx() -> ErrorContext<'static> {
         model: "vendor/model",
         base_url: "https://example.test/v1",
         key_origin: Some("$OPENROUTER_API_KEY"),
+        path: "/chat/completions",
+        optional_fields: &OPTIONAL_FIELDS,
     }
 }
 

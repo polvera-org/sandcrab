@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 use sandcrab_sdk::{MountMode, NetworkPolicy, WorkspaceMount};
 
-use crate::llm::provider::{ProviderArg, parse_provider};
+use crate::llm::provider::{ProviderArg, WireApi, parse_provider, parse_wire_api};
 
 /// Runtime backends this binary knows about. Only compiled ones parse successfully (same
 /// gating as the `sandcrab` CLI).
@@ -353,7 +353,9 @@ pub struct AcpArgs {
         One OpenCode Console key:\n  OPENCODE_API_KEY=... crabagent --provider opencode \
         --model <id> --backend docker\n\
         Any OpenAI-compatible server:\n  crabagent --provider openai-compatible --base-url \
-        http://127.0.0.1:11434/v1 --model <id> --backend docker"
+        http://127.0.0.1:11434/v1 --model <id> --backend docker\n\
+        The OpenAI API (Responses):\n  OPENAI_API_KEY=... crabagent --provider openai \
+        --model <id> --backend docker"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -429,11 +431,29 @@ pub struct Cli {
     #[arg(long)]
     pub crabd: Option<PathBuf>,
 
-    /// Model provider: anthropic | openai-compatible (any Chat Completions server; needs
-    /// --base-url and --model) | opencode | openrouter (presets of openai-compatible). Also
-    /// CRABAGENT_PROVIDER. Default: the one whose key is set.
+    /// Model provider: anthropic | openai-compatible (any Chat Completions or Responses
+    /// server; needs --base-url and --model) | opencode | openrouter (presets of
+    /// openai-compatible) | openai (the OpenAI Responses API with OPENAI_API_KEY) | codex
+    /// (see --allow-codex-token-reuse). Also CRABAGENT_PROVIDER. Default: the one of
+    /// anthropic, opencode, openrouter whose key is set.
     #[arg(long, value_parser = parse_provider)]
     pub provider: Option<ProviderArg>,
+
+    /// The API an openai-compatible server is spoken to in: chat (Chat Completions, the
+    /// default) | responses. Also CRABAGENT_WIRE_API.
+    #[arg(long, value_name = "API", value_parser = parse_wire_api)]
+    pub wire_api: Option<WireApi>,
+
+    /// Allow `--provider codex`: reuse the ChatGPT sign-in that the Codex CLI stored
+    /// (`codex login`, file store) on the ChatGPT-backed endpoint, refreshing it as Codex
+    /// does. NOT ALLOWED by OpenAI's published terms as read on 2026-12-03: the route they
+    /// offer to other clients is Sign in with ChatGPT with the client's own registration,
+    /// its tokens obtained "only through OpenAI's supported sign-in flow", and their docs
+    /// say "do not point it at ChatGPT's backend-api endpoints". The account holder risks
+    /// rate limits, suspension or loss of the ChatGPT account. Not verified against the
+    /// live service. Without this flag `--provider codex` is refused.
+    #[arg(long)]
+    pub allow_codex_token_reuse: bool,
 
     /// API base URL. Also CRABAGENT_BASE_URL. Default: the provider's. For
     /// openai-compatible it ends with the version segment (`.../v1`). Needs a provider.
@@ -441,7 +461,8 @@ pub struct Cli {
     pub base_url: Option<String>,
 
     /// Name of the variable that holds the API key. Also CRABAGENT_API_KEY_ENV. Default:
-    /// ANTHROPIC_API_KEY, OPENCODE_API_KEY, OPENROUTER_API_KEY or OPENAI_API_KEY, by provider.
+    /// ANTHROPIC_API_KEY, OPENCODE_API_KEY, OPENROUTER_API_KEY or OPENAI_API_KEY, by provider
+    /// (codex reads no key).
     #[arg(long, value_name = "VAR")]
     pub api_key_env: Option<String>,
 
@@ -450,9 +471,10 @@ pub struct Cli {
     #[arg(long, env = "CRABAGENT_MODEL")]
     pub model: Option<String>,
 
-    /// OpenAI-compatible providers: send the model's reasoning back with its earlier
-    /// messages (some servers need it, some reject it). `--echo-reasoning` or
-    /// `--echo-reasoning=false`. Also CRABAGENT_ECHO_REASONING. Default: on for openrouter.
+    /// OpenAI paths: send the model's reasoning back with its earlier messages (some
+    /// servers need it, some reject it). `--echo-reasoning` or `--echo-reasoning=false`.
+    /// Also CRABAGENT_ECHO_REASONING. Default: on for openrouter and on the Responses API
+    /// (encrypted reasoning items).
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub echo_reasoning: Option<bool>,
 
@@ -462,12 +484,13 @@ pub struct Cli {
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub cache_control: Option<bool>,
 
-    /// Effort (output_config.effort). Default: the model's default.
+    /// Effort (anthropic: output_config.effort; Responses: reasoning.effort; Chat
+    /// Completions: reasoning_effort). Default: the model's default.
     #[arg(long, env = "CRABAGENT_EFFORT", value_parser = ["low", "medium", "high", "xhigh", "max"])]
     pub effort: Option<String>,
 
     /// max_tokens per model response. Default: 64000 for anthropic; the server's own limit
-    /// for OpenAI-compatible providers (not sent unless given).
+    /// on the OpenAI paths (not sent unless given; never sent for codex).
     #[arg(long)]
     pub max_tokens: Option<u32>,
 
@@ -741,10 +764,40 @@ mod tests {
             (Some(false), Some(false))
         );
         assert_eq!(c.prompt.as_deref(), Some("go"));
-        for p in ["anthropic", "opencode", "openrouter"] {
+        for p in ["anthropic", "opencode", "openrouter", "openai", "codex"] {
             assert!(Cli::try_parse_from(["crabagent", "--provider", p]).is_ok());
         }
         assert!(Cli::try_parse_from(["crabagent", "--provider", "bedrock"]).is_err());
+
+        assert_eq!((c.wire_api, c.allow_codex_token_reuse), (None, false));
+        let c = Cli::try_parse_from([
+            "crabagent",
+            "--provider",
+            "openai-compatible",
+            "--wire-api",
+            "responses",
+        ])
+        .unwrap();
+        assert_eq!(c.wire_api, Some(WireApi::OpenAiResponses));
+        assert!(Cli::try_parse_from(["crabagent", "--wire-api", "grpc"]).is_err());
+        let c = Cli::try_parse_from([
+            "crabagent",
+            "--provider",
+            "codex",
+            "--allow-codex-token-reuse",
+        ])
+        .unwrap();
+        assert_eq!(c.provider, Some(ProviderArg::Codex));
+        assert!(c.allow_codex_token_reuse);
+        // The flag's help states the finding, so nobody opts in unaware.
+        let help = <Cli as clap::CommandFactory>::command()
+            .render_long_help()
+            .to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            help.contains("NOT ALLOWED by OpenAI's published terms"),
+            "{help}"
+        );
     }
 
     #[test]

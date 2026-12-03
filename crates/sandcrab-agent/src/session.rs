@@ -1493,6 +1493,8 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
             base_url: cli.base_url.as_deref(),
             model: cli.model.as_deref(),
             api_key_env: cli.api_key_env.as_deref(),
+            wire_api: cli.wire_api,
+            allow_codex_token_reuse: cli.allow_codex_token_reuse,
         },
         &lookup,
     )
@@ -1513,6 +1515,7 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
             fallback: !cli.no_fallback,
             echo_reasoning: on(cli.echo_reasoning, provider::ECHO_REASONING_ENV),
             cache_control: on(cli.cache_control, provider::CACHE_CONTROL_ENV),
+            reasoning_summary: on(None, provider::REASONING_SUMMARY_ENV),
         },
     )?;
 
