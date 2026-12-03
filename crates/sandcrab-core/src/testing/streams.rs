@@ -79,6 +79,7 @@ pub(super) fn fs_identity(paths: &[String]) -> Result<FsIdentityResult, Protocol
 /// | `hangup-before-ack` | Closes the connection without answering |
 /// | `limit` | `-32011 LIMIT_EXCEEDED {processes, 64}` |
 /// | `no-cwd` | `-32010 SPAWN_FAILED {ENOENT, cwd}` |
+/// | `bash -c <command>` | The mock `bash` tool as a program: `sleep:<ms>:<tag>` waits `<ms>` first (or until cancelled or closed), `hangup` closes the connection without `EXIT`; then one `STDOUT` record with `<command>` and exit 0 |
 /// | anything else | `-32010 SPAWN_FAILED {ENOENT, program}` |
 ///
 /// A cancelled program ends with `EXIT {signal: 15, cancelled: true}`. A program whose
@@ -218,7 +219,8 @@ impl MockProcesses {
                 errno: "ENOENT".into(),
                 what: SpawnTarget::Cwd,
             }),
-            "echo" | "exit" | "emit" | "mixed" | "env" | "sleep" | "slow-start" | "hangup" => None,
+            "echo" | "exit" | "emit" | "mixed" | "env" | "sleep" | "slow-start" | "hangup"
+            | "bash" => None,
             _ => Some(ProtocolError::SpawnFailed {
                 errno: "ENOENT".into(),
                 what: SpawnTarget::Program,
@@ -404,6 +406,33 @@ impl MockProcesses {
                 finish(exit(0))
             }
             "hangup" => End::Closed,
+            "bash" => {
+                let command = argv.get(2).copied().unwrap_or_default();
+                if command == "hangup" {
+                    return End::Closed;
+                }
+                let wait = command
+                    .strip_prefix("sleep:")
+                    .and_then(|rest| rest.split(':').next())
+                    .and_then(|ms| ms.parse().ok());
+                if let Some(ms) = wait {
+                    let closed = async { while input.recv().await.is_some() {} };
+                    if tokio::time::timeout(Duration::from_millis(ms), closed)
+                        .await
+                        .is_ok()
+                    {
+                        return End::Closed;
+                    }
+                }
+                if self
+                    .out(w, RecordKind::Stdout, command.as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return End::Closed;
+                }
+                finish(exit(0))
+            }
             // `sleep`, `slow-start`: until cancelled (the caller's select) or closed.
             _ => {
                 let closed = async { while input.recv().await.is_some() {} };

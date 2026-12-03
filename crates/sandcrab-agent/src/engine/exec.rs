@@ -1,6 +1,10 @@
 //! Where tool calls run. The engine only knows [`ToolExecutor`]; the real one is a Sandcrab
 //! sandbox ([`SandboxExecutor`], every call through `crabd` by way of `sandcrab-sdk`), which
 //! may still be starting when the first model request is already on its way.
+//!
+//! Cancellation: every call gets the turn's [`CancelToken`]. `bash` runs through the process
+//! API (see [`super::bash`]), so a cancel stops its whole process tree in the guest; the
+//! other tools cannot be interrupted and run to their end.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,6 +13,72 @@ use async_trait::async_trait;
 use sandcrab_sdk::{Sandbox, ToolError};
 use serde_json::Value;
 use tokio::sync::watch;
+
+use super::bash::{self, BaseEnv};
+
+/// Default for [`SandboxExecutor::cancel_grace`]: how long a cancelled `bash` gets between
+/// `SIGTERM` and `SIGKILL`. Well under the engine's cancel wait, so the kill is confirmed.
+pub const DEFAULT_CANCEL_GRACE: Duration = Duration::from_millis(500);
+/// Default for [`SandboxExecutor::close_wait`]: how long [`ToolExecutor::close`] waits for a
+/// spawn still in flight, and then again for the destroy.
+pub const DEFAULT_CLOSE_WAIT: Duration = Duration::from_secs(4);
+
+/// Tells a tool call that its turn was cancelled. Cloneable; never un-cancelled.
+#[derive(Debug, Clone)]
+pub struct CancelToken(watch::Receiver<bool>);
+
+/// The sending side of [`CancelToken`]s.
+#[derive(Debug)]
+pub struct CancelSource(watch::Sender<bool>);
+
+impl Default for CancelSource {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelSource {
+    #[must_use]
+    pub fn new() -> Self {
+        Self(watch::channel(false).0)
+    }
+
+    #[must_use]
+    pub fn token(&self) -> CancelToken {
+        CancelToken(self.0.subscribe())
+    }
+
+    /// Cancel every token of this source. Idempotent.
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+}
+
+impl CancelToken {
+    /// A token that is never cancelled (calls outside a turn).
+    #[must_use]
+    pub fn never() -> Self {
+        Self(watch::channel(false).1)
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Resolves once cancelled. Never resolves if the source is gone without a cancel.
+    pub async fn cancelled(&self) {
+        let mut rx = self.0.clone();
+        if rx.wait_for(|c| *c).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
 
 /// What the engine knows about the place tools run in, once it is up.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -44,19 +114,36 @@ pub trait ToolExecutor: Send + Sync + 'static {
     /// Run one tool call. `Ok` is the tool's JSON result or a rendered, recoverable error
     /// (`{"error": {"code", "message"}}`); `Err` with [`ToolError::fatal`] means the
     /// executor is gone.
-    async fn dispatch(&self, name: &str, input: Value) -> Result<Value, ToolError>;
+    ///
+    /// When `cancel` fires, a call that can be stopped stops its work where it runs and
+    /// returns what it has, with `"cancelled": true` in the result; a call that cannot be
+    /// stopped just runs on. The engine waits a bounded time for either and then drops the
+    /// future, which must be safe at any point and must not leave more behind than the
+    /// call itself would.
+    async fn dispatch(
+        &self,
+        name: &str,
+        input: Value,
+        cancel: CancelToken,
+    ) -> Result<Value, ToolError>;
 
     /// Run a tool call the model made. The engine calls this, after the call's
     /// [`ToolCallStarted`](super::EventKind::ToolCallStarted) event, for every call of a
     /// response; calls it makes on its own behalf (fetching an image a tool named) go to
     /// [`Self::dispatch`]. The default runs the call. An executor that decides per call
     /// (asking for permission, say) overrides it and answers a call it does not run with a
-    /// rendered error.
-    async fn dispatch_call(&self, call: ToolCallRef<'_>, input: Value) -> Result<Value, ToolError> {
-        self.dispatch(call.name, input).await
+    /// rendered error. `cancel` is the turn's, as for [`Self::dispatch`]: an executor that
+    /// waits before it runs the call (for an answer) stops waiting when it fires.
+    async fn dispatch_call(
+        &self,
+        call: ToolCallRef<'_>,
+        input: Value,
+        cancel: CancelToken,
+    ) -> Result<Value, ToolError> {
+        self.dispatch(call.name, input, cancel).await
     }
 
-    /// Tear down. Returns the id of what was destroyed, if anything was up.
+    /// Tear down, in bounded time. Returns the id of what was destroyed, if anything was up.
     async fn close(&self) -> Result<Option<String>, String>;
 }
 
@@ -75,12 +162,26 @@ enum SpawnState {
     Failed(String),
 }
 
-type Shared = Arc<Mutex<Option<Arc<Sandbox>>>>;
+/// The sandbox, and whether the executor was closed (a sandbox that arrives after that is
+/// destroyed at once).
+#[derive(Default)]
+struct Slot {
+    sandbox: Option<Arc<Sandbox>>,
+    closed: bool,
+}
+
+type Shared = Arc<Mutex<Slot>>;
 
 /// A sandbox that may still be spawning. Tools wait for it; nothing else does.
 pub struct SandboxExecutor {
     state: watch::Receiver<SpawnState>,
     sandbox: Shared,
+    /// What `bash` starts from: the environment of `crabd`, asked for once.
+    base_env: BaseEnv,
+    /// Grace between `SIGTERM` and `SIGKILL` for a cancelled `bash`.
+    pub cancel_grace: Duration,
+    /// Bound on waiting for a spawn in flight at [`ToolExecutor::close`], and on the destroy.
+    pub close_wait: Duration,
 }
 
 /// The other half of [`SandboxExecutor::pending`]: give it the outcome of the spawn.
@@ -132,7 +233,13 @@ impl SandboxExecutor {
                 sandbox: sandbox.clone(),
                 requested: Instant::now(),
             },
-            Self { state: rx, sandbox },
+            Self {
+                state: rx,
+                sandbox,
+                base_env: BaseEnv::default(),
+                cancel_grace: DEFAULT_CANCEL_GRACE,
+                close_wait: DEFAULT_CLOSE_WAIT,
+            },
         )
     }
 
@@ -159,18 +266,29 @@ impl SandboxExecutor {
     }
 
     fn current(&self) -> Option<Arc<Sandbox>> {
-        self.sandbox.lock().expect("sandbox lock").clone()
+        self.sandbox.lock().expect("sandbox lock").sandbox.clone()
     }
 }
 
 impl SandboxSlot {
     /// Publish the outcome of the spawn: tool calls waiting for it go ahead (or fail).
+    ///
+    /// If the executor was closed in the meantime (it stopped waiting for this spawn), the
+    /// sandbox is not kept: dropping it here destroys it in the background, and the owner
+    /// of the `Sandcrab` waits for that in its `shutdown`. Call it inside a Tokio runtime.
     pub fn fulfil(self, spawned: Result<Sandbox, String>) {
         let state = match spawned {
             Ok(sb) => {
-                let info = info_of(&sb, self.requested.elapsed());
-                *self.sandbox.lock().expect("sandbox lock") = Some(Arc::new(sb));
-                SpawnState::Ready(info)
+                let mut slot = self.sandbox.lock().expect("sandbox lock");
+                if slot.closed {
+                    drop(slot);
+                    drop(sb);
+                    SpawnState::Failed("the session closed while the sandbox was starting".into())
+                } else {
+                    let info = info_of(&sb, self.requested.elapsed());
+                    slot.sandbox = Some(Arc::new(sb));
+                    SpawnState::Ready(info)
+                }
             }
             Err(m) => SpawnState::Failed(m),
         };
@@ -185,32 +303,60 @@ impl ToolExecutor for SandboxExecutor {
         self.settled().await
     }
 
-    async fn dispatch(&self, name: &str, input: Value) -> Result<Value, ToolError> {
+    async fn dispatch(
+        &self,
+        name: &str,
+        input: Value,
+        cancel: CancelToken,
+    ) -> Result<Value, ToolError> {
         self.settled().await.map_err(unavailable)?;
         let Some(sb) = self.current() else {
             return Err(unavailable("the sandbox was destroyed"));
         };
+        if name == "bash" {
+            return bash::run(&sb, &self.base_env, input, &cancel, self.cancel_grace).await;
+        }
+        // Not interruptible in the guest: the call runs to its end (see the module docs).
         sb.tool_dispatch(name, input).await
     }
 
     async fn close(&self) -> Result<Option<String>, String> {
-        // A spawn still in flight is waited for: abandoning it could leave a sandbox behind.
-        if self.settled().await.is_err() {
-            return Ok(None);
-        }
-        let Some(sb) = self.sandbox.lock().expect("sandbox lock").take() else {
-            return Ok(None);
+        // A spawn still in flight is waited for, but not for ever: past the bound the slot
+        // is marked closed and `fulfil` destroys the sandbox when it arrives.
+        let settled = tokio::time::timeout(self.close_wait, self.settled()).await;
+        let sb = {
+            let mut slot = self.sandbox.lock().expect("sandbox lock");
+            slot.closed = true;
+            slot.sandbox.take()
+        };
+        let Some(sb) = sb else {
+            return match settled {
+                Ok(_) => Ok(None),
+                Err(_) => Err(format!(
+                    "the sandbox was still starting after {:?}; it is destroyed as soon as \
+                     the spawn returns",
+                    self.close_wait
+                )),
+            };
         };
         let id = sb.id().to_string();
-        match Arc::try_unwrap(sb) {
-            Ok(sb) => sb
-                .destroy()
-                .await
-                .map(|_| Some(id.clone()))
-                .map_err(|e| format!("destroying sandbox {id}: {e}")),
-            // A cancelled tool task still holds it: dropping the last handle destroys the
-            // sandbox in the background, and the owner of the `Sandcrab` is the safety net.
-            Err(_still_shared) => Ok(None),
+        // Destroying through the core handle works whoever else still holds the sandbox (a
+        // tool task that is being dropped), and ends their calls. The destroy runs in its
+        // own task, so giving up on it here does not stop it.
+        let core = sb.core().clone();
+        let destroy = tokio::spawn(async move {
+            let res = core.destroy().await;
+            drop(sb);
+            res
+        });
+        match tokio::time::timeout(self.close_wait, destroy).await {
+            Ok(Ok(Ok(_))) => Ok(Some(id)),
+            Ok(Ok(Err(e))) => Err(format!("destroying sandbox {id}: {e}")),
+            Ok(Err(e)) => Err(format!("destroying sandbox {id}: {e}")),
+            Err(_) => Err(format!(
+                "destroying sandbox {id}: not finished after {:?} (still under way)",
+                self.close_wait
+            )),
         }
     }
 }
@@ -218,7 +364,7 @@ impl ToolExecutor for SandboxExecutor {
 pub mod fake {
     //! A scripted tool executor for tests: no sandbox, no I/O.
 
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use serde_json::json;
 
@@ -233,6 +379,8 @@ pub mod fake {
         gate: watch::Sender<Option<Result<(), String>>>,
         handlers: HashMap<String, Handler>,
         delays: HashMap<String, Duration>,
+        stoppable: HashSet<String>,
+        stopped: Mutex<Vec<String>>,
         calls: Mutex<Vec<(String, Value)>>,
         closed: Mutex<bool>,
     }
@@ -273,6 +421,8 @@ pub mod fake {
                 gate: watch::channel(None).0,
                 handlers: HashMap::new(),
                 delays: HashMap::new(),
+                stoppable: HashSet::new(),
+                stopped: Mutex::new(Vec::new()),
                 calls: Mutex::new(Vec::new()),
                 closed: Mutex::new(false),
             }
@@ -301,6 +451,20 @@ pub mod fake {
             self
         }
 
+        /// A slow `tool` that honours its cancel token: it returns at once with a partial
+        /// result marked `"cancelled": true`. Without this a slow call ignores the token.
+        #[must_use]
+        pub fn stoppable(mut self, tool: &str) -> Self {
+            self.stoppable.insert(tool.to_owned());
+            self
+        }
+
+        /// The tools whose calls were stopped by their cancel token, in order.
+        #[must_use]
+        pub fn stopped(&self) -> Vec<String> {
+            self.stopped.lock().expect("lock").clone()
+        }
+
         /// `(tool, input)` of every call dispatched, in arrival order.
         #[must_use]
         pub fn calls(&self) -> Vec<(String, Value)> {
@@ -327,14 +491,35 @@ pub mod fake {
                 .map(|()| self.info.clone())
         }
 
-        async fn dispatch(&self, name: &str, input: Value) -> Result<Value, ToolError> {
+        async fn dispatch(
+            &self,
+            name: &str,
+            input: Value,
+            cancel: CancelToken,
+        ) -> Result<Value, ToolError> {
             self.ready().await.map_err(unavailable)?;
             self.calls
                 .lock()
                 .expect("lock")
                 .push((name.to_owned(), input.clone()));
             if let Some(d) = self.delays.get(name) {
-                tokio::time::sleep(*d).await;
+                if self.stoppable.contains(name) {
+                    tokio::select! {
+                        () = tokio::time::sleep(*d) => {}
+                        () = cancel.cancelled() => {
+                            self.stopped.lock().expect("lock").push(name.to_owned());
+                            return Ok(json!({
+                                "exit_code": null,
+                                "signal": 15,
+                                "stdout": "partial",
+                                "stderr": "",
+                                "cancelled": true,
+                            }));
+                        }
+                    }
+                } else {
+                    tokio::time::sleep(*d).await;
+                }
             }
             if let Some(h) = self.handlers.get(name) {
                 return h(&input);

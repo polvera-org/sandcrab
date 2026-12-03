@@ -16,7 +16,7 @@ use tokio::sync::Notify;
 
 use super::conn::{Conn, RequestError};
 use super::map::{self, Mode};
-use crate::engine::{ExecutorInfo, ToolCallRef, ToolExecutor};
+use crate::engine::{CancelToken, ExecutorInfo, ToolCallRef, ToolExecutor};
 
 /// How long a call waits for its own `tool_call` update to be written before it asks
 /// anyway (it is written by another task, a moment after the engine starts the call).
@@ -269,15 +269,39 @@ impl ToolExecutor for PermissionExecutor {
     }
 
     /// The engine's own calls (never the model's): not asked about.
-    async fn dispatch(&self, name: &str, input: Value) -> Result<Value, ToolError> {
-        self.inner.dispatch(name, input).await
+    async fn dispatch(
+        &self,
+        name: &str,
+        input: Value,
+        cancel: CancelToken,
+    ) -> Result<Value, ToolError> {
+        self.inner.dispatch(name, input, cancel).await
     }
 
-    async fn dispatch_call(&self, call: ToolCallRef<'_>, input: Value) -> Result<Value, ToolError> {
-        if let Err(refused) = self.gate.decide(call.id, call.name, &input).await {
+    /// A turn that is cancelled while the client is being asked stops waiting for the
+    /// answer: the call is not run, and says so.
+    async fn dispatch_call(
+        &self,
+        call: ToolCallRef<'_>,
+        input: Value,
+        cancel: CancelToken,
+    ) -> Result<Value, ToolError> {
+        let decided = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let mut not_run = refusal(
+                    "The turn was cancelled before the permission request was answered, so \
+                     the tool call was not run.",
+                );
+                not_run["cancelled"] = json!(true);
+                return Ok(not_run);
+            }
+            d = self.gate.decide(call.id, call.name, &input) => d,
+        };
+        if let Err(refused) = decided {
             return Ok(refused);
         }
-        self.inner.dispatch_call(call, input).await
+        self.inner.dispatch_call(call, input, cancel).await
     }
 
     async fn close(&self) -> Result<Option<String>, String> {
@@ -349,7 +373,8 @@ mod tests {
                 id: "t1",
                 name: "bash",
             };
-            pe.dispatch_call(call, json!({"command": "touch x"})).await
+            pe.dispatch_call(call, json!({"command": "touch x"}), CancelToken::never())
+                .await
         });
         // Not asked before the call is announced.
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -371,6 +396,35 @@ mod tests {
         let update = out.recv().await.unwrap();
         assert_eq!(update["params"]["update"]["status"], "in_progress");
         assert_eq!(update["params"]["update"]["toolCallId"], "t1");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_turn_stops_waiting_for_the_answer() {
+        let (g, mut out) = gate(Mode::Ask, Duration::from_secs(60));
+        let exec = Arc::new(FakeExecutor::new());
+        let pe = PermissionExecutor::new(exec.clone(), g.clone());
+        g.announced().insert("t1");
+        let source = crate::engine::CancelSource::new();
+        let token = source.token();
+        let run = tokio::spawn(async move {
+            let call = ToolCallRef {
+                id: "t1",
+                name: "bash",
+            };
+            pe.dispatch_call(call, json!({"command": "touch x"}), token)
+                .await
+        });
+        let req = out.recv().await.unwrap();
+        assert_eq!(req["method"], "session/request_permission");
+        source.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("the call returns without an answer")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["cancelled"], true);
+        assert_eq!(result["error"]["code"], "permission_denied");
+        assert!(exec.calls().is_empty(), "not run");
     }
 
     async fn answer_next(
@@ -397,7 +451,9 @@ mod tests {
                     id,
                     name: "file_write",
                 };
-                pe.dispatch_call(call, input).await.unwrap()
+                pe.dispatch_call(call, input, CancelToken::never())
+                    .await
+                    .unwrap()
             })
         };
         let sel = |id: &str| Ok(json!({"outcome": {"outcome": "selected", "optionId": id}}));

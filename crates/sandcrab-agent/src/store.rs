@@ -673,6 +673,7 @@ mod tests {
         let flight = serde_json::to_value(InFlight::Tools {
             step: 2,
             running: vec![("t1".into(), "bash".into())],
+            unconfirmed: Vec::new(),
         })
         .unwrap();
         assert_eq!(
