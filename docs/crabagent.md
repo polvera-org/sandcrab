@@ -631,6 +631,8 @@ secret on the command line needs only `crabagent acp`:
 | `CRABAGENT_SESSIONS_DIR` | Where session journals go, when they should not live under the state root (a per-run directory, say). Default `<state root>/agent/sessions` |
 | `CRABAGENT_ACP_MODE` | The mode a session starts in: `ask` (default) or `auto` |
 | `CRABAGENT_PERMISSION_TIMEOUT_SECS` | How long the client has to answer a permission request (default 600) |
+| `CRABAGENT_MCP_CONNECT_TIMEOUT_SECS` | How long `session/new` waits for the session's MCP servers before it fails (default 20) |
+| `CRABAGENT_MCP_CALL_TIMEOUT_SECS` | How long one call of an MCP tool may take (default 120) |
 | `SANDCRAB_CRABD` | Host path of the static `crabd` |
 | `RUST_LOG` | Log filter for stderr |
 
@@ -708,8 +710,10 @@ the mode did not change) or with the `mode` config option, and never changes by 
 In `ask`, these never ask: `file_read`, `list_dir`, `glob`, `grep`, `process_poll`,
 `process_list`, `download`. Everything else does: `bash`, `file_write`, `file_edit`,
 `file_delete`, `file_move`, `process_start`, `process_stdin`, `process_kill`, `upload`, and
-every MCP tool. The request names a call that was already announced (`tool_call`, status
-`pending`) and repeats its title, kind, locations, diff and raw input. The options are
+every MCP tool (what it does is not known here; a host that wants its own tools to run
+unasked answers these requests itself: [the frames](#what-a-host-sees-of-its-own-tools)).
+The request names a call that was already announced (`tool_call`, status
+`pending`) and repeats its title, kind, locations, diff, raw input and `_meta`. The options are
 `allow_once`, `allow_always` (that tool, for the rest of the session) and `reject_once`.
 A rejection, a `cancelled` outcome, an error answer or no answer within the time limit
 all mean the call is not run: the model gets a `permission_denied` error result and the turn
@@ -736,7 +740,7 @@ conversation id (`x-opencode-session`), so the prompt cache starts again.
 | Update | When |
 | :--- | :--- |
 | `agent_message_chunk`, `agent_thought_chunk` | Text and thinking as they stream, with a `messageId` per block |
-| `tool_call` | A call starts: `toolCallId`, `title`, `kind`, `status`, `locations`, `rawInput`, for edits a `diff` in `content`, the tool's name in `_meta.sandcrab.toolName` |
+| `tool_call` | A call starts: `toolCallId`, `title`, `kind`, `status`, `locations`, `rawInput`, for edits a `diff` in `content`, the tool's name in `_meta.sandcrab.toolName` (for an MCP tool also `mcpServer` and `mcpTool`) |
 | `tool_call_update` | `in_progress` after an approval; `completed` or `failed` with the output as text `content` and as `rawOutput` |
 | `usage_update` | After every model request: `used` (tokens in context), `size` (the window), `cost` |
 | `current_mode_update` | After `session/set_mode` |
@@ -773,20 +777,144 @@ at a time; a second one is refused with `-32600`.
 ### MCP servers
 
 `mcpServers` entries of type `http` (streamable HTTP) are connected when the session opens:
-`initialize`, then `tools/list`. Their tools are offered to the model as
-`mcp__<server>__<tool>` next to the sandbox tools, and run from the agent process, not from
-the sandbox (a sandbox without network still reaches them). A server that cannot be reached
-or refuses the credentials fails `session/new`. Results are text, cut at 64 KiB; images and
-other content are named, not passed on.
+`initialize`, `notifications/initialized`, then `tools/list` (every page). Their tools are
+offered to the model next to the sandbox tools and run from the agent process, not from the
+sandbox (a sandbox without network still reaches them). stdio and legacy SSE servers are
+refused by name with `-32602`.
 
-The configured headers (a bearer token) are sent to that server and nowhere else: they are
-in no log line, error, update or journal, redirects are not followed, and a result that
-quotes a header value is scrubbed before the model or the client sees it.
+The client is checked against the official TypeScript SDK's server
+(`@modelcontextprotocol/sdk` 1.32, `StreamableHTTPServerTransport`): with sessions and
+without (stateless), answering in SSE and in plain JSON.
 
-Not supported: stdio and legacy SSE servers (refused by name with `-32602`), server-initiated
-requests (sampling, elicitation, roots), the listening stream and so `tools/list_changed`,
-resuming a broken event stream, re-initializing after the server forgets the session (HTTP
-404), OAuth.
+**The configured headers** (a bearer token) are sent to that server and nowhere else: they
+are in no log line, error, update or journal, redirects are not followed, a URL is shown
+without its user info and query, and a result, an error or a tool description that quotes a
+header value is scrubbed before the model or the client sees it.
+
+**When the session opens.** All servers are connected at the same time, and each has
+`CRABAGENT_MCP_CONNECT_TIMEOUT_SECS` (default 20) for the three steps: that is the longest
+`session/new` waits for MCP. A server that is down, does not answer in time, refuses the
+credentials or answers nonsense fails `session/new` (and `session/load`, `session/resume`):
+a session that silently lacks the host's tools is worse than none. The error is `-32603`
+with `data` = `{"kind": "mcp_unavailable", "server": "<name>"}` and a message such as
+``MCP server `app` (http://127.0.0.1:4421/mcp): cannot connect``, `...: HTTP 401` or
+``MCP server `app`: no answer in time while connecting (20 s)``. The servers that did
+answer get the DELETE that ends their session. Requests are handled one at a time, so while
+a `session/new` waits for a server, other requests of the same connection wait too: have the
+MCP server listening before `session/new` is sent.
+
+**During the session**, per call:
+
+| Situation | What happens |
+| :--- | :--- |
+| The server forgot the session (it restarted, the session expired): HTTP 404, or 400 as the TypeScript SDK's example server answers | A new session is opened (`initialize`, `notifications/initialized`) and the call is sent once more. The model notices nothing. Calls that find the session gone at the same time share one new session |
+| The server is down, or dies during the call | The model gets the error `mcp_unavailable` (naming the server) and goes on; the session stays. Every request uses a new connection, so the next call reaches a server that is back |
+| The server sends a request of its own on the answer's stream | `ping` is answered. Anything else (`sampling/createMessage`, `elicitation/create`, `roots/list`) gets the JSON-RPC error `-32601`, at once, so the tool does not wait for a timeout |
+| Notifications on the answer's stream (`notifications/progress`, `notifications/message`, ...) | Read and dropped |
+| `notifications/tools/list_changed` | Logged. The session keeps the tools it started with: a tool added later is not offered, one that was removed fails when called |
+| `session/cancel` during a call | The call ends at once with a `cancelled` error result, the server gets `notifications/cancelled` with the `requestId` of the `tools/call`, the HTTP request is dropped. The turn ends as `cancelled` |
+| No answer within `CRABAGENT_MCP_CALL_TIMEOUT_SECS` (default 120) | The model gets `mcp_timeout`; the server gets `notifications/cancelled` |
+| The tool reports a failure (`isError`) | The model gets `mcp_tool_error` with the tool's text |
+| The server answers a JSON-RPC error | The model gets `mcp_error` with the code and message |
+
+When the session closes (or the process ends in an orderly way), a server that gave a
+session id gets an HTTP DELETE for it, so a host that keeps per-session state can drop it.
+
+**Results** are text: text content and the text of embedded resources, joined by newlines,
+cut at 64 KiB (the cut says how much is missing). An image, audio or a binary resource is
+named (`[image content not shown (image/png)]`), not passed on. `structuredContent` is used
+when there is no text content (the SDK sends both, the text being the same JSON). A
+response body or a single event may be up to 8 MiB.
+
+#### Tool names
+
+A tool reaches the model as `mcp__<server>__<tool>`: `<server>` is the `name` of the
+`mcpServers` entry, `<tool>` the name its server lists. Model APIs take `[a-zA-Z0-9_-]`
+and at most 64 characters (the OpenAI function name rule, which Anthropic takes too), MCP
+allows more, so both parts are reduced:
+
+- Every other character becomes `_`; runs of `_` become one, and `_` at either end is
+  dropped (so `__` only ever separates the parts). `send.message` → `send_message`,
+  `files/read all` → `files_read_all`.
+- A tool whose name was changed and is then the same as another tool's keeps apart by `_`
+  and 8 hex digits of the SHA-256 of its real name: with `send_message` and `send.message`
+  on one server, the first is `mcp__app__send_message` and the second
+  `mcp__app__send_message_<8 hex>`. A name that needed no change always keeps it.
+- A name too long for 64 characters is cut and marked the same way. A server name longer
+  than 24 characters is cut to 15 and marked.
+- A name does not depend on the order of the list or on the session's other tools, so it is
+  the same in every session. Two servers of one session with the same reduced name are
+  refused. At most 128 tools per server are taken.
+
+Built-in tools never start with `mcp__`, so an MCP tool cannot take the place of one.
+
+#### Tool schemas
+
+A tool's `inputSchema` goes to the provider as it is (to Anthropic as `input_schema`, to
+Chat Completions and Responses as `parameters`, never in strict mode), with the changes
+without which a provider refuses the whole request:
+
+- The top level is always `"type": "object"` with a `properties` object. A schema of another
+  type becomes an object without constraints, and the original is quoted in the description.
+- `anyOf`, `oneOf`, `allOf`, `not` and `enum` at the top level are removed, with `required`
+  and `additionalProperties`; the properties of the variants are offered, none required, and
+  the removed part is quoted in the tool's description (`The input must also satisfy: ...`).
+- `$schema` is removed.
+
+Everything below the top level is untouched. A provider that is stricter than that about
+nested keywords can still refuse a tool; the input is validated by the MCP server, not here.
+
+#### What a host sees of its own tools
+
+A host that gives the session its own MCP server recognises its tools in the updates and
+answers their permission requests itself. The names it needs are the ones it chose, not the
+model's: `_meta.sandcrab.mcpServer` is the `name` of its `mcpServers` entry and
+`_meta.sandcrab.mcpTool` the tool's name as its server lists it, both unchanged.
+`_meta.sandcrab.toolName` is the name the model used.
+
+With `{"type": "http", "name": "my app", "url": ..., "headers": [...]}` and a tool
+`send.message`, a call in `ask` mode produces, in this order:
+
+```json
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<id>","update":{
+  "sessionUpdate":"tool_call","toolCallId":"toolu_01","status":"pending",
+  "title":"my app: send.message","kind":"other","rawInput":{"to":"ada"},
+  "_meta":{"sandcrab":{"toolName":"mcp__my_app__send_message","mcpServer":"my app","mcpTool":"send.message"}}}}}
+
+{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"<id>",
+  "toolCall":{"toolCallId":"toolu_01","title":"my app: send.message","kind":"other","rawInput":{"to":"ada"},
+    "_meta":{"sandcrab":{"toolName":"mcp__my_app__send_message","mcpServer":"my app","mcpTool":"send.message"}}},
+  "options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"},
+    {"optionId":"allow_always","name":"Always allow mcp__my_app__send_message in this session","kind":"allow_always"},
+    {"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}
+```
+
+The host answers `{"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}`
+(`allow_always` stops the questions for that tool for the rest of the session), the agent
+sends `tool_call_update` with `in_progress`, calls the tool, and ends with
+
+```json
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<id>","update":{
+  "sessionUpdate":"tool_call_update","toolCallId":"toolu_01","status":"completed",
+  "content":[{"type":"content","content":{"type":"text","text":"sent to ada"}}],
+  "rawOutput":{"content":"sent to ada"}}}}
+```
+
+A failed call has `status` `failed`, the text `<code>: <message>` and
+`rawOutput` = `{"error": {"code", "message"}}`. In `auto` mode there is no request and the
+`tool_call` starts as `in_progress`. `_meta` is on the `tool_call` update and in the
+permission request, not on later `tool_call_update`s: match those by `toolCallId`. In a
+replayed conversation (`session/load`) a call of a tool that the session no longer has
+carries the two parts of the model's name instead.
+
+#### Not supported
+
+stdio and legacy SSE servers; serving the server's own requests (sampling, elicitation,
+roots); the listening GET stream, so a changed tool list is only noticed when its
+notification arrives on an answer's stream, and is not applied; resuming a broken event
+stream (`Last-Event-ID`): a stream that ends without the answer fails the call
+(`mcp_protocol_error`), also when the server closed it to be polled; prompts and resources;
+images in results; OAuth. Requests of one connection are handled one at a time (see above).
 
 ### What is and is not implemented
 
@@ -814,7 +942,7 @@ A sandbox is destroyed by the process that started it.
 | `session/close` | That session's sandbox is destroyed |
 | Closes stdin | Running turns are cancelled, every sandbox is destroyed, exit code 0 |
 | SIGTERM, SIGINT, SIGHUP or SIGQUIT | The same, exit code 128 + signal, at the latest 8 s after the signal (the same bounds as the CLI: see [How it works](#how-it-works)) |
-| `session/cancel` | The turn ends with `cancelled`. A running `bash` is stopped in the sandbox (SIGTERM, 500 ms, SIGKILL to its process tree), a pending permission request is no longer waited for (its call is not run), an MCP call is no longer waited for. The sandbox and the session stay |
+| `session/cancel` | The turn ends with `cancelled`. A running `bash` is stopped in the sandbox (SIGTERM, 500 ms, SIGKILL to its process tree), a pending permission request is no longer waited for (its call is not run), an MCP call is no longer waited for and its server is sent `notifications/cancelled`. The sandbox and the session stay |
 | SIGKILL (or the machine loses power) | Nothing can be destroyed. A libkrun microVM ends with the process (stdin lifeline of its helper). A Docker container stays, idle |
 
 On a signal the sandboxes are destroyed at once, all at the same time, and without a grace
@@ -951,7 +1079,14 @@ cargo test -p sandcrab-agent                                  # unit tests, the 
 cargo test -p sandcrab-agent --test sessions                  # the session store: journal round trip, a journal cut by a crash, resume, mounts, instruction files
 cargo test -p sandcrab-agent --test engine harness_overhead -- --nocapture   # harness overhead numbers, no model and no sandbox
 cargo test -p sandcrab-agent --test acp                       # ACP mode: the built binary on pipes, a loopback model and MCP server, a scripted executor
-cargo test -p sandcrab-agent --test acp -- --ignored          # ACP mode on a real Docker sandbox
+cargo test -p sandcrab-agent --test acp -- --ignored          # ACP mode on a real Docker sandbox, and against the TypeScript SDK's MCP server (see below)
+cargo test -p sandcrab-agent --test mcp_interop -- --ignored  # the MCP client against the TypeScript SDK's server: sessions or none, SSE or JSON
 cargo test -p sandcrab-agent --test docker_e2e -- --ignored   # fake LLM against a real Docker sandbox
 cargo test -p sandcrab-agent --test libkrun_e2e -- --ignored  # fake LLM in a libkrun microVM, host dir over virtio-fs
 ```
+
+The MCP interop tests start `crates/sandcrab-agent/tests/fixtures/mcp-server/server.mjs`, a
+server on the official `@modelcontextprotocol/sdk` (pinned by the lockfile next to it). They
+need Node on `PATH` (run with Node 26) (or `SANDCRAB_TEST_NODE=/path/to/node`) and the fixture's
+dependencies, installed once with `npm ci` in that directory; without either they print
+`SKIPPED` with the reason and pass. They need no model, no key and no sandbox.
