@@ -26,8 +26,8 @@ use crate::engine::{
 };
 use crate::instructions;
 use crate::interrupt::Interrupt;
-use crate::llm::LlmClient;
 use crate::llm::provider::{self, ClientOptions, ProviderRequest};
+use crate::llm::{LlmClient, ProviderId};
 use crate::prompt::{MountInfo, PromptContext, system_prompt};
 use crate::store::{
     self, LoadedSession, MountSource, MountSpec, Record, SessionHeader, SessionSpec,
@@ -469,6 +469,45 @@ pub fn resolve_resume(
     Ok(Some(loaded))
 }
 
+/// A resumed session continues on the provider it ran on: a history written through one
+/// wire API (thinking signatures, reasoning details, tool-call ids) is not valid on
+/// another. A different provider is refused; a different base URL is a warning, returned.
+/// Sessions from before the provider was recorded ran on Anthropic.
+fn check_resumed_provider(
+    id: &str,
+    header: &SessionHeader,
+    now: &ProviderId,
+) -> anyhow::Result<Option<String>> {
+    if now.name.is_empty() {
+        return Ok(None); // a test double
+    }
+    let stored = if header.provider.is_empty() {
+        "anthropic"
+    } else {
+        header.provider.as_str()
+    };
+    if stored != now.name {
+        bail!(
+            "session {id} ran on provider {stored}; this run uses {}. A history is not \
+             portable between providers: resume it with --provider {stored}{}",
+            now.name,
+            if header.base_url.is_empty() {
+                String::new()
+            } else {
+                format!(" (it used {})", header.base_url)
+            }
+        );
+    }
+    Ok(
+        (!header.base_url.is_empty() && header.base_url != now.base_url).then(|| {
+            format!(
+                "warning: the session used {} at {}, this run uses {}",
+                stored, header.base_url, now.base_url
+            )
+        }),
+    )
+}
+
 /// A resumed session's workspaces must still be there: `-w` would otherwise quietly create
 /// an empty one in place of the one the conversation is about.
 fn check_resumed_workspaces(
@@ -565,6 +604,9 @@ pub async fn run_session(
                      while it was written); that record is dropped",
                 );
             }
+            check_resumed_provider(&id, &loaded.header, &llm.provider())?
+                .into_iter()
+                .for_each(|w| ui.line(&w));
             if loaded.model != llm.model() {
                 ui.line(&format!(
                     "warning: the session ran on model {}, this run uses {}",
@@ -1106,7 +1148,9 @@ async fn drive(
         }
         None => {
             let id = store::new_session_id();
-            let header = SessionHeader::new(&id, llm.model(), &system, spec);
+            let provider = llm.provider();
+            let header = SessionHeader::new(&id, llm.model(), &system, spec)
+                .with_provider(&provider.name, &provider.base_url);
             let writer = SessionWriter::create(&store::journal_path(&sessions, &id), header);
             (id, writer, None)
         }
@@ -1444,7 +1488,7 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
     if chosen.inferred || chosen.provider != provider::ProviderArg::Anthropic {
         eprintln!("crabagent: {}", chosen.notice());
     }
-    let on = |flag: bool, var: &str| flag || lookup(var).is_some_and(|v| truthy(&v));
+    let on = |flag: Option<bool>, var: &str| flag.or_else(|| lookup(var).map(|v| truthy(&v)));
     let llm = provider::build_client(
         &chosen,
         &ClientOptions {
@@ -1500,6 +1544,71 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resume_stays_on_its_provider() {
+        let header = |provider: &str, url: &str| {
+            SessionHeader::new("s1", "m", "sys", store::SessionSpec::default())
+                .with_provider(provider, url)
+        };
+        let now = |name: &str, url: &str| ProviderId {
+            name: name.into(),
+            base_url: url.into(),
+        };
+        let or = "https://openrouter.ai/api/v1";
+        // Same provider, same URL: nothing to say.
+        let same = check_resumed_provider("s1", &header("openrouter", or), &now("openrouter", or));
+        assert_eq!(same.unwrap(), None);
+        // Another base URL: a warning.
+        let w = check_resumed_provider(
+            "s1",
+            &header("openrouter", or),
+            &now("openrouter", "http://127.0.0.1:1/v1"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(w.contains(or) && w.contains("http://127.0.0.1:1/v1"), "{w}");
+        // Another provider: refused, with the flag that fits.
+        let e = check_resumed_provider(
+            "s1",
+            &header("openrouter", or),
+            &now("anthropic", "https://api.anthropic.com"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("ran on provider openrouter")
+                && e.contains("--provider openrouter")
+                && e.contains(or),
+            "{e}"
+        );
+        // A journal from before providers were recorded ran on Anthropic.
+        let old = header("", "");
+        assert!(check_resumed_provider("s1", &old, &now("anthropic", "x")).is_ok());
+        let e = check_resumed_provider("s1", &old, &now("opencode", "x")).unwrap_err();
+        assert!(e.to_string().contains("--provider anthropic"), "{e}");
+        // A test double has no provider: not checked.
+        assert!(check_resumed_provider("s1", &header("openrouter", or), &now("", "")).is_ok());
+
+        // The header round-trips, and an old one still loads.
+        let json = serde_json::to_string(&header("openrouter", or)).unwrap();
+        assert!(
+            json.contains(r#""provider":"openrouter""#) && json.contains(or),
+            "{json}"
+        );
+        let back: SessionHeader = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            (back.provider.as_str(), back.base_url.as_str()),
+            ("openrouter", or)
+        );
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(
+            !json.contains("provider") && !json.contains("base_url"),
+            "{json}"
+        );
+        let back: SessionHeader = serde_json::from_str(&json).unwrap();
+        assert!(back.provider.is_empty());
+    }
 
     #[test]
     fn deprecated_opt_in_only_triggers_a_warning() {
