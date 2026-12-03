@@ -466,8 +466,9 @@ pub struct InitShutdownResult {}
 /// The workspace archive format (`sandcrab-tar-v1`), shared by every backend that copies a
 /// workspace in or out of a guest.
 ///
-/// A POSIX/GNU tar stream (GNU long-name / long-link extensions allowed), terminated by the
-/// standard end-of-archive marker. Producers (`crabd`'s `pack_tree`):
+/// A GNU tar stream, terminated by the standard end-of-archive marker. GNU long-name and
+/// long-link entries are allowed up to the consumer's path limit; pax extension entries and
+/// GNU sparse entries are not part of the format. Producers (`crabd`'s `pack_tree`):
 /// - emit entry paths **relative** to the workspace root, `/`-separated, never absolute,
 ///   never containing `..` or `.` components; the root itself is not an entry;
 /// - emit only directories, regular files and symlinks (symlinks are stored, never followed);
@@ -479,7 +480,9 @@ pub struct InitShutdownResult {}
 ///
 /// Consumers (`sandcrab-core::archive::unpack_safe`) reject anything else: absolute or `..`
 /// paths, hard links, devices / FIFOs, setuid/setgid bits, writes through a symlink, duplicate
-/// entries, a missing end-of-archive marker, and archives over the size / entry limits.
+/// entries, a missing end-of-archive marker, pax and GNU sparse entries, an over-long name
+/// extension, and archives over the size / entry limits (content that the consumer ignores
+/// counts).
 pub mod archive {
     /// Format id reported in [`super::InitExportAck::format`].
     pub const FORMAT: &str = "sandcrab-tar-v1";

@@ -9,6 +9,7 @@
 //! | Path traversal | Absolute paths, `..`, NUL, over-long or over-deep paths reject the whole archive |
 //! | Symlink escape on unpack | Every parent must be a real directory made by this unpack (`lstat`, never followed); files are created `O_CREAT \| O_EXCL` |
 //! | Special entries | Only directories, regular files and symlinks. Hard links, devices, FIFOs, setuid and setgid bits reject the archive |
+//! | Memory and decompression bombs | A guard beneath the tar reader refuses, at the header, a long-name or long-link entry over the path limit and every pax or GNU sparse entry, and counts all content, ignored entries included, against the byte limit |
 //! | Truncation | A missing end-of-archive marker rejects the archive; a chunk stream without its end chunk and a gzip stream without a valid trailer are errors |
 //! | Symlink escape on pack | Symlinks are stored, never followed; the walk stays on one filesystem |
 //!

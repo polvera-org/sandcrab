@@ -18,7 +18,11 @@
 //!   `O_CREAT | O_EXCL`, which refuses an existing symlink;
 //! - duplicate entries (a second entry for an existing path, except a repeated directory);
 //! - more than [`UnpackLimits`] entries / bytes, or a stream that ends without the
-//!   end-of-archive marker (a guest that crashed mid-export).
+//!   end-of-archive marker (a guest that crashed mid-export);
+//! - a GNU long-name or long-link entry over the path limit, any pax or GNU sparse entry,
+//!   and more content bytes than the limit counting the entries an ignore set drops. These
+//!   are refused by a guard beneath the tar reader, before the tar reader buffers or skips
+//!   anything: memory use does not depend on what the sender declares.
 //!
 //! **Disk bound.** A guest can make the archive far bigger than its drive (a sparse
 //! `truncate -s 15G f`, or hard links, each stored as an independent file), so the byte caps
@@ -36,6 +40,7 @@
 //! The functions are blocking; call them from a blocking thread.
 
 use std::{
+    cell::RefCell,
     fs,
     io::{self, Read},
     os::unix::{
@@ -43,6 +48,7 @@ use std::{
         fs::{PermissionsExt, symlink},
     },
     path::{Component, Path, PathBuf},
+    rc::Rc,
     time::{Duration, SystemTime},
 };
 
@@ -125,19 +131,152 @@ fn escape(msg: impl Into<String>) -> Error {
     Error::PathEscape(msg.into())
 }
 
-/// Tracks whether the underlying reader hit EOF, to tell "end-of-archive marker seen" from
-/// "stream ended early" (the `tar` crate treats both as the end of the entry iterator).
-struct EofTracker<R> {
+/// Most extension entries (GNU long name, GNU long link) in front of one real entry.
+const MAX_EXTENSION_RUN: u32 = 2;
+const TAR_BLOCK: usize = 512;
+
+/// The reader beneath the tar reader. It follows the tar framing block by block and enforces
+/// what [`UnpackLimits`] cannot once the `tar` crate has the stream, because that crate reads
+/// the body of an extension entry whole into memory, and skips the body of an entry nobody
+/// reads, before the caller sees anything:
+///
+/// - a GNU long-name or long-link entry larger than [`UnpackLimits::max_path_len`] (plus the
+///   terminating NUL) is refused at its header, before one byte of its body is read;
+/// - pax extension entries and GNU sparse entries are refused at their header: the packer
+///   never writes them, and both change how the following bytes are framed;
+/// - more than [`MAX_EXTENSION_RUN`] extension entries in a row are refused;
+/// - the bodies of all other entries, **written or ignored**, count against
+///   [`UnpackLimits::max_total_bytes`] as they pass.
+///
+/// So the stream as a whole is bounded by `max_total_bytes` plus a bounded overhead per
+/// entry, and entries are bounded by [`UnpackLimits::max_entries`]. With gzip beneath, that
+/// is a bound on the decompressed size.
+///
+/// It also records whether the underlying reader hit EOF, to tell "end-of-archive marker
+/// seen" from "stream ended early" (the `tar` crate treats both as the end of the entries).
+struct TarGuard<R> {
     inner: R,
     eof: bool,
+    header: [u8; TAR_BLOCK],
+    filled: usize,
+    /// Bytes of the current entry's body, padding included, still to pass.
+    body_left: u64,
+    /// The part of `body_left` that counts as content.
+    counted_left: u64,
+    content: u64,
+    extension_run: u32,
+    max_total: u64,
+    max_extension: u64,
+    /// Why the guard refused the stream. The `tar` crate wraps or replaces I/O errors, so the
+    /// reason travels beside the error, not in it.
+    refusal: Rc<RefCell<Option<String>>>,
 }
 
-impl<R: Read> Read for EofTracker<R> {
+impl<R> TarGuard<R> {
+    fn new(inner: R, limits: &UnpackLimits, refusal: Rc<RefCell<Option<String>>>) -> Self {
+        Self {
+            inner,
+            eof: false,
+            header: [0; TAR_BLOCK],
+            filled: 0,
+            body_left: 0,
+            counted_left: 0,
+            content: 0,
+            extension_run: 0,
+            max_total: limits.max_total_bytes,
+            max_extension: (limits.max_path_len as u64).saturating_add(1),
+            refusal,
+        }
+    }
+
+    fn refuse(&self, msg: String) -> io::Error {
+        *self.refusal.borrow_mut() = Some(msg.clone());
+        io::Error::new(io::ErrorKind::InvalidData, msg)
+    }
+
+    fn observe(&mut self, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            if self.body_left > 0 {
+                let take = self.body_left.min(data.len() as u64);
+                let counted = self.counted_left.min(take);
+                self.counted_left -= counted;
+                self.content = self.content.saturating_add(counted);
+                if self.content > self.max_total {
+                    return Err(self.refuse(format!(
+                        "more than {} bytes in total (ignored entries count)",
+                        self.max_total
+                    )));
+                }
+                self.body_left -= take;
+                data = &data[take as usize..];
+            } else {
+                let take = (TAR_BLOCK - self.filled).min(data.len());
+                self.header[self.filled..self.filled + take].copy_from_slice(&data[..take]);
+                self.filled += take;
+                data = &data[take..];
+                if self.filled == TAR_BLOCK {
+                    self.filled = 0;
+                    self.on_header()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn on_header(&mut self) -> io::Result<()> {
+        if self.header.iter().all(|&b| b == 0) {
+            // Half of the end-of-archive marker.
+            return Ok(());
+        }
+        let header = tar::Header::from_byte_slice(&self.header);
+        let size = header
+            .entry_size()
+            .map_err(|e| self.refuse(format!("bad size field in an entry header: {e}")))?;
+        match header.entry_type() {
+            tar::EntryType::GNULongName | tar::EntryType::GNULongLink => {
+                if size > self.max_extension {
+                    return Err(self.refuse(format!(
+                        "a long name or link target of {size} bytes (limit {})",
+                        self.max_extension - 1
+                    )));
+                }
+                self.extension_run += 1;
+                if self.extension_run > MAX_EXTENSION_RUN {
+                    return Err(self.refuse(format!(
+                        "more than {MAX_EXTENSION_RUN} extension entries in a row"
+                    )));
+                }
+                self.counted_left = 0;
+            }
+            tar::EntryType::XHeader | tar::EntryType::XGlobalHeader => {
+                return Err(
+                    self.refuse("pax extension entries are not part of sandcrab-tar-v1".to_owned())
+                );
+            }
+            tar::EntryType::GNUSparse => {
+                return Err(
+                    self.refuse("GNU sparse entries are not part of sandcrab-tar-v1".to_owned())
+                );
+            }
+            _ => {
+                self.extension_run = 0;
+                self.counted_left = size;
+            }
+        }
+        self.body_left = size
+            .checked_next_multiple_of(TAR_BLOCK as u64)
+            .ok_or_else(|| self.refuse(format!("an entry of {size} bytes")))?;
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for TarGuard<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
         if n == 0 && !buf.is_empty() {
             self.eof = true;
         }
+        self.observe(&buf[..n])?;
         Ok(n)
     }
 }
@@ -150,8 +289,9 @@ pub fn unpack_safe(r: impl Read, staging: &Path, limits: &UnpackLimits) -> Resul
 }
 
 /// [`unpack_safe`], dropping every entry at or beneath a path `ignore` matches. Dropped
-/// entries still count against [`UnpackLimits::max_entries`], and an entry of a forbidden
-/// type rejects the archive wherever it is.
+/// entries still count against [`UnpackLimits::max_entries`] and, with their content,
+/// against [`UnpackLimits::max_total_bytes`]; an entry of a forbidden type rejects the
+/// archive wherever it is.
 pub fn unpack_safe_ignoring(
     r: impl Read,
     staging: &Path,
@@ -172,14 +312,48 @@ pub fn unpack_safe_ignoring(
         )));
     }
 
-    let mut archive = tar::Archive::new(EofTracker {
-        inner: r,
-        eof: false,
-    });
+    let refusal = Rc::new(RefCell::new(None));
+    let mut archive = tar::Archive::new(TarGuard::new(r, limits, Rc::clone(&refusal)));
+    let result = unpack_entries(&mut archive, staging, limits, ignore);
+    // A refusal by the guard reaches here as whatever the tar reader or the copy made of the
+    // I/O error; report the reason itself.
+    if let Some(msg) = refusal.borrow_mut().take() {
+        return Err(reject(msg));
+    }
+    let (stats, mut dir_modes) = result?;
+    if archive.into_inner().eof {
+        return Err(reject(
+            "stream ended without the end-of-archive marker (export interrupted?)",
+        ));
+    }
+
+    // Deepest first, so a parent's mtime is set after its children were touched.
+    //
+    // By path, and `File::open` / `set_permissions` follow symlinks. That is safe only because
+    // `staging` is private to the caller (0700, nobody else writes there) and this unpack
+    // never creates a symlink at a path it recorded as a directory (review L4).
+    dir_modes.sort_by_key(|(p, _, _)| std::cmp::Reverse(p.components().count()));
+    for (dir, mode, mtime) in dir_modes {
+        if let Some(t) = mtime {
+            fs::File::open(&dir)?.set_modified(t)?;
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode))?;
+    }
+    Ok(stats)
+}
+
+type DirModes = Vec<(PathBuf, u32, Option<SystemTime>)>;
+
+fn unpack_entries<R: Read>(
+    archive: &mut tar::Archive<TarGuard<R>>,
+    staging: &Path,
+    limits: &UnpackLimits,
+    ignore: &IgnoreSet,
+) -> Result<(UnpackStats, DirModes)> {
     let mut stats = UnpackStats::default();
     let mut entries_seen = 0u64;
     // Directory modes are applied last (a read-only directory would block its own contents).
-    let mut dir_modes: Vec<(PathBuf, u32, Option<SystemTime>)> = Vec::new();
+    let mut dir_modes: DirModes = Vec::new();
 
     for entry in archive
         .entries()
@@ -308,22 +482,7 @@ pub fn unpack_safe_ignoring(
         }
     }
 
-    let tracker = archive.into_inner();
-    if tracker.eof {
-        return Err(reject(
-            "stream ended without the end-of-archive marker (export interrupted?)",
-        ));
-    }
-
-    // Deepest first, so a parent's mtime is set after its children were touched.
-    dir_modes.sort_by_key(|(p, _, _)| std::cmp::Reverse(p.components().count()));
-    for (dir, mode, mtime) in dir_modes {
-        if let Some(t) = mtime {
-            fs::File::open(&dir)?.set_modified(t)?;
-        }
-        fs::set_permissions(&dir, fs::Permissions::from_mode(mode))?;
-    }
-    Ok(stats)
+    Ok((stats, dir_modes))
 }
 
 /// Host mode for a guest-supplied one: permission bits only (no setuid/setgid/sticky), minus
@@ -1000,5 +1159,177 @@ mod tests {
         let (_t, r) = unpack_ignoring(&finish(v), &["d/"]);
         assert!(r.unwrap_err().to_string().contains("through symlink"));
         assert!(fs::read_dir(t_out.path()).unwrap().next().is_none());
+    }
+
+    // ---- the guard beneath the tar reader (review H2, L3)
+
+    /// Counts what the unpacker pulled from the sender.
+    struct Pulled<R>(R, u64);
+
+    impl<R: Read> Read for Pulled<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1 += n as u64;
+            Ok(n)
+        }
+    }
+
+    /// One header of type `ty` claiming `size` bytes, then `size` bytes of `a`, lazily.
+    fn lazy_entry(name: &str, ty: tar::EntryType, size: u64) -> impl Read {
+        let mut h = tar::Header::new_gnu();
+        h.set_path(name).unwrap();
+        h.set_entry_type(ty);
+        h.set_mode(0o644);
+        h.set_size(size);
+        h.set_cksum();
+        io::Cursor::new(h.as_bytes().to_vec())
+            .chain(io::repeat(b'a').take(size))
+            .chain(io::repeat(0).take(1024))
+    }
+
+    const SMALL: UnpackLimits = UnpackLimits {
+        max_entries: 10,
+        max_total_bytes: 1 << 20,
+        max_file_bytes: 1 << 20,
+        max_path_len: 4096,
+        max_depth: 256,
+        umask: 0o022,
+    };
+
+    /// Review H2: the `tar` crate reads the body of an extension entry whole into memory
+    /// before it yields anything. The guard refuses it at the header.
+    #[test]
+    fn oversized_extension_entry_is_refused_before_its_body_is_read() {
+        for (ty, needle) in [
+            (tar::EntryType::GNULongName, "long name"),
+            (tar::EntryType::GNULongLink, "long name"),
+            (tar::EntryType::XHeader, "pax"),
+            (tar::EntryType::XGlobalHeader, "pax"),
+            (tar::EntryType::GNUSparse, "sparse"),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let mut src = Pulled(lazy_entry("x", ty, 1 << 30), 0);
+            let err = unpack_safe(&mut src, t.path(), &SMALL).unwrap_err();
+            assert!(matches!(err, Error::Rejected(_)), "{ty:?}: {err:?}");
+            assert!(err.to_string().contains(needle), "{ty:?}: {err}");
+            assert!(
+                src.1 <= 64 * 1024,
+                "{ty:?}: {} bytes were read for a refused entry",
+                src.1
+            );
+            assert_eq!(fs::read_dir(t.path()).unwrap().count(), 0);
+        }
+    }
+
+    /// A long name within the path limit still works, and one byte over does not.
+    #[test]
+    fn long_names_are_bounded_by_the_path_limit() {
+        let long = format!("{}/f", "d".repeat(150));
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_mode(0o644);
+        h.set_size(1);
+        b.append_data(&mut h, &long, &b"x"[..]).unwrap();
+        let bytes = b.into_inner().unwrap();
+
+        let t = tempfile::tempdir().unwrap();
+        let stats = unpack_safe(&bytes[..], t.path(), &UnpackLimits::default()).unwrap();
+        assert_eq!(stats.files, 1);
+        assert_eq!(fs::read(t.path().join(&long)).unwrap(), b"x");
+
+        let t = tempfile::tempdir().unwrap();
+        let tight = UnpackLimits {
+            max_path_len: long.len() - 1,
+            ..UnpackLimits::default()
+        };
+        let err = unpack_safe(&bytes[..], t.path(), &tight).unwrap_err();
+        assert!(err.to_string().contains("long name"), "{err}");
+    }
+
+    #[test]
+    fn a_run_of_extension_entries_is_refused() {
+        let mut v = Vec::new();
+        for ty in [
+            tar::EntryType::GNULongName,
+            tar::EntryType::GNULongLink,
+            tar::EntryType::GNULongName,
+        ] {
+            // A GNU header: the tar reader treats `L` as an extension only in that format.
+            let mut h = tar::Header::new_gnu();
+            h.set_path("l").unwrap();
+            h.set_entry_type(ty);
+            h.set_size(2);
+            h.set_cksum();
+            v.extend_from_slice(h.as_bytes());
+            v.extend_from_slice(b"n\0");
+            v.extend(std::iter::repeat_n(0u8, 510));
+        }
+        v.extend(file("f", b"x"));
+        assert_rejected(finish(v), "extension entries in a row");
+    }
+
+    /// Review L3: content the ignore set drops counts against the total, so an ignored entry
+    /// is no way to make the receiver read (and decompress) without bound.
+    #[test]
+    fn ignored_content_counts_against_the_total() {
+        let t = tempfile::tempdir().unwrap();
+        let ignore = IgnoreSet::new(["ign/"]).unwrap();
+        let mut src = Pulled(lazy_entry("ign/big", tar::EntryType::Regular, 1 << 30), 0);
+        let err = unpack_safe_ignoring(&mut src, t.path(), &SMALL, &ignore).unwrap_err();
+        assert!(matches!(err, Error::Rejected(_)), "{err:?}");
+        assert!(err.to_string().contains("in total"), "{err}");
+        assert!(src.1 <= (1 << 20) + 256 * 1024, "{} bytes read", src.1);
+
+        // Several ignored entries, each under the limit, are summed.
+        let mut v = Vec::new();
+        for i in 0..4 {
+            v.extend(file(&format!("ign/{i}"), &[b'a'; 400]));
+        }
+        let few = UnpackLimits {
+            max_total_bytes: 1000,
+            ..UnpackLimits::default()
+        };
+        let t = tempfile::tempdir().unwrap();
+        let err = unpack_safe_ignoring(&finish(v)[..], t.path(), &few, &ignore).unwrap_err();
+        assert!(err.to_string().contains("in total"), "{err}");
+    }
+
+    /// The same bound holds for what a gzip stream expands to: a few KiB of gzip that
+    /// decompress to an ignored GiB are cut off at the limit.
+    #[test]
+    fn a_gzip_bomb_of_ignored_content_is_cut_off_at_the_limit() {
+        use crate::{CompressWriter, Compression, DecompressReader};
+        let mut w = CompressWriter::new(Vec::new(), Compression::Gzip);
+        io::copy(
+            &mut lazy_entry("ign/big", tar::EntryType::Regular, 256 << 20),
+            &mut w,
+        )
+        .unwrap();
+        let wire = w.finish().unwrap();
+        assert!(wire.len() < 4 << 20, "{} bytes of gzip", wire.len());
+
+        // Counts what came out of the decompressor.
+        let mut src = Pulled(DecompressReader::new(&wire[..], Compression::Gzip), 0);
+        let t = tempfile::tempdir().unwrap();
+        let ignore = IgnoreSet::new(["ign/"]).unwrap();
+        let err = unpack_safe_ignoring(&mut src, t.path(), &SMALL, &ignore).unwrap_err();
+        assert!(err.to_string().contains("in total"), "{err}");
+        assert!(src.1 <= (1 << 20) + 256 * 1024, "{} bytes inflated", src.1);
+    }
+
+    /// Written content and ignored content share one budget.
+    #[test]
+    fn written_and_ignored_content_share_the_budget() {
+        let mut v = file("keep", &[b'k'; 600]);
+        v.extend(file("ign/drop", &[b'd'; 600]));
+        let limits = UnpackLimits {
+            max_total_bytes: 1000,
+            ..UnpackLimits::default()
+        };
+        let t = tempfile::tempdir().unwrap();
+        let ignore = IgnoreSet::new(["ign/"]).unwrap();
+        let err = unpack_safe_ignoring(&finish(v)[..], t.path(), &limits, &ignore).unwrap_err();
+        assert!(matches!(err, Error::Rejected(_)), "{err:?}");
     }
 }
