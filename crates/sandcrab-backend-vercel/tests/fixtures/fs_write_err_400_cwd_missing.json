@@ -1,0 +1,29 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v2/sandboxes/sessions/<SESSION_ID>/fs/write?teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>",
+      "content-type": "application/gzip",
+      "x-cwd": "/tmp/sc"
+    },
+    "body": "<2619282 bytes: up2.tar.gz>"
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-length": "286",
+      "content-type": "application/json; charset=utf-8",
+      "x-ratelimit-limit": "1000",
+      "x-ratelimit-remaining": "<varies>",
+      "x-ratelimit-reset": "<varies>"
+    },
+    "body": {
+      "error": {
+        "code": "bad_request",
+        "message": "The submitted tarball could not be extracted",
+        "stderr": "tar: Ignoring unknown extended header keyword 'LIBARCHIVE.xattr.com.apple.provenance'\ntar: /tmp/sc: Cannot open: No such file or directory\ntar: Error is not recoverable: exiting now\n"
+      }
+    }
+  }
+}

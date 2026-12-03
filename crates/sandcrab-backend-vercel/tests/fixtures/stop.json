@@ -1,0 +1,84 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v2/sandboxes/sessions/<SESSION_ID>/stop?teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>",
+      "content-type": "application/json"
+    },
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-length": "1285",
+      "content-type": "application/json; charset=utf-8",
+      "x-ratelimit-limit": "1000",
+      "x-ratelimit-remaining": "<varies>",
+      "x-ratelimit-reset": "<varies>"
+    },
+    "body": {
+      "sandbox": {
+        "name": "<SANDBOX_NAME>",
+        "currentSessionId": "<SESSION_ID>",
+        "status": "stopped",
+        "statusUpdatedAt": 1796262836540,
+        "persistent": false,
+        "workloadType": "sandbox",
+        "region": "iad1",
+        "failoverRegions": [],
+        "vcpus": 1,
+        "memory": 2048,
+        "runtime": "node22",
+        "architecture": "amd64",
+        "timeout": 600000,
+        "expiryNotificationLeadTime": 60000,
+        "networkPolicy": {
+          "mode": "deny-all"
+        },
+        "totalEgressBytes": 65476,
+        "totalIngressBytes": 130460,
+        "totalActiveCpuDurationMs": 3099,
+        "totalDurationMs": 181928,
+        "cwd": "/vercel/sandbox",
+        "tags": {
+          "sandcrab": "contract-spike",
+          "sandcrab-instance": "0011223344556677"
+        },
+        "createdAt": 1796262654211,
+        "updatedAt": 1796262836540
+      },
+      "session": {
+        "id": "<SESSION_ID>",
+        "runtime": "node22",
+        "architecture": "amd64",
+        "requestedAt": 1796262654142,
+        "startedAt": 1796262654169,
+        "requestedStopAt": 1796262835888,
+        "stoppedAt": 1796262836097,
+        "stopReason": "requested",
+        "status": "stopped",
+        "duration": 181928,
+        "vcpus": 1,
+        "memory": 2048,
+        "timeout": 960000,
+        "region": "iad1",
+        "cwd": "/vercel/sandbox",
+        "workloadType": "sandbox",
+        "createdAt": 1796262654142,
+        "updatedAt": 1796262654176,
+        "interactivePort": 26661,
+        "networkPolicy": {
+          "mode": "deny-all"
+        },
+        "activeCpuDurationMs": 3099,
+        "networkTransfer": {
+          "ingress": 130460,
+          "egress": 65476
+        },
+        "sourceSandboxName": "<SANDBOX_NAME>",
+        "projectId": "<PROJECT_ID>"
+      }
+    }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v2/sandboxes?project=<PROJECT_ID>&teamId=<TEAM_ID>",
+    "headers": {},
+    "body": null
+  },
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-length": "109",
+      "content-type": "application/json; charset=utf-8"
+    },
+    "body": {
+      "error": {
+        "code": "forbidden",
+        "message": "The request is missing an authentication token",
+        "missingToken": true
+      }
+    }
+  }
+}

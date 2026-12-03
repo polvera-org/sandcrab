@@ -1,0 +1,24 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v2/sandboxes?project=<PROJECT_ID>&teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<INVALID_AUTHORIZATION>"
+    },
+    "body": null
+  },
+  "response": {
+    "status": 403,
+    "headers": {
+      "content-length": "77",
+      "content-type": "application/json; charset=utf-8"
+    },
+    "body": {
+      "error": {
+        "code": "forbidden",
+        "message": "Not authorized",
+        "invalidToken": true
+      }
+    }
+  }
+}

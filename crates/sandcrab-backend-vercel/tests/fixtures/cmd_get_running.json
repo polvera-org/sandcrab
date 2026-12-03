@@ -1,0 +1,34 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v2/sandboxes/sessions/<SESSION_ID>/cmd/cmd_<ID>?teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>"
+    },
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-length": "216",
+      "content-type": "application/json; charset=utf-8",
+      "x-ratelimit-limit": "1000",
+      "x-ratelimit-remaining": "<varies>",
+      "x-ratelimit-reset": "<varies>"
+    },
+    "body": {
+      "command": {
+        "id": "cmd_<ID>",
+        "name": "sh",
+        "args": [
+          "-c",
+          "echo started; sleep 2; echo done"
+        ],
+        "cwd": "/tmp",
+        "sessionId": "<SESSION_ID>",
+        "startedAt": 1796262683750,
+        "exitCode": null
+      }
+    }
+  }
+}
