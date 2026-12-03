@@ -259,6 +259,7 @@ impl MockCrabd {
                         default_cwd: self.default_cwd.clone(),
                         features: self.features.clone(),
                         forward_ports: self.forwards.ports().to_vec(),
+                        start_id: None,
                     })),
                 )
             }

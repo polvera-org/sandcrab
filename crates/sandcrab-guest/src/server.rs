@@ -222,6 +222,28 @@ fn hello(
         default_cwd: ctx.default_cwd.display().to_string(),
         features: hello_features(),
         forward_ports: forwards.ports(),
+        start_id: Some(start_id().to_owned()),
+    })
+}
+
+/// `hello.start_id`: 128 random bits in hex, chosen once per daemon process. A host that
+/// reconnects compares it to tell a restarted daemon from the one it knew. It is an identity,
+/// not a secret, so the clock and the pid stand in where `/dev/urandom` cannot be read.
+fn start_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        use std::io::Read;
+        let mut bytes = [0u8; 16];
+        if std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut bytes))
+            .is_err()
+        {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            bytes = (nanos ^ (u128::from(std::process::id()) << 96)).to_be_bytes();
+        }
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
     })
 }
 

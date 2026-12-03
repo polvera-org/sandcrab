@@ -1,9 +1,11 @@
 # Sandcrab protocol and tool reference
 
-Protocol version **`0.3`** (`sandcrab_protocol::PROTOCOL_VERSION`; `0.2` added the
+Protocol version **`0.4`** (`sandcrab_protocol::PROTOCOL_VERSION`; `0.2` added the
 [`auth`](#authentication-auth) frame and the `UNAUTHORIZED` error code; `0.3` added
 [`process.open`](#processes-processopen-and-processcancel), [forwards](#forwards-forwardlisten-forwardaccept-forwardstats),
-[`fs.identity`](#fsidentity), `hello` `features` and [version refusal](#versions)). This page describes the
+[`fs.identity`](#fsidentity), `hello` `features` and [version refusal](#versions); `0.4` added
+[`workspace.import` and `workspace.export`](#workspace-sync-workspaceimport-and-workspaceexport), the feature
+`workspace.sync` and `hello` `start_id`, and removed nothing). This page describes the
 wire contract between a host (`sandcrab-core`, the SDK, the CLI) and `crabd`, the guest
 daemon inside every sandbox. Every backend speaks it, so Docker, libkrun and Firecracker
 behave the same way. The last section describes the second protocol, between a client (the
@@ -26,6 +28,7 @@ behaviour. `sandcrab tools schema` prints the JSON Schema of every tool's input 
 - [Processes: `process.open` and `process.cancel`](#processes-processopen-and-processcancel)
 - [Forwards: `forward.listen`, `forward.accept`, `forward.stats`](#forwards-forwardlisten-forwardaccept-forwardstats)
 - [`fs.identity`](#fsidentity)
+- [Workspace sync: `workspace.import` and `workspace.export`](#workspace-sync-workspaceimport-and-workspaceexport)
 - [`init.*` control contract (microVMs)](#init-control-contract-microvms)
 - [Archive format `sandcrab-tar-v1`](#archive-format-sandcrab-tar-v1)
 - [Server API (client ↔ `sandcrab server`)](#server-api-client--sandcrab-server)
@@ -73,7 +76,7 @@ Every message is one frame:
 - **Relative paths** in any tool resolve against the sandbox's default working directory
   (`default_cwd`, reported by `hello`).
 - **Connection-level verbs** (`auth`, `tunnel.open`, `process.open`, `forward.listen`,
-  `forward.accept`) may only be the first frame of a connection (after `auth` where a token
+  `forward.accept`, `workspace.import`, `workspace.export`) may only be the first frame of a connection (after `auth` where a token
   is set). They are not tools, not in `TOOL_NAMES` and not part of `Call`.
 
 ## Authentication: `auth`
@@ -114,7 +117,7 @@ It is not in `TOOL_NAMES` and not part of `Call`.
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `hello` | `protocol_version?: string`, `client?: string` (both optional) | `crabd_version`, `protocol_version` (`"0.3"`), `tools: string[]`, `default_cwd`, `features: string[]`, `forward_ports: u16[]` |
+| `hello` | `protocol_version?: string`, `client?: string` (both optional) | `crabd_version`, `protocol_version` (`"0.4"`), `tools: string[]`, `default_cwd`, `features: string[]`, `forward_ports: u16[]`, `start_id?: string` |
 | `ping` | `{}` | `{}` |
 
 The host calls `hello` once after connecting; `sandcrab-core` treats the sandbox as ready
@@ -127,6 +130,17 @@ escapes it). `forward_ports` are the ports this `crabd` forwards. A `crabd` befo
 neither; both then read as empty. Check `features` before using a 0.3 method: a `crabd` that
 does not list a feature answers its methods `-32601`.
 
+Since 0.4, `"workspace.sync"` in `features` says that this `crabd` serves
+[`workspace.import` and `workspace.export`](#workspace-sync-workspaceimport-and-workspaceexport). A host
+needs it only when a sandbox has synced mounts. The types are part of protocol 0.4; a `crabd`
+lists the feature only when it serves the verbs.
+
+`start_id` (0.4) identifies one run of the daemon: 128 random bits in hex, chosen once when
+`crabd serve` starts and the same on every connection. A host that reconnects compares it with
+the value of its first `hello`; a different one means the daemon restarted, so its background
+processes and state are gone. It is not a secret. A `crabd` before 0.4 does not send it
+(`HelloResult::start_id` is then `None`), and a result without it parses as before.
+
 ### Versions
 
 Both sides refuse a peer of another version, so a host and a `crabd` that differ never run a
@@ -134,7 +148,7 @@ call:
 
 - **Host:** `sandcrab-core` refuses a `crabd` whose `hello` reports another
   `protocol_version` and closes the connection.
-- **`crabd` (0.3):** a `hello` whose `protocol_version` differs is answered with
+- **`crabd` (since 0.3):** a `hello` whose `protocol_version` differs is answered with
   `-32009 UNSUPPORTED_VERSION`, `data: {crabd, host}` (`HelloParams::check_version`). A
   `hello` without a version is still answered.
 
@@ -689,6 +703,67 @@ A method on a tool connection, not an LLM tool: `{paths: string[]}` (absolute, n
 `[{dev, ino}]`, one per path in order, as `stat` reports them. The host uses it to check that
 a bind-mounted folder is the one it resolved (`(dev, ino)` match).
 
+## Workspace sync: `workspace.import` and `workspace.export`
+
+Protocol 0.4. Two connection-level verbs that copy one directory tree into or out of a
+sandbox as a [`sandcrab-tar-v1`](#archive-format-sandcrab-tar-v1) archive. They serve
+backends that cannot share a host directory with the guest. Like `process.open`, each runs on
+its own fresh connection (after [`auth`](#authentication-auth) where a token is set), is not
+in `TOOL_NAMES`, not in `hello.tools` and not part of `Call`. Types and constants:
+`sandcrab_protocol::sync`. Check for `"workspace.sync"` in `hello.features` first; a `crabd`
+without it answers `-32601`.
+
+```text
+import (host to guest)
+-> {"jsonrpc":"2.0","id":1,"method":"workspace.import","params":{"guest_path":"/workspace","mode":"rw"}}
+<- {"jsonrpc":"2.0","id":1,"result":{"format":"sandcrab-tar-v1"}}
+-> chunk, chunk, ..., end chunk
+<- {"jsonrpc":"2.0","id":1,"result":{"entries":12,"bytes":3456}}      (or an error)
+
+export (guest to host)
+-> {"jsonrpc":"2.0","id":1,"method":"workspace.export","params":{"guest_path":"/workspace","ignore":["node_modules/"]}}
+<- {"jsonrpc":"2.0","id":1,"result":{"format":"sandcrab-tar-v1","entries":12,"bytes":3456}}
+<- chunk, chunk, ..., end chunk
+<- {"jsonrpc":"2.0","id":1,"result":{"entries":12,"bytes":3456}}
+```
+
+| Verb | Params | Ack (`result` of the first response) | Final frame (`result`) |
+| --- | --- | --- | --- |
+| `workspace.import` | `WorkspaceImportParams`: `guest_path`, `mode?`, `owner?`, `compression?`, `limits?` | `WorkspaceImportAck`: `{format}`. The guest is ready for chunks | `WorkspaceImportDone`: `{entries, bytes}`, what was unpacked |
+| `workspace.export` | `WorkspaceExportParams`: `guest_path`, `ignore?`, `compression?`, `limits?` | `WorkspaceExportAck`: `{format, entries, bytes}`, the counts of a stat-only pre-check; sent only when the tree fits the limits | `WorkspaceExportDone`: `{entries, bytes}`, what was packed |
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `guest_path` | string | required | Absolute, no NUL, no `.` or `..` component, not `/`. It must lie beneath a sync root the daemon was started with. For an import it must be absent or an empty directory |
+| `mode` | `"rw"` or `"ro"` | `"rw"` | Import only. `ro` marks a tree the backend seals read-only after the import, in a separate privileged step; the import itself writes the tree either way |
+| `owner` | `{uid, gid}` | the daemon's user | Import only. Numeric owner of everything created |
+| `compression` | `"none"` or `"gzip"` | `"none"` | How the chunks carry the archive: the tar stream as is, or one gzip stream of it |
+| `ignore` | string[] | `[]` | Export only. Glob patterns matched against the path relative to `guest_path`; a trailing `/` means the directory and everything in it. At most 1024 patterns of at most 4096 bytes |
+| `limits` | `{max_bytes?, max_entries?, max_file_bytes?}` | 2 GiB, 200 000, 1 GiB | Bounds on the uncompressed tree: bytes of file content, entries, bytes of one file. Each at least 1. The sender checks them before the first byte and the receiver checks them again |
+
+Unknown params fields are rejected (`-32602`); acks and final frames accept unknown fields.
+`format` is always `"sandcrab-tar-v1"`. `bytes` counts file content, uncompressed.
+
+**Chunks.** After the ack the archive travels as chunks, not frames: a `u32` big-endian
+length, then that many bytes, at most 256 KiB (`sync::MAX_CHUNK_LEN`). Length 0 ends the
+archive (`sync::END_CHUNK`); the end is in the stream because a WebSocket transport has no
+half-close. Chunk boundaries mean nothing. A header over the limit is a protocol error and
+the receiver closes the connection.
+
+**Final frame.** One ordinary [frame](#framing) after the end chunk: a second response to
+the `id` of the opening request, carrying a `result` or an `error`. The connection carries
+nothing after it. On an import the guest may send an error final frame before the end chunk
+(it refused the archive) and then closes; the host stops sending.
+
+**Failure.** A sender that fails mid-way closes the connection. A receiver treats a missing
+end chunk or a missing final frame as a failed sync, whatever arrived before. Nothing is
+resumed: a new sync starts on a new connection.
+
+Errors use the existing codes: `-32602` for bad params, `-32003 PATH_NOT_ALLOWED` for a path
+outside the sync roots, `-32006 TOO_LARGE` (`{size, limit}`) for a tree or file over a byte
+limit, `-32011 LIMIT_EXCEEDED` (`{what: "entries", limit}`) for too many entries, and
+`-32001 EXECUTION_FAILED` for a refused archive, a target that is not empty and I/O errors.
+
 ## `init.*` control contract (microVMs)
 
 In a Firecracker VM, `crabd` is PID 1 (`crabd init`, also selected automatically when its
@@ -734,8 +809,9 @@ Full design: [design/firecracker-backend.md](design/firecracker-backend.md).
 
 ## Archive format `sandcrab-tar-v1`
 
-Used to copy a workspace out of a guest (`init.export`) and by any backend that moves a
-workspace in or out. A POSIX/GNU tar stream (GNU long-name / long-link allowed) with the
+Used to copy a workspace out of a guest (`init.export`), by
+[`workspace.import` and `workspace.export`](#workspace-sync-workspaceimport-and-workspaceexport), and by any
+backend that moves a workspace in or out. A POSIX/GNU tar stream (GNU long-name / long-link allowed) with the
 standard end-of-archive marker.
 
 Producers (`crabd`):

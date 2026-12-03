@@ -253,6 +253,11 @@ pub struct HelloResult {
     /// Loopback ports this daemon forwards (`--forward-port`). Empty from a `crabd` before 0.3.
     #[serde(default)]
     pub forward_ports: Vec<u16>,
+    /// Identifies this run of the daemon: random, chosen once at start, the same on every
+    /// connection. A host that reconnects compares it to tell a restarted `crabd` from the one
+    /// it knew. `None` from a `crabd` before 0.4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_id: Option<String>,
 }
 
 /// Result of `ping`.
