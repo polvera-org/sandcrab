@@ -111,7 +111,7 @@ steps:
     title: "crabd: the workspace.import and workspace.export verbs on the shared archive crate, beneath --sync-root paths only; crabd prepare (root: make mount roots, start serve as the sandbox user) and crabd seal (read-only bind remount)"
     depends_on: [archive-crate, protocol-04, guest-ws]
     artifacts: [crates/sandcrab-guest/src/sync.rs, crates/sandcrab-guest/src/prepare.rs, crates/sandcrab-guest/src/server.rs, crates/sandcrab-guest/src/main.rs]
-    status: todo
+    status: done
     notes: >-
       Retires R7 (guest half). Depends on guest-ws only because both edit server.rs and main.rs. Acceptance:
       import refuses a path outside the sync roots, a non-empty target, and every hostile archive of the unpack
@@ -124,7 +124,7 @@ steps:
     title: "Crate sandcrab-backend-vercel, first half: config and credentials (token file mode check, redacted Debug), the owned REST client on reqwest for the calls of design §5.2, create and delete limiters, error mapping, and the fake provider used by every later test"
     depends_on: [provider-contract]
     artifacts: [crates/sandcrab-backend-vercel/Cargo.toml, crates/sandcrab-backend-vercel/src/api.rs, crates/sandcrab-backend-vercel/src/config.rs, crates/sandcrab-backend-vercel/src/limits.rs, crates/sandcrab-backend-vercel/src/error.rs, crates/sandcrab-backend-vercel/src/testing.rs, Cargo.toml]
-    status: todo
+    status: done
     notes: >-
       Acceptance: every call round-trips against the recorded fixtures; 429, 402, 403, 5xx and image_not_ready
       map to the errors of design §5.7; the token appears in no Debug, Display or log output (a test formats
@@ -152,7 +152,7 @@ steps:
     title: "sandcrab-core: the sync module (sync in at spawn, sync out on demand and at destroy) over any Connector; staging, commit, mirror apply and fingerprint moved from the Firecracker backend; limits, the server-wide semaphore, deadlines; SyncSpec and MountDelivery on mounts; supports_sync; BackendKind::Vercel; the partial-failure and conflict rules; struct literals fixed in every backend and the bench"
     depends_on: [guest-sync, core-reconnect]
     artifacts: [crates/sandcrab-core/src/sync.rs, crates/sandcrab-core/src/manager.rs, crates/sandcrab-core/src/backend.rs, crates/sandcrab-core/src/hostmount.rs, crates/sandcrab-core/src/workspace.rs, crates/sandcrab-backend-firecracker/src/workspace.rs, crates/sandcrab-backend-docker/src, crates/sandcrab-backend-libkrun/src, crates/sandcrab-bench/src]
-    status: todo
+    status: done
     notes: >-
       Retires R7 (host half). Depends on core-reconnect because both edit manager.rs. Acceptance: against an
       in-process crabd, a rw mount round-trips (modes, symlinks, empty directories), a ro mount is never written
@@ -168,7 +168,7 @@ steps:
     title: "sandcrab-backend-vercel, second half: RuntimeBackend and SandboxHandle (the spawn sequence of design §5.3, destroy with stop and delete), WsConnector with keep-alive, capabilities, resource rules, the three network modes in the create call, timeout = TTL + 120 s and extend, reap by name prefix"
     depends_on: [vercel-client, core-sync]
     artifacts: [crates/sandcrab-backend-vercel/src/backend.rs, crates/sandcrab-backend-vercel/src/ws.rs, crates/sandcrab-backend-vercel/src/reap.rs, crates/sandcrab-backend-vercel/src/lib.rs, crates/sandcrab-backend-vercel/tests/fake_provider.rs]
-    status: todo
+    status: done
     notes: >-
       Acceptance, all against the fake provider: spawn, tool call, process, sync both ways and destroy; a failed
       step of the spawn sequence leaves no sandbox at the provider; a dropped socket reconnects; a stopped
@@ -182,7 +182,7 @@ steps:
     title: "Server API 1.1 types and schema in sandcrab-protocol: MountSpec delivery and ignore, sandbox.sync, destroy sync, mounts_live / mounts_synced, feature sync, SYNC_FAILED and CONNECTION_LOST, mounts_lost on sandbox.destroyed; schema snapshot copied to the TypeScript SDK"
     depends_on: [protocol-04, core-sync]
     artifacts: [crates/sandcrab-protocol/src/api.rs, crates/sandcrab-protocol/tests/snapshots/server-api.schema.json, sdk/typescript/schema/server-api.schema.json]
-    status: todo
+    status: done
     notes: >-
       Depends on core-sync only to settle names. Acceptance: a 1.0 client's hello is accepted and a 1.0 create
       (no delivery) parses to live; snapshot reviewed. Verify: cargo test -p sandcrab-protocol && (cd sdk/typescript
