@@ -152,6 +152,32 @@ Server and SDK milestone review backlog ([reviews/sdk-milestone-review.md](revie
 - Nits: process ids share one namespace across uids; `server.hello` does not advertise
   `max_disk_mb`; `sandbox.destroyed` can be sent twice in a race.
 
+Vercel backend review backlog ([reviews/vercel-backend-review.md](reviews/vercel-backend-review.md#status-after-review-fixes)),
+what `review-fixes` left open:
+
+- **H1, long term:** one server for several uids on a backend that syncs. Today a synced
+  mount is served only to the server's own user. It needs the host I/O done as the client's
+  uid (a helper per client, or `setfsuid` on a dedicated thread) **and** the pack, the
+  fingerprint and the mirror walked by descriptor (`openat` with `O_NOFOLLOW` at every
+  level, `openat2(RESOLVE_BENEATH)` on Linux, as `fsx.rs` does for single files), so that a
+  client cannot swap a directory for a symlink between the check and the use. Not done in
+  `review-fixes`: it rewrites two walkers in two crates (`pack_tree`, `mirror`) plus
+  `remove_dir_all` and the cross-filesystem copy by descriptor, and with one uid on both
+  sides the race is against oneself. **L4** (the dir-mode pass of `unpack_safe`, the
+  `set_permissions` of the mirror) goes with it.
+- **M1, rest:** run the mirror's alias tests on a real case-insensitive filesystem (the
+  macOS job); refuse the creation of a Unicode-normalisation variant of a non-ASCII ignored
+  name (today only an existing host entry is detected); report kept git control files in
+  the sync result instead of a log line (an API field); decide whether the Firecracker
+  drive copy and the swap of a managed directory get the git guard too.
+- **M2, rest:** add to the live e2e what was shown off the provider only: `crabd serve` has
+  `/` as cwd and no descriptor in a sealed root, a write through `/proc/<pid>/cwd` fails,
+  and a read-only mount two levels into a read-write one is refused at spawn.
+- **L2:** a drop guard around the provider create that removes by name; treat a 5xx answer
+  to a create like a lost one; a reap by prefix while the server runs, which must know the
+  creates in flight so that it does not remove one.
+- **L1 / R13:** verify on a custom image that the default sandbox user has no `sudo`.
+
 Also next:
 
 - Benchmarks: Docker on mac-m2 (`--backends docker,libkrun`) in an idle weekend window; one

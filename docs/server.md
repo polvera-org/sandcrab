@@ -274,7 +274,9 @@ base = "<repo>@sha256:<digest>"
 
 The `[vercel]` table sits in the server config (`sandcrab server --config FILE`); with
 `--vercel-config OTHER` it is read from that file instead. The token is never in a config
-file. `sandcrab doctor --server-config FILE` runs the vercel checks with that table.
+file. Calls to the provider's API honour `HTTPS_PROXY` when it is set in the server's
+environment: the request is TLS end to end (`CONNECT`), so the proxy sees the provider's
+host name and no token. The connection to a sandbox's port uses no proxy. `sandcrab doctor --server-config FILE` runs the vercel checks with that table.
 
 **One server per user.** On this backend the server process itself reads the host folder of
 a mount and writes it back, with the rights of the user it runs as. The uid of the client
@@ -324,6 +326,10 @@ rules that hold whatever the sandbox sends:
   not apply to a managed workspace without ignore patterns, which is swapped in as a whole.
 - **Limits.** More entries or bytes than `[sync]` allows, counting what the ignore patterns
   drop, fail the copy back before the host folder is touched.
+
+Symlinks come back as they are: a link from the sandbox with an absolute target or one with
+`..` is stored verbatim and never followed by Sandcrab, as on a live mount. A host tool that
+follows links in a synced folder (an archiver, an editor) is on its own.
 
 This is a narrow guard. The rest of the tree (build scripts, `package.json`, editor task
 files, a `Makefile`) is what the sandbox made of it, exactly as with a live mount: review it

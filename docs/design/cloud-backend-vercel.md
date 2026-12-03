@@ -570,7 +570,10 @@ Sections: `provider-contract` §11, §12; `archive-crate` §3.3, §3.4; `protoco
 Approved 2026-12-02; each answer is the recommended one.
 
 1. **`multi_tenant_safe` on this backend: `true`.** The tenant boundary is the provider's microVM and
-   Sandcrab adds no shared host.
+   Sandcrab adds no shared host. After the review this is stated in full in
+   [hosting.md §6](../hosting.md#what-multi_tenant_safe--true-rests-on): the microVM boundary, deny-all
+   egress at create, one 256-bit token per sandbox, and a host that treats everything from the port as
+   hostile; and it holds for one server uid per tenant, which the server enforces for synced mounts.
 2. **Synced ad-hoc mounts need an explicit `delivery: "synced"`.** A client that expects host edits to show
    up mid-run gets an error instead of a stale copy.
 3. **A destroy whose sync-out fails keeps the sandbox until its TTL.** It holds the only copy of the work;

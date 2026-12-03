@@ -13,6 +13,46 @@ the sandbox guest, the public sandbox port, and a server client of another uid.
 Each finding says whether it was **confirmed** (by reading the code, or by running something) or
 is **suspected**. No live provider call was made and no credential was used.
 
+## Status after `review-fixes`
+
+Every finding of medium severity and up is fixed on `feat/vb-review-fixes`, each with a test
+that fails without the fix. The text of the findings below is the review as written; this
+table says what became of each.
+
+| Id | State | Commit | What was done | What remains |
+| :-- | :-- | :-- | :-- | :-- |
+| H1 | **closed** (short-term fix) | `d531bc2` | A create with a synced mount, and `sandbox.sync`, are refused with `POLICY_UNENFORCEABLE` unless the peer uid is the server's effective uid. Per-uid ownership unchanged. `docs/server.md`: one server per user on a backend that syncs | The path-based walk (consequence 2) is **not** changed: with one uid on both sides the swap is a race against oneself. Filed in the ROADMAP backlog with the long-term fix (host I/O as the client's uid, walk by descriptor) |
+| H2 | **closed** | `b2965c8` | A guard beneath the tar reader follows the framing: a long-name or long-link entry over the path limit, and every pax or GNU sparse entry, is refused at its header; at most two extension entries in a row. One function, so it holds for the host and for `crabd` | Nothing |
+| M1 | **closed** | `a076c6a` | The mirror fails when a staged name resolves to a host entry listed under another spelling (case, NFC/NFD), and on macOS when a name matches an ignore pattern only with case ignored. New: git's control files are kept on the host by default (`.git` is not in the default ignore set, which is empty) | Not run on a real case-insensitive filesystem by this step (the test for it skips on Linux). Creation of a normalisation variant of a non-ASCII ignored name that does not exist on the host yet is not detected. Backlog |
+| M2 | **closed** | `86499b1` | `crabd prepare` starts `crabd serve` in `/`, never in the default cwd; `crabd seal` refuses a directory whose owner may rename an ancestor above its parent | On the provider it is still **not run live**: the fix is shown in a private mount namespace on the build host, as root with a second user. The live e2e should gain both checks (backlog) |
+| L1 | **closed** | `9859196` | `[vercel] command_user_uid` (default 1000) is refused as a caller's `user` and as `sandbox_user` unless `allow_command_user = true` | That `1001:1001` has no `sudo` on a custom image is still R13 |
+| L2 | **verified, documented**; hardening in the backlog | `7752444` | The create request itself carries the name `sc-<instance>-<id>` and the instance tag, so each of the three windows leaves a sandbox that `reap_orphans` finds at the next start and that the provider stops at the session timeout. Stated at the create call | Drop guard around create, 5xx treated like a lost answer, a reap while the server runs (it must know the creates in flight). Backlog |
+| L3 | **closed** | `b2965c8` | The same guard counts the content of every entry, ignored or not, against `max_total_bytes` as it passes; with gzip beneath, that bounds the decompressed stream | Nothing |
+| L4 | **commented**; fix in the backlog | `b2965c8`, `a076c6a` | Both sites say why the path-based calls are safe today (private staging; one uid) | The descriptor-based walk, with H1's long-term fix |
+| N1 | **done** | `a076c6a` | `sandcrab-core/src/sync.rs` says that "the guest" is whoever answers on the port | Nothing |
+| N2 | **done** | `7752444` | `hello_start_id` says it is a restart detector, not a security control | Nothing |
+| N3 | **done** | this commit | `docs/hosting.md` §6 states, and the design's owner decision 1 points to, what `multi_tenant_safe = true` rests on, and where it stops | Nothing |
+| N4 | **done** | this commit | `docs/server.md`: the provider API goes through `HTTPS_PROXY` when set, the sandbox port does not | Nothing |
+| N5 | **done** | `a076c6a`, this commit | `docs/server.md` ("What a copy back never writes") | Nothing |
+
+Decisions taken in this step, beyond the review's smallest fixes:
+
+- **H2:** pax is refused outright, not capped at 64 KiB. The packer writes GNU headers only,
+  and a pax `size` record changes how the following bytes are framed, which the guard would
+  have to parse too.
+- **M1:** `.git` is **not** in the default ignore set (the set is empty, so that `git` works
+  in a sandbox). A rule that only protects ignored paths therefore leaves `.git/hooks` and
+  `.git/config` open to every read-write synced mount. The mirror of core's sync now keeps
+  `hooks/`, `config`, `config.worktree` and `commondir` of every `.git` directory (also
+  beneath `modules/` and `worktrees/`) as they are on the host, and logs a warning when the
+  sandbox changed one. `[sync] allow_git_control_writes = true` turns it off. It does not
+  cover a managed directory without ignore patterns (swapped as a whole), the Firecracker
+  drive copy, or anything else in a tree that a host tool may run.
+- **M2:** the second way (renaming a directory above the mount) is closed in `seal` by
+  refusing, not in core by `INVALID_SPEC`: the guest knows its own filesystem, and a mount
+  point directly inside a read-write mount is safe (it cannot be renamed), so only deeper
+  nesting is refused.
+
 ## Verdict
 
 **Not fit to merge as is. Fit to merge after H1, H2 and M1 are fixed**; M2 needs a fix or a written
@@ -346,6 +386,8 @@ On the Linux build host (`kvm-dedicated`), tree at `b13d46e`, own target directo
 | `cargo test --workspace` | exit 0; 83 test binaries and doc-test sets, all `ok`, 0 failed (ignored e2e tests not run) |
 | scratch test for H2 (not committed) | fails as predicted: 1535 MiB buffered for a 1 MiB limit |
 | scratch shell test for M2 (not committed) | write through a pre-seal cwd succeeds |
+
+The verification of the fixes is in the report of step `review-fixes`.
 
 ## Not reviewed
 
