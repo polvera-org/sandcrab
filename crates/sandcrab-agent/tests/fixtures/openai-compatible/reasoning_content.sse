@@ -1,0 +1,18 @@
+: synthetic fixture: hand-written, `reasoning_content` deltas, not recorded live
+
+data: {"id":"chatcmpl-fixture-2","object":"chat.completion.chunk","created":1796256000,"model":"example-model","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning_content":""},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-2","object":"chat.completion.chunk","created":1796256000,"model":"example-model","choices":[{"index":0,"delta":{"reasoning_content":"The user wants a greeting."},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-2","object":"chat.completion.chunk","created":1796256000,"model":"example-model","choices":[{"index":0,"delta":{"reasoning_content":" Keep it short.","content":null},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-2","object":"chat.completion.chunk","created":1796256000,"model":"example-model","choices":[{"index":0,"delta":{"content":"Hel"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-2","object":"chat.completion.chunk","created":1796256000,"model":"example-model","choices":[{"index":0,"delta":{"content":"lo!"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fixture-2","object":"chat.completion.chunk","created":1796256000,"model":"example-model","choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-fixture-2","object":"chat.completion.chunk","created":1796256000,"model":"example-model","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":21,"total_tokens":33,"completion_tokens_details":{"reasoning_tokens":18}}}
+
+data: [DONE]
+

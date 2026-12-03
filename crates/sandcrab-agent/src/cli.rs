@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use clap::Parser;
 use sandcrab_sdk::{MountMode, NetworkPolicy, WorkspaceMount};
 
-use crate::llm::anthropic::{DEFAULT_MAX_TOKENS, DEFAULT_MODEL};
+use crate::llm::provider::{ProviderArg, parse_provider};
 
 /// Runtime backends this binary knows about. Only compiled ones parse successfully (same
 /// gating as the `sandcrab` CLI).
@@ -307,7 +307,15 @@ pub fn host_workspace_name(dir: &Path) -> String {
         Work on host directories (mounted at /work/<name>; the first --rw is the working \
         directory):\n  crabagent --backend libkrun --rw ~/code/app --rw ~/code/lib \
         --ro ~/code/design-system\n\n\
-        ANTHROPIC_API_KEY is read from the environment or a .env file (cwd up to the repo root)."
+        Model provider: --provider, else CRABAGENT_PROVIDER, else the one of ANTHROPIC_API_KEY / \
+        OPENCODE_API_KEY / OPENROUTER_API_KEY that is set (more than one: an error, name the \
+        provider). Base URL, key variable and model each: the flag, else its CRABAGENT_* \
+        variable, else the provider's default. Variables are read from the environment, then \
+        a .env file (cwd up to the repo root).\n\n\
+        One OpenCode Console key:\n  OPENCODE_API_KEY=... crabagent --provider opencode \
+        --backend docker\n\
+        Any OpenAI-compatible server:\n  crabagent --provider openai-compatible --base-url \
+        http://127.0.0.1:11434/v1 --model <id> --backend docker"
 )]
 pub struct Cli {
     /// Persistent workspace mounted read-write at --cwd (default /workspace); created if
@@ -380,17 +388,45 @@ pub struct Cli {
     #[arg(long)]
     pub crabd: Option<PathBuf>,
 
-    /// Claude model id.
-    #[arg(long, env = "CRABAGENT_MODEL", default_value = DEFAULT_MODEL)]
-    pub model: String,
+    /// Model provider: anthropic | openai-compatible (any Chat Completions server; needs
+    /// --base-url and --model) | opencode | openrouter (presets of openai-compatible). Also
+    /// CRABAGENT_PROVIDER. Default: the one whose key is set.
+    #[arg(long, value_parser = parse_provider)]
+    pub provider: Option<ProviderArg>,
+
+    /// API base URL. Also CRABAGENT_BASE_URL. Default: the provider's. For
+    /// openai-compatible it ends with the version segment (`.../v1`). Needs a provider.
+    #[arg(long, value_name = "URL")]
+    pub base_url: Option<String>,
+
+    /// Name of the variable that holds the API key. Also CRABAGENT_API_KEY_ENV. Default:
+    /// ANTHROPIC_API_KEY, OPENCODE_API_KEY, OPENROUTER_API_KEY or OPENAI_API_KEY, by provider.
+    #[arg(long, value_name = "VAR")]
+    pub api_key_env: Option<String>,
+
+    /// Model id. Default: claude-sonnet-5-5 (anthropic, opencode); none for
+    /// openai-compatible and openrouter.
+    #[arg(long, env = "CRABAGENT_MODEL")]
+    pub model: Option<String>,
+
+    /// OpenAI-compatible providers: send the model's reasoning back with its earlier
+    /// messages (some servers need it, some reject it). Also CRABAGENT_ECHO_REASONING.
+    #[arg(long)]
+    pub echo_reasoning: bool,
+
+    /// OpenAI-compatible providers: send `cache_control` breakpoints (for servers that
+    /// route to models with explicit prompt caching). Also CRABAGENT_CACHE_CONTROL.
+    #[arg(long)]
+    pub cache_control: bool,
 
     /// Effort (output_config.effort). Default: the model's default.
     #[arg(long, env = "CRABAGENT_EFFORT", value_parser = ["low", "medium", "high", "xhigh", "max"])]
     pub effort: Option<String>,
 
-    /// max_tokens per model response.
-    #[arg(long, default_value_t = DEFAULT_MAX_TOKENS)]
-    pub max_tokens: u32,
+    /// max_tokens per model response. Default: 64000 for anthropic; the server's own limit
+    /// for OpenAI-compatible providers (not sent unless given).
+    #[arg(long)]
+    pub max_tokens: Option<u32>,
 
     /// Model calls per user turn before giving up.
     #[arg(long, default_value_t = 100)]
@@ -414,7 +450,7 @@ pub struct Cli {
     #[arg(long, value_name = "SECS", default_value_t = 0, requires = "prompt")]
     pub keep_alive: u64,
 
-    /// .env file to read ANTHROPIC_API_KEY (etc.) from. Default: the first .env from the
+    /// .env file to read the API key (etc.) from. Default: the first .env from the
     /// current directory up to the repository root.
     #[arg(long)]
     pub env_file: Option<PathBuf>,
@@ -617,6 +653,34 @@ mod tests {
     }
 
     #[test]
+    fn provider_flags_parse() {
+        let c = Cli::try_parse_from([
+            "crabagent",
+            "--provider",
+            "openai-compatible",
+            "--base-url",
+            "http://127.0.0.1:11434/v1",
+            "--api-key-env",
+            "MY_KEY",
+            "--model",
+            "qwen",
+            "--max-tokens",
+            "4096",
+            "--echo-reasoning",
+        ])
+        .unwrap();
+        assert_eq!(c.provider, Some(ProviderArg::OpenAiCompatible));
+        assert_eq!(c.base_url.as_deref(), Some("http://127.0.0.1:11434/v1"));
+        assert_eq!(c.api_key_env.as_deref(), Some("MY_KEY"));
+        assert_eq!(c.max_tokens, Some(4096));
+        assert!(c.echo_reasoning && !c.cache_control);
+        for p in ["anthropic", "opencode", "openrouter"] {
+            assert!(Cli::try_parse_from(["crabagent", "--provider", p]).is_ok());
+        }
+        assert!(Cli::try_parse_from(["crabagent", "--provider", "bedrock"]).is_err());
+    }
+
+    #[test]
     fn host_names() {
         assert_eq!(host_workspace_name(Path::new("/x/docs/site")), "host-site");
         assert_eq!(
@@ -685,7 +749,9 @@ mod tests {
         assert_eq!(cli.mounts[0].workspace, WorkspaceRef::parse("lib"));
         assert_eq!(cli.mounts[0].mode, MountMode::ReadOnly);
         assert_eq!(cli.max_turns, 7);
-        assert_eq!(cli.model, "claude-opus-5-5");
+        assert_eq!(cli.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(cli.provider, None);
+        assert_eq!(cli.max_tokens, None);
         assert_eq!(cli.effort.as_deref(), Some("high"));
         assert_eq!(cli.env, [("A".to_owned(), "1".to_owned())]);
         assert_eq!(cli.cwd.as_deref(), Some("/src"));

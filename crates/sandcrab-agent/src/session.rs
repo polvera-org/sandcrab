@@ -26,7 +26,7 @@ use crate::engine::{
 };
 use crate::interrupt::Interrupt;
 use crate::llm::LlmClient;
-use crate::llm::anthropic::{AnthropicClient, AnthropicConfig};
+use crate::llm::provider::{self, ClientOptions, ProviderRequest};
 use crate::prompt::{MountInfo, PromptContext, system_prompt};
 use crate::tools::anthropic_tools;
 use crate::transcript::{self, Transcript};
@@ -1067,23 +1067,35 @@ fn default_ssh_host(dot: &DotEnv) -> Option<String> {
 pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let dot = DotEnv::load(cli.env_file.as_deref(), &cwd)?;
-    let Some(api_key) = dot.lookup("ANTHROPIC_API_KEY") else {
-        bail!(
-            "ANTHROPIC_API_KEY is not set: export it or put it in a .env file{}",
-            dot.path
-                .as_ref()
-                .map(|p| format!(" (looked in {})", p.display()))
-                .unwrap_or_default()
-        );
-    };
-    let mut cfg = AnthropicConfig::new(api_key, &cli.model);
-    cfg.max_tokens = cli.max_tokens;
-    cfg.effort.clone_from(&cli.effort);
-    cfg.fallback = !cli.no_fallback;
-    if let Some(url) = dot.lookup("ANTHROPIC_BASE_URL") {
-        cfg.base_url = url;
+    let lookup = |k: &str| dot.lookup(k);
+    let chosen = provider::resolve(
+        &ProviderRequest {
+            provider: cli.provider,
+            base_url: cli.base_url.as_deref(),
+            model: cli.model.as_deref(),
+            api_key_env: cli.api_key_env.as_deref(),
+        },
+        &lookup,
+    )
+    .map_err(|e| match &dot.path {
+        Some(p) => anyhow::anyhow!("{e} (.env: {})", p.display()),
+        None => anyhow::anyhow!("{e}"),
+    })?;
+    // Anthropic by its own key is what crabagent always did; anything else is announced.
+    if chosen.inferred || chosen.provider != provider::ProviderArg::Anthropic {
+        eprintln!("crabagent: {}", chosen.notice());
     }
-    let llm: Arc<dyn LlmClient> = Arc::new(AnthropicClient::new(cfg)?);
+    let on = |flag: bool, var: &str| flag || lookup(var).is_some_and(|v| truthy(&v));
+    let llm = provider::build_client(
+        &chosen,
+        &ClientOptions {
+            max_tokens: cli.max_tokens,
+            effort: cli.effort.clone(),
+            fallback: !cli.no_fallback,
+            echo_reasoning: on(cli.echo_reasoning, provider::ECHO_REASONING_ENV),
+            cache_control: on(cli.cache_control, provider::CACHE_CONTROL_ENV),
+        },
+    )?;
 
     let mut opts = SessionOptions::from_cli(&cli)?;
     opts.process_start = Some(started);

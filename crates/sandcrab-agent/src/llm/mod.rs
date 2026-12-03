@@ -1,8 +1,12 @@
 //! LLM client abstraction. [`anthropic::AnthropicClient`] talks to the Anthropic Messages
-//! API (streaming); [`fake::ScriptedLlm`] replays a script for tests.
+//! API (streaming); [`openai_chat::OpenAiChatClient`] talks to any OpenAI-compatible Chat
+//! Completions server and translates at its boundary; [`fake::ScriptedLlm`] replays a
+//! script for tests. [`provider`] picks one and holds the credential.
 
 pub mod anthropic;
 pub mod fake;
+pub mod openai_chat;
+pub mod provider;
 pub mod sse;
 
 use std::collections::HashMap;
@@ -212,14 +216,14 @@ impl Drop for LlmStream {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LlmError {
-    #[error("Anthropic API error (HTTP {status}, {kind}): {message}")]
+    #[error("API error (HTTP {status}, {kind}): {message}")]
     Api {
         status: u16,
         kind: String,
         message: String,
         retry_after: Option<Duration>,
     },
-    #[error("Anthropic stream error ({kind}): {message}")]
+    #[error("API stream error ({kind}): {message}")]
     StreamApi { kind: String, message: String },
     #[error("network error: {0}")]
     Transport(String),
@@ -234,7 +238,11 @@ impl LlmError {
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Api { status, .. } => matches!(status, 408 | 409 | 429) || *status >= 500,
+            // An account without credits answers 429 on some servers: waiting does not help.
+            Self::Api { status, kind, .. } => {
+                kind != openai_chat::KIND_NO_CREDITS
+                    && (matches!(status, 408 | 409 | 429) || *status >= 500)
+            }
             Self::StreamApi { kind, .. } => matches!(
                 kind.as_str(),
                 "overloaded_error" | "api_error" | "rate_limit_error"
