@@ -43,7 +43,7 @@
           "totalDurationMs": 388168,
           "cwd": "/vercel",
           "tags": {
-            "purpose": "sandcrab-spike"
+            "purpose": "sandcrab-fixture"
           },
           "createdAt": 1796132958185,
           "updatedAt": 1796133346637
