@@ -493,12 +493,12 @@ mod tests {
     #[test]
     fn a_fifo_under_the_name_is_refused_without_blocking() {
         let dir = tempfile::tempdir().unwrap();
-        rustix::fs::mkfifoat(
-            rustix::fs::CWD,
-            dir.path().join("AGENTS.md"),
-            Mode::from_raw_mode(0o600),
-        )
-        .unwrap();
+        // `mkfifo(1)`: rustix has no `mkfifoat` on Apple targets.
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.path().join("AGENTS.md"))
+            .status()
+            .unwrap();
+        assert!(made.success());
         let i = load(&roots(&[(dir.path(), "/work/repo")]));
         assert!(i.files.is_empty());
         assert!(
