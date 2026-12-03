@@ -1,7 +1,73 @@
-//! History helpers: what is echoed back to the API, and the three bounded rewrites of
-//! earlier messages (image elision, image rejection, thinking stripped after an edit).
+//! The conversation ([`History`]) and its helpers: what is echoed back to the API, and the
+//! three bounded rewrites of earlier messages (image elision, image rejection, thinking
+//! stripped after an edit).
 
 use serde_json::{Value, json};
+
+/// The messages of a conversation, and how much of them the session store already holds.
+///
+/// Every change goes through a method, so the store can be brought up to date with one
+/// record: keep the first [`History::pending`]`.0` messages, replace the rest.
+#[derive(Debug, Default)]
+pub(crate) struct History {
+    messages: Vec<Value>,
+    /// `messages[..stored]` are in the store exactly as they are here.
+    stored: usize,
+}
+
+impl History {
+    /// A conversation the store already holds (a resumed session).
+    pub(crate) fn stored(messages: Vec<Value>) -> Self {
+        Self {
+            stored: messages.len(),
+            messages,
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[Value] {
+        &self.messages
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.messages.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
+    pub(crate) fn push(&mut self, message: Value) {
+        self.messages.push(message);
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.messages.truncate(len);
+        self.stored = self.stored.min(len);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.truncate(0);
+    }
+
+    /// Rewrite earlier messages. `f` returns the index of the first message it changed.
+    pub(crate) fn edit(&mut self, f: impl FnOnce(&mut [Value]) -> Option<usize>) -> Option<usize> {
+        let first = f(&mut self.messages);
+        if let Some(i) = first {
+            self.stored = self.stored.min(i);
+        }
+        first
+    }
+
+    /// What the store lacks: how many leading messages it has, and the ones after them.
+    pub(crate) fn pending(&self) -> (usize, &[Value]) {
+        (self.stored, &self.messages[self.stored..])
+    }
+
+    /// The store now holds everything.
+    pub(crate) fn mark_stored(&mut self) {
+        self.stored = self.messages.len();
+    }
+}
 
 /// What to send back for an assistant turn: the content as produced, except that after a
 /// mid-output refusal fallback the declined model's `thinking` / `redacted_thinking` /
@@ -220,5 +286,33 @@ pub(crate) mod tests {
         ];
         strip_thinking_from(&mut only, 0);
         assert_eq!(only[0]["content"][0]["type"], "text");
+    }
+
+    #[test]
+    fn pending_is_the_smallest_change_that_brings_the_store_up_to_date() {
+        let mut h = History::stored(history(2));
+        assert_eq!(h.pending(), (5, &[][..]));
+        h.push(json!({"role": "user", "content": "more"}));
+        assert_eq!(h.pending().0, 5);
+        assert_eq!(h.pending().1.len(), 1);
+        // An edit of message 2 makes everything from there on pending.
+        let first = h.edit(|m| {
+            let first = replace_images(m, 0, 1, "elided")?;
+            strip_thinking_from(m, first);
+            Some(first)
+        });
+        assert_eq!(first, Some(2));
+        assert_eq!(h.pending().0, 2);
+        assert_eq!(h.pending().1.len(), 4);
+        h.mark_stored();
+        assert_eq!(h.pending(), (6, &[][..]));
+        // An edit that changed nothing leaves the mark alone; a rollback moves it back.
+        assert_eq!(h.edit(|m| replace_images(m, 0, 1, "elided")), None);
+        assert_eq!(h.pending().0, 6);
+        h.truncate(4);
+        assert_eq!(h.pending(), (4, &[][..]));
+        h.clear();
+        assert!(h.is_empty());
+        assert_eq!(h.pending().0, 0);
     }
 }

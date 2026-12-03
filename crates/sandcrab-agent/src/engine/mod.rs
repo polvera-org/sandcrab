@@ -9,10 +9,13 @@
 //!
 //! ```text
 //!   front end ── Op ──▶ ┌────────────── engine task ──────────────┐
-//!                       │ history · usage · transcript            │ ── LlmClient ──▶ model
+//!                       │ history · usage · session store         │ ── LlmClient ──▶ model
 //!   front end ◀─ Event ─│ prompt → model → tools → model … → end  │ ── ToolExecutor ▶ sandbox
 //!                       └─────────────────────────────────────────┘
 //! ```
+//!
+//! The engine is also the one writer of the session's journal ([`crate::store`]): the
+//! history is committed to it once per turn, right before [`EventKind::TurnFinished`].
 
 pub mod exec;
 pub mod history;
@@ -23,15 +26,17 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 
 pub use self::exec::{ExecutorInfo, SandboxExecutor, SandboxSlot, ToolExecutor};
 pub use self::timing::{StepTimings, ToolTiming, TurnTimings};
 use self::turn::Session;
+use crate::cost::UsageTotals;
 use crate::llm::{LlmClient, Usage};
+use crate::store::SessionWriter;
 use crate::tools::ToolOutcome;
-use crate::transcript::Transcript;
 
 /// An operation a front end sends to the engine.
 #[derive(Debug)]
@@ -70,8 +75,9 @@ impl Op {
     }
 }
 
-/// How a user turn ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// How a user turn ended. Serialised as `{"type": "done"}`, `{"type": "failed", "message": ..}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "message", rename_all = "snake_case")]
 pub enum TurnOutcome {
     /// The model finished (`end_turn`).
     Done,
@@ -87,7 +93,8 @@ pub enum TurnOutcome {
 }
 
 /// What a cancelled turn was doing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "during", rename_all = "snake_case")]
 pub enum InFlight {
     /// A model request: `blocks` content blocks had started when it was dropped. Nothing of
     /// that response is kept in the history.
@@ -185,11 +192,13 @@ pub enum EventKind {
         timing: Option<ToolTiming>,
     },
     Notice(Notice),
-    /// A failed model request (the turn then ends with [`TurnOutcome::Failed`]) or a
-    /// rejected operation.
+    /// A failed model request (the turn then ends with [`TurnOutcome::Failed`]), a
+    /// rejected operation, or a session journal that could not be written (the session
+    /// goes on, unsaved).
     Error {
         message: String,
     },
+    /// The turn is over and, when the session has a store, its messages are on disk.
     TurnFinished {
         turn: u64,
         outcome: TurnOutcome,
@@ -246,9 +255,19 @@ pub struct EngineConfig {
     pub max_turns: u32,
     /// Messages to start from (a resumed conversation). Empty for a new session.
     pub history: Vec<Value>,
-    pub transcript: Option<Transcript>,
-    /// Extra fields of the transcript's `session_start` record (template, mounts, ...).
-    pub session_meta: Value,
+    /// Usage so far (a resumed conversation).
+    pub usage: UsageTotals,
+    /// Turns run so far (a resumed conversation): the next turn is `turns + 1`.
+    pub turns: u64,
+    /// The session's journal. `history` must be what it holds: only later changes are
+    /// written. `None`: the session is not saved.
+    pub store: Option<SessionWriter>,
+    /// Text put in front of the first user message of a conversation (at the start and
+    /// after a reset), as its own content block: project instruction files. It is part of
+    /// the history from then on, so the system prompt and the cached prefix do not move.
+    pub preamble: Option<String>,
+    /// Text put in front of the next user message, once (a resume says the sandbox is new).
+    pub prompt_note: Option<String>,
     /// When the process started, for the `startup` mark of [`EventKind::Ready`].
     pub process_start: Option<Instant>,
 }
@@ -262,15 +281,18 @@ impl EngineConfig {
         tools: Vec<Value>,
     ) -> Self {
         Self {
-            session_id: crate::transcript::new_session_id(),
+            session_id: crate::store::new_session_id(),
             llm,
             exec,
             system: system.into(),
             tools,
             max_turns: 100,
             history: Vec::new(),
-            transcript: None,
-            session_meta: Value::Null,
+            usage: UsageTotals::default(),
+            turns: 0,
+            store: None,
+            preamble: None,
+            prompt_note: None,
             process_start: None,
         }
     }
@@ -351,7 +373,6 @@ async fn run(cfg: EngineConfig, mut ops: mpsc::UnboundedReceiver<Op>, out: Arc<E
     let startup = cfg.process_start.map(|t| t.elapsed());
     let exec = cfg.exec.clone();
     let mut s = Session::new(cfg, out.clone());
-    s.log_session_start();
     out.emit(EventKind::Ready { startup });
 
     // Report the sandbox as soon as it is up (or failed), whatever the session is doing.
@@ -424,7 +445,7 @@ async fn run(cfg: EngineConfig, mut ops: mpsc::UnboundedReceiver<Op>, out: Arc<E
         }
     }
 
-    s.log_session_end();
+    s.end();
     drop(s);
     // The watcher only reports; `close` itself waits for a spawn that is still in flight.
     let closed = exec.close().await;
@@ -444,18 +465,6 @@ fn unsupported(out: &Emitter, op: &Op) {
     out.emit(EventKind::Error {
         message: format!("`{}` is not implemented yet", op.name()),
     });
-}
-
-/// `{"type": ..}` summary of an outcome for the transcript.
-pub(crate) fn outcome_json(o: &TurnOutcome) -> Value {
-    match o {
-        TurnOutcome::Done => json!({"type": "done"}),
-        TurnOutcome::MaxTurns => json!({"type": "max_turns"}),
-        TurnOutcome::Refused => json!({"type": "refused"}),
-        TurnOutcome::Interrupted => json!({"type": "interrupted"}),
-        TurnOutcome::SandboxLost(m) => json!({"type": "sandbox_lost", "message": m}),
-        TurnOutcome::Failed(m) => json!({"type": "failed", "message": m}),
-    }
 }
 
 #[cfg(test)]

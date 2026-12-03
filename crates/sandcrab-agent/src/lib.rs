@@ -7,21 +7,25 @@
 //!   ordered events out; the tool-use loop (parallel tool calls) and its timing marks.
 //! - [`llm`]: the model boundary ([`llm::LlmClient`], a stream of events per request), the
 //!   streaming Anthropic client and a scripted fake.
-//! - [`media`], [`tools`], [`prompt`], [`cost`], [`transcript`]: what the engine is made of.
+//! - [`store`]: the session store, an append-only journal of the exact API messages per
+//!   session, written by the engine and replayed to resume.
+//! - [`media`], [`tools`], [`prompt`], [`cost`], [`instructions`]: what the engine is made
+//!   of and fed with.
 //!
 //! The `crabagent` front end, one consumer of the engine's events:
 //!
-//! - [`session`]: workspace resolution, sandbox spawn, REPL / one-shot.
+//! - [`session`]: workspace resolution, resume, sandbox spawn, REPL / one-shot.
 //! - [`ui`]: terminal rendering of events. [`cli`]: arguments. [`interrupt`]: signals.
 
 pub mod cli;
 pub mod cost;
 pub mod engine;
+pub mod instructions;
 pub mod interrupt;
 pub mod llm;
 pub mod media;
 pub mod prompt;
 pub mod session;
+pub mod store;
 pub mod tools;
-pub mod transcript;
 pub mod ui;

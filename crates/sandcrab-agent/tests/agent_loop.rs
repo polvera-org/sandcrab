@@ -76,12 +76,10 @@ async fn one_shot_session_runs_tools_and_cleans_up() {
         ),
         reply(vec![text("Done.")], "end_turn"),
     ]));
-    let transcript = dir.path().join("t.jsonl");
     let opts = SessionOptions {
         workspace: Some("site".into()),
         template: "base".into(),
         max_turns: 10,
-        transcript: Some(transcript.clone()),
         prompt: Some("build a landing page".into()),
         quiet: true,
         ..SessionOptions::default()
@@ -125,22 +123,32 @@ async fn one_shot_session_runs_tools_and_cleans_up() {
     let ev = backend.events();
     assert!(matches!(ev.last(), Some(FakeEvent::Destroyed(_))), "{ev:?}");
 
-    // transcript
-    let lines: Vec<Value> = std::fs::read_to_string(&transcript)
+    // The session's journal: a header, the turn, the end; it replays to the conversation.
+    let journal = report.journal.expect("the session was saved");
+    assert!(
+        journal.ends_with(format!("state/agent/sessions/{}.jsonl", report.session_id)),
+        "{}",
+        journal.display()
+    );
+    let lines: Vec<Value> = std::fs::read_to_string(&journal)
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     let types: Vec<&str> = lines.iter().map(|l| l["type"].as_str().unwrap()).collect();
-    assert_eq!(types.first(), Some(&"session_start"));
-    assert_eq!(types.last(), Some(&"session_end"));
-    assert_eq!(types.iter().filter(|t| **t == "request").count(), 3);
-    assert_eq!(types.iter().filter(|t| **t == "response").count(), 3);
-    assert_eq!(types.iter().filter(|t| **t == "tool").count(), 3);
-    let start = &lines[0];
-    assert_eq!(start["tools"].as_array().unwrap().len(), 16);
-    assert!(start["system"].as_str().unwrap().contains("/workspace"));
-    assert_eq!(lines.last().unwrap()["requests"], 3);
+    assert_eq!(types, ["session", "turn", "end"]);
+    assert!(lines[0]["system"].as_str().unwrap().contains("/workspace"));
+    assert_eq!(
+        lines[0]["spec"]["mounts"],
+        json!([{"kind": "primary", "workspace": "site", "guest": "/workspace", "read_only": false}])
+    );
+    assert_eq!(lines[1]["outcome"], json!({"type": "done"}));
+    assert_eq!(lines[1]["timings"]["steps"].as_array().unwrap().len(), 3);
+    assert_eq!(lines[2]["totals"]["requests"], 3);
+    let stored = sandcrab_agent::store::load(&journal).unwrap();
+    assert_eq!(stored.messages[..reqs[2].len()], reqs[2][..]);
+    assert_eq!(stored.messages.len(), reqs[2].len() + 1);
+    assert_eq!((stored.turns, stored.totals.requests), (1, 3));
 }
 
 /// An engine whose executor is a sandbox of the fake backend, already up.
@@ -301,7 +309,6 @@ async fn api_failure_ends_the_turn() {
     let opts = SessionOptions {
         template: "base".into(),
         max_turns: 3,
-        transcript: Some(dir.path().join("t.jsonl")),
         prompt: Some("x".into()),
         quiet: true,
         ..SessionOptions::default()
@@ -327,7 +334,6 @@ async fn ctrl_c_interrupts_a_one_shot_session() {
     let opts = SessionOptions {
         template: "base".into(),
         max_turns: 3,
-        transcript: Some(dir.path().join("t.jsonl")),
         prompt: Some("x".into()),
         quiet: true,
         ..SessionOptions::default()
@@ -360,7 +366,6 @@ async fn a_failed_spawn_fails_the_session() {
     let opts = SessionOptions {
         template: "no-such-template".into(),
         max_turns: 3,
-        transcript: Some(dir.path().join("t.jsonl")),
         prompt: Some("x".into()),
         // An explicit cwd: without one the session waits for the sandbox to learn it.
         cwd: Some("/workspace".into()),
