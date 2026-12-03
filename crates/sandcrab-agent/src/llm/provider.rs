@@ -525,6 +525,15 @@ pub fn resolve(
     if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
         return Err(format!("base URL `{base_url}` must start with http:// or https://").into());
     }
+    if has_user_info(&base_url) {
+        // Not quoted: the URL is printed at start-up and stored in the session's journal,
+        // and what stands before the `@` is a credential.
+        return Err(format!(
+            "the base URL must not carry user info (`user:password@host`): give the key \
+             through its variable (${key_env})"
+        )
+        .into());
+    }
 
     let model = flag(req.model)
         .or_else(|| get(MODEL_ENV))
@@ -546,6 +555,14 @@ pub fn resolve(
         codex_auth_file,
         inferred,
     })
+}
+
+/// Does `url` name a user (and password) before its host?
+#[must_use]
+pub fn has_user_info(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority.contains('@')
 }
 
 /// Request options that are not part of the provider choice.

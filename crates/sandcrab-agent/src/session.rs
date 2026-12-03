@@ -114,6 +114,63 @@ impl DotEnv {
     }
 }
 
+/// A `.env` file must not decide where a key of the process environment is sent.
+///
+/// Each setting is looked up on its own (environment, then the file), so without this rule
+/// a `.env` in a directory someone else wrote could set `CRABAGENT_BASE_URL` (or name
+/// another key variable with `CRABAGENT_API_KEY_ENV`) and receive the key the user exported
+/// for something else, with every prompt. The rule: when the key's value comes from the
+/// environment, the base URL and the name of the key variable come from the command line,
+/// the environment or the provider's default, never from the file. A file that holds the
+/// key itself may say where it goes.
+///
+/// `env` reads the process environment; `base_url_flag` / `key_env_flag`: the setting was
+/// given on the command line.
+pub fn check_env_file_redirect(
+    dot: &DotEnv,
+    chosen: &provider::ResolvedProvider,
+    base_url_flag: bool,
+    key_env_flag: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    let set = |v: Option<String>| v.is_some_and(|v| !v.trim().is_empty());
+    let key_from_env = chosen.key.is_some() && set(env(&chosen.key_env));
+    if !key_from_env {
+        return Ok(());
+    }
+    let only_in_file = |var: &str| !set(env(var)) && set(dot.get(var));
+    let mut offending: Option<&str> = None;
+    if !key_env_flag && only_in_file(provider::API_KEY_ENV_ENV) {
+        offending = Some(provider::API_KEY_ENV_ENV);
+    }
+    if !base_url_flag {
+        // The variable the base URL was taken from: the first of these that is set.
+        let mut vars = vec![provider::BASE_URL_ENV];
+        if chosen.provider == provider::ProviderArg::Anthropic {
+            vars.push("ANTHROPIC_BASE_URL");
+        }
+        if let Some(used) = vars.into_iter().find(|v| set(env(v)) || set(dot.get(v)))
+            && only_in_file(used)
+        {
+            offending = Some(used);
+        }
+    }
+    let Some(var) = offending else {
+        return Ok(());
+    };
+    let file = dot
+        .path
+        .as_deref()
+        .map_or_else(|| ".env".to_owned(), |p| p.display().to_string());
+    Err(format!(
+        "{file} sets {var}, but the key (${key}) comes from the environment: a .env file \
+         may not decide where an exported key is sent. Export {var} or pass the flag \
+         (--base-url / --api-key-env) if that is what you want, or put the key in the same \
+         file",
+        key = chosen.key_env
+    ))
+}
+
 #[must_use]
 pub fn find_dotenv(start: &Path) -> Option<PathBuf> {
     for dir in start.ancestors() {
@@ -1511,6 +1568,12 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
         let args = args.clone();
         return crate::acp::main(cli, args, started).await;
     }
+    if let Some(Command::ReapOnExit(args)) = &cli.command {
+        // Normally handled before the runtime starts (`main.rs`).
+        let (cli, args) = (cli.clone(), args.clone());
+        let code = tokio::task::spawn_blocking(move || crate::acp::reaper::run(&cli, &args));
+        return Ok(code.await.unwrap_or(1));
+    }
     if cli.command == Some(Command::Sessions) {
         let state = match &cli.state_dir {
             Some(d) => d.clone(),
@@ -1533,8 +1596,22 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
             Some(p) => anyhow::anyhow!("{e} (.env: {})", p.display()),
             None => anyhow::anyhow!("{e}"),
         })?;
-    // Anthropic by its own key is what crabagent always did; anything else is announced.
-    if chosen.inferred || chosen.provider != provider::ProviderArg::Anthropic {
+    let process_env = |k: &str| std::env::var(k).ok();
+    if let Err(e) = check_env_file_redirect(
+        &dot,
+        &chosen,
+        cli.base_url.is_some(),
+        cli.api_key_env.is_some(),
+        &process_env,
+    ) {
+        bail!("{e}");
+    }
+    // Anthropic by its own key at its own address is what crabagent always did; anything
+    // else is announced, so that a base URL from a variable or a file is never silent.
+    if chosen.inferred
+        || chosen.provider != provider::ProviderArg::Anthropic
+        || Some(chosen.base_url.as_str()) != chosen.provider.default_base_url()
+    {
         eprintln!("crabagent: {}", chosen.notice());
     }
     let llm = provider::build_client(&chosen, &cli.client_options(&lookup))?;

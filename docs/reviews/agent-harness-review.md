@@ -426,3 +426,32 @@ images are never pruned. The engine's own `download` after a `file_read` of an i
    once, 32 KiB each), a memory that survives sessions.
 5. **Inputs and reach**: image input in prompts (`promptCapabilities.image: false`), web search and
    fetch as tools, stdio MCP servers, finer permission rules (N1) with rules that persist per project.
+
+## Closed by feat/agent-fixes-edge
+
+The findings at the edges of the harness: process life, HTTP clients, MCP, the store's lock, ACP
+serving. Each has a regression test in `crates/sandcrab-agent/tests/review_fixes.rs` unless another
+place is named; "old code" says whether that test was run against the code this review read, and failed.
+
+| ID | State | What changed | Test (old code) |
+| :-- | :-- | :-- | :-- |
+| H2 | Closed | Signal handlers and two 8 s watchdogs (after a signal, after the end of stdin) are tasks of `acp::main`, not of the read loop; the read loop ends its sessions within 5 s and the writer gets 2 s; both ways out end in `process::exit` | `h2_*` (2 tests; failed) |
+| M1 | Closed, with limits | One `crabagent reap-on-exit` process per `crabagent acp` on Docker: own session, a pipe as lifeline, removes the owner's containers when the pipe ends. The start-up sweep stays as second line. Does not survive a kill of the whole user or cgroup | `acp.rs`: `a_killed_process_does_not_leave_its_sandbox_running` (Docker, ignored by default; not run on old code, whose own test asserted that the container stays) |
+| M3 | Closed | `redirect(Policy::none())` on every model client and on the Codex token client, through one builder (`llm/http.rs`) | `m3_*` (failed) |
+| M4 | Closed | Per-tool schema 16 KiB, definitions 256 KiB per session, 256 tools per session, names over 128 characters or with control characters left out, error messages 2 KiB, schema notes clipped; every cut marked | `m4_*` (failed) |
+| M5 | Closed | Model clients keep reqwest's environment proxies (documented: no feature needed, `http://` proxies, no SOCKS); the MCP client is built with `.no_proxy()` | `m5_*` (failed on the MCP half) |
+| M6 | Closed | A `.env` file may not set the base URL or the key variable's name when the key's value comes from the process environment; a non-default base URL is always printed | `m6_*` (failed) |
+| L1 | Closed | `SessionWriter::resume_locked`: lock, then load, then cut only an incomplete tail; a complete unreadable last line fails the open | `store::l1_*` (2 tests; failed) |
+| L2 | Closed | `Retry-After` is parsed to a finite, non-negative, capped number or ignored | `l2_*` (failed, with the panic on stderr) |
+| L3 | Closed | Error bodies read up to 64 KiB; an SSE event or line past 32 MiB ends the stream; block indexes capped at 4096 | unit tests in `llm/http.rs`, `llm/sse.rs` (not run on old code) |
+| L4 | Closed | Chat Completions: `[DONE]` without a `finish_reason` after a text or a tool call was started is a cut stream (retried), not a message | `l4_*` (failed) |
+| L7 | Closed | Anthropic error texts are redacted and cut like the other providers'; a base URL with user info is refused without being printed | `l7_*` (2 tests; failed) |
+| L8 | Closed | Instruction files are opened below the verified directory's descriptor with `O_NOFOLLOW` and `O_NONBLOCK`; one link hop, only to a plain name in the same directory | unit tests in `instructions.rs` (not run on old code) |
+| L9 | Closed | `session/new`, `load`, `resume` and `close` run as tasks; the read loop goes on; messages for a session that is loading are held in order | `l9_*` (failed) |
+| L10 | Closed in part | The outgoing queue is bounded (1024) with backpressure on the read loop, the event pumps and replay; journal load and instruction files run on the blocking pool. Not changed: the engine's event channel is unbounded (deltas are merged while the queue is full) and the journal's `sync_data` per commit stays on the runtime (engine) | unit tests in `acp/conn.rs`, `acp/server.rs` (not run on old code) |
+| L11 | Closed | A new MCP session only on 404, or on a 400 whose body names the session; approval dialogs show `<server>: <tool>` as the server lists it | `l11_*` (failed) |
+| L12 | Closed | Owner labels carry the process start time (Linux), a zombie owner counts as gone; a sessions directory that cannot be used is an error at start | `l12_*` (failed); unit tests in `sandcrab-backend-docker/src/reap.rs` |
+| N1 | Text only | The option reads "Always allow every call of ... in this session". Rules finer than the tool name are not built | covered by `l11_*` |
+| N2 | Closed | `CRABAGENT_ALLOWED_ROOTS` | `n2_*` (2 tests; failed) |
+| N3 | Open | Not touched | |
+| N4 | Closed | `AGENTS.md` crate-map row rewritten; the MCP exception to invariant 2 is stated there | |

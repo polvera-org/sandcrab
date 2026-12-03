@@ -8,7 +8,12 @@
 
 use std::fmt::Write as _;
 use std::io::Read as _;
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+
+use rustix::fs::{Mode, OFlags, openat, readlinkat};
 
 /// Names looked for at the root of every mounted host directory, in this order.
 pub const FILE_NAMES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
@@ -49,12 +54,10 @@ fn kib(n: u64) -> String {
     format!("{k:.1} KiB")
 }
 
-/// Read at most `cap` bytes of `path`, cut back to a character boundary.
-fn read_capped(path: &Path, cap: usize) -> std::io::Result<(String, bool)> {
+/// Read at most `cap` bytes of `file`, cut back to a character boundary.
+fn read_capped(file: std::fs::File, cap: usize) -> std::io::Result<(String, bool)> {
     let mut buf = Vec::with_capacity(cap.min(8192) + 1);
-    std::fs::File::open(path)?
-        .take(cap as u64 + 1)
-        .read_to_end(&mut buf)?;
+    file.take(cap as u64 + 1).read_to_end(&mut buf)?;
     let truncated = buf.len() > cap;
     buf.truncate(cap);
     // Do not end in the middle of a character.
@@ -67,55 +70,138 @@ fn read_capped(path: &Path, cap: usize) -> std::io::Result<(String, bool)> {
     Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))
 }
 
+/// Why a file that exists was not opened.
+enum NotOpened {
+    /// A link whose target is not a plain path below the mounted directory.
+    LinkOut,
+    Io(std::io::Error),
+}
+
+impl From<rustix::io::Errno> for NotOpened {
+    fn from(e: rustix::io::Errno) -> Self {
+        Self::Io(e.into())
+    }
+}
+
+/// Open `rel` below the directory `root` is open on, without following a link anywhere on
+/// the way: every directory with `O_DIRECTORY | O_NOFOLLOW`, the file with `O_NOFOLLOW`.
+/// `O_NONBLOCK`: a FIFO planted under the name does not block the open (it is refused
+/// afterwards, by what the descriptor is).
+fn open_below(root: &OwnedFd, rel: &Path) -> Result<OwnedFd, rustix::io::Errno> {
+    let common = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut parts: Vec<&std::ffi::OsStr> = rel.iter().collect();
+    let Some(last) = parts.pop() else {
+        return Err(rustix::io::Errno::INVAL);
+    };
+    let mut dir: Option<OwnedFd> = None;
+    for part in parts {
+        let at = dir.as_ref().unwrap_or(root);
+        dir = Some(openat(at, part, common | OFlags::DIRECTORY, Mode::empty())?);
+    }
+    openat(
+        dir.as_ref().unwrap_or(root),
+        last,
+        common | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+}
+
+/// Is `target` (what a link says) a path that can only lead below the directory the link is
+/// in: relative, made of plain names?
+fn stays_below(target: &Path) -> bool {
+    target.components().next().is_some()
+        && target
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Open the instruction file `name` of the directory `root` is open on.
+///
+/// The file is reached through the open directory, never through its path a second time,
+/// and what was opened is what is checked and read. A check of the path followed by an open
+/// of the path is a race: something that can write the directory (a sandbox of another
+/// session that has it mounted) could put a link to a file outside the mount, or a FIFO, in
+/// between.
+///
+/// A symbolic link is followed once, by hand, and only when its target is a relative path
+/// of plain names (`AGENTS.md`, `docs/agents.md`): that cannot leave the directory, because
+/// the target is then opened like any other path, without following links.
+fn open_instruction_file(root: &OwnedFd, name: &str) -> Result<Option<OwnedFd>, NotOpened> {
+    match open_below(root, Path::new(name)) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        // `O_NOFOLLOW` on a link: ELOOP (Linux), EMLINK (FreeBSD and others).
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::MLINK) => {
+            let target = readlinkat(root, name, Vec::new())?;
+            let target = PathBuf::from(std::ffi::OsString::from_vec(target.into_bytes()));
+            if !stays_below(&target) {
+                return Err(NotOpened::LinkOut);
+            }
+            match open_below(root, &target) {
+                Ok(fd) => Ok(Some(fd)),
+                Err(rustix::io::Errno::LOOP | rustix::io::Errno::MLINK) => Err(NotOpened::LinkOut),
+                Err(e) => Err(e.into()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Load the instruction files of `roots`: `(host directory, guest mount path)`.
 ///
-/// Only regular files that resolve inside their mount root are read: a symlink out of the
-/// mounted directory would make the agent send a file the sandbox cannot see. A file two
-/// names resolve to (`CLAUDE.md` linked to `AGENTS.md`) is loaded once.
+/// Only regular files inside their mount root are read: a link out of the mounted directory
+/// would make the agent send a file the sandbox cannot see. See [`open_instruction_file`]
+/// for how that holds while the directory changes. A file two names lead to (`CLAUDE.md`
+/// linked to `AGENTS.md`) is loaded once.
+///
+/// Blocking file I/O: call it off the async runtime.
 #[must_use]
 pub fn load(roots: &[(PathBuf, String)]) -> Instructions {
     let mut out = Instructions::default();
-    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut seen: Vec<(u64, u64)> = Vec::new();
     let mut total = 0usize;
     for (host, guest) in roots {
-        let Ok(root) = std::fs::canonicalize(host) else {
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let Ok(root) = rustix::fs::open(host, dir_flags, Mode::empty()) else {
             continue;
         };
         for name in FILE_NAMES {
             let path = host.join(name);
-            if std::fs::symlink_metadata(&path).is_err() {
-                continue;
-            }
             let guest_path = format!("{}/{name}", guest.trim_end_matches('/'));
-            let real = match std::fs::canonicalize(&path) {
-                Ok(r) if r.starts_with(&root) => r,
-                Ok(_) => {
+            let fd = match open_instruction_file(&root, name) {
+                Ok(Some(fd)) => fd,
+                Ok(None) => continue,
+                Err(NotOpened::LinkOut) => {
                     out.skipped.push(format!(
-                        "{} is a link out of the mounted directory",
+                        "{} is a link out of the mounted directory, or not a relative path \
+                         of plain names inside it: not followed",
                         path.display()
                     ));
                     continue;
                 }
+                Err(NotOpened::Io(e)) => {
+                    out.skipped.push(format!("{}: {e}", path.display()));
+                    continue;
+                }
+            };
+            let file = std::fs::File::from(fd);
+            let meta = match file.metadata() {
+                Ok(m) => m,
                 Err(e) => {
                     out.skipped.push(format!("{}: {e}", path.display()));
                     continue;
                 }
             };
-            if seen.contains(&real) {
+            if !meta.is_file() {
+                out.skipped
+                    .push(format!("{} is not a regular file", path.display()));
                 continue;
             }
-            let size = match std::fs::metadata(&real) {
-                Ok(m) if m.is_file() => m.len(),
-                Ok(_) => {
-                    out.skipped
-                        .push(format!("{} is not a regular file", path.display()));
-                    continue;
-                }
-                Err(e) => {
-                    out.skipped.push(format!("{}: {e}", path.display()));
-                    continue;
-                }
-            };
+            let ident = (meta.dev(), meta.ino());
+            if seen.contains(&ident) {
+                continue;
+            }
+            let size = meta.len();
             let room = MAX_TOTAL_BYTES.saturating_sub(total);
             if room == 0 {
                 out.skipped.push(format!(
@@ -125,10 +211,10 @@ pub fn load(roots: &[(PathBuf, String)]) -> Instructions {
                 ));
                 continue;
             }
-            match read_capped(&real, MAX_FILE_BYTES.min(room)) {
+            match read_capped(file, MAX_FILE_BYTES.min(room)) {
                 Ok((text, truncated)) => {
                     total += text.len();
-                    seen.push(real);
+                    seen.push(ident);
                     out.files.push(InstructionFile {
                         guest_path,
                         host_path: path,
@@ -340,5 +426,85 @@ mod tests {
         std::fs::create_dir(repo.join("AGENTS.md")).unwrap();
         let i = load(&roots(&[(repo.as_path(), "/work/repo")]));
         assert!(i.skipped[0].contains("not a regular file"));
+    }
+
+    /// L8 of the agent harness review. Something that can write the mounted directory
+    /// (another session's sandbox) swaps a directory on the way to the file for a link out
+    /// of the mount, again and again, while the files are loaded. A loader that checks the
+    /// path and then opens the path reads the file outside sooner or later; one that goes
+    /// through the open directory without following links never does.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_swapped_for_a_link_while_loading_never_leaks_a_file_outside() {
+        use std::os::unix::fs::symlink;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(repo.join("docs/claude.md"), "inside\n").unwrap();
+        std::fs::write(outside.join("claude.md"), "PRIVATE KEY\n").unwrap();
+        symlink("docs/claude.md", repo.join("CLAUDE.md")).unwrap();
+        symlink(&outside, repo.join("docs.link")).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let flipper = {
+            let (repo, stop) = (repo.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let (docs, real, link) = (
+                    repo.join("docs"),
+                    repo.join("docs.real"),
+                    repo.join("docs.link"),
+                );
+                while !stop.load(Ordering::Relaxed) {
+                    // `docs` is the directory, then the link out, then the directory again.
+                    let _ = std::fs::rename(&docs, &real);
+                    let _ = std::fs::rename(&link, &docs);
+                    let _ = std::fs::rename(&docs, &link);
+                    let _ = std::fs::rename(&real, &docs);
+                }
+            })
+        };
+        let started = std::time::Instant::now();
+        let (mut loaded, mut leaked) = (0u32, 0u32);
+        while started.elapsed() < std::time::Duration::from_secs(3) {
+            let i = load(&roots(&[(repo.as_path(), "/work/repo")]));
+            for f in &i.files {
+                loaded += 1;
+                if f.text.contains("PRIVATE KEY") {
+                    leaked += 1;
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        flipper.join().unwrap();
+        assert_eq!(
+            leaked, 0,
+            "{leaked} of {loaded} loads read the file outside"
+        );
+        assert!(loaded > 0, "the file inside was never loaded");
+    }
+
+    /// A FIFO under the name does not block the open, and is not read.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_under_the_name_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            dir.path().join("AGENTS.md"),
+            Mode::from_raw_mode(0o600),
+        )
+        .unwrap();
+        let i = load(&roots(&[(dir.path(), "/work/repo")]));
+        assert!(i.files.is_empty());
+        assert!(
+            i.skipped[0].contains("not a regular file"),
+            "{:?}",
+            i.skipped
+        );
     }
 }

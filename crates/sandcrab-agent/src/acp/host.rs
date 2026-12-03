@@ -47,6 +47,16 @@ pub struct SandboxHost {
     live: Mutex<HashMap<String, Arc<Sandcrab>>>,
     /// Set once [`SandboxHost::sweep`] has run.
     swept: tokio::sync::OnceCell<()>,
+    /// The operator's bound on what a session may mount (`CRABAGENT_ALLOWED_ROOTS`),
+    /// canonical. Empty: no bound, the client decides.
+    allowed_roots: Vec<PathBuf>,
+    /// Whether to start the orphan watcher ([`super::reaper`]).
+    orphan_watch: bool,
+    /// The pipe to the orphan watcher, once [`SandboxHost::watch`] has run. `None`: not
+    /// needed on this backend, or it could not be started.
+    lifeline: tokio::sync::OnceCell<Option<super::reaper::Lifeline>>,
+    /// Held while a [`SandboxHost::shutdown`] destroys what it took.
+    ending: tokio::sync::Mutex<()>,
 }
 
 /// No grace between SIGTERM and SIGKILL for a Docker sandbox that is destroyed: a host
@@ -75,6 +85,79 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// The operator's list of directories sessions may work in, made canonical. A listed
+/// directory that does not exist is an error at start: a bound that silently bounds
+/// nothing, or everything, is worse than none.
+fn allowed_roots(given: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for p in given.iter().filter(|p| !p.as_os_str().is_empty()) {
+        if !p.is_absolute() {
+            anyhow::bail!(
+                "CRABAGENT_ALLOWED_ROOTS: `{}` is not an absolute path",
+                p.display()
+            );
+        }
+        match std::fs::canonicalize(p) {
+            Ok(c) if c.is_dir() => out.push(c),
+            Ok(_) => anyhow::bail!(
+                "CRABAGENT_ALLOWED_ROOTS: `{}` is not a directory",
+                p.display()
+            ),
+            Err(e) => anyhow::bail!("CRABAGENT_ALLOWED_ROOTS: `{}`: {e}", p.display()),
+        }
+    }
+    Ok(out)
+}
+
+/// The first of `dirs` (canonical) that is neither one of `allowed` nor inside one.
+fn outside_allowed<'a>(allowed: &[PathBuf], dirs: &'a SessionDirs) -> Option<&'a std::path::Path> {
+    if allowed.is_empty() {
+        return None;
+    }
+    dirs.all
+        .iter()
+        .map(|d| d.path.as_path())
+        .find(|p| !allowed.iter().any(|root| p.starts_with(root)))
+}
+
+/// The sessions directory must be this user's, and writable: sessions are advertised as
+/// saved (`loadSession`), and a directory that another OS user created (two users given one
+/// state root) would otherwise only show as one logged error per session, long after start.
+fn check_sessions_dir(dir: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let hint = "each OS user needs a state root of its own (SANDCRAB_HOME), or its own \
+                CRABAGENT_SESSIONS_DIR";
+    if let Err(e) = crate::store::create_private_dir(dir) {
+        anyhow::bail!(
+            "cannot create the sessions directory {}: {e}; {hint}",
+            dir.display()
+        );
+    }
+    let meta = std::fs::metadata(dir)
+        .map_err(|e| anyhow::anyhow!("the sessions directory {}: {e}; {hint}", dir.display()))?;
+    let me = rustix::process::getuid().as_raw();
+    if meta.uid() != me {
+        anyhow::bail!(
+            "the sessions directory {} belongs to uid {}, and this process runs as uid {me}: \
+             sessions could not be saved; {hint}",
+            dir.display(),
+            meta.uid()
+        );
+    }
+    // Owned but not writable (a read-only file system, a mode someone changed).
+    let probe = dir.join(format!(".write-check-{}", std::process::id()));
+    match std::fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(e) => anyhow::bail!(
+            "the sessions directory {} is not writable: {e}; {hint}",
+            dir.display()
+        ),
+    }
+}
+
 impl SandboxHost {
     /// Settles the provider like the command line does (flags, then `CRABAGENT_*`, then
     /// the provider's defaults), with one difference: variables are read from the
@@ -100,6 +183,10 @@ impl SandboxHost {
             .sessions_dir
             .clone()
             .or_else(|| state_root.as_deref().map(crate::store::sessions_dir));
+        if let Some(dir) = &sessions_dir {
+            check_sessions_dir(dir)?;
+        }
+        let allowed_roots = allowed_roots(&args.allowed_roots)?;
         // `codex` reuses the ChatGPT sign-in the Codex CLI stored, behind an opt-in that a
         // person gives on a command line, run by run. A host program that starts this
         // process is not that person: refused here, whatever the flags say.
@@ -137,6 +224,10 @@ impl SandboxHost {
             sessions_dir,
             live: Mutex::default(),
             swept: tokio::sync::OnceCell::new(),
+            allowed_roots,
+            orphan_watch: !args.no_orphan_watch,
+            lifeline: tokio::sync::OnceCell::new(),
+            ending: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -171,6 +262,49 @@ impl SandboxHost {
             .await;
     }
 
+    /// Start the process that removes this one's Docker sandboxes when this one is gone
+    /// without having destroyed them ([`super::reaper`]). Once per process; a second call
+    /// waits for the first. Must be over before a sandbox is started, so [`Host::open`]
+    /// waits for it.
+    ///
+    /// Not being able to start it is not fatal, and not silent: the operator is told once
+    /// that a killed process will leave its sandbox until the next start.
+    pub async fn watch(&self) {
+        self.lifeline
+            .get_or_init(|| async {
+                let (Some(state_root), true) = (&self.state_root, self.needs_watch()) else {
+                    return None;
+                };
+                // Absolute: the watcher's working directory is not relied on.
+                let crabd = crate::session::crabd_path(&self.cli);
+                let crabd = std::path::absolute(&crabd).unwrap_or(crabd);
+                match super::reaper::arm(state_root, &crabd, own_start()).await {
+                    Ok(lifeline) => {
+                        tracing::debug!(watcher = ?lifeline.watcher, "orphan watcher started");
+                        Some(lifeline)
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "crabagent: warning: the orphan watcher could not be started \
+                             ({e}): if this process is killed, its sandboxes stay until the \
+                             next `crabagent acp` starts on this state root"
+                        );
+                        None
+                    }
+                }
+            })
+            .await;
+    }
+
+    /// Only Docker: a container outlives the process that started it.
+    fn needs_watch(&self) -> bool {
+        #[cfg(feature = "docker")]
+        let docker = self.cli.backend == Some(crate::cli::BackendArg::Docker);
+        #[cfg(not(feature = "docker"))]
+        let docker = false;
+        docker && self.orphan_watch && !self.fake_executor
+    }
+
     #[cfg(feature = "docker")]
     async fn sweep_docker(&self) {
         if self.cli.backend != Some(crate::cli::BackendArg::Docker) {
@@ -198,17 +332,25 @@ impl SandboxHost {
     #[allow(clippy::unused_async)]
     async fn sweep_docker(&self) {}
 
-    /// Destroy whatever is still up. The safety net behind the sessions' own teardown.
+    /// Destroy whatever is still up, all at the same time. The safety net behind the
+    /// sessions' own teardown.
     pub async fn shutdown(&self) {
         let all: Vec<Arc<Sandcrab>> = {
             let mut live = self.live.lock().expect("lock");
             live.drain().map(|(_, sc)| sc).collect()
         };
+        let mut ending = tokio::task::JoinSet::new();
         for sc in all {
-            if let Err(e) = sc.shutdown().await {
-                tracing::warn!("sandbox cleanup: {e}");
-            }
+            ending.spawn(async move {
+                if let Err(e) = sc.shutdown().await {
+                    tracing::warn!("sandbox cleanup: {e}");
+                }
+            });
         }
+        // Held while they are destroyed: a second caller (the end of `main`, after a signal
+        // started this) finds nothing left to take and waits here until they are gone.
+        let _held = self.ending.lock().await;
+        while ending.join_next().await.is_some() {}
     }
 
     fn open_fake(&self) -> Opened {
@@ -228,6 +370,18 @@ impl SandboxHost {
             network: "disabled".into(),
             tools: sandcrab_sdk::tool_definitions(),
         }
+    }
+}
+
+/// When this process started, as its sandboxes' owner labels record it.
+fn own_start() -> u64 {
+    #[cfg(feature = "docker")]
+    {
+        sandcrab_sdk::docker::process_start(std::process::id())
+    }
+    #[cfg(not(feature = "docker"))]
+    {
+        0
     }
 }
 
@@ -302,10 +456,20 @@ impl Host for SandboxHost {
     }
 
     async fn open(&self, session: &str, dirs: &SessionDirs) -> Result<Opened, RpcError> {
+        if let Some(outside) = outside_allowed(&self.allowed_roots, dirs) {
+            return Err(RpcError::invalid_params(format!(
+                "`{}` is not inside a directory this agent may work in (the operator's \
+                 CRABAGENT_ALLOWED_ROOTS)",
+                outside.display()
+            ))
+            .with_data(json!({"kind": "directory_not_allowed"})));
+        }
         if self.fake_executor {
             return Ok(self.open_fake());
         }
         self.sweep().await;
+        // Before the first sandbox exists: from then on a kill must not leave it.
+        self.watch().await;
         let template = self
             .cli
             .template

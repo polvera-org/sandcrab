@@ -313,9 +313,13 @@ impl ChatAccumulator {
         self.done
     }
 
-    /// The message. A stream that ended with neither a finish reason nor `[DONE]` was cut.
+    /// The message. A stream that ended without a finish reason was cut: always when there
+    /// was no `[DONE]` either, and also with `[DONE]` when it had started a text or a tool
+    /// call (a proxy that ends a broken upstream stream cleanly). A tool call that was
+    /// named and never finished must not run with the arguments that happened to arrive.
     pub fn finish(mut self, sink: &mut dyn EventSink) -> Result<Response, LlmError> {
-        if self.finish.is_none() && !self.done {
+        let began = !self.resp.content.is_empty() || !self.tools.is_empty();
+        if self.finish.is_none() && (!self.done || began) {
             return Err(LlmError::Stream(
                 "stream ended before a finish_reason".into(),
             ));
@@ -700,7 +704,7 @@ mod tests {
         let e = feed(&[delta(json!({"content": "par"}), None)]).unwrap_err();
         assert!(matches!(e, LlmError::Stream(_)) && e.is_retryable(), "{e}");
 
-        // `[DONE]` without a finish reason is accepted.
+        // `[DONE]` without a finish reason, after a tool call was started: cut as well.
         let mut acc = ChatAccumulator::default();
         acc.apply(&delta(call, None), &mut NoopSink).unwrap();
         acc.apply_frame(
@@ -712,10 +716,8 @@ mod tests {
         )
         .unwrap();
         assert!(acc.is_done());
-        assert_eq!(
-            acc.finish(&mut NoopSink).unwrap().stop_reason.as_deref(),
-            Some("tool_use")
-        );
+        let e = acc.finish(&mut NoopSink).unwrap_err();
+        assert!(matches!(e, LlmError::Stream(_)) && e.is_retryable(), "{e}");
     }
 
     #[test]

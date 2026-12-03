@@ -302,6 +302,22 @@ pub enum Command {
     /// sandbox per session, mounts from the session's directories. Backend, template, model
     /// and state root come from the top-level flags or their environment variables.
     Acp(AcpArgs),
+    /// Internal: started by `crabagent acp` on the Docker backend. Waits until the process
+    /// that started it is gone (the end of the pipe on stdin), then removes the sandboxes
+    /// that process left.
+    #[command(name = "reap-on-exit", hide = true)]
+    ReapOnExit(ReaperArgs),
+}
+
+/// Flags of the internal `crabagent reap-on-exit`.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct ReaperArgs {
+    /// Pid of the process whose sandboxes are removed once it is gone.
+    #[arg(long)]
+    pub owner_pid: u32,
+    /// When that process started (clock ticks since boot; 0: unknown).
+    #[arg(long, default_value_t = 0)]
+    pub owner_start: u64,
 }
 
 /// Flags of `crabagent acp`.
@@ -328,9 +344,20 @@ pub struct AcpArgs {
     #[arg(long, env = "CRABAGENT_SESSIONS_DIR")]
     pub sessions_dir: Option<PathBuf>,
 
+    /// Directories a session may work in, separated by `:`. When set, `session/new` (and
+    /// load, resume) is refused for a `cwd` or an additional directory that is not one of
+    /// them or inside one. Unset: the client decides.
+    #[arg(long, env = "CRABAGENT_ALLOWED_ROOTS", value_delimiter = ':')]
+    pub allowed_roots: Vec<PathBuf>,
+
     /// Run tools in a scripted stand-in instead of a sandbox (protocol tests only).
     #[arg(long, hide = true)]
     pub fake_executor: bool,
+
+    /// Do not start the process that removes this one's Docker sandboxes if it is killed
+    /// (tests of the sweep at the next start).
+    #[arg(long, hide = true)]
+    pub no_orphan_watch: bool,
 }
 
 #[derive(Debug, Clone, Parser)]

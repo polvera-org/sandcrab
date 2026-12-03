@@ -118,6 +118,9 @@ pub const LEGACY_BACKEND_LABEL_VALUE: &str = "docker-dev";
 pub const LABEL_OWNER_UID: &str = "sandcrab.owner_uid";
 pub const LABEL_OWNER_PID: &str = "sandcrab.owner_pid";
 pub const LABEL_OWNER_BOOT_ID: &str = "sandcrab.owner_boot_id";
+/// When the owning process started (clock ticks since boot; `0` where unknown): tells the
+/// owner from a later process that got its pid.
+pub const LABEL_OWNER_START: &str = "sandcrab.owner_start";
 pub const LABEL_STATE_DIR: &str = "sandcrab.state_dir";
 /// `sandbox` or `relay` (TCP transport); absent on containers from before the relay.
 pub const LABEL_ROLE: &str = "sandcrab.role";
@@ -695,6 +698,7 @@ image = "sandcrab/base:0.1.0"
                     pid: 42,
                     boot_id: "boot-a".into(),
                     state_dir: "0123456789abcdef".into(),
+                    start: 7,
                 },
                 transport: DockerTransport::Unix,
             },
@@ -750,6 +754,7 @@ image = "sandcrab/base:0.1.0"
                     pid: 42,
                     boot_id: "boot-a".into(),
                     state_dir: "0123456789abcdef".into(),
+                    start: 7,
                 },
                 transport,
             },
@@ -1149,6 +1154,7 @@ image = "sandcrab/base:0.1.0"
             pid: 42,
             boot_id: "b".into(),
             state_dir: "k".into(),
+            start: 0,
         };
         let v = sock_volume_spec(&s, UserSpec::new(1234, 5678), &owner);
         assert_eq!(v.name, Some(sock_volume_name(s.id)));

@@ -368,11 +368,9 @@ impl OpenAiChatClient {
                 cfg.base_url
             )));
         }
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
+        let http = crate::llm::http::client_builder()
             // Streaming: no total timeout; a stream without a byte for this long is retried.
             .read_timeout(Duration::from_secs(300))
-            .user_agent(concat!("crabagent/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| LlmError::Config(format!("HTTP client: {e}")))?;
         Ok(Self {
@@ -440,13 +438,8 @@ impl OpenAiChatClient {
 
         let status = resp.status();
         if !status.is_success() {
-            let retry_after = resp
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<f64>().ok())
-                .map(|s| Duration::from_secs_f64(s.clamp(0.0, 300.0)));
-            let text = resp.text().await.unwrap_or_default();
+            let retry_after = crate::llm::http::retry_after(resp.headers());
+            let text = crate::llm::http::error_body(&mut resp).await;
             let origin = self.cfg.token.as_ref().map(|t| t.origin());
             let ctx = ErrorContext {
                 provider: &self.cfg.provider,
@@ -473,6 +466,7 @@ impl OpenAiChatClient {
             for frame in parser.feed(&chunk) {
                 acc.apply_frame(&frame, sink)?;
             }
+            parser.check()?;
             if acc.is_done() {
                 break;
             }

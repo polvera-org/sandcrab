@@ -49,6 +49,21 @@ pub const TOOL_NAME_MAX: usize = 64;
 const SERVER_PART_MAX: usize = 24;
 /// Longest note about a schema that was simplified, added to the tool's description.
 const SCHEMA_NOTE_MAX: usize = 2 * 1024;
+/// Largest `inputSchema` of one tool (as JSON text) that is given to the model. A larger one
+/// is replaced by an object without constraints and a note in the description.
+pub const SCHEMA_MAX: usize = 16 * 1024;
+/// Most bytes of tool definitions (descriptions and schemas) that the MCP servers of one
+/// session may add to every model request. Tools past it are still offered, with a short
+/// description and no schema.
+pub const DEFINITIONS_TOTAL_MAX: usize = 256 * 1024;
+/// What is left of a description once [`DEFINITIONS_TOTAL_MAX`] is used up.
+const DESCRIPTION_MIN: usize = 256;
+/// Most MCP tools one session offers, over all its servers.
+pub const MAX_TOOLS_PER_SESSION: usize = 256;
+/// Longest tool name (in characters) a server may list. The protocol asks for 1 to 128
+/// characters; a tool with a longer name, or with control characters in it, is left out:
+/// the name is shown to the user, unchanged, when a call asks for approval.
+pub const REMOTE_NAME_MAX: usize = 128;
 
 /// How long connecting to a session's servers (`initialize` and `tools/list`) may take.
 /// The servers are connected at the same time, so this bounds the whole step.
@@ -290,7 +305,12 @@ pub fn model_schema(schema: &Value) -> (Value, Option<String>) {
     match input.get("type") {
         None => {}
         Some(Value::String(t)) if t == "object" => {}
-        Some(_) => return (open(), Some(format!("Input schema: {schema}"))),
+        Some(_) => {
+            return (
+                open(),
+                Some(clip(&format!("Input schema: {schema}"), SCHEMA_NOTE_MAX)),
+            );
+        }
     }
     let mut out = input.clone();
     out.remove("$schema");
@@ -322,7 +342,74 @@ pub fn model_schema(schema: &Value) -> (Value, Option<String>) {
     (Value::Object(out), note)
 }
 
-fn clip(s: &str, max: usize) -> String {
+/// May a tool with this name be offered? See [`REMOTE_NAME_MAX`].
+#[must_use]
+pub fn acceptable_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= REMOTE_NAME_MAX
+        && !name.chars().any(char::is_control)
+}
+
+/// What one tool adds to every model request, within what is left of the session's
+/// `budget` (bytes, reduced by what is used): its description and schema as the model gets
+/// them. Everything a server wrote is cut or left out here, with a mark that says so:
+/// the description at [`DESCRIPTION_MAX`], the note about a simplified schema at
+/// [`SCHEMA_NOTE_MAX`], the schema at [`SCHEMA_MAX`] (replaced, not cut: half a schema is
+/// not a schema).
+#[must_use]
+pub fn bounded_definition(
+    server: &HttpServer,
+    tool: &RemoteTool,
+    budget: &mut usize,
+) -> (String, Value) {
+    let open = || json!({"type": "object", "properties": {}});
+    let mut description = if tool.description.is_empty() {
+        format!("Tool `{}` of the MCP server `{}`.", tool.name, server.name)
+    } else {
+        clip(&tool.description, DESCRIPTION_MAX)
+    };
+    let (mut schema, note) = model_schema(&tool.input_schema);
+    if let Some(note) = note {
+        description.push('\n');
+        description.push_str(&note);
+    }
+    // A header value quoted in a schema is scrubbed like one quoted in a description.
+    let mut text = schema.to_string();
+    let scrubbed = server.scrub(&text);
+    if scrubbed != text {
+        schema = serde_json::from_str(&scrubbed).unwrap_or_else(|_| open());
+        text = schema.to_string();
+    }
+    let left_out = if text.len() > SCHEMA_MAX {
+        Some(format!(
+            "[input schema left out: {} bytes, more than the {SCHEMA_MAX} bytes a tool may \
+             have. Pass the arguments its description names.]",
+            text.len()
+        ))
+    } else if text.len() > *budget {
+        Some(format!(
+            "[input schema left out: the MCP servers of this session list more than \
+             {DEFINITIONS_TOTAL_MAX} bytes of tool definitions.]"
+        ))
+    } else {
+        None
+    };
+    if let Some(mark) = left_out {
+        schema = open();
+        text = schema.to_string();
+        description.push('\n');
+        description.push_str(&mark);
+    }
+    *budget = budget.saturating_sub(text.len());
+    let mut description = server.scrub(&description);
+    if description.len() > *budget {
+        description = clip(&description, DESCRIPTION_MIN.min(description.len()));
+    }
+    *budget = budget.saturating_sub(description.len());
+    (description, schema)
+}
+
+pub(crate) fn clip(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_owned();
     }
@@ -504,15 +591,35 @@ impl McpTools {
             }
             return Err(e);
         }
+        let mut budget = DEFINITIONS_TOTAL_MAX;
         for (index, (client, mut tools)) in all.into_iter().enumerate() {
             let server = client.server().clone();
             me.clients.push(Arc::new(client));
+            let listed = tools.len();
+            tools.retain(|t| acceptable_name(&t.name));
+            if tools.len() < listed {
+                tracing::warn!(
+                    server = %server.name,
+                    "{} MCP tool(s) left out: a tool name is at most {REMOTE_NAME_MAX} \
+                     characters, without control characters",
+                    listed - tools.len()
+                );
+            }
             if tools.len() > MAX_TOOLS_PER_SERVER {
                 tracing::warn!(
                     server = %server.name,
                     "MCP server lists more than {MAX_TOOLS_PER_SERVER} tools; the rest are left out"
                 );
                 tools.truncate(MAX_TOOLS_PER_SERVER);
+            }
+            let room = MAX_TOOLS_PER_SESSION.saturating_sub(me.definitions.len());
+            if tools.len() > room {
+                tracing::warn!(
+                    server = %server.name,
+                    "the MCP servers of this session list more than {MAX_TOOLS_PER_SESSION} \
+                     tools; the rest are left out"
+                );
+                tools.truncate(room);
             }
             let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
             let exposed = exposed_names(&server.name, &names);
@@ -525,19 +632,10 @@ impl McpTools {
                     );
                     continue;
                 }
-                let mut description = if t.description.is_empty() {
-                    format!("Tool `{}` of the MCP server `{}`.", t.name, server.name)
-                } else {
-                    clip(&t.description, DESCRIPTION_MAX)
-                };
-                let (schema, note) = model_schema(&t.input_schema);
-                if let Some(note) = note {
-                    description.push('\n');
-                    description.push_str(&note);
-                }
+                let (description, schema) = bounded_definition(&server, &t, &mut budget);
                 me.definitions.push(json!({
                     "name": exposed,
-                    "description": server.scrub(&description),
+                    "description": description,
                     "input_schema": schema,
                 }));
                 me.routes.insert(

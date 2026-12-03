@@ -122,6 +122,27 @@ The key itself is never printed: it is held in a type whose `Debug` output is
 `<redacted>`, sent only in the `Authorization: Bearer` header, and replaced by `<redacted>`
 in any error text a server echoes it into. It does not appear in session journals or events.
 
+**A `.env` file cannot send an exported key somewhere else.** The file is found by walking
+up from the current directory, so it can be a file someone else wrote (a cloned
+repository). When the key's value comes from the process environment, the base URL
+(`CRABAGENT_BASE_URL`, `ANTHROPIC_BASE_URL`) and the name of the key variable
+(`CRABAGENT_API_KEY_ENV`) must come from a flag, the environment or the provider's default:
+a `.env` that sets one of them ends the run with `a .env file may not decide where an
+exported key is sent`, before any request. A file that holds the key itself may say where
+it goes. Whenever the base URL is not the provider's own, the start-up line above is
+printed, also for `anthropic`.
+
+A base URL with user info (`https://user:password@host/`) is refused, and the message does
+not repeat it.
+
+**Redirects and proxies.** No model client follows a redirect: a 3xx answer is an error. (A
+followed redirect would carry the conversation, and for Anthropic the `x-api-key` header, to
+whatever host the answer names.) The model clients use the proxy named in the environment:
+`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and their lower-case forms, with `NO_PROXY`
+honoured, `http://` proxies only (no SOCKS; on macOS the system proxy settings are not
+read). A host that lets this process out only through a proxy sets those variables. The MCP
+client never uses a proxy ([MCP servers](#mcp-servers)).
+
 A session records its provider and base URL (never the key) next to its model. A resume
 (`--resume`, `--continue`) must run on the same provider: a history written through one
 wire API is not valid on another, so a different provider is refused with the flag to use,
@@ -580,9 +601,13 @@ project instructions: /work/kit/CLAUDE.md (truncated: first 32.0 KiB of 51.4 KiB
 - **Size cap.** At most 32 KiB per file and 96 KiB per session. A file that is cut is
   followed by a note in the conversation saying how much is shown and that the rest can be
   read with `file_read`; files past the session limit are not loaded and a warning says so.
-- **Only files inside the mount.** A regular file, or a link that resolves inside the
-  mounted directory (`CLAUDE.md` linked to `AGENTS.md` is loaded once). A link that leaves
-  the directory is not followed. `@file` imports inside these files are not expanded.
+- **Only files inside the mount.** A regular file, or a link to another file of the same
+  directory, by its plain name (`CLAUDE.md` linked to `AGENTS.md` is loaded once). Any other
+  link (an absolute target, one with a `/` or `..` in it, a link to a link) is not
+  followed, and neither is anything that is not a regular file (a FIFO, a device). The
+  files are opened through the directory that was checked, without following links, so a
+  directory or file that is swapped for a link while the session starts is not read either.
+  `@file` imports inside these files are not expanded.
 - **Placement.** The files go into the first user message of the conversation, never the
   system prompt, which stays the same bytes for the whole session, so the cached prefix
   does not move. (A resume builds the system prompt again from the same facts; with
@@ -598,8 +623,10 @@ project instructions: /work/kit/CLAUDE.md (truncated: first 32.0 KiB of 51.4 KiB
 newline-delimited JSON-RPC 2.0 on its stdin and stdout. Stdout carries protocol messages
 only; logs go to stderr. One process serves one client and any number of sessions; each
 session has its own sandbox, created when the session is opened and destroyed when it is
-closed, when stdin ends, or on SIGTERM / SIGINT / SIGHUP / SIGQUIT (exit code 128 + signal). What a
-SIGKILL leaves is removed by the next start: [Stopping the process](#stopping-the-process-and-what-a-kill-leaves).
+closed, when stdin ends, or on SIGTERM / SIGINT / SIGHUP / SIGQUIT (exit code 128 + signal). Every
+one of these ends the process within 8 seconds, and a process that is killed outright
+(SIGKILL) does not leave its Docker sandbox running:
+[Stopping the process](#stopping-the-process-and-what-a-kill-leaves).
 
 ### Launching it
 
@@ -629,7 +656,9 @@ secret on the command line needs only `crabagent acp`:
 | `SANDCRAB_BACKEND` | `docker` or `libkrun` |
 | `SANDCRAB_HOME` | State root (template pins, artifacts, journals). Default `~/.sandcrab` |
 | `CRABAGENT_SESSIONS_DIR` | Where session journals go, when they should not live under the state root (a per-run directory, say). Default `<state root>/agent/sessions` |
+| `CRABAGENT_ALLOWED_ROOTS` | Directories a session may work in, separated by `:` (absolute, existing). Set: a `cwd` or additional directory that is not one of them or inside one is refused. Unset: the client decides. See [Sessions and their directories](#sessions-and-their-directories) |
 | `CRABAGENT_ACP_MODE` | The mode a session starts in: `ask` (default) or `auto` |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | The proxy for requests to the model API (see [Redirects and proxies](#precedence)). Never used for MCP servers |
 | `CRABAGENT_PERMISSION_TIMEOUT_SECS` | How long the client has to answer a permission request (default 600) |
 | `CRABAGENT_MCP_CONNECT_TIMEOUT_SECS` | How long `session/new` waits for the session's MCP servers before it fails (default 20) |
 | `CRABAGENT_MCP_CALL_TIMEOUT_SECS` | How long one call of an MCP tool may take (default 120) |
@@ -662,7 +691,9 @@ What happens when the provider cannot be settled:
 | :--- | :--- |
 | The key variable is unset or empty, or no provider is named and no key is set | The process runs. `session/new`, `session/resume` and `session/load` fail with `-32000`, `Authentication required: <VAR> is not set in the agent's environment (the key for provider <name>)`: the variable named is the one this process reads |
 | Provider `codex`, with or without `--allow-codex-token-reuse`: it reuses the Codex CLI's ChatGPT sign-in, and its opt-in is for a person at a command line, not for a host program | The process exits with code 1 and says to use `openai` with an API key |
-| Anything else: an unknown provider, a base URL without a provider, `openai-compatible` without a base URL, no model where there is no default, more than one hosted key and no `CRABAGENT_PROVIDER` | The process exits with code 1 and the reason on stderr, before it reads a message: no session could work |
+| Anything else: an unknown provider, a base URL without a provider or with user info, `openai-compatible` without a base URL, no model where there is no default, more than one hosted key and no `CRABAGENT_PROVIDER` | The process exits with code 1 and the reason on stderr, before it reads a message: no session could work |
+| `CRABAGENT_ALLOWED_ROOTS` names a path that is relative, missing or not a directory | The same: exit code 1 at start |
+| The sessions directory cannot be created or written, or belongs to another OS user (two users on one state root) | The same: exit code 1 at start, naming the directory. Each OS user needs its own `SANDCRAB_HOME` or `CRABAGENT_SESSIONS_DIR` |
 
 The chosen provider, base URL, model and the **name** of the key variable are printed once
 on stderr (not for `anthropic` by its own key). The key is in no log line, error or update.
@@ -681,6 +712,13 @@ on stderr (not for `anthropic` by its own key). The key is in no log line, error
   same mode. Different modes cannot nest: that request is refused, not quietly widened.
 - Nothing else of the host is visible, and the state root can never be mounted. At most 16
   mounts.
+- **The operator's bound.** By default the client decides which directories a session gets,
+  and the client is trusted with that. A deployment where it should not be sets
+  `CRABAGENT_ALLOWED_ROOTS` on the process (`/srv/spaces/a:/srv/shared`): every directory
+  of a session, after links are resolved, must then be one of the listed ones or inside
+  one. Anything else fails `session/new`, `session/load` and `session/resume` with
+  `-32602`, `data.kind` = `directory_not_allowed`. The listed roots are made canonical
+  once, at start.
 - `AGENTS.md` / `CLAUDE.md` of these directories are loaded as [project instruction
   files](#project-instruction-files), as on the command line.
 - The sandbox starts in the background: `session/new` answers at once, and the first tool
@@ -692,7 +730,9 @@ sandbox, without output; `session/load` does the same and first replays the conv
 `user_message_chunk`, `agent_message_chunk`, `agent_thought_chunk` and tool call updates.
 Both take the same parameters as `session/new` plus `sessionId`; the directories given are
 the ones mounted (the stored ones are not consulted), and the system prompt is built again
-from them. One process at a time holds a session: a second one is refused. A session stays
+from them. One process at a time holds a session: a second one is refused. The journal is
+read after it is locked, and only an incomplete last line (a torn write) is cut off; a
+complete last line that this version cannot read fails the open and is left alone. A session stays
 on the provider it ran on (a history is not portable between wire APIs): opening it from a
 process on another provider fails with `-32602`, `data.kind` = `provider_mismatch`.
 
@@ -789,7 +829,9 @@ without (stateless), answering in SSE and in plain JSON.
 **The configured headers** (a bearer token) are sent to that server and nowhere else: they
 are in no log line, error, update or journal, redirects are not followed, a URL is shown
 without its user info and query, and a result, an error or a tool description that quotes a
-header value is scrubbed before the model or the client sees it.
+header value is scrubbed before the model or the client sees it. The MCP client **never
+uses a proxy**, whatever `HTTP_PROXY` / `ALL_PROXY` say: the server is the host's own,
+usually on loopback, and its token must not pass through a proxy meant for the model API.
 
 **When the session opens.** All servers are connected at the same time, and each has
 `CRABAGENT_MCP_CONNECT_TIMEOUT_SECS` (default 20) for the three steps: that is the longest
@@ -799,15 +841,22 @@ a session that silently lacks the host's tools is worse than none. The error is 
 with `data` = `{"kind": "mcp_unavailable", "server": "<name>"}` and a message such as
 ``MCP server `app` (http://127.0.0.1:4421/mcp): cannot connect``, `...: HTTP 401` or
 ``MCP server `app`: no answer in time while connecting (20 s)``. The servers that did
-answer get the DELETE that ends their session. Requests are handled one at a time, so while
-a `session/new` waits for a server, other requests of the same connection wait too: have the
-MCP server listening before `session/new` is sent.
+answer get the DELETE that ends their session.
+
+**Opening and closing do not hold up the connection.** `session/new`, `session/load`,
+`session/resume` and `session/close` run next to the read loop: while one waits for an MCP
+server (or a close for its sandbox), prompts, cancels and permission answers of the other
+sessions are handled. Messages of one session keep their order: what arrives for a session
+that is still being loaded is held until its answer is sent (at most 256 messages; more is
+answered with an error), and what arrives for a session that is closing is answered as an
+unknown session.
 
 **During the session**, per call:
 
 | Situation | What happens |
 | :--- | :--- |
-| The server forgot the session (it restarted, the session expired): HTTP 404, or 400 as the TypeScript SDK's example server answers | A new session is opened (`initialize`, `notifications/initialized`) and the call is sent once more. The model notices nothing. Calls that find the session gone at the same time share one new session |
+| The server forgot the session (it restarted, the session expired): HTTP 404, or HTTP 400 whose body mentions the session (as the TypeScript SDK's example server answers) | A new session is opened (`initialize`, `notifications/initialized`) and the call is sent once more. The model notices nothing. Calls that find the session gone at the same time share one new session |
+| Any other HTTP 400 | The server refused the call: the model gets `mcp_error`. The call is **not** sent again (a tool with a side effect would run twice) |
 | The server is down, or dies during the call | The model gets the error `mcp_unavailable` (naming the server) and goes on; the session stays. Every request uses a new connection, so the next call reaches a server that is back |
 | The server sends a request of its own on the answer's stream | `ping` is answered. Anything else (`sampling/createMessage`, `elicitation/create`, `roots/list`) gets the JSON-RPC error `-32601`, at once, so the tool does not wait for a timeout |
 | Notifications on the answer's stream (`notifications/progress`, `notifications/message`, ...) | Read and dropped |
@@ -815,7 +864,7 @@ MCP server listening before `session/new` is sent.
 | `session/cancel` during a call | The call ends at once with a `cancelled` error result, the server gets `notifications/cancelled` with the `requestId` of the `tools/call`, the HTTP request is dropped. The turn ends as `cancelled` |
 | No answer within `CRABAGENT_MCP_CALL_TIMEOUT_SECS` (default 120) | The model gets `mcp_timeout`; the server gets `notifications/cancelled` |
 | The tool reports a failure (`isError`) | The model gets `mcp_tool_error` with the tool's text |
-| The server answers a JSON-RPC error | The model gets `mcp_error` with the code and message |
+| The server answers a JSON-RPC error | The model gets `mcp_error` with the code and message (the first 2 KiB of it) |
 
 When the session closes (or the process ends in an orderly way), a server that gave a
 session id gets an HTTP DELETE for it, so a host that keeps per-session state can drop it.
@@ -864,6 +913,20 @@ without which a provider refuses the whole request:
 Everything below the top level is untouched. A provider that is stricter than that about
 nested keywords can still refuse a tool; the input is validated by the MCP server, not here.
 
+**Limits.** Tool definitions are sent with every model request, so what a server can put
+there is bounded. Every cut is marked in the tool's description.
+
+| What | Limit | Past it |
+| :--- | :--- | :--- |
+| Tools of one server | 128 | The rest is not offered (logged) |
+| MCP tools of one session, all servers | 256 | The rest is not offered (logged) |
+| A tool's name, as the server lists it | 128 characters, no control characters | The tool is not offered (logged): the name is shown unchanged in approval dialogs |
+| A description | 4 KiB | Cut, `[truncated ...]` |
+| One `inputSchema` | 16 KiB of JSON | Replaced by an object without constraints; the description says `[input schema left out ...]` |
+| Descriptions and schemas of a session together | 256 KiB | Later tools keep 256 bytes of description and get no schema |
+| A JSON-RPC error message | 2 KiB | Cut, `[truncated ...]` |
+| A result's text | 64 KiB | Cut (see above) |
+
 #### What a host sees of its own tools
 
 A host that gives the session its own MCP server recognises its tools in the updates and
@@ -885,12 +948,14 @@ With `{"type": "http", "name": "my app", "url": ..., "headers": [...]}` and a to
   "toolCall":{"toolCallId":"toolu_01","title":"my app: send.message","kind":"other","rawInput":{"to":"ada"},
     "_meta":{"sandcrab":{"toolName":"mcp__my_app__send_message","mcpServer":"my app","mcpTool":"send.message"}}},
   "options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"},
-    {"optionId":"allow_always","name":"Always allow mcp__my_app__send_message in this session","kind":"allow_always"},
+    {"optionId":"allow_always","name":"Always allow every call of my app: send.message in this session","kind":"allow_always"},
     {"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}
 ```
 
 The host answers `{"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}`
-(`allow_always` stops the questions for that tool for the rest of the session), the agent
+(`allow_always` stops the questions for that tool for the rest of the session: every later
+call of it, whatever its input, which for `bash` means every command; the option's text
+says so, and names an MCP tool as its server does, not as the model does), the agent
 sends `tool_call_update` with `in_progress`, calls the tool, and ends with
 
 ```json
@@ -914,7 +979,7 @@ roots); the listening GET stream, so a changed tool list is only noticed when it
 notification arrives on an answer's stream, and is not applied; resuming a broken event
 stream (`Last-Event-ID`): a stream that ends without the answer fails the call
 (`mcp_protocol_error`), also when the server closed it to be polled; prompts and resources;
-images in results; OAuth. Requests of one connection are handled one at a time (see above).
+images in results; OAuth.
 
 ### What is and is not implemented
 
@@ -935,49 +1000,81 @@ Unknown methods get `-32601`, malformed lines `-32700`, anything before `initial
 
 ### Stopping the process, and what a kill leaves
 
-A sandbox is destroyed by the process that started it.
+A sandbox is destroyed by the process that started it, and when that process is killed, by
+the watcher it left behind.
 
 | The host does | What happens |
 | :--- | :--- |
 | `session/close` | That session's sandbox is destroyed |
-| Closes stdin | Running turns are cancelled, every sandbox is destroyed, exit code 0 |
-| SIGTERM, SIGINT, SIGHUP or SIGQUIT | The same, exit code 128 + signal, at the latest 8 s after the signal (the same bounds as the CLI: see [How it works](#how-it-works)) |
+| Closes stdin | Running turns are cancelled, every sandbox is destroyed, exit code 0. At the latest 8 s after the end of stdin; a process that had to give up by then exits with code 1 and a warning on stderr |
+| SIGTERM, SIGINT, SIGHUP or SIGQUIT | The same, exit code 128 + signal, at the latest 8 s after the signal. Also after stdin was closed |
 | `session/cancel` | The turn ends with `cancelled`. A running `bash` is stopped in the sandbox (SIGTERM, 500 ms, SIGKILL to its process tree), a pending permission request is no longer waited for (its call is not run), an MCP call is no longer waited for and its server is sent `notifications/cancelled`. The sandbox and the session stay |
-| SIGKILL (or the machine loses power) | Nothing can be destroyed. A libkrun microVM ends with the process (stdin lifeline of its helper). A Docker container stays, idle |
+| SIGKILL (also of the whole process group) | The process destroys nothing. A libkrun microVM ends with it (stdin lifeline of its helper). A Docker container is removed by the orphan watcher, about a second later |
+| The machine loses power, or every process of the user or cgroup is killed at once | A Docker container stays until the next `crabagent acp` on the same state root starts |
+
+**Every way out is bounded: 8 seconds.** The bound holds in every state: a backend that does
+not answer, a signal that arrives after stdin has ended, and a host that stopped reading
+stdout (the last messages are then dropped: the agent waits 2 s for them to be read). A
+host can therefore close stdin, or send SIGTERM, wait 8 s and know the process is gone,
+without ever needing SIGKILL. Within the bound: sessions get 5 s together to end their
+turns and destroy their sandboxes, and whatever is left is destroyed again from the process
+itself.
 
 On a signal the sandboxes are destroyed at once, all at the same time, and without a grace
 period inside the container (the session's directories are host directories; nothing is
 lost). On Linux the process then exits about a second after SIGTERM (1.0 to 1.6 s measured
-with one Docker session). A host that sends SIGKILL sooner usually still loses nothing: the
-removal was asked of Docker when the first signal arrived, and Docker finishes it without
-the process (measured: SIGKILL 400 ms after SIGTERM, container gone 1.1 to 1.7 s after
-SIGTERM, 5 runs of 5). That is how Docker behaves, not a promise; the rule below is.
+with one Docker session).
 
-**What a killed process leaves is removed by the next one.** As `crabagent acp` starts on
+**The outgoing queue is bounded.** At most 1024 messages wait for the client to read them.
+When it is full, the agent stops reading stdin and the sessions' updates wait (streamed text
+is merged meanwhile), so a client that does not read slows the agent down instead of growing
+its memory. Signals are still handled, within the bound above.
+
+**A killed process does not leave its Docker sandbox running.** Before its first sandbox, a
+`crabagent acp` on the Docker backend starts one small process of its own: the same binary,
+as `crabagent reap-on-exit`, in a session of its own (`setsid`), holding the read end of a
+pipe whose other end only the agent holds. When the agent is gone, however it went, the
+pipe ends, and the watcher removes the containers that carry the agent's pid and start time
+in their owner labels, then exits. A host sees it as a second `crabagent` process per agent
+that outlives the agent by about a second.
+
+- It is one per agent process, not per session; it sleeps in a read and holds no key, no
+  session and no Docker connection until it has work. It is started with a cleared
+  environment: `PATH`, `HOME`, `TMPDIR`, `XDG_RUNTIME_DIR`, the `DOCKER_*` variables and
+  `SANDCRAB_DOCKER_TRANSPORT`, nothing else.
+- Being in its own session, it survives a kill of the agent's process group. It does not
+  survive a kill of every process of the user or of the cgroup (a systemd unit stopped
+  with `KillMode=control-group`, the container the agent runs in being torn down), and it
+  gives up when Docker does not answer for half a minute. Then the sweep below is what is
+  left.
+- If it cannot be started, a warning on stderr says so, once, and the agent runs.
+- Its stdout and stderr are not the agent's: a host that waits for the end of the agent's
+  pipes does not wait for the watcher.
+
+**What even that leaves is removed by the next start.** As `crabagent acp` starts on
 the Docker backend, and before it starts a sandbox of its own, it removes the Sandcrab
-containers whose owner is gone. Nothing new is needed for this: every container already
-carries labels with the uid, the pid and the boot id of the process that started it and
-with its state directory, and the sweep is the one `sandcrab server` and `sandcrab doctor
---fix` use. A container is removed only when all of this holds:
+containers whose owner is gone. Every container carries labels with the uid, the pid, the
+start time and the boot id of the process that started it and with its state directory,
+and the sweep is the one `sandcrab server` and `sandcrab doctor --fix` use. A container is
+removed only when all of this holds:
 
 - it is a Sandcrab Docker container (`sandcrab.managed=true`),
 - it was started by the same user, on the same state root (`SANDCRAB_HOME`),
-- the process that started it is dead, or belongs to an earlier boot.
+- the process that started it is dead (or a zombie), or belongs to an earlier boot.
 
 Sandboxes of processes that are alive are not touched: other `crabagent acp` processes,
 `sandcrab server`, a CLI session. The sweep is logged on stderr when it removed something,
 does not delay `initialize`, and the first `session/new` waits for it (at most 30 seconds).
 
-Limits:
+Limits of the sweep:
 
-- An orphan stays until the next `crabagent acp` starts **on the same state root as the
-  same user**. A host that never starts another one keeps the container (idle: nothing
-  runs in it but `crabd`; it holds its memory and its mounts) until `sandcrab doctor --fix`.
-- The owner is recognised by its pid, within one boot. If the pid of a killed process is
-  reused by a process that is still alive at the next start, the orphan is kept until that
-  process is gone too. On macOS there is no boot id: after a reboot the same rule applies.
-- No timer removes it. ACP sandboxes have no time-to-live (a session ends when the client
-  says so), and a time-to-live is kept by the process that died.
+- It runs when a `crabagent acp` starts **on the same state root as the same user**, and
+  from `sandcrab doctor --fix`. No timer runs it.
+- On Linux the owner is recognised by its pid and its start time, so a pid that was given
+  to another process does not keep an orphan alive. On macOS only the pid is known (and
+  there is no boot id): an orphan whose owner's pid is in use again stays until that
+  process is gone too. Containers started by an older `crabagent` carry no start time and
+  are matched by pid alone.
 - Firecracker and libkrun remove the leftovers of dead owners themselves when the backend is
   built, that is at the first `session/new`.
 
