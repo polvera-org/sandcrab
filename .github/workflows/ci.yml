@@ -157,6 +157,15 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         run: scripts/build-crabd.sh "$ARCH"
+      # The static binary is uploaded into every sandbox or baked into its image, so its size
+      # is a budget (the WebSocket transport was allowed 400 KiB). Recorded per run.
+      - name: Record crabd size
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          size="$(stat -c %s "target/$ARCH-unknown-linux-musl/release/crabd")"
+          echo "crabd $ARCH-unknown-linux-musl: $size bytes ($((size / 1024)) KiB)"
+          echo "crabd \`$ARCH-unknown-linux-musl\`: $size bytes ($((size / 1024)) KiB)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: crabd-${{ matrix.arch }}-linux-musl
