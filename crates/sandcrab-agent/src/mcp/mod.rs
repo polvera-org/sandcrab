@@ -25,7 +25,7 @@ use sandcrab_sdk::ToolError;
 use serde_json::{Value, json};
 
 pub use self::client::{McpClient, McpError, RemoteTool, sse_response};
-use crate::engine::{ExecutorInfo, ToolExecutor};
+use crate::engine::{CancelToken, ExecutorInfo, ToolExecutor};
 
 /// Longest tool result text given to the model.
 pub const RESULT_TEXT_MAX: usize = 64 * 1024;
@@ -389,6 +389,12 @@ impl McpTools {
         self.definitions.is_empty()
     }
 
+    /// Whether `exposed` is one of these servers' tools.
+    #[must_use]
+    pub fn has(&self, exposed: &str) -> bool {
+        self.routes.contains_key(exposed)
+    }
+
     /// Call the tool the model knows as `exposed`. `None`: not an MCP tool. A failure is a
     /// rendered error the model can read; an MCP server never ends the session.
     pub async fn call(&self, exposed: &str, input: Value) -> Option<Value> {
@@ -449,10 +455,31 @@ impl ToolExecutor for RoutedExecutor {
         self.inner.ready().await
     }
 
-    async fn dispatch(&self, name: &str, input: Value) -> Result<Value, ToolError> {
-        match self.mcp.call(name, input.clone()).await {
+    /// A cancelled turn stops waiting for an MCP server: the HTTP request is dropped (the
+    /// server may still finish what it started; MCP has no way here to take it back).
+    async fn dispatch(
+        &self,
+        name: &str,
+        input: Value,
+        cancel: CancelToken,
+    ) -> Result<Value, ToolError> {
+        let called = tokio::select! {
+            biased;
+            () = cancel.cancelled(), if self.mcp.has(name) => {
+                return Ok(json!({
+                    "error": {
+                        "code": "cancelled",
+                        "message": "The turn was cancelled while the MCP server was working; \
+                                    its answer was not waited for.",
+                    },
+                    "cancelled": true,
+                }));
+            }
+            r = self.mcp.call(name, input.clone()) => r,
+        };
+        match called {
             Some(result) => Ok(result),
-            None => self.inner.dispatch(name, input).await,
+            None => self.inner.dispatch(name, input, cancel).await,
         }
     }
 

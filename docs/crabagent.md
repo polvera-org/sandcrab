@@ -598,7 +598,8 @@ project instructions: /work/kit/CLAUDE.md (truncated: first 32.0 KiB of 51.4 KiB
 newline-delimited JSON-RPC 2.0 on its stdin and stdout. Stdout carries protocol messages
 only; logs go to stderr. One process serves one client and any number of sessions; each
 session has its own sandbox, created when the session is opened and destroyed when it is
-closed, when stdin ends, or on SIGTERM / SIGINT / SIGHUP (exit code 128 + signal).
+closed, when stdin ends, or on SIGTERM / SIGINT / SIGHUP / SIGQUIT (exit code 128 + signal). What a
+SIGKILL leaves is removed by the next start: [Stopping the process](#stopping-the-process-and-what-a-kill-leaves).
 
 ### Launching it
 
@@ -616,13 +617,18 @@ secret on the command line needs only `crabagent acp`:
 
 | Variable | Meaning |
 | :--- | :--- |
-| `ANTHROPIC_API_KEY` | Required to open a session. Read from the environment only: ACP mode looks for no `.env` file |
-| `ANTHROPIC_BASE_URL` | Another API endpoint (a proxy, a test double) |
+| `CRABAGENT_PROVIDER` | `anthropic`, `openai-compatible`, `opencode`, `openrouter` or `openai` (the OpenAI API over Responses). Not `codex`: see below. Unset: the one of `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` that is set |
+| `CRABAGENT_BASE_URL` | The provider's API base URL. Required for `openai-compatible` (it ends with the version segment, `.../v1`); the presets have their own. Needs a named provider. For `anthropic`, `ANTHROPIC_BASE_URL` is read too |
+| `CRABAGENT_API_KEY_ENV` | The **name** of the variable that holds the API key. Default by provider: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` (`openai-compatible` and `openai`), `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` |
+| `CRABAGENT_WIRE_API` | `openai-compatible` only: `chat` (default) or `responses` |
+| the key variable | The API key itself. Needed to open a session, except for `openai-compatible` when no key variable is named (a local server) |
+| `CRABAGENT_MODEL` | The model a new session starts with. Required for every provider but `anthropic` (`claude-sonnet-5-5`) |
+| `CRABAGENT_ECHO_REASONING` | OpenAI-compatible providers: `1` sends the model's reasoning back with its earlier messages, `0` does not. Default: on for `openrouter` |
+| `CRABAGENT_CACHE_CONTROL` | OpenAI-compatible providers: `1` sends `cache_control` breakpoints, `0` does not. Default: on for `openrouter` with an `anthropic/` model |
+| `CRABAGENT_EFFORT` | Effort, as for the CLI |
 | `SANDCRAB_BACKEND` | `docker` or `libkrun` |
 | `SANDCRAB_HOME` | State root (template pins, artifacts, journals). Default `~/.sandcrab` |
 | `CRABAGENT_SESSIONS_DIR` | Where session journals go, when they should not live under the state root (a per-run directory, say). Default `<state root>/agent/sessions` |
-| `CRABAGENT_MODEL` | The model a new session starts with |
-| `CRABAGENT_EFFORT` | Effort, as for the CLI |
 | `CRABAGENT_ACP_MODE` | The mode a session starts in: `ask` (default) or `auto` |
 | `CRABAGENT_PERMISSION_TIMEOUT_SECS` | How long the client has to answer a permission request (default 600) |
 | `SANDCRAB_CRABD` | Host path of the static `crabd` |
@@ -631,6 +637,33 @@ secret on the command line needs only `crabagent acp`:
 `--template`, `--templates-dir`, `--network`, `--env`, `--max-turns`, `--max-tokens` and
 `--crabd` go before `acp` and mean what they mean for the CLI. The workspace, mount, port,
 prompt and resume flags are not used: sessions say what they need.
+
+The provider is settled exactly as on the command line ([Model providers](#model-providers),
+the same code), with one difference: every variable is read from the **process environment
+only**. ACP mode looks for no `.env` file, and `--env-file` is not used. The provider flags
+(`--provider`, `--base-url`, `--api-key-env`, `--model`, `--echo-reasoning`,
+`--cache-control`) work before `acp` and win over their variables; the key itself has no
+flag, so it is never on a command line. A host on an OpenAI-compatible endpoint sets:
+
+```sh
+CRABAGENT_PROVIDER=openai-compatible
+CRABAGENT_BASE_URL=https://llm.example.com/v1
+CRABAGENT_API_KEY_ENV=HOST_LLM_KEY     # optional; default OPENAI_API_KEY
+HOST_LLM_KEY=...
+CRABAGENT_MODEL=openai/gpt-5.4-nano
+SANDCRAB_BACKEND=docker
+```
+
+What happens when the provider cannot be settled:
+
+| Problem | Result |
+| :--- | :--- |
+| The key variable is unset or empty, or no provider is named and no key is set | The process runs. `session/new`, `session/resume` and `session/load` fail with `-32000`, `Authentication required: <VAR> is not set in the agent's environment (the key for provider <name>)`: the variable named is the one this process reads |
+| Provider `codex`, with or without `--allow-codex-token-reuse`: it reuses the Codex CLI's ChatGPT sign-in, and its opt-in is for a person at a command line, not for a host program | The process exits with code 1 and says to use `openai` with an API key |
+| Anything else: an unknown provider, a base URL without a provider, `openai-compatible` without a base URL, no model where there is no default, more than one hosted key and no `CRABAGENT_PROVIDER` | The process exits with code 1 and the reason on stderr, before it reads a message: no session could work |
+
+The chosen provider, base URL, model and the **name** of the key variable are printed once
+on stderr (not for `anthropic` by its own key). The key is in no log line, error or update.
 
 ### Sessions and their directories
 
@@ -657,7 +690,9 @@ sandbox, without output; `session/load` does the same and first replays the conv
 `user_message_chunk`, `agent_message_chunk`, `agent_thought_chunk` and tool call updates.
 Both take the same parameters as `session/new` plus `sessionId`; the directories given are
 the ones mounted (the stored ones are not consulted), and the system prompt is built again
-from them. One process at a time holds a session: a second one is refused.
+from them. One process at a time holds a session: a second one is refused. A session stays
+on the provider it ran on (a history is not portable between wire APIs): opening it from a
+process on another provider fails with `-32602`, `data.kind` = `provider_mismatch`.
 
 ### Modes and permissions
 
@@ -686,8 +721,14 @@ sandbox with one read-write directory is still confined to that directory.
 ### Config options
 
 `session/set_config_option` with `configId` `model` switches the model from the next
-request on and answers with all `configOptions`, the new `currentValue` among them. Any
-well-formed model id is accepted (the list offered is a suggestion; the provider decides).
+request on and answers with all `configOptions`, the new `currentValue` among them. The
+provider, its base URL and its key stay: only the model id changes. Any well-formed model id
+is accepted, on every provider (`openai/gpt-5.4-nano`, `vendor/model:tag`): letters, digits
+and `._:/@[]-`, at most 128 characters; the provider decides whether it exists, and a
+request for an unknown model fails that prompt. The values offered are the configured model
+and, on `anthropic`, a few Claude ids; on the other providers only the configured one (their
+catalogues are not known here). On `opencode`, a switch starts a new provider-side
+conversation id (`x-opencode-session`), so the prompt cache starts again.
 `configId` `mode` is the same as `session/set_mode`.
 
 ### What a prompt produces
@@ -707,8 +748,13 @@ file; a new file has `oldText: null`. Long values are cut. Every call that start
 exactly once, also when its turn is cancelled (`failed`).
 
 `cost.amount` (USD) is the cost of the **whole session**, earlier runs of a resumed session
-included; `_meta.sandcrab.runCostUsd` is the cost since this process started. A model
-without a known price gets no `cost`.
+included; `_meta.sandcrab.runCostUsd` is the cost since this process started. A cost is what
+the server says it charged when it says so (`usage.cost`, as OpenRouter sends it), else the
+list price of a known Claude model. When neither exists for a model the session used,
+`cost` is left out and `_meta.sandcrab.costKnown` is `false`: no number is made up. `used`
+and the `usage` of the prompt answer are reported on every provider (Chat Completions
+`prompt_tokens`, `completion_tokens` and cached tokens are mapped); `size` is `0` for a model
+whose context window is not known.
 
 The `session/prompt` answer carries `stopReason` and the turn's token `usage`:
 
@@ -759,9 +805,53 @@ resuming a broken event stream, re-initializing after the server forgets the ses
 Unknown methods get `-32601`, malformed lines `-32700`, anything before `initialize`
 `-32600`, an unknown session `-32002`; unknown notifications are ignored.
 
-Known limit: the sandbox is destroyed by this process. If it is killed with SIGKILL, a
-libkrun microVM ends with it (stdin lifeline), a Docker container does not and has to be
-removed by the operator (`sandcrab` lists it). Give the process a moment after SIGTERM.
+### Stopping the process, and what a kill leaves
+
+A sandbox is destroyed by the process that started it.
+
+| The host does | What happens |
+| :--- | :--- |
+| `session/close` | That session's sandbox is destroyed |
+| Closes stdin | Running turns are cancelled, every sandbox is destroyed, exit code 0 |
+| SIGTERM, SIGINT, SIGHUP or SIGQUIT | The same, exit code 128 + signal, at the latest 8 s after the signal (the same bounds as the CLI: see [How it works](#how-it-works)) |
+| `session/cancel` | The turn ends with `cancelled`. A running `bash` is stopped in the sandbox (SIGTERM, 500 ms, SIGKILL to its process tree), a pending permission request is no longer waited for (its call is not run), an MCP call is no longer waited for. The sandbox and the session stay |
+| SIGKILL (or the machine loses power) | Nothing can be destroyed. A libkrun microVM ends with the process (stdin lifeline of its helper). A Docker container stays, idle |
+
+On a signal the sandboxes are destroyed at once, all at the same time, and without a grace
+period inside the container (the session's directories are host directories; nothing is
+lost). On Linux the process then exits about a second after SIGTERM (1.0 to 1.6 s measured
+with one Docker session). A host that sends SIGKILL sooner usually still loses nothing: the
+removal was asked of Docker when the first signal arrived, and Docker finishes it without
+the process (measured: SIGKILL 400 ms after SIGTERM, container gone 1.1 to 1.7 s after
+SIGTERM, 5 runs of 5). That is how Docker behaves, not a promise; the rule below is.
+
+**What a killed process leaves is removed by the next one.** As `crabagent acp` starts on
+the Docker backend, and before it starts a sandbox of its own, it removes the Sandcrab
+containers whose owner is gone. Nothing new is needed for this: every container already
+carries labels with the uid, the pid and the boot id of the process that started it and
+with its state directory, and the sweep is the one `sandcrab server` and `sandcrab doctor
+--fix` use. A container is removed only when all of this holds:
+
+- it is a Sandcrab Docker container (`sandcrab.managed=true`),
+- it was started by the same user, on the same state root (`SANDCRAB_HOME`),
+- the process that started it is dead, or belongs to an earlier boot.
+
+Sandboxes of processes that are alive are not touched: other `crabagent acp` processes,
+`sandcrab server`, a CLI session. The sweep is logged on stderr when it removed something,
+does not delay `initialize`, and the first `session/new` waits for it (at most 30 seconds).
+
+Limits:
+
+- An orphan stays until the next `crabagent acp` starts **on the same state root as the
+  same user**. A host that never starts another one keeps the container (idle: nothing
+  runs in it but `crabd`; it holds its memory and its mounts) until `sandcrab doctor --fix`.
+- The owner is recognised by its pid, within one boot. If the pid of a killed process is
+  reused by a process that is still alive at the next start, the orphan is kept until that
+  process is gone too. On macOS there is no boot id: after a reboot the same rule applies.
+- No timer removes it. ACP sandboxes have no time-to-live (a session ends when the client
+  says so), and a time-to-live is kept by the process that died.
+- Firecracker and libkrun remove the leftovers of dead owners themselves when the backend is
+  built, that is at the first `session/new`.
 
 ## How it works
 
@@ -782,9 +872,22 @@ removed by the operator (`sandcrab` lists it). Give the process a moment after S
   leaves without waiting for it, and only the first tool call waits. The banner is printed
   when the sandbox is up. One exception: with `--port` the system prompt names the host
   addresses, which exist only after the spawn, so the session waits for the sandbox.
-- **Ctrl-C** cancels the turn: the model stream is dropped (nothing of that response is
-  kept) and running tool calls are abandoned on the host side and answered as
-  interrupted. A program already running in the sandbox is not stopped by this.
+- **Ctrl-C** cancels the turn, in the sandbox too. The model stream is dropped (nothing of
+  that response is kept). A running `bash` command is stopped with every process it
+  started (`SIGTERM`, 500 ms, `SIGKILL`), and its result is what it had printed, marked
+  `"cancelled": true`. This works because the agent runs `bash` through `crabd`'s process
+  API (`process.open`, `process.cancel`) with the `bash` tool's result format, not through
+  the `bash` tool call, which cannot be cancelled. The engine waits up to 2 s for the
+  sandbox to confirm; a call that has not returned by then is dropped (for `bash` that
+  closes its connection, which stops the command as well) and answered as interrupted. A
+  second Ctrl-C ends the wait at once. The file and search tools cannot be interrupted:
+  they finish what they were doing (a `grep` or `glob` over a large tree walks on until
+  its result limit), and their result is kept if it arrives within the wait.
+- **Exit.** The sandbox is destroyed on every way out: `/exit`, Ctrl-D or end of input,
+  the end of a `-p` run, and `SIGTERM` / `SIGHUP` / `SIGQUIT` (exit code `128 + signal`,
+  within 8 s). The engine waits at most 4 s for a sandbox that is still starting and 4 s
+  for the destroy, then reports what it could not finish; the last cleanup before the
+  process exits waits up to 8 s more.
 - **Timing marks** are always recorded and returned with every finished turn; `--timings`
   prints them (see below).
 - Each tool definition maps to `{name, description, input_schema}`. A `tool_use` goes to

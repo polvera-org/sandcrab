@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use sandcrab_sdk::{
@@ -26,7 +26,7 @@ use crate::engine::{
 };
 use crate::instructions;
 use crate::interrupt::Interrupt;
-use crate::llm::provider::{self, ClientOptions, ProviderRequest};
+use crate::llm::provider;
 use crate::llm::{LlmClient, ProviderId};
 use crate::prompt::{MountInfo, PromptContext, system_prompt};
 use crate::store::{
@@ -473,7 +473,7 @@ pub fn resolve_resume(
 /// wire API (thinking signatures, reasoning details, tool-call ids) is not valid on
 /// another. A different provider is refused; a different base URL is a warning, returned.
 /// Sessions from before the provider was recorded ran on Anthropic.
-fn check_resumed_provider(
+pub(crate) fn check_resumed_provider(
     id: &str,
     header: &SessionHeader,
     now: &ProviderId,
@@ -489,7 +489,8 @@ fn check_resumed_provider(
     if stored != now.name {
         bail!(
             "session {id} ran on provider {stored}; this run uses {}. A history is not \
-             portable between providers: resume it with --provider {stored}{}",
+             portable between providers: resume it with --provider {stored} (or \
+             CRABAGENT_PROVIDER){}",
             now.name,
             if header.base_url.is_empty() {
                 String::new()
@@ -784,8 +785,29 @@ pub async fn run_session(
         resumed,
     };
     let session = drive(front, Arc::new(exec), llm, &opts, start, intr);
-    let ((), report) = tokio::join!(spawn, session);
-    report
+    tokio::pin!(spawn, session);
+    let mut spawned = false;
+    loop {
+        tokio::select! {
+            () = &mut spawn, if !spawned => spawned = true,
+            report = &mut session => {
+                if !spawned {
+                    spawn.await;
+                }
+                return report;
+            }
+            sig = intr.terminated() => {
+                // The front end is not waited for (the REPL may be blocked reading a
+                // terminal that is gone); dropping it closes the engine, which destroys
+                // its sandbox. A spawn in flight is waited for: only a sandbox that is up
+                // can be destroyed, and the caller's `Sandcrab::shutdown` does that next.
+                if !spawned {
+                    spawn.await;
+                }
+                bail!("terminated by signal {sig}");
+            }
+        }
+    }
 }
 
 /// The terminal side of a session: renders the engine's events and keeps what the REPL
@@ -885,7 +907,7 @@ impl Front {
         prompt: &str,
         intr: &Interrupt,
     ) -> anyhow::Result<TurnOutcome> {
-        let base = intr.count();
+        let mut base = intr.count();
         engine.prompt(prompt)?;
         let mut cancelled = false;
         loop {
@@ -907,7 +929,10 @@ impl Front {
                         };
                     }
                 }
-                () = intr.beyond(base), if !cancelled => {
+                // Every Ctrl-C is a cancel: the second one ends the engine's wait for the
+                // tool calls to stop.
+                () = intr.beyond(base) => {
+                    base = intr.count();
                     cancelled = true;
                     let _ = engine.cancel();
                 }
@@ -1313,11 +1338,15 @@ fn require_crabd(backend: crate::cli::BackendArg, crabd: &Path) -> anyhow::Resul
 /// Build a [`Sandcrab`] on the explicitly selected backend. Never falls back: a backend
 /// whose prerequisites are missing is an error naming them.
 pub fn build_sandcrab(cli: &Cli) -> anyhow::Result<Sandcrab> {
-    build_sandcrab_with(cli, None)
+    build_sandcrab_with(cli, None, None)
 }
 
 /// [`build_sandcrab`], with the policy that allows ad-hoc host mounts
 /// (`SandboxConfig::host_mount`); without one every such mount is refused.
+///
+/// `docker_stop_grace`: how long a Docker sandbox gets between SIGTERM and SIGKILL when it
+/// is destroyed, instead of the backend's default. Zero removes it at once.
+#[cfg_attr(not(feature = "docker"), allow(unused_variables))]
 #[cfg_attr(
     not(any(
         feature = "docker",
@@ -1332,6 +1361,7 @@ pub fn build_sandcrab(cli: &Cli) -> anyhow::Result<Sandcrab> {
 pub fn build_sandcrab_with(
     cli: &Cli,
     mount_policy: Option<sandcrab_sdk::MountPolicy>,
+    docker_stop_grace: Option<std::time::Duration>,
 ) -> anyhow::Result<Sandcrab> {
     use crate::cli::BackendArg;
 
@@ -1368,10 +1398,14 @@ pub fn build_sandcrab_with(
     match backend {
         #[cfg(feature = "docker")]
         BackendArg::Docker => {
-            builder = builder.docker(sandcrab_sdk::DockerConfig {
+            let mut config = sandcrab_sdk::DockerConfig {
                 crabd_path: crabd_path(cli),
                 ..sandcrab_sdk::DockerConfig::default()
-            });
+            };
+            if let Some(grace) = docker_stop_grace {
+                config.limits.stop_grace = grace;
+            }
+            builder = builder.docker(config);
         }
         #[cfg(all(feature = "firecracker", target_os = "linux"))]
         BackendArg::Firecracker => {
@@ -1464,6 +1498,13 @@ fn default_ssh_host(dot: &DotEnv) -> Option<String> {
     (!host.is_empty()).then(|| format!("{user}@{host}"))
 }
 
+/// From a terminating signal to the exit of the process: the sandbox is destroyed within
+/// this, or the process says that it could not and exits anyway.
+pub const TERMINATE_BOUND: Duration = Duration::from_secs(8);
+/// At a normal exit: how long the last cleanup may take (the engine's own close is bounded
+/// separately, see [`crate::engine::DEFAULT_CLOSE_WAIT`]).
+pub const EXIT_CLEANUP_BOUND: Duration = Duration::from_secs(8);
+
 /// The `crabagent` command. `started` is when the process began (for the start-up marks).
 pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
     if let Some(Command::Acp(args)) = &cli.command {
@@ -1487,37 +1528,16 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let dot = DotEnv::load(cli.env_file.as_deref(), &cwd)?;
     let lookup = |k: &str| dot.lookup(k);
-    let chosen = provider::resolve(
-        &ProviderRequest {
-            provider: cli.provider,
-            base_url: cli.base_url.as_deref(),
-            model: cli.model.as_deref(),
-            api_key_env: cli.api_key_env.as_deref(),
-            wire_api: cli.wire_api,
-            allow_codex_token_reuse: cli.allow_codex_token_reuse,
-        },
-        &lookup,
-    )
-    .map_err(|e| match &dot.path {
-        Some(p) => anyhow::anyhow!("{e} (.env: {})", p.display()),
-        None => anyhow::anyhow!("{e}"),
-    })?;
+    let chosen =
+        provider::resolve(&cli.provider_request(), &lookup).map_err(|e| match &dot.path {
+            Some(p) => anyhow::anyhow!("{e} (.env: {})", p.display()),
+            None => anyhow::anyhow!("{e}"),
+        })?;
     // Anthropic by its own key is what crabagent always did; anything else is announced.
     if chosen.inferred || chosen.provider != provider::ProviderArg::Anthropic {
         eprintln!("crabagent: {}", chosen.notice());
     }
-    let on = |flag: Option<bool>, var: &str| flag.or_else(|| lookup(var).map(|v| truthy(&v)));
-    let llm = provider::build_client(
-        &chosen,
-        &ClientOptions {
-            max_tokens: cli.max_tokens,
-            effort: cli.effort.clone(),
-            fallback: !cli.no_fallback,
-            echo_reasoning: on(cli.echo_reasoning, provider::ECHO_REASONING_ENV),
-            cache_control: on(cli.cache_control, provider::CACHE_CONTROL_ENV),
-            reasoning_summary: on(None, provider::REASONING_SUMMARY_ENV),
-        },
-    )?;
+    let llm = provider::build_client(&chosen, &cli.client_options(&lookup))?;
 
     let mut opts = SessionOptions::from_cli(&cli)?;
     opts.process_start = Some(started);
@@ -1538,20 +1558,40 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
         tokio::spawn(async move { run_session(&sc, llm, opts, &intr).await })
     };
     let joined = tokio::select! {
-        j = &mut task => j,
-        sig = intr.terminated() => {
-            // SIGTERM / SIGHUP / SIGQUIT: destroy every sandbox, then exit. Don't wait for
-            // the session task: the REPL may be blocked reading a (possibly gone) terminal.
-            eprintln!("crabagent: received signal {sig}; destroying the sandbox");
-            if let Err(e) = sc.shutdown().await {
-                eprintln!("warning: sandbox cleanup: {e}");
-            }
-            std::process::exit(128 + sig);
-        }
+        j = &mut task => Some(j),
+        _ = intr.terminated() => None,
     };
-    // Safety net: whatever happened above (error, panic), no sandbox outlives us.
-    if let Err(e) = sc.shutdown().await {
-        eprintln!("warning: sandbox cleanup: {e}");
+    if let Some(sig) = intr.termination() {
+        // SIGTERM / SIGHUP / SIGQUIT: destroy every sandbox, then exit, all within
+        // `TERMINATE_BOUND`. The session returns as soon as a spawn in flight has settled
+        // (it does not wait for a REPL blocked on a terminal that may be gone).
+        eprintln!("crabagent: received signal {sig}; destroying the sandbox");
+        let teardown = async {
+            if joined.is_none() {
+                let _ = (&mut task).await;
+            }
+            sc.shutdown().await
+        };
+        match tokio::time::timeout(TERMINATE_BOUND, teardown).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("warning: sandbox cleanup: {e}"),
+            Err(_) => eprintln!(
+                "warning: sandbox cleanup not finished after {TERMINATE_BOUND:?}; exiting"
+            ),
+        }
+        std::process::exit(128 + sig);
+    }
+    let Some(joined) = joined else {
+        bail!("the termination signal was lost");
+    };
+    // Safety net: whatever happened above (error, panic), no sandbox outlives us. The
+    // engine has destroyed its own already; this waits for a teardown still under way.
+    match tokio::time::timeout(EXIT_CLEANUP_BOUND, sc.shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("warning: sandbox cleanup: {e}"),
+        Err(_) => {
+            eprintln!("warning: sandbox cleanup not finished after {EXIT_CLEANUP_BOUND:?}; exiting")
+        }
     }
     match joined {
         Ok(Ok(report)) => Ok(report.exit_code),

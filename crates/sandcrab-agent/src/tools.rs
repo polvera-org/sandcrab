@@ -87,6 +87,13 @@ impl ToolOutcome {
         }
     }
 
+    /// The call was cut short by a cancelled turn: stopped with a partial result
+    /// (`"cancelled": true`), or dropped and answered with an `interrupted` error.
+    #[must_use]
+    pub fn cancelled(&self) -> bool {
+        self.output["cancelled"] == true || self.output["error"]["code"] == "interrupted"
+    }
+
     /// Strip the base64 from a successful `download` result: images become an attachment,
     /// small text is inlined, anything else is summarised (see [`media`]).
     pub fn shape_download(&mut self) {
@@ -172,6 +179,7 @@ pub fn summarize_result(name: &str, output: &Value, is_error: bool) -> String {
     let len = |k: &str| output.get(k).and_then(Value::as_array).map(Vec::len);
     match name {
         "bash" => match (output["exit_code"].as_i64(), output["signal"].as_i64()) {
+            _ if output["cancelled"] == true => "cancelled".into(),
             _ if output["timed_out"] == true => "timed out".into(),
             (Some(c), _) => format!("exit {c}"),
             (None, Some(s)) => format!("signal {s}"),

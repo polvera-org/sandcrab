@@ -28,7 +28,7 @@ use crate::instructions;
 use crate::llm::LlmClient;
 use crate::mcp::{self, HttpServer, McpTools, RoutedExecutor};
 use crate::prompt::{MountInfo, PromptContext, system_prompt};
-use crate::session::RESUME_NOTE;
+use crate::session::{RESUME_NOTE, check_resumed_provider};
 use crate::store::{
     self, MountSource, MountSpec, Record, SessionHeader, SessionSpec, SessionWriter, StoreError,
 };
@@ -531,6 +531,18 @@ impl Server {
         };
         // No key, no session: the client hears "authentication required" here, not later.
         let llm = Arc::new(SwitchLlm::new(self.host.llm(&model)?));
+        // A history is not portable between providers: a stored session stays on its own.
+        let provider = llm.provider();
+        if let Some((l, _)) = &loaded {
+            match check_resumed_provider(&id, &l.header, &provider) {
+                Ok(None) => {}
+                Ok(Some(warning)) => tracing::warn!(session = %id, "{warning}"),
+                Err(e) => {
+                    return Err(RpcError::invalid_params(e.to_string())
+                        .with_data(json!({"kind": "provider_mismatch"})));
+                }
+            }
+        }
 
         let mcp = McpTools::connect(&servers, self.opts.mcp_connect_timeout)
             .await
@@ -638,7 +650,8 @@ impl Server {
             }
             None => {
                 if let Some(dir) = &sessions_dir {
-                    let header = SessionHeader::new(&id, &model, &system, spec);
+                    let header = SessionHeader::new(&id, &model, &system, spec)
+                        .with_provider(&provider.name, &provider.base_url);
                     cfg.store = Some(SessionWriter::create(
                         &store::journal_path(dir, &id),
                         header,

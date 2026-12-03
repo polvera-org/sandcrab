@@ -27,22 +27,23 @@ pub mod permission;
 pub mod rpc;
 pub mod server;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use self::host::SandboxHost;
 use self::map::Mode;
 use self::server::{Host, ServeEnd, ServerOptions};
 use crate::cli::{AcpArgs, Cli};
+use crate::session::{EXIT_CLEANUP_BOUND, TERMINATE_BOUND};
 
-/// Resolves with the number of the first SIGTERM, SIGINT or SIGHUP.
+/// Resolves with the number of the first SIGTERM, SIGINT, SIGHUP or SIGQUIT.
 async fn terminated(got: Arc<AtomicI32>) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let (tx, mut rx) = tokio::sync::mpsc::channel::<i32>(1);
-        for sig in [15, 2, 1] {
+        for sig in [15, 2, 1, 3] {
             match signal(SignalKind::from_raw(sig)) {
                 Ok(mut stream) => {
                     let tx = tx.clone();
@@ -70,6 +71,9 @@ async fn terminated(got: Arc<AtomicI32>) {
 
 /// The `crabagent acp` command: serve one client on stdin / stdout until it closes its side
 /// or a signal arrives; every sandbox is destroyed before the process ends.
+///
+/// A process that is killed outright (SIGKILL) destroys nothing. What it leaves is removed
+/// by the next `crabagent acp` on the same state root, as it starts ([`SandboxHost::sweep`]).
 pub async fn main(cli: Cli, args: AcpArgs, started: Instant) -> anyhow::Result<u8> {
     let opts = ServerOptions {
         default_mode: Mode::parse(&args.mode).unwrap_or(Mode::Ask),
@@ -79,16 +83,51 @@ pub async fn main(cli: Cli, args: AcpArgs, started: Instant) -> anyhow::Result<u
         ..ServerOptions::default()
     };
     let host = Arc::new(SandboxHost::new(cli, &args)?);
+    // In the background: `initialize` does not wait for Docker. A session does.
+    let sweeper = host.clone();
+    tokio::spawn(async move { sweeper.sweep().await });
     let signal = Arc::new(AtomicI32::new(0));
+    // A signal: the sandboxes are destroyed at once, next to the orderly end of the
+    // sessions and not after it. Whoever sent the signal may kill this process a moment
+    // later, and a destroy that has reached the backend by then still completes.
+    let destroying: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::default();
+    let on_signal = {
+        let (host, signal, destroying) = (host.clone(), signal.clone(), destroying.clone());
+        async move {
+            terminated(signal.clone()).await;
+            // The same bound as the command line: whatever a backend does, the process is
+            // gone `TERMINATE_BOUND` after the signal.
+            tokio::spawn(async move {
+                tokio::time::sleep(TERMINATE_BOUND).await;
+                eprintln!(
+                    "warning: sandbox cleanup not finished after {TERMINATE_BOUND:?}; exiting"
+                );
+                std::process::exit(128 + signal.load(Ordering::Relaxed));
+            });
+            let all = tokio::spawn(async move { host.shutdown().await });
+            *destroying.lock().expect("lock") = Some(all);
+        }
+    };
     let end = server::serve(
         tokio::io::BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
         host.clone() as Arc<dyn Host>,
         opts,
-        terminated(signal.clone()),
+        on_signal,
     )
     .await;
-    host.shutdown().await;
+    let destroying = destroying.lock().expect("lock").take();
+    if let Some(all) = destroying {
+        let _ = all.await;
+    }
+    // Each session's engine has destroyed its own sandbox, in bounded time; this waits for
+    // a teardown still under way.
+    if tokio::time::timeout(EXIT_CLEANUP_BOUND, host.shutdown())
+        .await
+        .is_err()
+    {
+        eprintln!("warning: sandbox cleanup not finished after {EXIT_CLEANUP_BOUND:?}; exiting");
+    }
     match end {
         ServeEnd::Eof => Ok(0),
         // Not a return: a read of stdin that is still blocked would keep the runtime from

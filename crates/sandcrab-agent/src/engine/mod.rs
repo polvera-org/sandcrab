@@ -17,6 +17,7 @@
 //! The engine is also the one writer of the session's journal ([`crate::store`]): the
 //! history is committed to it once per turn, right before [`EventKind::TurnFinished`].
 
+mod bash;
 pub mod exec;
 pub mod history;
 pub mod timing;
@@ -28,11 +29,14 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 
-pub use self::exec::{ExecutorInfo, SandboxExecutor, SandboxSlot, ToolCallRef, ToolExecutor};
+pub use self::exec::{
+    CancelSource, CancelToken, DEFAULT_CANCEL_GRACE, DEFAULT_CLOSE_WAIT, ExecutorInfo,
+    SandboxExecutor, SandboxSlot, ToolCallRef, ToolExecutor,
+};
 pub use self::timing::{StepTimings, ToolTiming, TurnTimings};
-use self::turn::Session;
+use self::turn::{Session, TurnStop};
 use crate::cost::UsageTotals;
 use crate::llm::{LlmClient, Usage};
 use crate::store::SessionWriter;
@@ -43,8 +47,11 @@ use crate::tools::ToolOutcome;
 pub enum Op {
     /// Start a user turn. Rejected (an [`EventKind::Error`]) while a turn is running.
     Prompt { content: String },
-    /// Stop the running turn: the model stream is dropped, running tool calls are abandoned
-    /// on the host side and answered as interrupted. No effect between turns.
+    /// Stop the running turn. A model request is dropped. Running tool calls are told to
+    /// stop where they run (in the sandbox) and get [`EngineConfig::cancel_wait`] to return
+    /// what they have; those that do not are dropped and answered as interrupted. So
+    /// [`EventKind::TurnFinished`] follows within that wait. A second `Cancel` during the
+    /// wait ends it at once. No effect between turns.
     Cancel,
     /// Forget the conversation; the sandbox stays. Rejected while a turn is running.
     Reset,
@@ -99,11 +106,17 @@ pub enum InFlight {
     /// A model request: `blocks` content blocks had started when it was dropped. Nothing of
     /// that response is kept in the history.
     Model { step: u32, blocks: usize },
-    /// Tool calls: `(id, name)` of those that had not returned. The host stopped waiting
-    /// for them; whether the program in the sandbox was stopped is up to `crabd`.
+    /// Tool calls: `(id, name)` of those that had not returned when the cancel came.
     Tools {
         step: u32,
         running: Vec<(String, String)>,
+        /// Ids of the `running` calls that had still not returned when the wait ended: the
+        /// engine dropped them. For `bash` that closes its connection, and `crabd` stops
+        /// the command then; any other tool finishes what it was doing. Empty when every
+        /// call returned in time (its result is in the history, marked `cancelled` if it
+        /// was stopped).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unconfirmed: Vec<String>,
     },
 }
 
@@ -270,7 +283,12 @@ pub struct EngineConfig {
     pub prompt_note: Option<String>,
     /// When the process started, for the `startup` mark of [`EventKind::Ready`].
     pub process_start: Option<Instant>,
+    /// After [`Op::Cancel`]: how long running tool calls get to stop and return.
+    pub cancel_wait: Duration,
 }
+
+/// Default for [`EngineConfig::cancel_wait`].
+pub const DEFAULT_CANCEL_WAIT: Duration = Duration::from_secs(2);
 
 impl EngineConfig {
     #[must_use]
@@ -294,6 +312,7 @@ impl EngineConfig {
             preamble: None,
             prompt_note: None,
             process_start: None,
+            cancel_wait: DEFAULT_CANCEL_WAIT,
         }
     }
 }
@@ -398,23 +417,30 @@ async fn run(cfg: EngineConfig, mut ops: mpsc::UnboundedReceiver<Op>, out: Arc<E
         };
         match op {
             Op::Prompt { content } => {
-                let (cancel, mut cancelled) = watch::channel(false);
-                let turn = s.run_turn(content, &mut cancelled);
+                let (cancel, force) = (CancelSource::new(), CancelSource::new());
+                let stop = TurnStop {
+                    cancel: cancel.token(),
+                    force: force.token(),
+                };
+                let turn = s.run_turn(content, &stop);
                 tokio::pin!(turn);
                 let mut open = true;
                 loop {
                     tokio::select! {
                         () = &mut turn => break,
                         op = ops.recv(), if open => match op {
-                            Some(Op::Cancel) => {
-                                cancel.send_replace(true);
-                            }
+                            // The second cancel stops waiting for the first.
+                            Some(Op::Cancel) if cancel.is_cancelled() => force.cancel(),
+                            Some(Op::Cancel) => cancel.cancel(),
+                            // The sandbox is destroyed next: nothing to wait for.
                             Some(Op::Close) => {
-                                cancel.send_replace(true);
+                                cancel.cancel();
+                                force.cancel();
                                 closing = true;
                             }
                             None => {
-                                cancel.send_replace(true);
+                                cancel.cancel();
+                                force.cancel();
                                 closing = true;
                                 open = false;
                             }
@@ -476,6 +502,7 @@ mod tests {
             include_str!("mod.rs").split("#[cfg(test)]").next().unwrap(),
             include_str!("turn.rs"),
             include_str!("exec.rs"),
+            include_str!("bash.rs"),
             include_str!("history.rs"),
             include_str!("timing.rs"),
         ];

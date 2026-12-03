@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 use sandcrab_sdk::{MountMode, NetworkPolicy, WorkspaceMount};
 
-use crate::llm::provider::{ProviderArg, WireApi, parse_provider, parse_wire_api};
+use crate::llm::provider::{
+    self, ClientOptions, ProviderArg, ProviderRequest, WireApi, parse_provider, parse_wire_api,
+};
 
 /// Runtime backends this binary knows about. Only compiled ones parse successfully (same
 /// gating as the `sandcrab` CLI).
@@ -547,6 +549,35 @@ impl Cli {
     /// missing `--rw` / `--ro` directory and on two host mounts with one guest path.
     pub fn host_mounts(&self) -> Result<Vec<HostMount>, String> {
         resolve_dir_mounts(&self.mount_hosts, &self.rw, &self.ro)
+    }
+
+    /// What the flags say about the provider. The variables are read by
+    /// [`provider::resolve`].
+    #[must_use]
+    pub fn provider_request(&self) -> ProviderRequest<'_> {
+        ProviderRequest {
+            provider: self.provider,
+            base_url: self.base_url.as_deref(),
+            model: self.model.as_deref(),
+            api_key_env: self.api_key_env.as_deref(),
+            wire_api: self.wire_api,
+            allow_codex_token_reuse: self.allow_codex_token_reuse,
+        }
+    }
+
+    /// The request options of the model client: each flag, else its variable (read with
+    /// `lookup`), else the provider's default.
+    #[must_use]
+    pub fn client_options(&self, lookup: &dyn Fn(&str) -> Option<String>) -> ClientOptions {
+        let on = |flag: Option<bool>, var: &str| flag.or_else(|| lookup(var).map(|v| truthy(&v)));
+        ClientOptions {
+            max_tokens: self.max_tokens,
+            effort: self.effort.clone(),
+            fallback: !self.no_fallback,
+            echo_reasoning: on(self.echo_reasoning, provider::ECHO_REASONING_ENV),
+            cache_control: on(self.cache_control, provider::CACHE_CONTROL_ENV),
+            reasoning_summary: on(None, provider::REASONING_SUMMARY_ENV),
+        }
     }
 }
 

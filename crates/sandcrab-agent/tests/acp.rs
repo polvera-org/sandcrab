@@ -1,6 +1,6 @@
 //! `crabagent acp` as a host program sees it: the built binary on pipes, a loopback model
-//! (the real Anthropic client talks to it) and the scripted tool executor
-//! (`--fake-executor`). No network, no API key, no sandbox.
+//! (the real Anthropic and Chat Completions clients talk to it) and the scripted tool
+//! executor (`--fake-executor`). No network, no API key, no sandbox.
 #![cfg(unix)]
 
 use std::collections::VecDeque;
@@ -52,6 +52,8 @@ fn respond(stream: &mut TcpStream, status: &str, headers: &str, body: &str) {
 enum Step {
     /// Stream this message.
     Reply(Vec<Value>, &'static str),
+    /// Stream this body as it is (a Chat Completions stream).
+    Raw(String),
     /// Start a message and never finish it.
     Stall,
     /// Answer with an API error.
@@ -103,6 +105,8 @@ fn sse(blocks: &[Value], stop: &str) -> String {
 struct Model {
     url: String,
     bodies: Arc<Mutex<Vec<Value>>>,
+    /// The request heads (request line and headers), lower-cased.
+    heads: Arc<Mutex<Vec<String>>>,
 }
 
 impl Model {
@@ -110,16 +114,18 @@ impl Model {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
-        let seen = bodies.clone();
+        let heads: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (seen, seen_heads) = (bodies.clone(), heads.clone());
         let steps = Arc::new(Mutex::new(VecDeque::from(steps)));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
-                let (steps, seen) = (steps.clone(), seen.clone());
+                let (steps, seen, seen_heads) = (steps.clone(), seen.clone(), seen_heads.clone());
                 std::thread::spawn(move || {
-                    let Some((_, body)) = read_request(&mut stream) else {
+                    let Some((request_head, body)) = read_request(&mut stream) else {
                         return;
                     };
+                    seen_heads.lock().unwrap().push(request_head);
                     seen.lock()
                         .unwrap()
                         .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
@@ -129,6 +135,10 @@ impl Model {
                         Some(Step::Reply(blocks, stop)) => {
                             let _ = stream.write_all(head.as_bytes());
                             let _ = stream.write_all(sse(&blocks, stop).as_bytes());
+                        }
+                        Some(Step::Raw(body)) => {
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(body.as_bytes());
                         }
                         Some(Step::Stall) => {
                             let _ = stream.write_all(head.as_bytes());
@@ -157,7 +167,11 @@ impl Model {
                 });
             }
         });
-        Self { url, bodies }
+        Self { url, bodies, heads }
+    }
+
+    fn heads(&self) -> Vec<String> {
+        self.heads.lock().unwrap().clone()
     }
 
     fn bodies(&self) -> Vec<Value> {
@@ -201,21 +215,27 @@ impl Dirs {
 
 impl Agent {
     fn spawn(dirs: &Dirs, model_url: Option<&str>, key: Option<&str>, args: &[&str]) -> Self {
+        let mut env = Vec::new();
+        if let Some(url) = model_url {
+            env.push(("ANTHROPIC_BASE_URL", url));
+        }
+        if let Some(key) = key {
+            env.push(("ANTHROPIC_API_KEY", key));
+        }
+        Self::spawn_env(dirs, &env, args)
+    }
+
+    /// The agent with exactly `env`, as a host gives it: nothing inherited.
+    fn spawn_env(dirs: &Dirs, env: &[(&str, &str)], args: &[&str]) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_crabagent"));
-        // The exact environment, as a host gives it: nothing inherited.
         cmd.env_clear()
             .env("SANDCRAB_HOME", dirs.root.join("state"))
             // Everything the process can log, so the tests see what would leak.
             .env("RUST_LOG", "debug")
+            .envs(env.iter().copied())
             .current_dir(dirs.root.join("work"))
             .args(["acp", "--fake-executor"])
             .args(args);
-        if let Some(url) = model_url {
-            cmd.env("ANTHROPIC_BASE_URL", url);
-        }
-        if let Some(key) = key {
-            cmd.env("ANTHROPIC_API_KEY", key);
-        }
         Self::run(cmd)
     }
 
@@ -904,6 +924,43 @@ fn sign_in_problems_are_authentication_required() {
     );
     assert_eq!(a.finish().0, 0);
 
+    // The error names the variable this provider's key is read from: the preset's, or the
+    // one the host named.
+    for (env, var) in [
+        (
+            vec![("CRABAGENT_PROVIDER", "openrouter")],
+            "OPENROUTER_API_KEY",
+        ),
+        (
+            vec![
+                ("CRABAGENT_PROVIDER", "openai-compatible"),
+                ("CRABAGENT_BASE_URL", "http://127.0.0.1:9/v1"),
+                ("CRABAGENT_API_KEY_ENV", "HOST_LLM_KEY"),
+                // Not the one that was named.
+                ("OPENAI_API_KEY", "unused"),
+            ],
+            "HOST_LLM_KEY",
+        ),
+    ] {
+        let mut env = env;
+        env.push(("CRABAGENT_MODEL", "vendor/model"));
+        let mut a = Agent::spawn_env(&dirs, &env, &[]);
+        a.initialize();
+        let r = a.call(
+            "session/new",
+            json!({"cwd": dirs.path("work"), "mcpServers": []}),
+        );
+        assert_eq!(r["error"]["code"], -32000, "{r}");
+        let message = r["error"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("Authentication required: ")
+                && !message.contains("required: Authentication")
+                && message.contains(var),
+            "{message}"
+        );
+        assert_eq!(a.finish().0, 0);
+    }
+
     // A key the API refuses: the prompt fails, with an error, at once.
     let model = Model::start(vec![
         Step::Status(401, "authentication_error"),
@@ -1291,15 +1348,124 @@ fn eof_in_the_middle_of_a_turn_ends_the_process() {
 ///
 /// Env: `SANDCRAB_CRABD` (default: the build path), `CRABAGENT_E2E_TEMPLATE` (default `base`).
 #[cfg(feature = "docker")]
+mod docker {
+    use super::*;
+
+    /// `crabagent acp` on the Docker backend, in `dirs`' work directory.
+    ///
+    /// With `state`, that is the state root, and only the template pins come from the
+    /// default one. Orphans are looked for per state root, so a
+    /// test that leaves one, and the process that removes it, touch nobody else's sandboxes.
+    pub fn agent(dirs: &Dirs, model_url: &str, state: Option<&std::path::Path>) -> Agent {
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let crabd = std::env::var_os("SANDCRAB_CRABD")
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| sandcrab_core::crabd_build_path(&repo), PathBuf::from);
+        assert!(crabd.is_file(), "crabd not found at {}", crabd.display());
+        let template = std::env::var("CRABAGENT_E2E_TEMPLATE").unwrap_or_else(|_| "base".into());
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_crabagent"));
+        cmd.env_clear()
+            .env("ANTHROPIC_API_KEY", "k")
+            .env("ANTHROPIC_BASE_URL", model_url)
+            .env("CRABAGENT_SESSIONS_DIR", dirs.root.join("state/sessions"))
+            .env("SANDCRAB_BACKEND", "docker")
+            .env("RUST_LOG", "info")
+            .current_dir(dirs.root.join("work"))
+            .arg("--template")
+            .arg(&template)
+            .arg("--templates-dir")
+            .arg(repo.join("templates"))
+            .arg("--crabd")
+            .arg(&crabd)
+            .args(["acp", "--mode", "auto"]);
+        // The default state root (the template pins live there) and the Docker socket.
+        for k in [
+            "HOME",
+            "PATH",
+            "DOCKER_HOST",
+            "SANDCRAB_HOME",
+            "SANDCRAB_TEMPLATE_PINS",
+        ] {
+            if let Some(v) = std::env::var_os(k) {
+                cmd.env(k, v);
+            }
+        }
+        if let Some(state) = state {
+            let pins = std::env::var_os("SANDCRAB_TEMPLATE_PINS").map_or_else(
+                || {
+                    sandcrab_core::default_state_root()
+                        .expect("a state root")
+                        .join("template-pins")
+                },
+                PathBuf::from,
+            );
+            cmd.env("SANDCRAB_TEMPLATE_PINS", pins)
+                .env("SANDCRAB_HOME", state);
+        }
+        let mut a = Agent::run(cmd);
+        // A sandbox takes its time to start and to stop.
+        a.wait = Duration::from_secs(120);
+        a
+    }
+
+    /// Ids of the Sandcrab containers, running or not, that mount `dir`.
+    pub fn containers_mounting(dir: &str) -> Vec<String> {
+        let ps = Command::new("docker")
+            .args(["ps", "-a", "--no-trunc"])
+            .args(["--filter", "label=sandcrab.managed=true"])
+            .args(["--format", "{{.ID}}\t{{.Mounts}}"])
+            .output()
+            .unwrap();
+        assert!(ps.status.success(), "docker ps failed");
+        String::from_utf8_lossy(&ps.stdout)
+            .lines()
+            .filter(|l| l.contains(dir))
+            .filter_map(|l| l.split('\t').next().map(str::to_owned))
+            .collect()
+    }
+
+    /// Removes what a failed test left: only the containers that mount this test's directory.
+    pub struct Cleanup(pub String);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for id in containers_mounting(&self.0) {
+                let _ = Command::new("docker").args(["rm", "-f", &id]).output();
+            }
+        }
+    }
+
+    /// A session whose sandbox is up (a command ran in it) and whose turn is still running.
+    pub fn session_in_a_turn(a: &mut Agent, dirs: &Dirs) -> String {
+        a.initialize();
+        let sid = a.new_session(dirs);
+        a.request(
+            "session/prompt",
+            json!({"sessionId": sid, "prompt": [{"type": "text", "text": "go"}]}),
+        );
+        a.until("end of the command", |m| {
+            let u = &m["params"]["update"];
+            u["toolCallId"] == "t1" && u["status"] == "completed"
+        });
+        sid
+    }
+
+    /// A command, then a request that never ends.
+    pub fn busy_model() -> Model {
+        Model::start(vec![
+            Step::Reply(
+                vec![tool_use("t1", "bash", json!({"command": "echo up"}))],
+                "tool_use",
+            ),
+            Step::Stall,
+        ])
+    }
+}
+
+#[cfg(feature = "docker")]
 #[test]
 #[ignore = "needs Docker, template images and a musl crabd"]
 fn a_session_runs_in_a_docker_sandbox_on_its_own_directories() {
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let crabd = std::env::var_os("SANDCRAB_CRABD")
-        .filter(|v| !v.is_empty())
-        .map_or_else(|| sandcrab_core::crabd_build_path(&repo), PathBuf::from);
-    assert!(crabd.is_file(), "crabd not found at {}", crabd.display());
-    let template = std::env::var("CRABAGENT_E2E_TEMPLATE").unwrap_or_else(|_| "base".into());
     let dirs = Dirs::new();
     std::fs::write(dirs.root.join("skills/skill.md"), "use the force\n").unwrap();
     let (work, skills) = (dirs.path("work"), dirs.path("skills"));
@@ -1322,30 +1488,8 @@ fn a_session_runs_in_a_docker_sandbox_on_its_own_directories() {
         ),
         Step::Reply(vec![text("done")], "end_turn"),
     ]);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crabagent"));
-    cmd.env_clear()
-        .env("ANTHROPIC_API_KEY", "k")
-        .env("ANTHROPIC_BASE_URL", &model.url)
-        .env("CRABAGENT_SESSIONS_DIR", dirs.root.join("state/sessions"))
-        .env("SANDCRAB_BACKEND", "docker")
-        .env("RUST_LOG", "info")
-        .current_dir(&work)
-        .arg("--template")
-        .arg(&template)
-        .arg("--templates-dir")
-        .arg(repo.join("templates"))
-        .arg("--crabd")
-        .arg(&crabd)
-        .args(["acp", "--mode", "auto"]);
-    // The default state root (the template pins live there) and the Docker socket.
-    for k in ["HOME", "PATH", "DOCKER_HOST", "SANDCRAB_HOME"] {
-        if let Some(v) = std::env::var_os(k) {
-            cmd.env(k, v);
-        }
-    }
-    let mut a = Agent::run(cmd);
-    // A sandbox takes its time to start and to stop.
-    a.wait = Duration::from_secs(120);
+    let _cleanup = docker::Cleanup(work.clone());
+    let mut a = docker::agent(&dirs, &model.url, None);
     a.initialize();
     let new = a.ok(
         "session/new",
@@ -1388,17 +1532,504 @@ fn a_session_runs_in_a_docker_sandbox_on_its_own_directories() {
         "edited\n"
     );
     assert!(!dirs.root.join("skills/nope").exists());
+    // The check below can see a sandbox: this one is there now.
+    assert_eq!(docker::containers_mounting(&work).len(), 1);
 
     let (code, stderr, _) = a.finish();
     assert_eq!(code, 0, "{stderr}");
     // Its sandbox went with it.
-    let ps = Command::new("docker")
-        .args(["ps", "-a", "--format", "{{.Mounts}}"])
-        .output()
+    let left = docker::containers_mounting(&work);
+    assert!(left.is_empty(), "a container still mounts {work}: {left:?}");
+}
+
+/// `session/cancel` reaches the sandbox: the command that was running is stopped there, not
+/// just forgotten here, and the session goes on.
+#[cfg(feature = "docker")]
+#[test]
+#[ignore = "needs Docker, template images and a musl crabd"]
+fn session_cancel_stops_the_command_in_the_docker_sandbox() {
+    let dirs = Dirs::new();
+    let work = dirs.path("work");
+    let _cleanup = docker::Cleanup(work.clone());
+    let count = "cat /proc/[0-9]*/comm 2>/dev/null | grep -c '^sleep$'; true";
+    let model = Model::start(vec![
+        Step::Reply(
+            vec![tool_use("t1", "bash", json!({"command": "echo up"}))],
+            "tool_use",
+        ),
+        Step::Reply(
+            vec![tool_use("t2", "bash", json!({"command": "sleep 31337"}))],
+            "tool_use",
+        ),
+        // The next prompt.
+        Step::Reply(
+            vec![tool_use("t3", "bash", json!({"command": count}))],
+            "tool_use",
+        ),
+        Step::Reply(vec![text("done")], "end_turn"),
+    ]);
+    let mut a = docker::agent(&dirs, &model.url, Some(&dirs.root.join("state")));
+    a.initialize();
+    let sid = a.new_session(&dirs);
+    let say = json!({"sessionId": sid, "prompt": [{"type": "text", "text": "go"}]});
+    let prompt = a.request("session/prompt", say.clone());
+    a.until("start of the long command", |m| {
+        let u = &m["params"]["update"];
+        u["toolCallId"] == "t2" && u["sessionUpdate"] == "tool_call"
+    });
+    // Let it really start in the guest.
+    std::thread::sleep(Duration::from_secs(2));
+    let t = Instant::now();
+    a.notify("session/cancel", json!({"sessionId": sid}));
+    let r = a.response(prompt);
+    let took = t.elapsed();
+    eprintln!("session/cancel to the prompt answer: {took:?}");
+    assert_eq!(r["result"]["stopReason"], "cancelled", "{r}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert_tool_calls_paired(&a.updates());
+
+    let r = a.call("session/prompt", say);
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    let out = a
+        .updates()
+        .iter()
+        .find(|u| u["toolCallId"] == "t3" && u["status"] == "completed")
+        .unwrap_or_else(|| panic!("{:#?}", a.updates()))["rawOutput"]["stdout"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(out.trim(), "0", "a `sleep` is still running in the sandbox");
+    let (code, stderr, _) = a.finish();
+    assert_eq!(code, 0, "{stderr}");
+    assert!(docker::containers_mounting(&work).is_empty());
+}
+
+/// What a host does to stop the agent: SIGTERM, in the middle of a turn. The sandbox is
+/// destroyed before the process ends, and the process ends soon.
+#[cfg(feature = "docker")]
+#[test]
+#[ignore = "needs Docker, template images and a musl crabd"]
+fn a_termination_signal_destroys_the_docker_sandbox() {
+    let dirs = Dirs::new();
+    let work = dirs.path("work");
+    let _cleanup = docker::Cleanup(work.clone());
+    let model = docker::busy_model();
+    let mut a = docker::agent(&dirs, &model.url, Some(&dirs.root.join("state")));
+    docker::session_in_a_turn(&mut a, &dirs);
+    assert_eq!(docker::containers_mounting(&work).len(), 1);
+
+    let t = Instant::now();
+    let killed = Command::new("kill")
+        .args(["-TERM", &a.child.id().to_string()])
+        .status()
         .unwrap();
-    let mounts = String::from_utf8_lossy(&ps.stdout).into_owned();
+    assert!(killed.success());
+    let status = a.child.wait().unwrap();
+    let took = t.elapsed();
+    eprintln!("SIGTERM to exit, sandbox destroyed: {took:?}");
+    assert_eq!(status.code(), Some(143), "{}", a.stderr.lock().unwrap());
+    let left = docker::containers_mounting(&work);
+    assert!(left.is_empty(), "a container still mounts {work}: {left:?}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+}
+
+/// What the host really does: SIGTERM, and SIGKILL a moment later, sooner than a container
+/// takes to go. The destroy was asked of Docker when the first signal arrived, and Docker
+/// finishes it without the process. (Not a guarantee: a process killed before it could ask
+/// leaves its container to the next start, see the next test.)
+#[cfg(feature = "docker")]
+#[test]
+#[ignore = "needs Docker, template images and a musl crabd"]
+fn sigterm_then_sigkill_soon_after_still_removes_the_container() {
+    let dirs = Dirs::new();
+    let work = dirs.path("work");
+    let _cleanup = docker::Cleanup(work.clone());
+    let model = docker::busy_model();
+    let mut a = docker::agent(&dirs, &model.url, Some(&dirs.root.join("state")));
+    docker::session_in_a_turn(&mut a, &dirs);
+    assert_eq!(docker::containers_mounting(&work).len(), 1);
+
+    let t = Instant::now();
+    let pid = a.child.id().to_string();
     assert!(
-        !mounts.contains(&work),
-        "a container still mounts {work}: {mounts}"
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
     );
+    std::thread::sleep(Duration::from_millis(400));
+    let still_running = a.child.try_wait().unwrap().is_none();
+    let _ = a.child.kill();
+    a.child.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !docker::containers_mounting(&work).is_empty() {
+        assert!(Instant::now() < deadline, "the container is still there");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!(
+        "SIGTERM, SIGKILL after 400 ms (process still running then: {still_running}); \
+         container gone after {:?}",
+        t.elapsed()
+    );
+}
+
+/// SIGKILL: the process can destroy nothing, and its container stays. The next
+/// `crabagent acp` on the same state root removes it as it starts, before any session, and
+/// leaves the sandboxes of processes that are alive.
+#[cfg(feature = "docker")]
+#[test]
+#[ignore = "needs Docker, template images and a musl crabd"]
+fn a_killed_process_leaves_a_sandbox_that_the_next_one_removes() {
+    let dirs = Dirs::new();
+    let work = dirs.path("work");
+    let _cleanup = docker::Cleanup(work.clone());
+    let model = docker::busy_model();
+    let state = dirs.root.join("state");
+    let mut killed = docker::agent(&dirs, &model.url, Some(&state));
+    docker::session_in_a_turn(&mut killed, &dirs);
+    let orphan = docker::containers_mounting(&work);
+    assert_eq!(orphan.len(), 1, "{orphan:?}");
+
+    // A second process on the same state root, alive: its sandbox must survive the sweep.
+    let other = Dirs::new();
+    let other_work = other.path("work");
+    let _other_cleanup = docker::Cleanup(other_work.clone());
+    let other_model = docker::busy_model();
+    let mut alive = docker::agent(&other, &other_model.url, Some(&state));
+    docker::session_in_a_turn(&mut alive, &other);
+    let survivor = docker::containers_mounting(&other_work);
+    assert_eq!(survivor.len(), 1, "{survivor:?}");
+
+    killed.child.kill().unwrap(); // SIGKILL
+    killed.child.wait().unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        docker::containers_mounting(&work),
+        orphan,
+        "the container outlives a killed process: that is what the sweep is for"
+    );
+
+    // The next process: no session is opened, starting is enough.
+    let idle = Model::start(vec![]);
+    let t = Instant::now();
+    let mut next = docker::agent(&dirs, &idle.url, Some(&state));
+    next.initialize();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !docker::containers_mounting(&work).is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the orphan is still there\n{}",
+            next.stderr.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    eprintln!(
+        "start of the next process to orphan removed: {:?}",
+        t.elapsed()
+    );
+    assert_eq!(docker::containers_mounting(&other_work), survivor);
+    let (code, stderr, _) = next.finish();
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("removed 1 sandbox container(s)"),
+        "{stderr}"
+    );
+
+    // The live one was not touched, and goes when its own process ends.
+    assert_eq!(docker::containers_mounting(&other_work), survivor);
+    let (code, stderr, _) = alive.finish();
+    assert_eq!(code, 0, "{stderr}");
+    assert!(docker::containers_mounting(&other_work).is_empty());
+}
+
+// ---------------------------------------------------------------- other providers
+
+/// One Chat Completions stream: `deltas` as chunks, then the finish reason and the usage.
+fn chat_sse(model: &str, deltas: &[Value], finish: &str, usage: &Value) -> String {
+    let chunk = |delta: &Value, finish: Value| {
+        let v = json!({
+            "id": "c", "object": "chat.completion.chunk", "created": 0, "model": model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        });
+        format!("data: {v}\n\n")
+    };
+    let mut s: String = deltas.iter().map(|d| chunk(d, Value::Null)).collect();
+    s += &chunk(&json!({"content": ""}), json!(finish));
+    let last = json!({
+        "id": "c", "object": "chat.completion.chunk", "created": 0, "model": model,
+        "choices": [], "usage": usage,
+    });
+    s += &format!("data: {last}\n\ndata: [DONE]\n\n");
+    s
+}
+
+fn usage_updates(a: &Agent) -> Vec<Value> {
+    a.updates()
+        .into_iter()
+        .filter(|u| u["sessionUpdate"] == "usage_update")
+        .collect()
+}
+
+/// The provider comes from the environment, as on the command line: an OpenAI-compatible
+/// server at a base URL, the key in a variable the host named, a model id with a vendor
+/// prefix; the `model` option switches the model on the same provider.
+#[test]
+fn an_openai_compatible_provider_is_selected_by_the_environment() {
+    const KEY: &str = "sk-host-very-secret";
+    const FIRST: &str = "openai/gpt-5.4-nano";
+    const SECOND: &str = "vendor/other-model:free";
+    let dirs = Dirs::new();
+    let call = json!({"role": "assistant", "content": null, "tool_calls": [{
+        "index": 0, "id": "call_1", "type": "function",
+        "function": {"name": "file_read", "arguments": "{\"path\":\"a.txt\"}"},
+    }]});
+    let model = Model::start(vec![
+        // No cost in the usage: none may be reported.
+        Step::Raw(chat_sse(
+            SECOND,
+            &[call],
+            "tool_calls",
+            &json!({"prompt_tokens": 100, "completion_tokens": 7,
+                    "prompt_tokens_details": {"cached_tokens": 60}}),
+        )),
+        Step::Raw(chat_sse(
+            SECOND,
+            &[json!({"role": "assistant", "content": "Read it."})],
+            "stop",
+            &json!({"prompt_tokens": 150, "completion_tokens": 3}),
+        )),
+        // The server says what it charged.
+        Step::Raw(chat_sse(
+            FIRST,
+            &[json!({"role": "assistant", "content": "Again."})],
+            "stop",
+            &json!({"prompt_tokens": 200, "completion_tokens": 2, "cost": 0.000_041_6}),
+        )),
+    ]);
+    let base = format!("{}/v1", model.url);
+    let env = [
+        ("CRABAGENT_PROVIDER", "openai-compatible"),
+        ("CRABAGENT_BASE_URL", base.as_str()),
+        ("CRABAGENT_MODEL", FIRST),
+        ("CRABAGENT_API_KEY_ENV", "HOST_LLM_KEY"),
+        ("HOST_LLM_KEY", KEY),
+    ];
+    let mut a = Agent::spawn_env(&dirs, &env, &["--mode", "auto"]);
+    a.initialize();
+    let new = a.ok(
+        "session/new",
+        json!({"cwd": dirs.path("work"), "mcpServers": []}),
+    );
+    let sid = new["sessionId"].as_str().unwrap().to_owned();
+    let model_option = |r: &Value| {
+        r["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == "model")
+            .unwrap_or_else(|| panic!("{r}"))
+            .clone()
+    };
+    let offered = model_option(&new);
+    assert_eq!(offered["currentValue"], FIRST);
+    // No Claude ids are offered on a provider that is not the Anthropic API.
+    assert!(!offered.to_string().contains("claude-"), "{offered}");
+
+    let r = a.ok(
+        "session/set_config_option",
+        json!({"sessionId": sid, "configId": "model", "value": SECOND}),
+    );
+    assert_eq!(model_option(&r)["currentValue"], SECOND);
+    let say = |t: &str| json!({"sessionId": sid, "prompt": [{"type": "text", "text": t}]});
+    let r = a.call("session/prompt", say("read a.txt"));
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    // Uncached input: 40 of the first request, 150 of the second.
+    assert_eq!(r["result"]["usage"]["inputTokens"], 190);
+    assert_eq!(r["result"]["usage"]["outputTokens"], 10);
+    assert_eq!(r["result"]["usage"]["cachedReadTokens"], 60);
+    assert_tool_calls_paired(&a.updates());
+
+    // The request went where the environment said, as that provider's API, with the key.
+    let (heads, bodies) = (model.heads(), model.bodies());
+    assert!(
+        heads[0].starts_with("post /v1/chat/completions "),
+        "{}",
+        heads[0].lines().next().unwrap_or("")
+    );
+    assert!(heads[0].contains(&format!("authorization: bearer {KEY}")));
+    assert_eq!(bodies[0]["model"], SECOND);
+    assert_eq!(bodies[1]["model"], SECOND);
+    assert!(bodies[0]["tools"].is_array());
+    // The tool result went back in the Chat Completions shape.
+    assert!(
+        bodies[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool" && m["tool_call_id"] == "call_1"),
+        "{}",
+        bodies[1]["messages"]
+    );
+
+    // Usage is reported; a cost is not, as long as nobody knows it.
+    let usage = usage_updates(&a);
+    assert_eq!(usage.len(), 2, "{usage:#?}");
+    for u in &usage {
+        assert!(u.get("cost").is_none(), "{u}");
+        assert_eq!(u["_meta"]["sandcrab"]["costKnown"], false);
+        assert_eq!(u["_meta"]["sandcrab"]["model"], SECOND);
+    }
+    assert_eq!(usage[0]["used"], 107);
+
+    // Back to the first model, whose server reports what it charged. The session's total
+    // stays unknown, because the other model's share is.
+    a.ok(
+        "session/set_config_option",
+        json!({"sessionId": sid, "configId": "model", "value": FIRST}),
+    );
+    let r = a.call("session/prompt", say("again"));
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    assert_eq!(model.bodies()[2]["model"], FIRST);
+    let last = usage_updates(&a).pop().unwrap();
+    assert!(last.get("cost").is_none(), "{last}");
+    assert_eq!(last["_meta"]["sandcrab"]["costKnown"], false);
+
+    let (code, stderr, seen) = a.finish();
+    assert_eq!(code, 0, "{stderr}");
+    // The provider is announced on stderr; the key is nowhere.
+    assert!(
+        stderr.contains("provider openai-compatible") && stderr.contains("key from $HOST_LLM_KEY"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(KEY), "{stderr}");
+    assert!(!format!("{seen:?}").contains(KEY));
+
+    // The session is stored with its provider: a process on another provider cannot take
+    // it over (a history is not portable between wire APIs).
+    let resume = json!({"sessionId": sid, "cwd": dirs.path("work"), "mcpServers": []});
+    let mut b = Agent::spawn(&dirs, None, Some("k"), &[]);
+    b.initialize();
+    let r = b.call("session/resume", resume.clone());
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert_eq!(r["error"]["data"]["kind"], "provider_mismatch");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ran on provider openai-compatible"),
+        "{r}"
+    );
+    assert_eq!(b.finish().0, 0);
+    // The same provider can, and goes on with the model the session used last.
+    let mut b = Agent::spawn_env(&dirs, &env, &[]);
+    b.initialize();
+    let r = b.ok("session/resume", resume);
+    assert!(model_option(&r)["currentValue"].is_string());
+    assert_eq!(b.finish().0, 0);
+}
+
+/// `openai` is the Responses API with `OPENAI_API_KEY`: selected by the same variables, and
+/// the request goes to `/responses`.
+#[test]
+fn the_openai_provider_speaks_the_responses_api() {
+    const KEY: &str = "sk-openai-very-secret";
+    let dirs = Dirs::new();
+    let model = Model::start(vec![Step::Raw(
+        include_str!("fixtures/openai-responses/synthetic/final_text.sse").to_owned(),
+    )]);
+    let base = format!("{}/v1", model.url);
+    let env = [
+        ("CRABAGENT_PROVIDER", "openai"),
+        ("CRABAGENT_BASE_URL", base.as_str()),
+        ("CRABAGENT_MODEL", "gpt-fixture"),
+        ("OPENAI_API_KEY", KEY),
+    ];
+    let mut a = Agent::spawn_env(&dirs, &env, &["--mode", "auto"]);
+    a.initialize();
+    let sid = a.new_session(&dirs);
+    let r = a.call(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "what is there?"}]}),
+    );
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    let said: String = a
+        .updates()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "agent_message_chunk")
+        .filter_map(|u| u["content"]["text"].as_str())
+        .collect();
+    assert!(said.contains("`/work` holds"), "{said}");
+    let heads = model.heads();
+    assert!(
+        heads[0].starts_with("post /v1/responses "),
+        "{}",
+        heads[0].lines().next().unwrap_or("")
+    );
+    assert!(heads[0].contains(&format!("authorization: bearer {KEY}")));
+    assert_eq!(model.bodies()[0]["model"], "gpt-fixture");
+    let (code, stderr, seen) = a.finish();
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.contains("provider openai"), "{stderr}");
+    assert!(!stderr.contains(KEY) && !format!("{seen:?}").contains(KEY));
+
+    // Without its key: the error names OPENAI_API_KEY.
+    let mut a = Agent::spawn_env(&dirs, &env[..3], &[]);
+    a.initialize();
+    let r = a.call(
+        "session/new",
+        json!({"cwd": dirs.path("work"), "mcpServers": []}),
+    );
+    assert_eq!(r["error"]["code"], -32000, "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("OPENAI_API_KEY")
+    );
+    assert_eq!(a.finish().0, 0);
+}
+
+/// A provider that can never work is said at once, on stderr, not session by session.
+#[test]
+fn a_provider_that_cannot_be_settled_ends_the_process_with_the_reason() {
+    let dirs = Dirs::new();
+    for (env, reason) in [
+        (
+            vec![("CRABAGENT_PROVIDER", "openai-compatible")],
+            "needs a base URL",
+        ),
+        (
+            vec![
+                ("CRABAGENT_PROVIDER", "openrouter"),
+                ("OPENROUTER_API_KEY", "k"),
+            ],
+            "has no default model",
+        ),
+        (vec![("CRABAGENT_PROVIDER", "bedrock")], "unknown provider"),
+        // Its opt-in is a flag for a person at a command line; a host cannot give it.
+        (
+            vec![("CRABAGENT_PROVIDER", "codex"), ("HOME", "/nonexistent")],
+            "provider codex is not available in ACP mode",
+        ),
+        (
+            vec![
+                ("CRABAGENT_PROVIDER", "openai"),
+                ("OPENAI_API_KEY", "k"),
+                ("CRABAGENT_MODEL", "m"),
+                ("CRABAGENT_WIRE_API", "chat"),
+            ],
+            "speaks the responses API only",
+        ),
+        (
+            vec![("ANTHROPIC_API_KEY", "k"), ("OPENROUTER_API_KEY", "k")],
+            "more than one API key",
+        ),
+    ] {
+        let mut a = Agent::spawn_env(&dirs, &env, &[]);
+        let code = a.wait_exit();
+        let stderr = a.stderr.lock().unwrap().clone();
+        assert_eq!(code, 1, "{env:?}: {stderr}");
+        assert!(stderr.contains(reason), "{env:?}: {stderr}");
+    }
 }

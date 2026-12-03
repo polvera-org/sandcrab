@@ -206,10 +206,10 @@ error or lost sandbox) and `130` on Ctrl-C.
   | Operation | |
   | --- | --- |
   | `Prompt { content }` | Start a user turn. One turn at a time. |
-  | `Cancel` | Stop the running turn: the model stream is dropped, running tool calls are abandoned on the host side and answered as interrupted. |
+  | `Cancel` | Stop the running turn. The model stream is dropped. Running tool calls are told to stop where they run: a `bash` command and every process it started are stopped in the sandbox, and its result is what it had printed, marked `"cancelled": true`. The engine waits `cancel_wait` (default 2 s) for that; a call that has not returned by then is dropped and answered as interrupted, and `TurnFinished` lists it as `unconfirmed`. A second `Cancel` ends the wait at once. |
   | `Reset` | Forget the conversation, keep the sandbox. |
   | `History` | A copy of the conversation, between turns. |
-  | `Close` | End the session and destroy the sandbox. |
+  | `Close` | End the session and destroy the sandbox, without waiting for a running turn. Bounded: at most 4 s for a sandbox that is still starting and 4 s for the destroy; past that the error is reported and the teardown goes on in the background. |
   | `Steer`, `Compact` | Reserved; answered with an error. |
 
   Events, each with the session id and a gapless sequence number: `Ready`, `SandboxReady` /
