@@ -222,6 +222,18 @@ allowed root at a sufficient mode.
 | TLS | None in `crabd`. It terminates at the provider's proxy |
 | Crate | `tokio-tungstenite` with default features off (no TLS, no `url`). The same crate on the host side, there with rustls. Budget: the static `crabd` grows by at most 400 KiB; CI records the size |
 
+Measured on a port URL on 2026-12-02 (one sandbox, `iad1`, the first spike's bridge in front of `crabd serve
+--tcp`; numbers in `spikes/vercel-contract/RESULTS.md`). The pings are required, not a precaution:
+
+| Question | Measured |
+| --- | --- |
+| Idle, no frame in either direction | Cut, without a close frame. From `mac-m2` a TCP reset after 182 to 185 s (3 of 3). From `kvm-dedicated` a TCP FIN after 340 s (2 of 2). Which hop cuts is not known, and it does not matter: an idle connection does not survive minutes |
+| Idle, client ping every 15 s | Open until the session ended, 39 min later (2 343 s, 156 pings, 156 pongs), on the echo path and through to `crabd` |
+| Idle, client ping every 60, 150 or 170 s | Open for 700 s, then answered. A ping counts as traffic |
+| Who answers a ping | The guest. The proxy forwards ping and pong frames and sends none of its own, so the host's pings also prove `crabd` is alive |
+| Message size | One binary message of 32 MiB went through and came back as one frame. No limit found; the 1 MiB cap above is ours |
+| Session end | At the session's `timeout`, to the second, every open connection gets a TCP FIN and no close frame (4 of 4, both client networks). The session then reads `stopped` with `stopReason: timeout`. The port URL answers `502` (`SANDBOX_NOT_LISTENING`) for some seconds, then `410` (`SANDBOX_STOPPED`), to an upgrade as well. So "FIN without a close frame, then `410` on reconnect" is how §6 recognises a dead sandbox before it asks the control plane |
+
 ## 5. `sandcrab-backend-vercel`
 
 ### 5.1 Crate
@@ -239,19 +251,25 @@ Modules: `api.rs` (REST types and calls, the only file with provider paths), `co
 
 ### 5.2 REST calls
 
-Base `https://api.vercel.com`, `Authorization: Bearer`, `teamId` as a query parameter. Paths as documented on
-2026-12-02 (§12).
+Base `https://api.vercel.com`, `Authorization: Bearer`, `teamId` as a query parameter. Every call below was
+made against the real API on 2026-12-02 (`provider-contract`); the recorded exchanges are in
+`crates/sandcrab-backend-vercel/tests/fixtures/`.
 
 | Use | Call |
 | --- | --- |
-| Create | `POST /v2/sandboxes` with `name`, `projectId`, `image`, `ports`, `timeout`, `resources.vcpus`, `region`, `networkPolicy`, `persistent: false`, `tags`. Answers the sandbox, its session and `routes[]` (port, URL) |
-| Status | `GET /v2/sandboxes/sessions/{sessionId}` |
-| Bootstrap files | `POST /v2/sandboxes/sessions/{sessionId}/fs/write` (a `tar.gz`): the token file and the prepare config; in upload mode also `crabd` |
-| Bootstrap command | `POST /v2/sandboxes/sessions/{sessionId}/cmd` with `sudo: true`: `crabd prepare`, once. And `crabd seal`, once, when the spawn has read-only mounts |
-| TTL change | `POST /v2/sandboxes/sessions/{sessionId}/extend-timeout` |
+| Create | `POST /v3/sandboxes` with `name`, `projectId`, `image`, `ports`, `timeout` (ms), `resources.vcpus`, `region`, `networkPolicy`, `persistent: false`, `tags` (an object of string keys and values). Answers `sandbox`, `session` and `routes[]` (port, URL, subdomain). Unknown fields are refused |
+| Status | `GET /v2/sandboxes/sessions/{sessionId}`. `404` once the sandbox is deleted |
+| Bootstrap files | `POST /v2/sandboxes/sessions/{sessionId}/fs/write`, body a `tar.gz`, `Content-Type: application/gzip`, header `x-cwd` naming an **existing** directory to extract into (`fs/mkdir` creates one): the token file and the prepare config; in upload mode also `crabd` |
+| Bootstrap command | `POST /v2/sandboxes/sessions/{sessionId}/cmd` with `wait: true` and `sudo: true`: `crabd prepare`, once. And `crabd seal`, once, when the spawn has read-only mounts. The answer is a stream of JSON lines; the last one carries `exitCode` |
+| TTL change | `POST /v2/sandboxes/sessions/{sessionId}/extend-timeout` with `duration` (ms, added to the timeout) |
 | Network policy | Set in the create body. `POST .../network-policy` is kept for a later live change |
-| Destroy | `POST /v2/sandboxes/sessions/{sessionId}/stop`, then `DELETE /v2/sandboxes/{name}` |
-| Reap | `GET /v2/sandboxes?project=…&namePrefix=…`, paginated |
+| Destroy | `POST /v2/sandboxes/sessions/{sessionId}/stop` (needs `Content-Type: application/json` even with no body, else `415`), then `DELETE /v2/sandboxes/{name}?projectId=…` |
+| Reap | `GET /v2/sandboxes?project=…&namePrefix=…&sortBy=name`, paginated by an opaque `cursor` (`pagination.next`, `null` at the end). `namePrefix` without `sortBy=name` is a `400` |
+
+Create answers on `/v1` to `/v4` alike. The versions differ in one thing that was found: without `image`,
+`/v2` boots the legacy Amazon Linux runtime and `/v3` the managed Ubuntu image. The backend always sends
+`image`, and uses `/v3` because that is what the provider's own SDK (5.1.0) calls; every other call is `/v2`
+there too. Errors are `{"error": {"code", "message", …}}` on every path.
 
 The provider's exec API runs exactly two programs, both lifecycle steps of `crabd` itself. Every tool call,
 process and file goes through `crabd`.
@@ -267,6 +285,12 @@ process and file goes through `crabd`.
    `crabd init` on microVMs: a privileged step, then an unprivileged daemon.
 5. Return the handle. The manager awaits `wait_ready` through `AuthConnector(WsConnector)`.
 6. Core syncs every mount in. For read-only mounts the backend then runs `sudo crabd seal <paths>`.
+
+Verified 2026-12-02: `sudo: true` is not a provider privilege. It runs the image's own `sudo` binary as the
+image's default user (process tree `sh` ← `sudo` ← `sandbox-init`), and answers `400 executable_not_found`
+when the image has none. So step 4 needs `sudo` in the image, usable without a password by the user the
+provider runs commands as (uid 1000 in the managed images: `ubuntu`, or `vercel-sandbox` on the legacy
+runtime). Uploaded files belong to that user. See R4 for what this does to sealed read-only mounts.
 
 On any error the backend stops and deletes what it created. Target for a spawn without mounts: under 2 s
 from the region's neighbourhood (the spike measured 0.7 s create and 0.15 to 0.3 s connect).
@@ -306,6 +330,16 @@ The provider boots any OCI image from its own registry, `linux/amd64` only, and 
 - `crabd = "upload"` (development only, explicit): the backend uploads a local `crabd` whose SHA-256 it checks
   against the pin first, as the microVM backends do, onto a managed image. It costs about 2 s per spawn. Never
   chosen automatically.
+
+**Not verified, 2026-12-02 (risk R13).** The push could not be done in `provider-contract`. With the account
+token as the password and the team id as the user name, `docker login vcr.vercel.com` fails: the registry
+answers `404` on `GET /v2/` (a wrong password gets `403`, no credentials `401`). The repository path needs
+the team **slug**, ids are refused (`NAME_INVALID`), and the spike's token may not read the team. The
+documented ways in are the provider's CLI (`vercel vcr login docker`, a 12 h token) and, in CI, an OIDC token
+exchange. Until one of them has pushed an image and a sandbox has booted from it by digest, upload mode on a
+managed image is the only proven way to get `crabd` in, and these stay open: which user a custom image's
+commands run as, whether `WORKDIR` and a non-root `USER` are honoured, and the `image_not_ready` body. A
+missing image is `404 not_found` ("Image not found.") at `/v2` and `/v3`.
 
 ### 5.6 Configuration and credentials
 
@@ -349,6 +383,21 @@ vercel` checks the token (one list call), the project, and that every configured
 | Payment and plan errors | `402` and `403` become `UNAVAILABLE` with the provider's message; the server keeps running |
 | Image not ready | `image_not_ready` on create becomes `TEMPLATE_ERROR` |
 
+What the real API answered on 2026-12-02 (Hobby plan), which the rows above must be read with:
+
+| Case | Answer |
+| --- | --- |
+| Invalid or missing token | `403`, never `401`: `{"error":{"code":"forbidden","invalidToken":true}}` or `"missingToken":true`. This is a credentials error (start error, `doctor`), not a plan error |
+| Over a plan limit | `400 bad_request` with the plan in the message (`timeout` over 45 min at create), or `400 sandbox_timeout_invalid` (`extend-timeout` past the limit). No `402` was seen; map by `error.code` and keep `402` as a fallback |
+| Rate limit headers | Every authenticated answer carries `x-ratelimit-limit`, `x-ratelimit-remaining` and `x-ratelimit-reset` (epoch seconds). Three buckets were seen: 1 000 per minute (reads, commands, files), 20 on create and 20 on delete, the last two with a reset a few seconds away. No `Retry-After` on any answer below `429` |
+| `429` | Not recorded (R14): 30 no-op deletes at once did not trip the delete bucket. The provider's SDK reads `Retry-After` in seconds on `429` and gives up above 20 s; the backend does the same and falls back to `x-ratelimit-reset` |
+| Name taken | `400 bad_request`; sandbox names are unique per project, including stopped ones |
+| Image missing | `404 not_found`, "Image not found." `image_not_ready` was not reachable (R13) |
+| Command on a stopped session | `410 sandbox_stopped` |
+| Stop | Synchronous: answers `status: stopped` after about 1.5 s; a second stop is `200` again |
+| Delete | `200` with the sandbox; a second delete is `404`. A delete of a running sandbox is accepted and the session is `404` at once, but nothing shows the VM stopped, so destroy keeps stop first |
+| Stopped sandboxes | Stay listed (`status: stopped`) with their name taken until deleted: two from the first spike were still listed a day later. The explicit delete is required |
+
 ## 6. Connection lifecycle
 
 Reconnect lives in core, so it is tested without a provider and the next network backend gets it free. A
@@ -379,6 +428,22 @@ run (open question 5).
 The policy is part of the create call, so no sandbox ever runs with a wider policy than asked. Inbound stays
 limited to the one declared port. The server API keeps its two modes for now (open question 4).
 
+Verified 2026-12-02, each form set on a running session and probed from inside with `curl`:
+
+| Request body | Stored as | Effect |
+| --- | --- | --- |
+| `{"mode":"deny-all"}` | `deny-all` | No DNS, no connection. (The port URL still answers: first spike) |
+| `{"mode":"allow-all"}` | `allow-all` | HTTPS and plain HTTP work. `169.254.169.254` still does not connect |
+| `{"mode":"allow-all","deniedCIDRs":[…]}` | refused | `400`: "Specific network restrictions can only be set in "custom" mode." |
+| `{"allow":["*"],"subnets":{"deny":[…]}}` | `custom`, `allowedDomains: ["*"]`, `deniedCIDRs` | Everything but the denied ranges: this is "`allow-all` with denied CIDRs". Accepted in the create body too |
+| `{"allow":["example.com","*.example.org"]}` | `custom`, `allowedDomains` | The named host over TLS only; plain HTTP to it is reset; other hosts fail in the TLS handshake |
+| `{"subnets":{"deny":[…]}}` or `{}` | `custom` | Blocks everything, like `deny-all`: `custom` without `allow` allows nothing |
+
+The legacy body `{"mode":"custom","deniedCIDRs":…}` was accepted as well; `mode`, `allowedDomains` and
+`deniedCIDRs` are the shape every answer uses, whichever form was sent. The port URL answered WebSocket
+upgrades under the `custom` policy of the fourth row for 39 minutes. Link-local was unreachable in every mode, so `unrestricted` stays plain `allow-all`; the
+form with denied CIDRs is there if the e2e ever finds otherwise.
+
 ## 8. Security summary
 
 | Boundary | Guard |
@@ -388,7 +453,7 @@ limited to the one declared port. The server API keeps its two modes for now (op
 | Host to sandbox | The guest unpacks with the same rules beneath declared sync roots only |
 | Provider credentials | Server only. Never in a sandbox, a client or a log |
 | Client to server | Unchanged: peer uid, ownership per uid, mount roots |
-| Read-only mounts | Sealed in the guest. A sandbox user with `sudo` could undo the seal; template images for this backend ship without it (risk R4) |
+| Read-only mounts | Sealed in the guest. A sandbox user with `sudo` could undo the seal; template images for this backend ship without it (risk R4). **Contradicted 2026-12-02:** the bootstrap command needs `sudo` in the image (§5.3), so the seal only holds if tools run as a user without it. Open until R4's fix is decided |
 
 ## 9. Scale
 
@@ -422,17 +487,20 @@ CI on every push also builds the static `crabd` with `--ws` for both musl target
 | # | Risk or gap in the spike | Retired by |
 | --- | --- | --- |
 | R1 | No reconnect was tested; the provider says WebSockets can close | `core-reconnect` (cut-connection proxy), `soak` (real drops) |
-| R2 | No custom image: `crabd` was uploaded each time | `provider-contract` (push by digest, boot, measure), `template-image` |
+| R2 | No custom image: `crabd` was uploaded each time | **Still open** after `provider-contract` (2026-12-02): the push needs a registry credential the spike did not have, see R13. `template-image` |
 | R3 | Snapshots, drives and persistent sandboxes untested | Out of scope; create always sends `persistent: false` |
-| R4 | Root without `sudo` in the image: does the provider's `sudo: true` work on an image that has no `sudo`? | `provider-contract`. If not: the image keeps `sudo` for root only |
+| R4 | Root without `sudo` in the image: does the provider's `sudo: true` work on an image that has no `sudo`? | **Answered 2026-12-02: no.** `sudo: true` runs the image's `sudo` as the provider's command user; without the binary it is `400 executable_not_found` (shown on a managed image with `sudo` moved away; a custom image was not booted, R13). So the image must keep `sudo` for that user, and that user can then undo a seal. Smallest fix, for `guest-sync` and `template-image` to settle: `crabd prepare` starts `crabd serve` as a second user that is not in `sudoers`, so tools and processes never run as the user that has `sudo` |
 | R5 | Load: quotas, allocation ramp, cost | `soak` |
-| R6 | WebSocket limits of the port proxy (idle time, lifetime, message size) are not documented | `provider-contract` (2 h idle with pings), `soak` |
+| R6 | WebSocket limits of the port proxy (idle time, lifetime, message size) are not documented | **Partly answered 2026-12-02** (§4): idle without pings is cut after 3 to 6 minutes, pings every 15 s hold, 32 MiB messages pass. The evidence ends at one Hobby session of 40 minutes; lifetime beyond that, and 2 h idle, need a paid plan: `soak` |
 | R7 | Sync was a plain `tar` with no safe unpack and no limits | `archive-crate`, `guest-sync`, `core-sync`, attack cases in `e2e-live` |
 | R8 | The port URL is public | Decision 7; reviewed in `review` |
 | R9 | A long process dies on a network blip | Measured in `soak`. Follow-up: re-attachable processes |
-| R10 | REST paths: `/v2` is documented, a `/v3` create exists | `provider-contract` records real responses as fixtures; paths live in one file |
+| R10 | REST paths: `/v2` is documented, a `/v3` create exists | **Answered 2026-12-02** (§5.2): fixtures recorded; create at `/v3`, the rest at `/v2`, as the provider's SDK does. Paths live in one file |
 | R11 | A server restart ends thousands of runs | Open question 5 |
 | R12 | `crabd` grows with the WebSocket code | `guest-ws` size budget in CI |
+| R13 | Registry push and custom image boot are unproven (found by `provider-contract`): the account token is not accepted by `docker login`, the path needs the team slug, and no custom image has been booted. Unknown with it: the command user of a custom image, `USER` and `WORKDIR`, time to `Ready`, the `image_not_ready` body | `template-image`, with the provider's CLI login or an OIDC exchange, and a token that may read the team. Until then only `crabd = "upload"` is proven |
+| R14 | No `429` and no `402` body was recorded; `Retry-After` on `429` is known only from the provider's SDK source | `vercel-client` treats both headers as optional and falls back to `x-ratelimit-reset`; `soak` records a real `429` |
+| R15 | The command API's stream gives output only with `logs: true`, and a detached command's output only through a second call. A bootstrap command that fails silently would be invisible | `vercel-backend` sends `wait: true, logs: true` and puts the output in the error |
 
 ## 12. Provider facts
 
@@ -442,7 +510,7 @@ Checked against the provider's documentation on 2026-12-02.
 | --- | --- |
 | Isolation | One Firecracker microVM per sandbox, own kernel; `sudo` available in managed images |
 | Images | Any OCI image from the provider's registry, `linux/amd64`, digest references accepted; `ENTRYPOINT` and `CMD` are not run; at most 15 GB per image |
-| Default image | `vercel/sandbox/universal:latest` (Ubuntu) |
+| Default image | `vercel/sandbox/universal:latest` (Ubuntu 26.04, commands as `ubuntu`, uid 1000, cwd `/vercel`) for a create at `/v3`. A create at `/v2` without `image` boots the legacy runtime instead (Amazon Linux 2023, `vercel-sandbox`, uid 1000, cwd `/vercel/sandbox`). Verified 2026-12-02 |
 | Ports | At most 15 exposed per sandbox, each with a public URL |
 | Resources | 1, or an even number of vCPUs: up to 4 (Hobby), 8 (Pro), 32 (Enterprise); 2 GB per vCPU; 64 GB disk |
 | Session | Default timeout 5 min; maximum 45 min (Hobby), 24 h (Pro, Enterprise); extendable |
@@ -453,16 +521,29 @@ Checked against the provider's documentation on 2026-12-02.
 | Billing that touches the design | Traffic to and from exposed ports is billed data transfer; memory is billed while the sandbox runs |
 | Tags | At most 5 per sandbox; list can filter by name prefix and tags |
 
-Not verified in the documentation (each has a step in §11):
+What the documentation did not say, as settled by `provider-contract` on 2026-12-02 against the real API
+(Hobby plan, region `iad1`, three sandboxes of 1 vCPU; scripts and numbers in `spikes/vercel-contract/`,
+exchanges in `crates/sandcrab-backend-vercel/tests/fixtures/`). Each line is a verified fact with its date,
+or a named risk of §11.
 
-- WebSocket idle timeout, maximum lifetime and message size on port URLs.
-- Whether `sudo: true` needs `sudo` in a custom image, and which user a custom image's commands run as.
-- Body size limit and extraction rules of the file write endpoint.
-- The error body shape for `429`, `402` and `image_not_ready`, and whether `429` carries `Retry-After`.
-- Whether a non-persistent sandbox leaves metadata after stop (hence the explicit delete).
-- Which of `/v2` and `/v3` is the long-term path for each call.
-- Whether `allow-all` can be combined with denied CIDRs.
-- How to push to the registry without the provider's CLI.
+| Question | Answer |
+| --- | --- |
+| WebSocket idle timeout on port URLs | **Verified 2026-12-02.** Without any frame a connection is cut after 182 to 185 s from one client network and after 340 s from another, with no close frame. With a ping every 15 s (and every 60, 150, 170 s) it stays open. §4 |
+| WebSocket maximum lifetime | **Risk R6.** Open for 39 min with pings, until the session ended; a Hobby session cannot be longer than 45 min, so nothing longer was measurable |
+| WebSocket message size | **Verified 2026-12-02.** 32 MiB in one message passes unchanged; no limit found |
+| WebSocket at session end | **Verified 2026-12-02.** TCP FIN without a close frame at the timeout; afterwards the port URL answers `502`, then `410`. §4 |
+| Does `sudo: true` need `sudo` in the image | **Verified 2026-12-02: yes.** It executes the image's `sudo`; without it `400 executable_not_found`. R4 |
+| Which user a custom image's commands run as | **Risk R13.** No custom image could be pushed. Managed images: uid 1000 (`ubuntu`; `vercel-sandbox` on the legacy runtime), with `sudo` without a password |
+| File write: body size | **Verified 2026-12-02.** A 64 MiB `tar.gz` was accepted in 10 s; no limit found (the bootstrap upload is 2.6 MB with `crabd`) |
+| File write: extraction | **Verified 2026-12-02.** GNU `tar` in the guest, into the existing directory named by `x-cwd` (the session's cwd when absent; `400` when it does not exist). File modes (`0600`, `0755`) and symlinks are kept; files end up owned by the command user. An entry with `..` is refused whole (`400`, `tar`'s stderr in `error.stderr`), as is a body that is not gzip |
+| Error body for `429`, and `Retry-After` | **Risk R14.** Not recorded. Every answer carries `x-ratelimit-limit`, `-remaining`, `-reset`; `Retry-After` is read by the provider's SDK on `429` |
+| Error body for `402` | **Risk R14.** Not reachable without spending. Plan limits that were reachable answer `400` (§5.7) |
+| Error body for `image_not_ready` | **Risk R13.** Not reachable without a pushed image. A missing image is `404 not_found` |
+| Error body in general, `403`, `404` | **Verified 2026-12-02.** `{"error":{"code","message",…}}`. Invalid or missing token is `403 forbidden` (`invalidToken` / `missingToken`), not `401`. Unknown session, sandbox or command is `404 not_found` |
+| Does a stopped non-persistent sandbox leave metadata | **Verified 2026-12-02: yes.** It stays listed as `stopped` and keeps its name until deleted, for at least a day. After the delete, list and status no longer know it |
+| `/v2` or `/v3` | **Verified 2026-12-02.** Create answers on both (and on `/v1`, `/v4`) with the same body; they differ in the default image. The provider's SDK 5.1.0 creates at `/v3` and calls everything else at `/v2`; the backend does the same. Which the provider keeps longest is its decision: paths stay in one file (R10) |
+| `allow-all` with denied CIDRs | **Verified 2026-12-02.** Refused in that form (`400`); the same effect is `{"allow":["*"],"subnets":{"deny":[…]}}`, stored as `custom`, at create or on a running session. §7 |
+| Push to the registry without the provider's CLI | **Risk R13.** Not with the account token: `docker login` gets `404`. The documented route without the CLI is an OIDC token exchange from a CI provider, with the team id as the user name; not tried |
 
 ## 13. Per flow step
 

@@ -1,0 +1,32 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v2/sandboxes?teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>",
+      "content-type": "application/json"
+    },
+    "body": {
+      "projectId": "<PROJECT_ID>",
+      "name": "<SANDBOX_NAME>",
+      "timeout": 60000,
+      "resources": {
+        "vcpus": 1
+      },
+      "persistent": false
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-length": "175",
+      "content-type": "application/json; charset=utf-8"
+    },
+    "body": {
+      "error": {
+        "code": "bad_request",
+        "message": "A sandbox with the name '<SANDBOX_NAME>' already exists for this project. Use GET /sandboxes/:name to resume it or delete it first."
+      }
+    }
+  }
+}

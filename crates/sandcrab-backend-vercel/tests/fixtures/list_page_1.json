@@ -1,0 +1,65 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v2/sandboxes?project=<PROJECT_ID>&limit=1&teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>"
+    },
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-length": "1130",
+      "content-type": "application/json; charset=utf-8",
+      "x-ratelimit-limit": "1000",
+      "x-ratelimit-remaining": "<varies>",
+      "x-ratelimit-reset": "<varies>"
+    },
+    "body": {
+      "sandboxes": [
+        {
+          "name": "<SANDBOX_NAME>",
+          "currentSessionId": "<SESSION_ID>",
+          "status": "running",
+          "statusUpdatedAt": 1796262985655,
+          "persistent": false,
+          "workloadType": "sandbox",
+          "region": "iad1",
+          "failoverRegions": [],
+          "vcpus": 1,
+          "memory": 2048,
+          "runtime": "node22",
+          "architecture": "amd64",
+          "image": "vercel/sandbox/universal@sha256:<DIGEST>",
+          "timeout": 2400000,
+          "expiryNotificationLeadTime": 60000,
+          "networkPolicy": {
+            "mode": "custom",
+            "allowedDomains": [
+              "*"
+            ],
+            "deniedCIDRs": [
+              "169.254.0.0/16"
+            ]
+          },
+          "totalEgressBytes": 0,
+          "totalIngressBytes": 0,
+          "totalActiveCpuDurationMs": 0,
+          "totalDurationMs": 0,
+          "cwd": "/vercel",
+          "tags": {
+            "sandcrab": "contract-spike"
+          },
+          "createdAt": 1796262985655,
+          "updatedAt": 1796262985655,
+          "expiresAt": 1796265385620
+        }
+      ],
+      "pagination": {
+        "count": 1,
+        "next": "<OPAQUE>"
+      }
+    }
+  }
+}

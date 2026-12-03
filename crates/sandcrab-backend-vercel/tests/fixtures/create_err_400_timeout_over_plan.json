@@ -1,0 +1,43 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v2/sandboxes?teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>",
+      "content-type": "application/json"
+    },
+    "body": {
+      "projectId": "<PROJECT_ID>",
+      "name": "sc-contract-a",
+      "ports": [
+        8080
+      ],
+      "timeout": 2760000,
+      "resources": {
+        "vcpus": 1
+      },
+      "region": "iad1",
+      "networkPolicy": {
+        "mode": "deny-all"
+      },
+      "persistent": false,
+      "tags": {
+        "sandcrab": "contract-spike",
+        "sandcrab-instance": "0011223344556677"
+      }
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-length": "197",
+      "content-type": "application/json; charset=utf-8"
+    },
+    "body": {
+      "error": {
+        "code": "bad_request",
+        "message": "`timeout` restricted to <= 45m on Hobby plans. Upgrade to a Pro plan for a 1d limit: https://vercel.com/dashboard?upgradeTeam=pricing-page-plan-card-cta"
+      }
+    }
+  }
+}

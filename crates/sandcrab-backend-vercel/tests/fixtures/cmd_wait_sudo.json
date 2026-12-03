@@ -1,0 +1,68 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v2/sandboxes/sessions/<SESSION_ID>/cmd?teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>",
+      "content-type": "application/json"
+    },
+    "body": {
+      "command": "sh",
+      "args": [
+        "-c",
+        "id; echo \"home=$HOME cwd=$(pwd)\""
+      ],
+      "wait": true,
+      "logs": true,
+      "sudo": true
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/x-ndjson",
+      "x-ratelimit-limit": "1000",
+      "x-ratelimit-remaining": "<varies>",
+      "x-ratelimit-reset": "<varies>"
+    },
+    "body": [
+      {
+        "command": {
+          "id": "cmd_<ID>",
+          "name": "sh",
+          "args": [
+            "-c",
+            "id; echo \"home=$HOME cwd=$(pwd)\""
+          ],
+          "cwd": "/vercel/sandbox",
+          "sessionId": "<SESSION_ID>",
+          "startedAt": 1796262683175,
+          "exitCode": null
+        }
+      },
+      {
+        "data": "uid=0(root) gid=0(root) groups=0(root)\n",
+        "stream": "stdout"
+      },
+      {
+        "data": "home=/root cwd=/vercel/sandbox\n",
+        "stream": "stdout"
+      },
+      {
+        "command": {
+          "id": "cmd_<ID>",
+          "name": "sh",
+          "args": [
+            "-c",
+            "id; echo \"home=$HOME cwd=$(pwd)\""
+          ],
+          "cwd": "/vercel/sandbox",
+          "sessionId": "<SESSION_ID>",
+          "startedAt": 1796262683175,
+          "exitCode": 0,
+          "durationMs": 17
+        }
+      }
+    ]
+  }
+}

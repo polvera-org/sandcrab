@@ -1,0 +1,102 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v2/sandboxes/<SANDBOX_NAME>?projectId=<PROJECT_ID>&resume=false&teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>"
+    },
+    "body": null
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-length": "1543",
+      "content-type": "application/json; charset=utf-8",
+      "x-ratelimit-limit": "1000",
+      "x-ratelimit-remaining": "<varies>",
+      "x-ratelimit-reset": "<varies>"
+    },
+    "body": {
+      "sandbox": {
+        "name": "<SANDBOX_NAME>",
+        "currentSessionId": "<SESSION_ID>",
+        "status": "stopped",
+        "statusUpdatedAt": 1796265391229,
+        "persistent": false,
+        "workloadType": "sandbox",
+        "region": "iad1",
+        "failoverRegions": [],
+        "vcpus": 1,
+        "memory": 2048,
+        "runtime": "node22",
+        "architecture": "amd64",
+        "image": "vercel/sandbox/universal@sha256:<DIGEST>",
+        "timeout": 2400000,
+        "expiryNotificationLeadTime": 60000,
+        "networkPolicy": {
+          "mode": "custom",
+          "allowedDomains": [
+            "*"
+          ],
+          "deniedCIDRs": [
+            "169.254.0.0/16"
+          ]
+        },
+        "totalEgressBytes": 65039523,
+        "totalIngressBytes": 137530236,
+        "totalActiveCpuDurationMs": 12555,
+        "totalDurationMs": 2400246,
+        "cwd": "/vercel",
+        "tags": {
+          "sandcrab": "contract-spike"
+        },
+        "createdAt": 1796262985655,
+        "updatedAt": 1796265391229
+      },
+      "session": {
+        "id": "<SESSION_ID>",
+        "runtime": "node22",
+        "architecture": "amd64",
+        "requestedAt": 1796262985592,
+        "startedAt": 1796262985620,
+        "stoppedAt": 1796265385866,
+        "stopReason": "timeout",
+        "status": "stopped",
+        "duration": 2400246,
+        "vcpus": 1,
+        "memory": 2048,
+        "timeout": 2400000,
+        "region": "iad1",
+        "cwd": "/vercel",
+        "workloadType": "sandbox",
+        "createdAt": 1796262985592,
+        "updatedAt": 1796262985629,
+        "interactivePort": 26661,
+        "networkPolicy": {
+          "mode": "custom",
+          "allowedDomains": [
+            "*"
+          ],
+          "deniedCIDRs": [
+            "169.254.0.0/16"
+          ]
+        },
+        "activeCpuDurationMs": 12555,
+        "networkTransfer": {
+          "ingress": 137530236,
+          "egress": 65039523
+        },
+        "sourceSandboxName": "<SANDBOX_NAME>",
+        "projectId": "<PROJECT_ID>"
+      },
+      "routes": [
+        {
+          "url": "https://<PORT_HOST>",
+          "subdomain": "<PORT_SUBDOMAIN>",
+          "port": 8080
+        }
+      ],
+      "resumed": false
+    }
+  }
+}

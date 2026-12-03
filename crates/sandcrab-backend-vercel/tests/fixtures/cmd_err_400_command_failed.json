@@ -1,0 +1,33 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v2/sandboxes/sessions/<SESSION_ID>/cmd?teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>",
+      "content-type": "application/json"
+    },
+    "body": {
+      "command": "/no/such/binary",
+      "args": [],
+      "wait": true
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-length": "212",
+      "content-type": "application/json; charset=utf-8",
+      "x-ratelimit-limit": "1000",
+      "x-ratelimit-remaining": "<varies>",
+      "x-ratelimit-reset": "<varies>"
+    },
+    "body": [
+      {
+        "error": {
+          "code": "command_failed",
+          "message": "[internal] failed to start command: failed to receive started event: invalid_argument: failed to start process: fork/exec /no/such/binary: no such file or directory"
+        }
+      }
+    ]
+  }
+}
