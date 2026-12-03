@@ -24,6 +24,23 @@ async fn running(sb: &Sandbox, marker: &str) -> usize {
     .unwrap()
 }
 
+/// `started()` says the program was exec'd, not that a shell has forked its children yet:
+/// wait for the tree before a case relies on it.
+async fn wait_running(sb: &Sandbox, marker: &str, at_least: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let n = running(sb, marker).await;
+        if n >= at_least {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "`{marker}`: {n} running, expected at least {at_least}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn wait_gone(sb: &Sandbox, marker: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while running(sb, marker).await > 0 {
@@ -111,7 +128,7 @@ async fn process_handle_bytes_in_bytes_out_cancel_exit() {
             ]))
             .unwrap();
         assert!(p.started().await);
-        assert!(running(&sb, "31[4]159").await >= 2);
+        wait_running(&sb, "31[4]159", 2).await;
         let cancel = p.cancel(Some(Duration::from_millis(200))).await;
         assert!(cancel.was_running && cancel.tree_clean, "{cancel:?}");
         assert_eq!(running(&sb, "31[4]159").await, 0);
@@ -128,7 +145,7 @@ async fn process_handle_bytes_in_bytes_out_cancel_exit() {
             ]))
             .unwrap();
         assert!(p.started().await);
-        assert!(running(&sb, "16[1]803").await >= 2);
+        wait_running(&sb, "16[1]803", 2).await;
         drop((p, out));
         wait_gone(&sb, "16[1]803").await;
 
