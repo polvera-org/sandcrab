@@ -10,7 +10,7 @@ import path from "node:path";
 
 import { encodeFrame, encodeRecord, FrameDecoder, RECORD_EXIT, RECORD_STDERR, RECORD_STDIN, RECORD_STDIN_EOF, RECORD_STDOUT, RecordDecoder } from "../framing.ts";
 import { ERROR_CODES } from "../generated/api.ts";
-import type { Capabilities, ProcessExit, ProcessSpawnParams, SandboxCreate, SandboxInfo, SelftestReport } from "../generated/api.ts";
+import type { Capabilities, LostMount, MountSyncResult, ProcessExit, ProcessSpawnParams, SandboxCreate, SandboxInfo, SelftestReport } from "../generated/api.ts";
 
 /** Thrown by a method handler to answer with a JSON-RPC error. */
 export class FakeRpcError extends Error {
@@ -29,6 +29,7 @@ export interface FakeServerOptions {
   /** The API version this server speaks. Default "1.0". Use another to play an older or newer server. */
   apiVersion?: string;
   serverVersion?: string;
+  /** Default: `forwards`, `mounts`, `selftest`, and `sync` when `apiVersion` is 1.1 or later. Without `sync` the server refuses every 1.1 field, as a 1.0 server does. */
   features?: string[];
   backend?: string;
   /** Answer every connection with `UNAUTHORIZED` and close. */
@@ -40,6 +41,7 @@ export type FakeHandler = (params: any, next: () => unknown) => unknown;
 
 const CODE_INVALID_REQUEST = -32600;
 const CODE_METHOD_NOT_FOUND = -32601;
+const CODE_INVALID_PARAMS = -32602;
 const CODE_CANCELLED = -32012;
 
 function parseVersion(v: unknown): [number, number] | null {
@@ -170,6 +172,14 @@ export class FakeServer {
   readonly processes = new Map<string, FakeProcess>();
   /** What `server.selftest` reports for every template. */
   selftestResult: { ok: boolean; reason: string | null } = { ok: true, reason: null };
+  /** What `server.capabilities` says about live mounts (sent only with the feature `sync`, as `mounts_live`). */
+  mountsLive = true;
+  /**
+   * The copy back of a mount, by its path: what `sandbox.sync` reports for it. Default: `synced`,
+   * nothing copied. While an entry is `conflict` or `failed`, a `sandbox.destroy` that syncs
+   * answers `SYNC_FAILED` and the sandbox stays. `on_conflict: "overwrite"` turns a `conflict` into `synced`.
+   */
+  readonly syncResults = new Map<string, Partial<MountSyncResult>>();
   readonly #reports = new Map<string, { report: SelftestReport; at: number }>();
   readonly #handlers = new Map<string, FakeHandler>();
   readonly #sockets = new Set<net.Socket>();
@@ -195,7 +205,9 @@ export class FakeServer {
     }
     this.apiVersion = o.apiVersion ?? "1.0";
     this.serverVersion = o.serverVersion ?? "0.0.0-fake";
-    this.features = o.features ?? ["forwards", "mounts", "selftest"];
+    const v = parseVersion(this.apiVersion);
+    const has11 = v !== null && (v[0] > 1 || (v[0] === 1 && v[1] >= 1));
+    this.features = o.features ?? (has11 ? ["forwards", "mounts", "selftest", "sync"] : ["forwards", "mounts", "selftest"]);
     this.backend = o.backend ?? "fake";
     this.unauthorized = o.unauthorized ?? false;
   }
@@ -228,6 +240,15 @@ export class FakeServer {
   /** Plays a sandbox whose TTL ran out: it is gone, and `sandbox.destroyed {reason: "ttl"}` is sent. */
   expire(sandboxId: string): boolean {
     return this.#destroy(sandboxId, "ttl");
+  }
+
+  /**
+   * Plays a sandbox that died at the backend: it is gone, and `sandbox.destroyed {reason: "backend_exit"}`
+   * names its read-write synced mounts as lost (only with the feature `sync`).
+   */
+  lose(sandboxId: string): boolean {
+    const lost = this.#sync ? this.#syncedMounts(sandboxId).map((path): LostMount => ({ path })) : [];
+    return this.#destroy(sandboxId, "backend_exit", lost);
   }
 
   /** Stops like a server that died: every connection is cut, sandboxes are forgotten. `listen()` restarts it. */
@@ -399,17 +420,42 @@ export class FakeServer {
     );
   }
 
-  #destroy(id: string, reason: "destroyed" | "ttl" = "destroyed"): boolean {
+  #destroy(id: string, reason: "destroyed" | "ttl" | "backend_exit" = "destroyed", lost: LostMount[] = []): boolean {
     if (!this.sandboxes.delete(id)) return false;
     this.#serving.delete(id);
-    this.notify("sandbox.destroyed", { sandbox_id: id, reason });
+    this.notify("sandbox.destroyed", lost.length > 0 ? { sandbox_id: id, reason, mounts_lost: lost } : { sandbox_id: id, reason });
     return true;
+  }
+
+  get #sync(): boolean {
+    return this.features.includes("sync");
+  }
+
+  /** The paths of a sandbox's read-write synced mounts, in mount order. */
+  #syncedMounts(id: string): string[] {
+    return (this.sandboxes.get(id)?.mounts ?? []).filter((m) => m.delivery === "synced" && m.mode === "rw").map((m) => m.path);
+  }
+
+  #syncMount(path: string, overwrite: boolean): MountSyncResult {
+    const r: MountSyncResult = { path, files: 0, entries: 0, bytes: 0, status: "synced", error: null, ...this.syncResults.get(path) };
+    if (r.status === "conflict" && overwrite) return { ...r, status: "synced", error: null };
+    if (r.status !== "synced" && !r.error) r.error = r.status === "conflict" ? "the host folder changed since it was copied in" : "the copy back failed";
+    return r;
+  }
+
+  /** A server without the feature `sync` is a 1.0 server: it rejects the fields 1.1 added. */
+  #refuse11(present: boolean, field: string): void {
+    if (present && !this.#sync) throw new FakeRpcError(CODE_INVALID_PARAMS, `unknown field \`${field}\``, { detail: `unknown field \`${field}\`` });
   }
 
   #builtin(control: Control, method: string, p: any): unknown {
     switch (method) {
       case "server.capabilities": {
         const caps: Capabilities = { backend: this.backend, hardware_isolated: false, multi_tenant_safe: false, supports_host_dir_mounts: true, supports_forwards: true, tree_kill: "subreaper", nproc_scope: "sandbox", mount_identity_checked: false, max_mounts: 16, selftest: null };
+        if (this.#sync) {
+          caps.mounts_live = this.mountsLive;
+          caps.mounts_synced = true;
+        }
         const last = typeof p.template === "string" ? this.#reports.get(p.template) : undefined;
         if (last) caps.selftest = { template: last.report.template, ok: last.report.ok, reason: last.report.reason ?? null, age_secs: Math.floor((Date.now() - last.at) / 1000) };
         return caps;
@@ -421,6 +467,13 @@ export class FakeServer {
       }
       case "sandbox.create": {
         const c = p as SandboxCreate;
+        for (const m of c.mounts ?? []) {
+          this.#refuse11("delivery" in m, "delivery");
+          this.#refuse11("ignore" in m, "ignore");
+          if (m.delivery !== "synced" && this.#sync && !this.mountsLive) {
+            throw new FakeRpcError(ERROR_CODES.POLICY_UNENFORCEABLE, "this backend has no live mounts", { detail: `mount ${m.path}: delivery "live" is not served` });
+          }
+        }
         const id = randomUUID();
         const ttl = c.ttl_secs === undefined ? 1800 : c.ttl_secs;
         const info: SandboxInfo = {
@@ -448,8 +501,23 @@ export class FakeServer {
         sb.expires_at = p.ttl_secs === null ? null : new Date(Date.now() + p.ttl_secs * 1000).toISOString();
         return sb;
       }
-      case "sandbox.destroy":
+      case "sandbox.sync": {
+        if (!this.#sync) throw new FakeRpcError(CODE_METHOD_NOT_FOUND, `no such method: ${method}`, { detail: method });
+        const sb = this.#sandbox(p.sandbox_id);
+        const all = this.#syncedMounts(sb.sandbox_id);
+        const unknown = ((p.paths ?? all) as string[]).find((path) => !all.includes(path));
+        if (unknown !== undefined) throw new FakeRpcError(CODE_INVALID_PARAMS, "not a read-write synced mount", { detail: `${unknown} is not a read-write synced mount of this sandbox` });
+        const wanted = all.filter((path) => (p.paths ?? all).includes(path));
+        return { mounts: wanted.map((path) => this.#syncMount(path, p.on_conflict === "overwrite")) };
+      }
+      case "sandbox.destroy": {
+        this.#refuse11("sync" in p, "sync");
+        if (p.sync !== "skip") {
+          const failed = this.#syncedMounts(p.sandbox_id).map((path) => this.#syncMount(path, false)).find((r) => r.status !== "synced");
+          if (failed) throw new FakeRpcError(ERROR_CODES.SYNC_FAILED, "the copy back failed; the sandbox stays", { detail: `${failed.path}: ${failed.error}` });
+        }
         return { destroyed: this.#destroy(p.sandbox_id) };
+      }
       case "sandbox.destroy_by_label": {
         const matched = this.#matching(p);
         for (const sb of matched) this.#destroy(sb.sandbox_id);
