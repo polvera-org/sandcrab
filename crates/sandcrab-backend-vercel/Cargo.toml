@@ -1,6 +1,6 @@
 [package]
 name = "sandcrab-backend-vercel"
-description = "Cloud RuntimeBackend for Sandcrab on Vercel Sandbox: owned REST client, config and credentials, rate limiters, fake provider for tests"
+description = "Cloud RuntimeBackend for Sandcrab on Vercel Sandbox: owned REST client, WebSocket connector to crabd, synced mounts through core, orphan reaping, fake provider for tests"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,8 +9,9 @@ repository.workspace = true
 authors.workspace = true
 
 [features]
-# Expose the fake provider (`sandcrab_backend_vercel::testing`) to downstream tests.
-test-util = []
+# Expose the fake provider (`sandcrab_backend_vercel::testing`) to downstream tests, with a
+# guest that runs a real `crabd` in-process behind a real WebSocket (`testing::guest`).
+test-util = ["dep:sandcrab-guest"]
 
 [dependencies]
 sandcrab-core.workspace = true
@@ -22,8 +23,29 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+# Bootstrap upload (token, prepare config, and `crabd` in upload mode) and the pin check.
+flate2.workspace = true
+sha2.workspace = true
+tar.workspace = true
+# The instance id and the WebSocket key.
+getrandom.workspace = true
+base64.workspace = true
+# WebSocket to `crabd serve --ws`. As in `crabd`: no `handshake` feature, the upgrade is
+# written in `ws.rs`, which keeps `http` and `url` out. TLS is rustls with the `ring`
+# provider, named explicitly (never the process default).
+tokio-tungstenite = { version = "0.30", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+httparse = "1"
+sha1_smol = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+# Only for `testing::guest` (feature `test-util`): the in-process `crabd`.
+sandcrab-guest = { path = "../sandcrab-guest", optional = true }
 
 [dev-dependencies]
+# The acceptance tests in `tests/` use the fake provider and its guest.
+sandcrab-backend-vercel = { path = ".", features = ["test-util"] }
+sandcrab-guest = { path = "../sandcrab-guest" }
 tempfile.workspace = true
 toml.workspace = true
 tracing-subscriber.workspace = true

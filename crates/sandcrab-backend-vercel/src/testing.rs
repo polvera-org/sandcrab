@@ -17,10 +17,10 @@
 //! directory or with a body that is not gzip, command on a stopped session, `sudo` without a
 //! `sudo` binary), the stored form of every network policy, and the rate limit headers.
 //!
-//! What the guest does is the test's to say, through [`GuestHost`]: the URL a port gets (the
-//! second half of the crate starts an in-process `crabd` behind a real WebSocket there),
+//! What the guest does is the test's to say, through [`GuestHost`]: the URL a port gets,
 //! what an uploaded archive and a command do, and what happens when the session stops. The
-//! default guest accepts every upload and every command exits 0.
+//! default guest accepts every upload and every command exits 0. [`guest::CrabdGuest`] is
+//! the guest that runs a real `crabd` in-process behind a real WebSocket.
 //!
 //! Not recorded from the real API, so these answers are the fake's own guess at the
 //! documented shape (risks R13 and R14): [`Fault::RateLimited`], [`Fault::PaymentRequired`],
@@ -36,6 +36,8 @@ use serde_json::{Map, Value, json};
 use crate::api::{CONTENT_TYPE_GZIP, CONTENT_TYPE_JSON, HEADER_CWD, Op, VercelClient, paths};
 use crate::config::{ClientConfig, Token};
 use crate::limits::Limits;
+
+pub mod guest;
 
 /// A minimal HTTP/1.1 server on loopback: request with `Content-Length`, one answer, keep
 /// alive. Enough for `reqwest`, and no dependency.
@@ -389,6 +391,7 @@ struct PendingFault {
 struct State {
     sandboxes: BTreeMap<String, FakeSandbox>,
     requests: Vec<Recorded>,
+    create_bodies: Vec<Value>,
     faults: Vec<PendingFault>,
     next_id: u64,
     plan_max_timeout_ms: u64,
@@ -781,6 +784,7 @@ impl Inner {
         let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(&request.body) else {
             return bad_request("Invalid request: body should be object.");
         };
+        self.state().create_bodies.push(Value::Object(body.clone()));
         let Some(project) = body.get("projectId").and_then(Value::as_str) else {
             return bad_request("Invalid request: missing required property `projectId`");
         };
@@ -1333,6 +1337,7 @@ impl FakeProvider {
             state: Mutex::new(State {
                 sandboxes: BTreeMap::new(),
                 requests: Vec::new(),
+                create_bodies: Vec::new(),
                 faults: Vec::new(),
                 next_id: 0,
                 plan_max_timeout_ms: 24 * 60 * 60 * 1000,
@@ -1456,6 +1461,13 @@ impl FakeProvider {
     #[must_use]
     pub fn requests(&self) -> Vec<Recorded> {
         self.inner.state().requests.clone()
+    }
+
+    /// The body of every create call received that was a JSON object, in order, refused
+    /// ones included.
+    #[must_use]
+    pub fn create_bodies(&self) -> Vec<Value> {
+        self.inner.state().create_bodies.clone()
     }
 
     /// How many calls of kind `op` were received.
