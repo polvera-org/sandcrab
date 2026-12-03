@@ -218,6 +218,10 @@ pub(crate) struct Shared {
     pub selftests: selftest::Selftests,
     /// Last seen expiry of each sandbox, to tell a TTL reap from a destroy.
     pub expiries: watch::Expiries,
+    /// The uid whose rights apply when the server itself reads or writes a host folder (a
+    /// synced mount): the server's effective uid. Only a client with this uid may have a
+    /// synced mount.
+    pub host_io_uid: u32,
 }
 
 impl Shared {
@@ -250,6 +254,7 @@ impl Shared {
             processes: process::Processes::default(),
             selftests: selftest::Selftests::default(),
             expiries: watch::Expiries::default(),
+            host_io_uid: rustix::process::geteuid().as_raw(),
         }
     }
 

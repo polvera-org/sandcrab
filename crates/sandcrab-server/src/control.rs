@@ -479,6 +479,9 @@ pub(crate) fn sandbox_config(
             }
         })
         .collect();
+    if c.host_mounts.iter().any(|m| m.sync.is_some()) {
+        check_synced_peer(shared, peer)?;
+    }
     c = c.network(match p.network {
         NetworkMode::Disabled => NetworkPolicy::Disabled,
         NetworkMode::Unrestricted => NetworkPolicy::Unrestricted,
@@ -539,6 +542,24 @@ pub(crate) fn sandbox_config(
     c.tmp_exec = p.tmp_exec;
     c.tmp_size_mb = p.tmp_size_mb;
     Ok(c)
+}
+
+/// A synced mount is read and written by the server process itself, with the server's
+/// rights: the client's uid plays no part, and the kernel checks nothing on its behalf (on a
+/// live mount the sandbox runs as the client and the kernel does). So only a client that
+/// **is** the server's user may have one; for anyone else the server would be a way to read
+/// and replace files they cannot reach themselves. One server per user is the model for a
+/// backend that syncs.
+fn check_synced_peer(shared: &Shared, peer: Peer) -> Result<(), ApiError> {
+    if peer.uid == shared.host_io_uid {
+        return Ok(());
+    }
+    Err(ApiError::PolicyUnenforceable(DetailData {
+        detail: format!(
+            "a synced mount is read and written by the server with the rights of its own user              (uid {}), not with those of the client (uid {}), so it is only served to that              user: run one server per user for a backend that syncs",
+            shared.host_io_uid, peer.uid
+        ),
+    }))
 }
 
 /// A sandbox runs as its client's own uid and gid. Another (non-zero) uid or gid needs an
@@ -736,6 +757,10 @@ async fn sync(
         .manager()
         .get(sid)
         .map_err(|_| not_found(&p.sandbox_id))?;
+    if !sb.synced_mounts().is_empty() {
+        // Its create passed the same check; this holds if that ever changes.
+        check_synced_peer(shared, peer)?;
+    }
     let options = SyncOutOptions {
         // An ad-hoc mount has one path, on the host and in the sandbox.
         mounts: p.paths.map(|v| v.into_iter().map(Into::into).collect()),
@@ -1023,6 +1048,58 @@ mod tests {
         assert!(caps.supports_host_dir_mounts && caps.mounts_synced && !caps.mounts_live);
         let caps = capabilities(&live, peer, None);
         assert!(caps.supports_host_dir_mounts && caps.mounts_live && !caps.mounts_synced);
+    }
+
+    /// Review H1: the server packs and writes a synced mount with its own rights, so it
+    /// serves one only to a client that is its own user.
+    #[tokio::test]
+    async fn a_synced_mount_is_refused_for_a_client_that_is_not_the_servers_user() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 0700 and owned by the server's user: another uid could not read it itself.
+        let root = tmp.path().join("srv");
+        let private = root.join("private");
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::write(private.join("secret"), "s").unwrap();
+        let _ = shared(tmp.path());
+
+        let mut backend = FakeBackend::shared_kernel();
+        backend.caps.supports_host_dir_mounts = false;
+        backend.caps.supports_sync = true;
+        let sandcrab = Sandcrab::builder()
+            .backend(backend)
+            .state_dir(tmp.path().join("state2"))
+            .templates_dir(tmp.path().join("templates"))
+            .build()
+            .unwrap();
+        let own = rustix::process::geteuid().as_raw();
+        let other = own + 1;
+        let mut s = Shared::new(sandcrab, ServerConfig::default(), vec![own, other]);
+        assert_eq!(s.host_io_uid, own);
+
+        let create = |mode: &str| -> SandboxCreate {
+            serde_json::from_value(json!({
+                "template": "base",
+                "mounts": [{"path": private, "mode": mode, "delivery": "synced"}],
+            }))
+            .unwrap()
+        };
+        let peer = |uid| Peer { uid, gid: uid };
+        for mode in ["ro", "rw"] {
+            let e = sandbox_config(&s, peer(other), create(mode)).unwrap_err();
+            assert_eq!(e.code(), api::codes::POLICY_UNENFORCEABLE, "{mode}");
+            let text = e.to_string();
+            assert!(text.contains("one server per user"), "{text}");
+            // The server's own user is served.
+            let c = sandbox_config(&s, peer(own), create(mode)).unwrap();
+            assert!(c.host_mounts[0].sync.is_some());
+        }
+        // Without a synced mount the other client is served as before.
+        let plain: SandboxCreate = serde_json::from_value(json!({"template": "base"})).unwrap();
+        sandbox_config(&s, peer(other), plain).unwrap();
+        // And it is the uid of the server that counts, not uid 0 or the first allowed uid.
+        s.host_io_uid = other;
+        sandbox_config(&s, peer(own), create("rw")).unwrap_err();
+        sandbox_config(&s, peer(other), create("rw")).unwrap();
     }
 
     #[tokio::test]

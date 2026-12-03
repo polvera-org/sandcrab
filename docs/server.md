@@ -276,6 +276,17 @@ The `[vercel]` table sits in the server config (`sandcrab server --config FILE`)
 `--vercel-config OTHER` it is read from that file instead. The token is never in a config
 file. `sandcrab doctor --server-config FILE` runs the vercel checks with that table.
 
+**One server per user.** On this backend the server process itself reads the host folder of
+a mount and writes it back, with the rights of the user it runs as. The uid of the client
+plays no part, and the kernel checks nothing for it (on a live mount the sandbox runs as the
+client, and the kernel does). So a synced mount, and `sandbox.sync`, are served only to a
+client whose uid **is** the server's effective uid; any other client gets
+`POLICY_UNENFORCEABLE`, whatever `allow_uids` and the mount roots say. Do not run this
+backend as the root service described above for several users: run `sandcrab server` as each
+user who needs it (a user unit, or the launchd agent on macOS), with that user's own socket,
+state directory and token file. Sandboxes without mounts are still served to every allowed
+uid, and each uid still sees only its own sandboxes.
+
 **Mounts are copied, never shared.** Nothing in the cloud can see a host folder, so:
 
 | | |
@@ -284,7 +295,7 @@ file. `sandcrab doctor --server-config FILE` runs the vercel checks with that ta
 | Copied in at create | The whole folder, minus the mount's `ignore` patterns. A folder over a `[sync]` limit fails the create (`-32602`, naming the mount and the limit) before anything is created |
 | Copied back by `sandbox.sync` and by `sandbox.destroy` | Read-write mounts only; a `ro` mount is sealed in the sandbox and never copied back. Host edits during the run do not reach the sandbox |
 | The mount roots apply | A synced mount reads and writes the host folder, so it must lie under a `[[mount_roots]]` entry at a sufficient mode, exactly like a live one (`MOUNT_NOT_ALLOWED`) |
-| Files copied back | Belong to the server's user, with setuid, setgid and sticky bits removed |
+| Files copied back | Belong to the server's user (which is the client's: see above), with setuid, setgid and sticky bits removed |
 | A host folder that changed since the copy in | That mount's status is `conflict` and nothing is written; `on_conflict: "overwrite"` forces it. At a destroy it counts as a failed copy back |
 | A destroy that cannot copy back | Answers `SYNC_FAILED` and **the sandbox stays** until its TTL, because it holds the only copy. Try again, look at `sandbox.sync` for the mount that fails, or destroy with `sync: "skip"` to discard the changes. `sandbox.destroy_by_label` leaves such a sandbox in `remaining` |
 | At the TTL | One more attempt, then the sandbox is destroyed; what could not be copied is named in `mounts_lost` of `sandbox.destroyed` |
