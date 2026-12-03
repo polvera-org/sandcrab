@@ -113,6 +113,8 @@ pub(crate) struct Session {
     /// Compact before the next request whatever the meter says (the model stopped because
     /// its window was full).
     force_compact: bool,
+    /// Time compactions took since the last step's marks were closed.
+    compact_us: u64,
     /// The note that a cost cap cannot be enforced was given.
     cost_warned: bool,
 }
@@ -169,6 +171,7 @@ impl Session {
             turn_start: 0,
             auto_off: false,
             force_compact: false,
+            compact_us: 0,
             cost_warned: false,
             llm: cfg.llm,
             exec: cfg.exec,
@@ -347,6 +350,7 @@ impl Session {
         self.failure = None;
         self.guard = TurnGuard::new();
         self.auto_off = false;
+        self.compact_us = 0;
         let (outcome, in_flight) = self.turn_loop(&prompt, stop, &clock, &mut timings).await;
         timings.total_us = clock.now();
         let usage = usage_since(&self.usage.total(), &before);
@@ -407,6 +411,7 @@ impl Session {
             }
             if let Some(t) = timings.steps.last_mut() {
                 t.end_us = clock.now();
+                t.compaction_us = std::mem::take(&mut self.compact_us);
             }
             if let Some(outcome) = end {
                 return (outcome, in_flight);
@@ -530,8 +535,26 @@ impl Session {
         stop: &TurnStop,
         step: u32,
     ) -> Result<(), CompactFail> {
+        let began = Instant::now();
+        let res = self.compact_inner(reason, stop, step).await;
+        // A compaction that failed took its time too.
+        self.compact_us += super::timing::us(began.elapsed());
+        res
+    }
+
+    async fn compact_inner(
+        &mut self,
+        reason: CompactReason,
+        stop: &TurnStop,
+        step: u32,
+    ) -> Result<(), CompactFail> {
         let before = self.context_usage();
         let messages_before = self.history.len();
+        // Inside a turn that has done something already: the work has to go on after the
+        // compaction, and the rebuilt conversation says so. A compaction before the first
+        // request of a turn ends with the user's new prompt, one on request with nothing
+        // to continue.
+        let mid_turn = reason != CompactReason::Manual && self.history.len() > self.turn_start + 1;
         let mut keep = self.ctx.keep_tokens(before.window);
         if reason != CompactReason::Auto {
             // Asked for, or the provider says it does not fit whatever the meter says:
@@ -564,7 +587,7 @@ impl Session {
                 Reply::Budget(msg) => return Err(CompactFail::Budget(msg)),
             }
         };
-        let new = rebuild(self.history.as_slice(), k, &summary);
+        let new = rebuild(self.history.as_slice(), k, &summary, mid_turn);
         self.history.replace(new);
         self.meter.forget();
         self.turn_start = self.history.len();
@@ -592,6 +615,7 @@ impl Session {
 
     /// [`Op::Compact`](super::Op::Compact): compact now, between turns.
     pub(crate) async fn run_compact(&mut self, stop: &TurnStop) {
+        self.compact_us = 0;
         self.guard = TurnGuard::new();
         let message = match self.compact(CompactReason::Manual, stop, 0).await {
             Ok(()) => return,

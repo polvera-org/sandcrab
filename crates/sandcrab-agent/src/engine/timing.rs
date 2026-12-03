@@ -56,7 +56,17 @@ pub struct StepTimings {
     pub sandbox_wait_us: u64,
     /// Calls that were dispatched, in call order.
     pub tools: Vec<ToolTiming>,
+    /// Time spent compacting the conversation in this step (the model request that writes
+    /// the summary, mostly): before the step's request, or after a "context too long"
+    /// answer. Model time of its own kind, not harness overhead.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub compaction_us: u64,
     pub end_us: u64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl StepTimings {
@@ -106,14 +116,15 @@ impl StepTimings {
         }
     }
 
-    /// Harness overhead: wall time minus model time, tool time and the wait for the sandbox.
-    /// What is left is ours: building the request, bookkeeping, events.
+    /// Harness overhead: wall time minus model time, tool time, the wait for the sandbox
+    /// and a compaction. What is left is ours: building the request, bookkeeping, events.
     #[must_use]
     pub fn overhead_us(&self) -> u64 {
         self.wall_us()
             .saturating_sub(self.model_us())
             .saturating_sub(self.tools_us())
             .saturating_sub(self.sandbox_wait_us)
+            .saturating_sub(self.compaction_us)
     }
 }
 
@@ -158,6 +169,12 @@ impl TurnTimings {
     #[must_use]
     pub fn overhead_us(&self) -> u64 {
         self.steps.iter().map(StepTimings::overhead_us).sum()
+    }
+
+    /// Time spent compacting the conversation, summed over the steps.
+    #[must_use]
+    pub fn compaction_us(&self) -> u64 {
+        self.steps.iter().map(|s| s.compaction_us).sum()
     }
 
     /// Every tool call of the turn.
@@ -239,6 +256,16 @@ mod tests {
         assert_eq!(t.harness_first_token_us(), Some(1_200 + 100));
         assert_eq!(t.model_first_token_us(), Some(38_800 + 15_000));
         assert_eq!(t.overhead_us(), 700);
+        // A compaction has its own bucket: its time is not harness overhead.
+        let mut c = t.steps[0].clone();
+        c.end_us += 8_160_000;
+        c.compaction_us = 8_160_000;
+        assert_eq!(c.overhead_us(), 700);
+        let t = TurnTimings {
+            total_us: 0,
+            steps: vec![c],
+        };
+        assert_eq!((t.overhead_us(), t.compaction_us()), (700, 8_160_000));
         assert_eq!(t.tools().count(), 2);
 
         // A cancelled request has no message stop: the model owns the rest of the step.

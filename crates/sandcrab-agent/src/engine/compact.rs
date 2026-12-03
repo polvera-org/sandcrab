@@ -35,6 +35,24 @@ pub const INSTRUCTIONS_OPEN: &str = "<project_instructions>";
 /// What the harness says after a response that `max_tokens` cut off. Not a user message.
 pub(crate) const MAX_TOKENS_CONTINUE: &str = "(Your previous response was cut off by the max_tokens limit. Continue from where you stopped.)";
 
+/// How the note starts that a compaction in the middle of a turn ends the conversation
+/// with ([`CONTINUE_NOTE`]).
+pub const NOTE_OPEN: &str = "<harness_note>";
+
+/// What the conversation ends with after a compaction in the middle of a turn. Without
+/// it, a model that sees a summary followed by one last tool result tends to report on
+/// that result and stop, although most of the request is still open. It is written by the
+/// harness, is the last thing in the request, and is never added when a compaction happens
+/// between turns (there is nothing to continue then: the user speaks next).
+pub const CONTINUE_NOTE: &str = "<harness_note>\n\
+This note is from the agent harness, not from the user. At this point the conversation was \
+compacted in the middle of your work, and the user's request was NOT finished. Do not answer \
+this note, do not summarise, and do not report progress. Continue the work now: take the \
+\"Next step\" of the summary above with your next tool call, then go on through \"Remaining\" \
+until everything the user asked for is done. Only then give the final answer, and make it the \
+answer to the user's whole request, not to the last step.\n\
+</harness_note>";
+
 /// The most bytes of one user message carried verbatim through a compaction, and of all of
 /// them together. A longer message keeps its start and its end.
 const USER_MESSAGE_BYTES: usize = 6 * 1024;
@@ -69,8 +87,13 @@ each with its outcome: passed, failed and with which error, or still running (pr
 ports).
 5. State: what works now, what is broken, and the errors that are not resolved, with their \
 exact text.
-6. Open todos: what remains, in the order to do it, and the very next step in enough detail \
-to take it without reading anything again.
+6. Progress, as three lists, with exactly these headings:
+   Done so far: every part of the user's request that is finished, each with its result. \
+Include, word for word, every value, name or piece of content that was obtained and that a \
+later step or the final answer needs: it will not be available again.
+   Remaining: every part that is not done yet, each one named (never just: the rest).
+   Next step: the one action to take next, as the exact tool call to make, in enough detail \
+to take it without reading anything again. If the whole request is finished, write: none.
 7. Instructions in force: the rules of the project instruction files and the standing \
 instructions of the user that still apply.
 
@@ -122,7 +145,12 @@ fn own_text(m: &Value) -> Option<String> {
                 .iter()
                 .filter(|b| b["type"] == "text")
                 .filter_map(|b| b["text"].as_str())
-                .filter(|t| !t.starts_with(SUMMARY_OPEN) && !t.starts_with(INSTRUCTIONS_OPEN))
+                .filter(|t| {
+                    !t.starts_with(SUMMARY_OPEN)
+                        && !t.starts_with(INSTRUCTIONS_OPEN)
+                        && !t.starts_with(NOTE_OPEN)
+                        && *t != MAX_TOKENS_CONTINUE
+                })
                 .collect();
             (!parts.is_empty()).then(|| parts.join("\n\n"))
         }
@@ -283,8 +311,13 @@ pub fn summary_message(users: &[String], summary: &str) -> String {
 /// in the same message, so user and assistant messages keep alternating. Thinking blocks of
 /// the kept assistant messages are removed: what preceded them is no longer what they were
 /// signed over (as after every other edit of earlier messages).
+///
+/// `mid_turn`: the compaction happens inside a turn, between two model requests. The
+/// conversation then ends with [`CONTINUE_NOTE`], as the last block of its last user
+/// message (after the tool results of the last round, or after the summary when nothing
+/// was kept), so that the next thing the model does is go on with the work.
 #[must_use]
-pub fn rebuild(messages: &[Value], k: usize, summary: &str) -> Vec<Value> {
+pub fn rebuild(messages: &[Value], k: usize, summary: &str, mid_turn: bool) -> Vec<Value> {
     let users = user_messages(&messages[..k]);
     let mut head: Vec<Value> = messages
         .first()
@@ -315,6 +348,21 @@ pub fn rebuild(messages: &[Value], k: usize, summary: &str) -> Vec<Value> {
     }
     out.push(json!({"role": "user", "content": head}));
     out.extend(rest);
+    if mid_turn {
+        let note = json!({"type": "text", "text": CONTINUE_NOTE});
+        match out.last_mut() {
+            Some(last) if last["role"] == "user" => {
+                let mut blocks = match last["content"].take() {
+                    Value::String(s) => vec![json!({"type": "text", "text": s})],
+                    Value::Array(blocks) => blocks,
+                    _ => Vec::new(),
+                };
+                blocks.push(note);
+                last["content"] = Value::Array(blocks);
+            }
+            _ => out.push(json!({"role": "user", "content": [note]})),
+        }
+    }
     out
 }
 
@@ -395,7 +443,7 @@ mod tests {
                     k == m.len() || !is_tool_results(&m[k]),
                     "keep {keep}: k {k}"
                 );
-                assert_sendable(&rebuild(&m, k, "S"));
+                assert_sendable(&rebuild(&m, k, "S", false));
             }
         }
         // No room at all: everything is summarised.
@@ -423,7 +471,7 @@ mod tests {
         // Keep the last round and the answer.
         let k = m.len() - 3;
         assert_eq!(m[k]["role"], "assistant");
-        let new = rebuild(&m, k, "1. Task: port the parser.");
+        let new = rebuild(&m, k, "1. Task: port the parser.", false);
         assert_sendable(&new);
         assert_eq!(new.len(), 4);
         // The instruction block is the first block, byte for byte; the summary follows.
@@ -445,7 +493,7 @@ mod tests {
         // A second compaction carries the user's words again, once each.
         let mut later = new.clone();
         later.extend(turn("And add a --json flag.", 2));
-        let again = rebuild(&later, later.len() - 1, "2. Task: still the parser.");
+        let again = rebuild(&later, later.len() - 1, "2. Task: still the parser.", false);
         assert_sendable(&again);
         assert_eq!(again[0]["content"][0], instructions);
         let block = again[0]["content"][1]["text"].as_str().unwrap();
@@ -462,13 +510,13 @@ mod tests {
         // Kept part starting at a user prompt: one user message, summary before the prompt.
         let mut two = turn("one", 1);
         two.extend(turn("two", 1));
-        let new = rebuild(&two, 4, "S");
+        let new = rebuild(&two, 4, "S", false);
         assert_sendable(&new);
         let blocks = new[0]["content"].as_array().unwrap();
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[1], json!({"type": "text", "text": "two"}));
         // Nothing kept: the summary alone.
-        assert_eq!(rebuild(&two, two.len(), "S").len(), 1);
+        assert_eq!(rebuild(&two, two.len(), "S", false).len(), 1);
     }
 
     #[test]
@@ -524,5 +572,66 @@ mod tests {
             .as_deref(),
             Some("a\n\n b")
         );
+    }
+
+    /// A compaction inside a turn ends the conversation with the harness's note to go on;
+    /// one between turns does not, and the note is never taken for something the user said.
+    #[test]
+    fn a_mid_turn_compaction_ends_with_the_note_to_continue() {
+        let note = json!({"type": "text", "text": CONTINUE_NOTE});
+        // In the middle of a turn: the history ends with tool results.
+        let mut m = turn("read all twelve files", 5);
+        m.pop();
+        // The last round is kept: the note follows its tool result, in the same message.
+        let k = m.len() - 2;
+        let new = rebuild(&m, k, "S", true);
+        assert_sendable(&new);
+        assert_eq!(new.len(), 3);
+        let last = new[2]["content"].as_array().unwrap();
+        assert_eq!(last.len(), 2);
+        assert_eq!(last[0]["type"], "tool_result");
+        assert_eq!(last[1], note);
+        // Nothing kept: the note is the last block of the summary message.
+        let new = rebuild(&m, m.len(), "S", true);
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0]["content"].as_array().unwrap().last().unwrap(), &note);
+        // After a cut-off answer: the harness's "continue" stays, the note follows it.
+        let mut cut = m.clone();
+        cut.push(said("partial"));
+        cut.push(user(MAX_TOKENS_CONTINUE));
+        let new = rebuild(&cut, cut.len() - 2, "S", true);
+        assert_sendable(&new);
+        assert_eq!(
+            new.last().unwrap()["content"],
+            json!([{"type": "text", "text": MAX_TOKENS_CONTINUE}, note])
+        );
+        // Between turns: no note anywhere.
+        for (k, mid) in [(k, false), (m.len(), false)] {
+            let new = rebuild(&m, k, "S", mid);
+            assert!(
+                !serde_json::to_string(&new)
+                    .unwrap()
+                    .contains("harness_note")
+            );
+        }
+        // A later compaction does not carry the note (or the harness's "continue") as
+        // words of the user.
+        let mut later = rebuild(&cut, cut.len() - 2, "S", true);
+        later.push(said("done"));
+        later.extend(turn("thanks, now the tests", 1));
+        let users = user_messages(&later);
+        assert_eq!(users, ["read all twelve files", "thanks, now the tests"]);
+        // The note says what it must: not finished, continue, no progress report.
+        for needle in [
+            "NOT finished",
+            "Next step",
+            "do not report progress",
+            "not from the user",
+        ] {
+            assert!(CONTINUE_NOTE.contains(needle), "{needle}");
+        }
+        for needle in ["Done so far:", "Remaining:", "Next step:"] {
+            assert!(COMPACT_PROMPT.contains(needle), "{needle}");
+        }
     }
 }

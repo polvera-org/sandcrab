@@ -279,6 +279,9 @@ pub fn timing_lines(t: &TurnTimings) -> Vec<String> {
         human_us(t.overhead_us()),
         t.steps.len(),
     )];
+    if t.compaction_us() > 0 {
+        out[0].push_str(&format!("  compaction {}", human_us(t.compaction_us())));
+    }
     for s in &t.steps {
         let mut l = format!(
             "  step {}: {}  model {}  overhead {}",
@@ -287,6 +290,9 @@ pub fn timing_lines(t: &TurnTimings) -> Vec<String> {
             human_us(s.model_us()),
             human_us(s.overhead_us()),
         );
+        if s.compaction_us > 0 {
+            l.push_str(&format!("  compaction {}", human_us(s.compaction_us)));
+        }
         if s.retries > 0 {
             l.push_str(&format!("  retries {}", s.retries));
         }
@@ -357,6 +363,7 @@ mod tests {
                 }],
                 end_us: 1_152_900,
                 retries: 0,
+                compaction_us: 0,
             }],
         };
         let l = timing_lines(&t);

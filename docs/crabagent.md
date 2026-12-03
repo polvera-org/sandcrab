@@ -637,7 +637,10 @@ left out and to ask for a smaller piece.
 **Automatic compaction.** Before a model request, when the conversation takes 80%
 (`--compact-at`) of the window minus the reserve for the answer (`--context-reserve`, 20k
 tokens), the older part is replaced by a summary. With the defaults and a 200k window that
-is at 144k tokens. `--compact-at 0` turns it off.
+is at 144k tokens. `--compact-at 0` turns it off. The reserve is a fixed number of tokens
+(at most half the window), so on a small window it dominates: a 40k window compacts at 16k
+(80% of 40k − 20k), a 32k one at 12.8k. For a model with a small window, lower
+`--context-reserve` to what its answers need.
 
 - The model writes the summary, in one extra request: the conversation up to the cut, then
   a fixed instruction to summarise the task, the decisions, the files touched, the commands
@@ -655,6 +658,14 @@ is at 144k tokens. `--compact-at 0` turns it off.
   up to there survives; everything after it is new, so the first request after a compaction
   writes the cache again (once, for a much smaller conversation).
 - The thinking blocks of the kept messages are removed (their preceding history changed).
+- **In the middle of a turn** the work must go on afterwards. The summary has a fixed
+  "Done so far / Remaining / Next step" section, and the conversation ends with a note
+  from the harness (`<harness_note>`, the last block after the last tool result) that says
+  the request is not finished and to continue from "Next step" without reporting progress.
+  A compaction before the first request of a turn, or on `/compact`, carries no such note:
+  the user speaks next.
+- `--timings` shows the time a compaction took as `compaction`, per step and per turn; it
+  is not counted as harness overhead (journal: `timings.steps[].compaction_us`).
 - The CLI prints one line; ACP sends a `usage_update` with `_meta.sandcrab.compaction`.
 
 `/compact` does the same on request, between turns (there is no ACP method for it yet).
