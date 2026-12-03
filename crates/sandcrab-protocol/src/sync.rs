@@ -66,10 +66,11 @@ pub const DEFAULT_MAX_ENTRIES: u64 = 200_000;
 /// Default [`SyncLimits::max_file_bytes`]: 1 GiB.
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Most patterns in [`WorkspaceExportParams::ignore`].
-pub const MAX_IGNORE_PATTERNS: usize = 1024;
+/// Most patterns in [`WorkspaceExportParams::ignore`]. The one value for the wire and for
+/// `sandcrab-archive`'s `IgnoreSet`.
+pub const MAX_IGNORE_PATTERNS: usize = 256;
 /// Longest pattern in [`WorkspaceExportParams::ignore`], in bytes.
-pub const MAX_IGNORE_PATTERN_LEN: usize = 4096;
+pub const MAX_IGNORE_PATTERN_LEN: usize = 1024;
 
 /// A chunk header that cannot be sent or accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]

@@ -35,8 +35,8 @@ pub mod pack;
 pub mod unpack;
 
 pub use chunk::{
-    CHUNK_HEADER_LEN, ChunkReader, ChunkWriter, END_CHUNK, MAX_CHUNK_LEN, decode_chunk_header,
-    encode_chunk_header,
+    CHUNK_HEADER_LEN, ChunkError, ChunkReader, ChunkWriter, END_CHUNK, MAX_CHUNK_LEN,
+    encode_chunk_header, parse_chunk_header,
 };
 pub use error::{Error, Result};
 pub use gzip::{
