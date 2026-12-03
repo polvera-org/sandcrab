@@ -506,7 +506,8 @@ project instructions: /work/kit/CLAUDE.md (truncated: first 32.0 KiB of 51.4 KiB
 newline-delimited JSON-RPC 2.0 on its stdin and stdout. Stdout carries protocol messages
 only; logs go to stderr. One process serves one client and any number of sessions; each
 session has its own sandbox, created when the session is opened and destroyed when it is
-closed, when stdin ends, or on SIGTERM / SIGINT / SIGHUP (exit code 128 + signal).
+closed, when stdin ends, or on SIGTERM / SIGINT / SIGHUP (exit code 128 + signal). What a
+SIGKILL leaves is removed by the next start: [Stopping the process](#stopping-the-process-and-what-a-kill-leaves).
 
 ### Launching it
 
@@ -710,9 +711,52 @@ resuming a broken event stream, re-initializing after the server forgets the ses
 Unknown methods get `-32601`, malformed lines `-32700`, anything before `initialize`
 `-32600`, an unknown session `-32002`; unknown notifications are ignored.
 
-Known limit: the sandbox is destroyed by this process. If it is killed with SIGKILL, a
-libkrun microVM ends with it (stdin lifeline), a Docker container does not and has to be
-removed by the operator (`sandcrab` lists it). Give the process a moment after SIGTERM.
+### Stopping the process, and what a kill leaves
+
+A sandbox is destroyed by the process that started it.
+
+| The host does | What happens |
+| :--- | :--- |
+| `session/close` | That session's sandbox is destroyed |
+| Closes stdin | Running turns are cancelled, every sandbox is destroyed, exit code 0 |
+| SIGTERM, SIGINT or SIGHUP | The same, exit code 128 + signal |
+| SIGKILL (or the machine loses power) | Nothing can be destroyed. A libkrun microVM ends with the process (stdin lifeline of its helper). A Docker container stays, idle |
+
+On a signal the sandboxes are destroyed at once, all at the same time, and without a grace
+period inside the container (the session's directories are host directories; nothing is
+lost). On Linux the process then exits about a second after SIGTERM (1.0 to 1.6 s measured
+with one Docker session). A host that sends SIGKILL sooner usually still loses nothing: the
+removal was asked of Docker when the first signal arrived, and Docker finishes it without
+the process (measured: SIGKILL 400 ms after SIGTERM, container gone 1.1 to 1.7 s after
+SIGTERM, 5 runs of 5). That is how Docker behaves, not a promise; the rule below is.
+
+**What a killed process leaves is removed by the next one.** As `crabagent acp` starts on
+the Docker backend, and before it starts a sandbox of its own, it removes the Sandcrab
+containers whose owner is gone. Nothing new is needed for this: every container already
+carries labels with the uid, the pid and the boot id of the process that started it and
+with its state directory, and the sweep is the one `sandcrab server` and `sandcrab doctor
+--fix` use. A container is removed only when all of this holds:
+
+- it is a Sandcrab Docker container (`sandcrab.managed=true`),
+- it was started by the same user, on the same state root (`SANDCRAB_HOME`),
+- the process that started it is dead, or belongs to an earlier boot.
+
+Sandboxes of processes that are alive are not touched: other `crabagent acp` processes,
+`sandcrab server`, a CLI session. The sweep is logged on stderr when it removed something,
+does not delay `initialize`, and the first `session/new` waits for it (at most 30 seconds).
+
+Limits:
+
+- An orphan stays until the next `crabagent acp` starts **on the same state root as the
+  same user**. A host that never starts another one keeps the container (idle: nothing
+  runs in it but `crabd`; it holds its memory and its mounts) until `sandcrab doctor --fix`.
+- The owner is recognised by its pid, within one boot. If the pid of a killed process is
+  reused by a process that is still alive at the next start, the orphan is kept until that
+  process is gone too. On macOS there is no boot id: after a reboot the same rule applies.
+- No timer removes it. ACP sandboxes have no time-to-live (a session ends when the client
+  says so), and a time-to-live is kept by the process that died.
+- Firecracker and libkrun remove the leftovers of dead owners themselves when the backend is
+  built, that is at the first `session/new`.
 
 ## How it works
 
