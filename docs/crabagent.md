@@ -524,13 +524,17 @@ secret on the command line needs only `crabagent acp`:
 
 | Variable | Meaning |
 | :--- | :--- |
-| `ANTHROPIC_API_KEY` | Required to open a session. Read from the environment only: ACP mode looks for no `.env` file |
-| `ANTHROPIC_BASE_URL` | Another API endpoint (a proxy, a test double) |
+| `CRABAGENT_PROVIDER` | `anthropic`, `openai-compatible`, `opencode` or `openrouter`. Unset: the one of `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` that is set |
+| `CRABAGENT_BASE_URL` | The provider's API base URL. Required for `openai-compatible` (it ends with the version segment, `.../v1`); the presets have their own. Needs a named provider. For `anthropic`, `ANTHROPIC_BASE_URL` is read too |
+| `CRABAGENT_API_KEY_ENV` | The **name** of the variable that holds the API key. Default by provider: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` (`openai-compatible`), `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` |
+| the key variable | The API key itself. Needed to open a session, except for `openai-compatible` when no key variable is named (a local server) |
+| `CRABAGENT_MODEL` | The model a new session starts with. Required for every provider but `anthropic` (`claude-sonnet-5-5`) |
+| `CRABAGENT_ECHO_REASONING` | OpenAI-compatible providers: `1` sends the model's reasoning back with its earlier messages, `0` does not. Default: on for `openrouter` |
+| `CRABAGENT_CACHE_CONTROL` | OpenAI-compatible providers: `1` sends `cache_control` breakpoints, `0` does not. Default: on for `openrouter` with an `anthropic/` model |
+| `CRABAGENT_EFFORT` | Effort, as for the CLI |
 | `SANDCRAB_BACKEND` | `docker` or `libkrun` |
 | `SANDCRAB_HOME` | State root (template pins, artifacts, journals). Default `~/.sandcrab` |
 | `CRABAGENT_SESSIONS_DIR` | Where session journals go, when they should not live under the state root (a per-run directory, say). Default `<state root>/agent/sessions` |
-| `CRABAGENT_MODEL` | The model a new session starts with |
-| `CRABAGENT_EFFORT` | Effort, as for the CLI |
 | `CRABAGENT_ACP_MODE` | The mode a session starts in: `ask` (default) or `auto` |
 | `CRABAGENT_PERMISSION_TIMEOUT_SECS` | How long the client has to answer a permission request (default 600) |
 | `SANDCRAB_CRABD` | Host path of the static `crabd` |
@@ -539,6 +543,32 @@ secret on the command line needs only `crabagent acp`:
 `--template`, `--templates-dir`, `--network`, `--env`, `--max-turns`, `--max-tokens` and
 `--crabd` go before `acp` and mean what they mean for the CLI. The workspace, mount, port,
 prompt and resume flags are not used: sessions say what they need.
+
+The provider is settled exactly as on the command line ([Model providers](#model-providers),
+the same code), with one difference: every variable is read from the **process environment
+only**. ACP mode looks for no `.env` file, and `--env-file` is not used. The provider flags
+(`--provider`, `--base-url`, `--api-key-env`, `--model`, `--echo-reasoning`,
+`--cache-control`) work before `acp` and win over their variables; the key itself has no
+flag, so it is never on a command line. A host on an OpenAI-compatible endpoint sets:
+
+```sh
+CRABAGENT_PROVIDER=openai-compatible
+CRABAGENT_BASE_URL=https://llm.example.com/v1
+CRABAGENT_API_KEY_ENV=HOST_LLM_KEY     # optional; default OPENAI_API_KEY
+HOST_LLM_KEY=...
+CRABAGENT_MODEL=openai/gpt-5.4-nano
+SANDCRAB_BACKEND=docker
+```
+
+What happens when the provider cannot be settled:
+
+| Problem | Result |
+| :--- | :--- |
+| The key variable is unset or empty, or no provider is named and no key is set | The process runs. `session/new`, `session/resume` and `session/load` fail with `-32000`, `Authentication required: <VAR> is not set in the agent's environment (the key for provider <name>)`: the variable named is the one this process reads |
+| Anything else: an unknown provider, a base URL without a provider, `openai-compatible` without a base URL, no model where there is no default, more than one hosted key and no `CRABAGENT_PROVIDER` | The process exits with code 1 and the reason on stderr, before it reads a message: no session could work |
+
+The chosen provider, base URL, model and the **name** of the key variable are printed once
+on stderr (not for `anthropic` by its own key). The key is in no log line, error or update.
 
 ### Sessions and their directories
 
@@ -565,7 +595,9 @@ sandbox, without output; `session/load` does the same and first replays the conv
 `user_message_chunk`, `agent_message_chunk`, `agent_thought_chunk` and tool call updates.
 Both take the same parameters as `session/new` plus `sessionId`; the directories given are
 the ones mounted (the stored ones are not consulted), and the system prompt is built again
-from them. One process at a time holds a session: a second one is refused.
+from them. One process at a time holds a session: a second one is refused. A session stays
+on the provider it ran on (a history is not portable between wire APIs): opening it from a
+process on another provider fails with `-32602`, `data.kind` = `provider_mismatch`.
 
 ### Modes and permissions
 
@@ -594,8 +626,14 @@ sandbox with one read-write directory is still confined to that directory.
 ### Config options
 
 `session/set_config_option` with `configId` `model` switches the model from the next
-request on and answers with all `configOptions`, the new `currentValue` among them. Any
-well-formed model id is accepted (the list offered is a suggestion; the provider decides).
+request on and answers with all `configOptions`, the new `currentValue` among them. The
+provider, its base URL and its key stay: only the model id changes. Any well-formed model id
+is accepted, on every provider (`openai/gpt-5.4-nano`, `vendor/model:tag`): letters, digits
+and `._:/@[]-`, at most 128 characters; the provider decides whether it exists, and a
+request for an unknown model fails that prompt. The values offered are the configured model
+and, on `anthropic`, a few Claude ids; on the other providers only the configured one (their
+catalogues are not known here). On `opencode`, a switch starts a new provider-side
+conversation id (`x-opencode-session`), so the prompt cache starts again.
 `configId` `mode` is the same as `session/set_mode`.
 
 ### What a prompt produces
@@ -615,8 +653,13 @@ file; a new file has `oldText: null`. Long values are cut. Every call that start
 exactly once, also when its turn is cancelled (`failed`).
 
 `cost.amount` (USD) is the cost of the **whole session**, earlier runs of a resumed session
-included; `_meta.sandcrab.runCostUsd` is the cost since this process started. A model
-without a known price gets no `cost`.
+included; `_meta.sandcrab.runCostUsd` is the cost since this process started. A cost is what
+the server says it charged when it says so (`usage.cost`, as OpenRouter sends it), else the
+list price of a known Claude model. When neither exists for a model the session used,
+`cost` is left out and `_meta.sandcrab.costKnown` is `false`: no number is made up. `used`
+and the `usage` of the prompt answer are reported on every provider (Chat Completions
+`prompt_tokens`, `completion_tokens` and cached tokens are mapped); `size` is `0` for a model
+whose context window is not known.
 
 The `session/prompt` answer carries `stopReason` and the turn's token `usage`:
 
