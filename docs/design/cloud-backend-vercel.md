@@ -1,12 +1,36 @@
 # Cloud backend on Vercel Sandbox: design
 
-Status: **proposed** (2026-12-02), for issue #3. Build contract for the `vercel-backend` flow
-([plan](../plans/vercel-backend.plan.mdx), [flow](../plans/vercel-backend.flow.yaml)). Nothing here is built
-yet. The spike that proved the approach is on branch `spike/vercel-backend` (`spikes/vercel-ws/RESULTS.md`).
-When the flow is done, this page gets an "As built" table like
-[server-and-sdk.md](server-and-sdk.md#as-built-what-changed-against-this-design).
+Status: **implemented** (2026-12-03), for issue #3, in **upload mode**; image mode is built but not verified.
+This was the build contract for the `vercel-backend` flow ([plan](../plans/vercel-backend.plan.mdx),
+[flow](../plans/vercel-backend.flow.yaml)). The sections below are the design as approved, with the facts the
+provider spikes added; where the code differs, the table that follows says so. Operator guide:
+[cloud-vercel.md](../cloud-vercel.md). Review: [vercel-backend-review.md](../reviews/vercel-backend-review.md).
+The spike that proved the approach is on branch `spike/vercel-backend` (`spikes/vercel-ws/RESULTS.md`).
 
-Code references are `path` + item name, read at commit `69b12ce`.
+Code references are `path` + item name, read at commit `69b12ce` (before the flow).
+
+## As built: what changed against this design
+
+| Topic | Design | As built |
+| --- | --- | --- |
+| How `crabd` gets in (§5.5, decision 3b) | A template image in the provider's registry, by digest; upload for development only | **Only upload mode is verified** (`crabd = "upload"` onto the provider's managed image, pinned by digest). Image mode is compiled in and is still the config default, but no image has been pushed (R13): step `template-image` is deferred until a credential that can push exists. `doctor` warns when image mode is selected |
+| Spawn without mounts (§5.3) | Under 2 s from the region's neighbourhood | **5.8 to 8.2 s** in upload mode (three live runs on 2026-12-03, [ci.md](../ci.md#live-vercel-e2e-e2e-vercelyml) and [results](../reviews/vercel-backend-results.md#live-run)). Every spawn uploads a 3.4 MB archive with `crabd` first, and those runs reached the provider through a relay on a second host, which the upload paid for most (3.9 to 6.3 s). The provider calls alone were about 2.8 s (create 0.64 s, file write 1.44 s, `crabd prepare` 0.30 s, then connect, `auth` and `hello`). The target needs image mode and a run without the relay; flow step `e2e-live` stays open for it |
+| Resources (§5.4) | Memory fixed at 2048 MiB per vCPU; another `memory_mb` is refused | As designed, with a consequence the design did not spell out: the shipped templates ask for less (`base`: 512 MiB), so **a spawn from a template's own resources is refused**. Callers pass resources (`--vcpu 1 --memory-mb 2048`, `resources` in the SDKs). Template manifests were not changed: they serve every backend |
+| `default_vcpu` (§5.6) | vCPUs of a sandbox whose caller names none | Read and validated, but **not used**: a spawn takes the caller's `vcpu`, else the template's. Found while writing the operator guide; in the ROADMAP backlog |
+| Who a server serves (§3.1, §8) | Unchanged: peer uid, ownership per uid, mount roots | **One server per user for synced mounts** (review H1): the server reads and writes the host folder with its own rights, so a synced mount and `sandbox.sync` are served only to a client whose uid is the server's effective uid; any other gets `POLICY_UNENFORCEABLE`. Sandboxes without mounts are still served to every allowed uid |
+| Copy back (§3.4) | Ignored paths are left alone; nothing about git | **Git's control files are kept on copy back** (review M1): `hooks/`, `config`, `config.worktree` and `commondir` of every `.git` directory stay as they are on the host unless `[sync] allow_git_control_writes = true`. The mirror also refuses a name that the host filesystem resolves to another spelling of an existing entry |
+| Tar extensions (§3.3) | Not mentioned | Refused at the header (review H2): a long-name or long-link entry over the path limit, every pax and GNU sparse entry, more than two extension entries in a row. Every entry counts against the byte limit, ignored or not |
+| `ReadOnly` seal (§3.1, R4) | Open: the command user has `sudo` | `crabd prepare` starts `crabd serve` as a second user (`sandbox_user`, default `1001:1001`) who is not in `sudoers`, in `/`; `crabd seal` refuses a mount the sandbox user could move away (review M2). The provider's command user (`command_user_uid`, default 1000) is refused as a sandbox user unless `allow_command_user = true` (review L1). On a custom image this is not verified (R13) |
+| `set_ttl` (§5.7) | `extend-timeout` by the difference | The same, and it made the SDK's call **async**: `Sandbox::set_ttl` and `Sandcrab::set_ttl` in `sandcrab-sdk` await the provider's `extend-timeout` before the new TTL counts (`VercelBackend::set_ttl`). A source-level change for Rust SDK callers on every backend (add `.await`); core's `SandboxManager::set_ttl` is still synchronous and does not reach the provider |
+| TypeScript error names (§3.6) | `ConnectionLostError` | Its `code` is **`SANDBOX_CONNECTION_LOST`**, not the wire name `CONNECTION_LOST` (-32110): the SDK already used `CONNECTION_LOST` for the client's own connection to the server (`ConnectionError`). Two classes, two codes |
+| List page size (§5.2) | Not stated | Pages of at most 50: the provider refuses a larger `limit` (found live) |
+| Reconnect budget (§6) | 30 s, fixed | 30 s; `[vercel] reconnect_budget_secs` shortens it, accepted against a loopback `http://` provider only (tests) |
+| WebSocket upgrade, host side (§4) | `tokio-tungstenite` with rustls | The upgrade is hand-written (`httparse`, `sha1_smol`) over `tokio-rustls` with the `ring` provider and webpki roots; `tokio-tungstenite` without its `handshake` feature frames the messages. No `aws-lc-rs` in the tree |
+| Server restart (decision 5) | Ends every cloud run; measured in the soak | Ends every cloud run; a new server with the same state directory reaps what the old one left. **Not measured**: the soak did not run |
+| Soak (§10, R1, R5, R6, R9, R14) | Once, by hand: 200 sandboxes, a 2 h idle connection | **Deferred**: it exceeds the plan the flow ran on (10 concurrent sandboxes, 45 min sessions). Those risks stay open; see the flow step and [cloud-vercel.md](../cloud-vercel.md#not-verified) |
+| `egress_restricted` (decision 4) | Enforced for the Rust SDK only | As decided: the server API and the TypeScript SDK do not offer it yet |
+
+What was verified, where, and what was not: [cloud-vercel.md](../cloud-vercel.md#not-verified).
 
 ## Words and scope
 

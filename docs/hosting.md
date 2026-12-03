@@ -752,7 +752,8 @@ during install (step 2), then notarize the installed binary.
 
 `--backend vercel` runs each sandbox in a microVM at the provider. Nothing runs on this host but
 `sandcrab` itself, so there is no host to harden for it; what it needs is a config file and a token. Design:
-[`design/cloud-backend-vercel.md`](design/cloud-backend-vercel.md). Status: verified against real sandboxes
+[`design/cloud-backend-vercel.md`](design/cloud-backend-vercel.md). The operator guide, with credentials, cost and the
+list of what is not verified, is [`cloud-vercel.md`](cloud-vercel.md); this section is the host side only. Status: verified against real sandboxes
 on 2026-12-03 in upload mode on the provider's managed image (the on-demand suite in
 [ci.md](ci.md#live-vercel-e2e-e2e-vercelyml)); image mode is not.
 

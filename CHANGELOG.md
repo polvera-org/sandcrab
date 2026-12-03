@@ -4,7 +4,52 @@ All notable changes to Sandcrab. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Breaking changes (upgrade notes)
+
+- **Protocol 0.4.** Host and `crabd` must come from the same build: a 0.4 host refuses a 0.3 `crabd` and the other
+  way round. Rebuild `crabd` (`scripts/build-crabd.sh`); microVM rootfs images are rebuilt on first use (their cache
+  key includes the `crabd` digest). Template images carry no `crabd` and need no rebuild.
+- **`Sandbox::set_ttl` and `Sandcrab::set_ttl` (Rust SDK) are `async`**: add `.await`. On the vercel backend the call
+  extends the provider session before the new TTL counts.
+- **Struct literals of `WorkspaceMount`, `HostMount` and `BackendCapabilities`** need the new fields (`sync`,
+  `delivery`; `supports_sync`). The server API is not broken: 1.1 only adds to 1.0, and a 1.1 server serves 1.0 clients.
+
 ### Added
+- **Vercel Sandbox backend** (`sandcrab-backend-vercel`, `--backend vercel`, SDK feature `vercel`, `backend = "vercel"`
+  in the server config): the first cloud backend. One provider microVM per sandbox, driven by an owned REST client;
+  the same `crabd` protocol over a WebSocket on the sandbox's public port, guarded by a 256-bit token per sandbox.
+  Egress is denied in the create call; `egress_restricted` is enforced by the provider's domain allowlist (Rust SDK
+  only). Orphans are reaped by name prefix. Reports `hardware_isolated: true`, `multi_tenant_safe: true`,
+  `supports_host_dir_mounts: false`, `supports_sync: true`. Never a fallback. No forwards, no published ports and no
+  self-test in this version. **Verified in `crabd` upload mode only** (`crabd = "upload"` on the provider's managed
+  image; a spawn takes 5.8 to 8.2 s there); image mode is built but no image has been pushed yet. Guide:
+  [docs/cloud-vercel.md](docs/cloud-vercel.md); design as built:
+  [docs/design/cloud-backend-vercel.md](docs/design/cloud-backend-vercel.md).
+- **Synced mounts.** A host folder is copied into the sandbox at spawn and copied back on demand and at destroy, on
+  backends that cannot share one. Core: `SyncSpec` (ignore globs), `MountDelivery` (`Live` / `Synced`), limits
+  (`[sync]`: bytes, entries, one file, syncs at once), conflict detection by a tree fingerprint, staging then commit.
+  Rust SDK: `Sandbox::sync_out`, `Sandbox::destroy_with`, `sync_config` on the builder, `SandboxError::SyncFailed` and
+  `ConnectionLost`. A read-only synced mount is sealed in the guest (`EROFS`).
+- **`sandcrab-archive`**: one packer and one safe unpacker for workspace archives, shared by host and guest. Both
+  directions are treated as hostile: traversal, absolute paths, hard links, special files, setuid bits and a symlinked
+  parent are refused; long-name entries over the path limit, pax and GNU sparse entries are refused at the header;
+  every byte counts against the limits before it is buffered.
+- **Protocol 0.4**: the connection verbs `workspace.import` and `workspace.export`, the `hello` feature
+  `workspace.sync` and `start_id`. `crabd serve --ws` (WebSocket listener, token required, pings), `crabd prepare`
+  and `crabd seal` for cloud sandboxes.
+- **A control connection that reconnects** (opt-in per backend; vercel only): calls in flight fail with
+  `CONNECTION_LOST` (may have run) and are never sent again, the next call reconnects, a `crabd` that restarted or a
+  session that ended becomes `backend_exit`.
+- **Server API 1.1**: `delivery` and `ignore` on a mount, `sandbox.sync`, `sync` on `sandbox.destroy`, `mounts_live`
+  and `mounts_synced` in the capabilities, the feature `sync`, error codes `SYNC_FAILED` (-32109) and
+  `CONNECTION_LOST` (-32110), `mounts_lost` on `sandbox.destroyed`, reason `backend_exit` (sent on vercel).
+  On vercel a synced mount is served only to the server's own uid (one server per user).
+- **TypeScript SDK on API 1.1**: synced mounts with `ignore`, `sandbox.sync()`, `destroy({ sync })`, `mountsLive` /
+  `mountsSynced`, `SyncFailedError`, `ConnectionLostError` (code `SANDBOX_CONNECTION_LOST`). A 1.0 server is still
+  served, without synced mounts.
+- `sandcrab doctor --backend vercel` (`vercel:*` checks: config, `crabd` pin, token, project, images, session limit)
+  and `--vercel-config`. A manual, approval-gated workflow for the live e2e (`e2e-vercel.yml`); the TypeScript SDK's
+  unit tests and its vercel e2e on a fake provider in CI.
 - `scripts/install.sh`: installs a release on Linux (x86_64, arm64) and macOS arm64. Verifies the archive
   against the release's `SHA256SUMS` and `crabd` against `crabd.sha256`, unpacks under `~/.sandcrab/dist`, links the
   binaries into `~/.local/bin`. No root. `SANDCRAB_INSTALL_FROM` installs from a local directory.

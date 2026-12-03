@@ -5,6 +5,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -27,8 +28,27 @@ function hostLeftovers(ids: string[]): string[] {
   return krunHelpers();
 }
 
-/** `pid` of every `sandcrab-krun` helper of this uid (`pgrep`: Linux and macOS, no /proc on a Mac). */
+/**
+ * `pid` of every `sandcrab-krun` helper of this uid. On Linux by `argv[0]` in /proc: libkrun
+ * renames the process (`comm` is `libkrun VM`), so `pgrep -x` finds none there. Elsewhere
+ * with `pgrep` (a Mac has no /proc, and the helper keeps its name).
+ */
 function krunHelpers(): string[] {
+  if (process.platform === "linux") {
+    const uid = process.getuid?.();
+    const out: string[] = [];
+    for (const p of readdirSync("/proc")) {
+      if (!/^\d+$/.test(p)) continue;
+      try {
+        const cmd = readFileSync(`/proc/${p}/cmdline`, "utf8").split("\0")[0] ?? "";
+        const owner = /^Uid:\s+(\d+)/m.exec(readFileSync(`/proc/${p}/status`, "utf8"))?.[1];
+        if (path.basename(cmd) === "sandcrab-krun" && Number(owner) === uid) out.push(`helper pid ${p}`);
+      } catch {
+        // gone meanwhile
+      }
+    }
+    return out;
+  }
   const r = spawnSync("pgrep", ["-x", "-U", String(process.getuid?.()), "sandcrab-krun"], { encoding: "utf8" });
   if (r.status !== 0 && r.status !== 1) throw new Error(`pgrep failed: ${r.stderr}`);
   return r.stdout

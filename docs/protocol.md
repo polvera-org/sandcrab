@@ -7,8 +7,8 @@ Protocol version **`0.4`** (`sandcrab_protocol::PROTOCOL_VERSION`; `0.2` added t
 [`workspace.import` and `workspace.export`](#workspace-sync-workspaceimport-and-workspaceexport), the feature
 `workspace.sync` and `hello` `start_id`, and removed nothing). This page describes the
 wire contract between a host (`sandcrab-core`, the SDK, the CLI) and `crabd`, the guest
-daemon inside every sandbox. Every backend speaks it, so Docker, libkrun and Firecracker
-behave the same way. The last section describes the second protocol, between a client (the
+daemon inside every sandbox. Every backend speaks it, so Docker, libkrun, Firecracker and the
+cloud backend (Vercel Sandbox, over [`--ws`](#transports)) behave the same way. The last section describes the second protocol, between a client (the
 TypeScript SDK) and `sandcrab server`: [Server API](#server-api-client--sandcrab-server).
 
 Source of truth: [`crates/sandcrab-protocol/src/`](../crates/sandcrab-protocol/src/) for
@@ -154,7 +154,10 @@ call:
   `hello` without a version is still answered.
 
 In practice the two cannot differ: Docker bind-mounts the host's `crabd` into every
-container, and the microVM rootfs cache key includes the `crabd` digest.
+container, the microVM rootfs cache key includes the `crabd` digest, and the vercel backend
+uploads a `crabd` it has checked against its SHA-256 pin (or, in image mode, compares
+`hello.crabd_version` with its own and destroys the sandbox on a mismatch). After an upgrade
+from 0.3, rebuild `crabd` (`scripts/build-crabd.sh`): a 0.4 host refuses the old one.
 
 ## Errors
 
@@ -908,7 +911,8 @@ a missing end-of-archive marker, and archives over the size or entry limits.
 
 `sandcrab server` owns one backend and serves clients on a Unix stream socket. This is the
 protocol between a client (the TypeScript SDK in `sdk/typescript`) and the server. Operator
-guide: [server.md](server.md). Design and reasons:
+guide: [server.md](server.md); for a server on the cloud backend also
+[cloud-vercel.md](cloud-vercel.md); what 1.1 means for the SDK: [sdk-typescript.md](sdk-typescript.md). Design and reasons:
 [design/server-and-sdk.md](design/server-and-sdk.md) §5.
 
 Source of truth: [`crates/sandcrab-protocol/src/api.rs`](../crates/sandcrab-protocol/src/api.rs).
