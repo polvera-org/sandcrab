@@ -12,14 +12,16 @@
 //! | `SANDCRAB_VERCEL_E2E` | `1` to run |
 //! | `SANDCRAB_VERCEL_TOKEN` | The provider token (never printed) |
 //! | `SANDCRAB_VERCEL_TEAM_ID`, `SANDCRAB_VERCEL_PROJECT_ID` | The account's ids |
-//! | `SANDCRAB_VERCEL_CRABD` | A static `linux/amd64` `crabd` built from this tree (`scripts/build-crabd.sh x86_64`) |
+//! | `SANDCRAB_VERCEL_CRABD_DELIVERY` | Optional: `upload` (the default) or `image` |
+//! | `SANDCRAB_VERCEL_CRABD` | Upload mode: a static `linux/amd64` `crabd` built from this tree (`scripts/build-crabd.sh x86_64`) |
 //! | `SANDCRAB_VERCEL_CRABD_SHA256` | Its pin. Optional: without it the file's own digest is the pin |
-//! | `SANDCRAB_VERCEL_IMAGE` | Optional: another image than [`MANAGED_IMAGE`], by digest |
+//! | `SANDCRAB_VERCEL_IMAGE` | Upload mode: optional, another image than [`MANAGED_IMAGE`]. Image mode: required, the reference `templates/push-vercel.sh base` printed. By digest either way |
 //! | `SANDCRAB_VERCEL_API_BASE` | Optional: another API endpoint (`https://…`, or `http://` on loopback) |
 //! | `SANDCRAB_VERCEL_MAX_SESSION_SECS` | Optional: the plan's session limit (default 2700, the Hobby plan) |
 //!
-//! `crabd` is delivered in upload mode onto the provider's managed image: image mode needs a
-//! pushed template image, which is not proven (design risk R13).
+//! Upload mode sends `crabd` into the provider's managed image at every spawn (commands as uid
+//! 1000, with `sudo`). Image mode boots the pushed `base` template image, which carries
+//! `crabd` at `/opt/sandcrab/crabd` (commands as root, no `sudo`).
 //!
 //! Three sandboxes in all, one per test, each with a session of at most 7 minutes that the
 //! test ends after about one:
@@ -85,8 +87,8 @@ struct LiveEnv {
     token: String,
     team_id: String,
     project_id: String,
-    crabd: PathBuf,
-    crabd_sha256: String,
+    /// Upload mode only: the local `crabd` and its pin.
+    crabd: Option<(PathBuf, String)>,
     image: String,
     api_base: Option<String>,
     max_session_secs: u64,
@@ -107,28 +109,35 @@ impl LiveEnv {
                 .unwrap_or_else(|| panic!("{name} is not set"))
         };
         let opt = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        let crabd = PathBuf::from(need("SANDCRAB_VERCEL_CRABD"));
-        let bytes = fs::read(&crabd).unwrap_or_else(|e| panic!("{}: {e}", crabd.display()));
-        assert_eq!(
-            &bytes[..4],
-            b"\x7fELF",
-            "SANDCRAB_VERCEL_CRABD is not an ELF binary"
-        );
-        // e_machine 62: x86-64, the only architecture the provider boots.
-        assert_eq!(
-            u16::from_le_bytes([bytes[18], bytes[19]]),
-            62,
-            "SANDCRAB_VERCEL_CRABD is not an x86_64 binary"
-        );
-        let actual = sha256_hex(&bytes);
-        let crabd_sha256 = opt("SANDCRAB_VERCEL_CRABD_SHA256").unwrap_or_else(|| actual.clone());
+        let (crabd, image) = match opt("SANDCRAB_VERCEL_CRABD_DELIVERY").as_deref() {
+            None | Some("upload") => {
+                let crabd = PathBuf::from(need("SANDCRAB_VERCEL_CRABD"));
+                let bytes = fs::read(&crabd).unwrap_or_else(|e| panic!("{}: {e}", crabd.display()));
+                assert_eq!(
+                    &bytes[..4],
+                    b"\x7fELF",
+                    "SANDCRAB_VERCEL_CRABD is not an ELF binary"
+                );
+                // e_machine 62: x86-64, the only architecture the provider boots.
+                assert_eq!(
+                    u16::from_le_bytes([bytes[18], bytes[19]]),
+                    62,
+                    "SANDCRAB_VERCEL_CRABD is not an x86_64 binary"
+                );
+                let pin = opt("SANDCRAB_VERCEL_CRABD_SHA256").unwrap_or_else(|| sha256_hex(&bytes));
+                let image =
+                    opt("SANDCRAB_VERCEL_IMAGE").unwrap_or_else(|| MANAGED_IMAGE.to_owned());
+                (Some((crabd, pin)), image)
+            }
+            Some("image") => (None, need("SANDCRAB_VERCEL_IMAGE")),
+            Some(other) => panic!("SANDCRAB_VERCEL_CRABD_DELIVERY = {other}: upload or image"),
+        };
         Some(Self {
             token: need("SANDCRAB_VERCEL_TOKEN"),
             team_id: need("SANDCRAB_VERCEL_TEAM_ID"),
             project_id: need("SANDCRAB_VERCEL_PROJECT_ID"),
             crabd,
-            crabd_sha256,
-            image: opt("SANDCRAB_VERCEL_IMAGE").unwrap_or_else(|| MANAGED_IMAGE.to_owned()),
+            image,
             api_base: opt("SANDCRAB_VERCEL_API_BASE"),
             max_session_secs: opt("SANDCRAB_VERCEL_MAX_SESSION_SECS")
                 .map_or(2700, |v| v.parse().expect("a number of seconds")),
@@ -137,9 +146,14 @@ impl LiveEnv {
 
     fn config(&self) -> VercelConfig {
         let mut config = VercelConfig::new(&self.team_id, &self.project_id);
-        config.crabd = CrabdDelivery::Upload;
-        config.crabd_path = Some(self.crabd.clone());
-        config.crabd_sha256 = Some(self.crabd_sha256.clone());
+        match &self.crabd {
+            Some((path, pin)) => {
+                config.crabd = CrabdDelivery::Upload;
+                config.crabd_path = Some(path.clone());
+                config.crabd_sha256 = Some(pin.clone());
+            }
+            None => config.crabd = CrabdDelivery::Image,
+        }
         config.max_session_secs = self.max_session_secs;
         config.api_base.clone_from(&self.api_base);
         config.images.insert(
@@ -435,12 +449,14 @@ async fn doctor_token_and_project() {
     let Some(env) = LiveEnv::from_env() else {
         return;
     };
-    // The pin `doctor` checks: the file is the pinned one.
-    assert_eq!(
-        sha256_hex(&fs::read(&env.crabd).unwrap()),
-        env.crabd_sha256,
-        "SANDCRAB_VERCEL_CRABD does not match its pin"
-    );
+    // Upload mode: the pin `doctor` checks, the file is the pinned one.
+    if let Some((path, pin)) = &env.crabd {
+        assert_eq!(
+            &sha256_hex(&fs::read(path).unwrap()),
+            pin,
+            "SANDCRAB_VERCEL_CRABD does not match its pin"
+        );
+    }
     // The one call `sandcrab doctor --backend vercel` makes: it needs the token, the team
     // and the project to be right.
     let client = VercelClient::new(env.client_config()).unwrap();
@@ -473,6 +489,15 @@ async fn core_tools_process_ttl() {
         assert_eq!(hello.crabd_version, env!("CARGO_PKG_VERSION"));
         assert!(hello.features.iter().any(|f| f == "workspace.sync"));
         assert_eq!(sh(&sb, "id -u; id -g; pwd").await, "1001\n1001\n/workspace");
+        if live.env.crabd.is_none() {
+            // Image mode: crabd is the image's, root's, and the sandbox user cannot change it.
+            assert_eq!(
+                sh(&sb, "stat -c '%u %a' /opt/sandcrab/crabd").await,
+                "0 755"
+            );
+            sh_fails(&sb, "echo x >> /opt/sandcrab/crabd").await;
+            sh_fails(&sb, "command -v sudo").await;
+        }
 
         // At the provider: the pinned image, by digest, and the policy of the create call.
         let at_provider = live.client().sandbox(&name).await.unwrap();

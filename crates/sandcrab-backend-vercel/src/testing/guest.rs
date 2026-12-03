@@ -13,8 +13,8 @@
 //! | --- | --- |
 //! | create | A loopback listener stands in for the port URL. Until `crabd` listens it answers `502`, as the provider does |
 //! | file write | The archive is unpacked into a map of path to content. Nothing touches the disk |
-//! | `sudo crabd prepare --config <file>` | The uploaded [`PrepareConfig`] and token are read, the sync roots and the default cwd are created, and a `sandcrab_guest::Server` starts on a loopback WebSocket with them. `crabd` must have been uploaded, unless the guest was told the image carries it |
-//! | `sudo crabd seal <path>...` | Recorded ([`CrabdGuest::sealed`]). Nothing is mounted |
+//! | `crabd prepare --config <file>` as root (`sudo: true`, or [`CrabdGuest::with_root_commands`]) | The uploaded [`PrepareConfig`] and token are read, the sync roots and the default cwd are created, and a `sandcrab_guest::Server` starts on a loopback WebSocket with them. `crabd` must have been uploaded, unless the guest was told the image carries it |
+//! | `crabd seal <path>...` as root | Recorded ([`CrabdGuest::sealed`]). Nothing is mounted |
 //! | stop, delete, expiry | The server stops, open connections are cut without a close frame, and the port answers `410` |
 //!
 //! **The guest's filesystem is the test host's.** A sync root or a default cwd is a real
@@ -93,6 +93,9 @@ fn guest_dir(root: &Path, guest: &Path) -> Option<PathBuf> {
 struct Settings {
     crabd_exe: Option<PathBuf>,
     image_has_crabd: bool,
+    /// The provider runs commands as root (an image without `USER`), so `crabd prepare`
+    /// and `crabd seal` work without `sudo: true`.
+    commands_as_root: bool,
     ws: WsConfig,
     guest_root: Option<PathBuf>,
 }
@@ -200,6 +203,17 @@ impl CrabdGuest {
     pub fn with_crabd_in_image(self) -> Self {
         Self::build(Settings {
             image_has_crabd: true,
+            ..self.inner.settings.clone()
+        })
+    }
+
+    /// The provider runs commands as root, as on an image that sets no `USER` (Sandcrab's
+    /// template images): `crabd prepare` and `crabd seal` work without `sudo: true`. Without
+    /// it they fail unless sent with `sudo: true`, as for the managed images' uid 1000.
+    #[must_use]
+    pub fn with_root_commands(self) -> Self {
+        Self::build(Settings {
+            commands_as_root: true,
             ..self.inner.settings.clone()
         })
     }
@@ -321,6 +335,11 @@ impl CrabdGuest {
         *lock(&self.inner.fail_seal) = Some(stderr.into());
     }
 
+    /// Whether `call` runs as root: through `sudo`, or because commands do.
+    fn is_root(&self, call: &CommandCall) -> bool {
+        call.sudo || self.inner.settings.commands_as_root
+    }
+
     fn has_crabd(&self, sandbox: &str, command: &str) -> bool {
         (self.inner.settings.image_has_crabd && command == IMAGE_CRABD)
             || self
@@ -339,7 +358,7 @@ impl CrabdGuest {
         if let Some(stderr) = lock(&self.inner.fail_prepare).take() {
             return fail(stderr);
         }
-        if !call.sudo {
+        if !self.is_root(call) {
             return fail("only root can start crabd serve as another user".into());
         }
         let Some((config, token, port_number, port, already)) = self
@@ -692,7 +711,7 @@ impl GuestHost for CrabdGuest {
                         stderr: format!("crabd seal: {stderr}\n"),
                     });
                 }
-                if !call.sudo {
+                if !self.is_root(call) {
                     return Ok(CommandOutcome {
                         exit_code: 1,
                         stdout: String::new(),

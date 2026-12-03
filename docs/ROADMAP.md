@@ -130,9 +130,13 @@ ran on the integrated branch, and what was not verified:
   (upload mode, Hobby plan), green on three runs with nothing left at the provider, the last
   on the integrated branch together with the Docker, Firecracker and libkrun e2e suites; warm
   tool call p50 17 to 22 ms.
-- **Open** (flow steps not done): `template-image` (no image has been pushed to the provider's
-  registry; it needs a credential that can push, R13), `e2e-live` (a spawn takes 5.8 to 8.2 s
-  in upload mode against a 2 s target, and the manual workflow has never run on GitHub), and
+- **Image mode** (flow step `template-image`, done 2026-12-03): `templates/push-vercel.sh`
+  pushes a pinned template image with `crabd` to the provider's registry; the live suite
+  passed on the `base` image (spawn 2.6 to 3.8 s through a relay, against 5.8 to 8.2 s in
+  upload mode).
+- **Open** (flow steps not done): `e2e-live` (the 2 s spawn target is not shown: about 1.9 s
+  is estimated without the relay, no such run was made; and the manual workflow has never run
+  on GitHub), and
   `soak` (deferred: it needs a paid plan; nothing is measured at scale).
 
 ### Next
@@ -140,7 +144,8 @@ ran on the integrated branch, and what was not verified:
 Next milestone candidates, in order:
 
 1. **Python SDK** on the same server API (1.1).
-2. **Close the vercel flow**: `template-image`, then `e2e-live` in image mode without a relay,
+2. **Close the vercel flow**: `e2e-live` in image mode without a relay (from a host that may
+   hold the token, near `iad1`),
    the first run of `e2e-vercel.yml`, and the minimal soak described in the flow step.
 3. **The egress allowlist** and the secret-injection proxy (Phase 3), so `egress_restricted` and
    `secrets` stop being refused on the local backends, and `egress_restricted` reaches the

@@ -78,6 +78,11 @@ on `429`, in seconds. `402` and `image_not_ready` were not reachable.
 
 ## 3. Custom image: not done
 
+**Done later, 2026-12-03** (flow step `template-image`): with Docker logged in by `vercel vcr login docker`, a
+push to `vcr.vercel.com/<team-slug>/<project>/<name>` worked and a sandbox booted from it by digest. The
+answers are in [design R13](../../docs/design/cloud-backend-vercel.md#11-risks-and-the-step-that-retires-each).
+What follows is the state of 2026-12-02.
+
 - `docker login vcr.vercel.com --username <team id> --password-stdin` with the account token:
   `login attempt … failed with status: 404 Not Found`.
 - `GET https://vcr.vercel.com/v2/`: `401` (Basic) without credentials, `403` with a wrong password, `404`

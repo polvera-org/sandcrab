@@ -19,8 +19,13 @@ name: E2E Vercel (live)
 on:
   workflow_dispatch:
     inputs:
+      crabd_delivery:
+        description: How crabd gets in (upload = onto the managed image; image = the template image given in `image`)
+        type: choice
+        options: [upload, image]
+        default: upload
       image:
-        description: Image by digest (empty = the managed image pinned in the test)
+        description: Image by digest (empty = the managed image pinned in the test; required with crabd_delivery image)
         type: string
         default: ""
       max_session_secs:
@@ -83,6 +88,7 @@ jobs:
           SANDCRAB_VERCEL_TEAM_ID: ${{ secrets.VERCEL_TEAM_ID }}
           SANDCRAB_VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
           SANDCRAB_VERCEL_IMAGE: ${{ inputs.image }}
+          SANDCRAB_VERCEL_CRABD_DELIVERY: ${{ inputs.crabd_delivery }}
           SANDCRAB_VERCEL_MAX_SESSION_SECS: ${{ inputs.max_session_secs }}
         run: >-
           cargo test --locked -p sandcrab-backend-vercel --test vercel_e2e --

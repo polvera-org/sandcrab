@@ -307,8 +307,8 @@ impl SandcrabBuilder {
     /// part of the config is missing. Never a fallback to another backend, and no other
     /// backend falls back to it.
     ///
-    /// `crabd = "upload"` in the config is the delivery proven against the provider. The
-    /// default, `crabd` carried by the images of `[vercel.images]`, is not verified yet.
+    /// By default `crabd` is carried by the images of `[vercel.images]`
+    /// (`templates/push-vercel.sh`); `crabd = "upload"` sends a local one at every spawn.
     #[cfg(feature = "vercel")]
     pub fn vercel(mut self, config: VercelConfig) -> Self {
         self.backend = Some(BackendConfig::Vercel(Box::new(config)));

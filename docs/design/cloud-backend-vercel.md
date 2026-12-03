@@ -13,14 +13,15 @@ Code references are `path` + item name, read at commit `69b12ce` (before the flo
 
 | Topic | Design | As built |
 | --- | --- | --- |
-| How `crabd` gets in (§5.5, decision 3b) | A template image in the provider's registry, by digest; upload for development only | **Only upload mode is verified** (`crabd = "upload"` onto the provider's managed image, pinned by digest). Image mode is compiled in and is still the config default, but no image has been pushed (R13): step `template-image` is deferred until a credential that can push exists. `doctor` warns when image mode is selected |
-| Spawn without mounts (§5.3) | Under 2 s from the region's neighbourhood | **5.8 to 8.2 s** in upload mode (three live runs on 2026-12-03, [ci.md](../ci.md#live-vercel-e2e-e2e-vercelyml) and [results](../reviews/vercel-backend-results.md#live-run)). Every spawn uploads a 3.4 MB archive with `crabd` first, and those runs reached the provider through a relay on a second host, which the upload paid for most (3.9 to 6.3 s). The provider calls alone were about 2.8 s (create 0.64 s, file write 1.44 s, `crabd prepare` 0.30 s, then connect, `auth` and `hello`). The target needs image mode and a run without the relay; flow step `e2e-live` stays open for it |
+| How `crabd` gets in (§5.5, decision 3b) | A template image in the provider's registry, by digest; upload for development only | As designed, **both modes verified** (2026-12-03). `templates/push-vercel.sh` pushes the pinned template image plus `crabd` (step `template-image`); the `base` image booted by digest and passed the live suite. The registry path is `vcr.vercel.com/<team-slug>/<project>/<name>`; the config may name the image by its bare repository name, which the provider looks up in the config's project. Upload mode stays for development |
+| Who runs `crabd prepare` and `crabd seal` (§5.3) | `sudo: true` | **Only when the command user is not root.** On a template image (no `USER`, no `sudo`) the provider runs commands as root and `sudo: true` is `400 executable_not_found`, so the first image-mode spawn failed. `command_user_uid` now defaults by mode: 0 in image mode, 1000 in upload mode (the managed images) |
+| Spawn without mounts (§5.3) | Under 2 s from the region's neighbourhood | **Image mode: 2.6 to 3.8 s** through a relay (three spawns on 2026-12-03); the provider calls alone 1.5 s (create 0.9 s, bootstrap files 0.3 s, `crabd prepare` 0.3 s; 2.6 s once, with a 2.0 s create), then connect, `auth` and `hello` 0.4 to 0.6 s. Upload mode: 5.8 to 8.2 s, the provider calls about 2.8 s of it (the 3.4 MB upload 1.44 s). Numbers in [ci.md](../ci.md#live-vercel-e2e-e2e-vercelyml). The target is not shown: no run without the relay was made; flow step `e2e-live` stays open for it |
 | Resources (§5.4) | Memory fixed at 2048 MiB per vCPU; another `memory_mb` is refused | As designed, with a consequence the design did not spell out: the shipped templates ask for less (`base`: 512 MiB), so **a spawn from a template's own resources is refused**. Callers pass resources (`--vcpu 1 --memory-mb 2048`, `resources` in the SDKs). Template manifests were not changed: they serve every backend |
 | `default_vcpu` (§5.6) | vCPUs of a sandbox whose caller names none | Read and validated, but **not used**: a spawn takes the caller's `vcpu`, else the template's. Found while writing the operator guide; in the ROADMAP backlog |
 | Who a server serves (§3.1, §8) | Unchanged: peer uid, ownership per uid, mount roots | **One server per user for synced mounts** (review H1): the server reads and writes the host folder with its own rights, so a synced mount and `sandbox.sync` are served only to a client whose uid is the server's effective uid; any other gets `POLICY_UNENFORCEABLE`. Sandboxes without mounts are still served to every allowed uid |
 | Copy back (§3.4) | Ignored paths are left alone; nothing about git | **Git's control files are kept on copy back** (review M1): `hooks/`, `config`, `config.worktree` and `commondir` of every `.git` directory stay as they are on the host unless `[sync] allow_git_control_writes = true`. The mirror also refuses a name that the host filesystem resolves to another spelling of an existing entry |
 | Tar extensions (§3.3) | Not mentioned | Refused at the header (review H2): a long-name or long-link entry over the path limit, every pax and GNU sparse entry, more than two extension entries in a row. Every entry counts against the byte limit, ignored or not |
-| `ReadOnly` seal (§3.1, R4) | Open: the command user has `sudo` | `crabd prepare` starts `crabd serve` as a second user (`sandbox_user`, default `1001:1001`) who is not in `sudoers`, in `/`; `crabd seal` refuses a mount the sandbox user could move away (review M2). The provider's command user (`command_user_uid`, default 1000) is refused as a sandbox user unless `allow_command_user = true` (review L1). On a custom image this is not verified (R13) |
+| `ReadOnly` seal (§3.1, R4) | Open: the command user has `sudo` | `crabd prepare` starts `crabd serve` as a second user (`sandbox_user`, default `1001:1001`) who is not in `sudoers`, in `/`; `crabd seal` refuses a mount the sandbox user could move away (review M2). The provider's command user (`command_user_uid`: root in image mode, 1000 in upload mode) is refused as a sandbox user unless `allow_command_user = true` (review L1). On the `base` template image (no `sudo` at all) the seal held live: `EROFS`, no `sudo`, no remount, no `umount` for the sandbox user |
 | `set_ttl` (§5.7) | `extend-timeout` by the difference | The same, and it made the SDK's call **async**: `Sandbox::set_ttl` and `Sandcrab::set_ttl` in `sandcrab-sdk` await the provider's `extend-timeout` before the new TTL counts (`VercelBackend::set_ttl`). A source-level change for Rust SDK callers on every backend (add `.await`); core's `SandboxManager::set_ttl` is still synchronous and does not reach the provider |
 | TypeScript error names (§3.6) | `ConnectionLostError` | Its `code` is **`SANDBOX_CONNECTION_LOST`**, not the wire name `CONNECTION_LOST` (-32110): the SDK already used `CONNECTION_LOST` for the client's own connection to the server (`ConnectionError`). Two classes, two codes |
 | List page size (§5.2) | Not stated | Pages of at most 50: the provider refuses a larger `limit` (found live) |
@@ -322,6 +323,8 @@ image's default user (process tree `sh` ← `sudo` ← `sandbox-init`), and answ
 when the image has none. So step 4 needs `sudo` in the image, usable without a password by the user the
 provider runs commands as (uid 1000 in the managed images: `ubuntu`, or `vercel-sandbox` on the legacy
 runtime). Uploaded files belong to that user. See R4 for what this does to sealed read-only mounts.
+As built (2026-12-03): on a template image the command user is root and there is no `sudo`, so steps 4
+and 6 are sent without `sudo: true` when `command_user_uid` is 0 (the default in image mode).
 
 On any error the backend stops and deletes what it created. Target for a spawn without mounts: under 2 s
 from the region's neighbourhood (the spike measured 0.7 s create and 0.15 to 0.3 s connect).
@@ -362,15 +365,17 @@ The provider boots any OCI image from its own registry, `linux/amd64` only, and 
   against the pin first, as the microVM backends do, onto a managed image. It costs about 2 s per spawn. Never
   chosen automatically.
 
-**Not verified, 2026-12-02 (risk R13).** The push could not be done in `provider-contract`. With the account
-token as the password and the team id as the user name, `docker login vcr.vercel.com` fails: the registry
-answers `404` on `GET /v2/` (a wrong password gets `403`, no credentials `401`). The repository path needs
-the team **slug**, ids are refused (`NAME_INVALID`), and the spike's token may not read the team. The
-documented ways in are the provider's CLI (`vercel vcr login docker`, a 12 h token) and, in CI, an OIDC token
-exchange. Until one of them has pushed an image and a sandbox has booted from it by digest, upload mode on a
-managed image is the only proven way to get `crabd` in, and these stay open: which user a custom image's
-commands run as, whether `WORKDIR` and a non-root `USER` are honoured, and the `image_not_ready` body. A
-missing image is `404 not_found` ("Image not found.") at `/v2` and `/v3`.
+**Verified 2026-12-03 (`template-image`, risk R13 mostly retired).** In `provider-contract` the push failed:
+the account token is not accepted by `docker login vcr.vercel.com` (`404` on `GET /v2/`), and the repository
+path needs the team **slug** (ids are `NAME_INVALID`). With Docker logged in by the provider's CLI
+(`vercel vcr login docker`, a 12 h token), `templates/push-vercel.sh` pushed the `base` template plus `crabd`
+to `vcr.vercel.com/<team-slug>/<project>/sandcrab-base`, and a create with `sandcrab-base@sha256:…` (the bare
+name resolves in the token's project) booted it and reported `<team-slug>/<project>/sandcrab-base@sha256:…`,
+the same digest. On that image commands run as root (no `USER`; with `USER 1000` they run as uid 1000),
+`WORKDIR` is the cwd, `ENV` applies, and there is no `sudo`, so `crabd prepare` and `crabd seal` are sent
+without `sudo: true` there (`command_user_uid` defaults to 0 in image mode). Still open: the `image_not_ready`
+body, never reached (`Preparing` lasted under 20 s for the 75 MB image), and a push from CI by OIDC. A missing
+image is `404 not_found` ("Image not found.") at `/v2` and `/v3`.
 
 ### 5.6 Configuration and credentials
 
@@ -386,7 +391,8 @@ crabd_port = 7070
 max_session_secs = 86400                    # the plan's session limit; caps limits.max_ttl_secs
 default_vcpu = 2
 sandbox_user = "1001:1001"                  # who crabd serve and every tool run as
-command_user_uid = 1000                     # the provider's command user, who has sudo
+# command_user_uid = 0                      # the provider's command user: default 0 in image mode
+                                            # (template images, no sudo), 1000 in upload mode (sudo)
 allow_command_user = false                  # may a sandbox run as that user (review L1)
 # crabd = "upload"                          # development only
 
@@ -436,7 +442,8 @@ What the real API answered on 2026-12-02 (Hobby plan), which the rows above must
 | Delete | `200` with the sandbox; a second delete is `404`. A delete of a running sandbox is accepted and the session is `404` at once, but nothing shows the VM stopped, so destroy keeps stop first |
 | Stopped sandboxes | Stay listed (`status: stopped`) with their name taken until deleted: two from the first spike were still listed a day later. The explicit delete is required |
 | List page size | `limit` above 50 is `400 bad_request` ("`limit` should be <= 50."), without rate limit headers. Found by `e2e-live` on 2026-12-03: the reaper asked for 100 |
-| Image by digest | Create accepts `vercel/sandbox/universal@sha256:…` and reports the same digest (`e2e-live`, 2026-12-03) |
+| Image by digest | Create accepts `vercel/sandbox/universal@sha256:…` and reports the same digest (`e2e-live`, 2026-12-03). A pushed template image by bare name and digest, `sandcrab-base@sha256:…`, is reported team-scoped, `<team-slug>/<project>/sandcrab-base@sha256:…`, same digest (`template-image`, 2026-12-03) |
+| Create time | Four creates of six took 0.9 s as the relay saw them, two took 2.0 and 2.1 s (no pattern found); the session's own `requestedAt` to `startedAt` is about 30 ms (`template-image`, 2026-12-03) |
 
 ## 6. Connection lifecycle
 
@@ -527,7 +534,7 @@ CI on every push also builds the static `crabd` with `--ws` for both musl target
 | # | Risk or gap in the spike | Retired by |
 | --- | --- | --- |
 | R1 | No reconnect was tested; the provider says WebSockets can close | `core-reconnect` (cut-connection proxy), `soak` (real drops) |
-| R2 | No custom image: `crabd` was uploaded each time | **Still open** after `provider-contract` (2026-12-02): the push needs a registry credential the spike did not have, see R13. `template-image` |
+| R2 | No custom image: `crabd` was uploaded each time | **Retired 2026-12-03** by `template-image`: `templates/push-vercel.sh` pushed the `base` template with `crabd`, and the live suite passed in image mode (no upload of `crabd`; the bootstrap upload is under 1 KB) |
 | R3 | Snapshots, drives and persistent sandboxes untested | Out of scope; create always sends `persistent: false` |
 | R4 | Root without `sudo` in the image: does the provider's `sudo: true` work on an image that has no `sudo`? | **Answered 2026-12-02: no.** `sudo: true` runs the image's `sudo` as the provider's command user; without the binary it is `400 executable_not_found` (shown on a managed image with `sudo` moved away; a custom image was not booted, R13). So the image must keep `sudo` for that user, and that user can then undo a seal. Smallest fix, for `guest-sync` and `template-image` to settle: `crabd prepare` starts `crabd serve` as a second user that is not in `sudoers`, so tools and processes never run as the user that has `sudo` |
 | R5 | Load: quotas, allocation ramp, cost | `soak` |
@@ -538,7 +545,7 @@ CI on every push also builds the static `crabd` with `--ws` for both musl target
 | R10 | REST paths: `/v2` is documented, a `/v3` create exists | **Answered 2026-12-02** (§5.2): fixtures recorded; create at `/v3`, the rest at `/v2`, as the provider's SDK does. Paths live in one file |
 | R11 | A server restart ends thousands of runs | Open question 5 |
 | R12 | `crabd` grows with the WebSocket code | `guest-ws` size budget in CI |
-| R13 | Registry push and custom image boot are unproven (found by `provider-contract`): the account token is not accepted by `docker login`, the path needs the team slug, and no custom image has been booted. Unknown with it: the command user of a custom image, `USER` and `WORKDIR`, time to `Ready`, the `image_not_ready` body | `template-image`, with the provider's CLI login or an OIDC exchange, and a token that may read the team. Until then only `crabd = "upload"` is proven |
+| R13 | Registry push and custom image boot are unproven (found by `provider-contract`): the account token is not accepted by `docker login`, the path needs the team slug, and no custom image has been booted. Unknown with it: the command user of a custom image, `USER` and `WORKDIR`, time to `Ready`, the `image_not_ready` body | **Mostly retired 2026-12-03** by `template-image`, with Docker logged in by the provider's CLI (`vercel vcr login docker`, 12 h): path `vcr.vercel.com/<team-slug>/<project>/<name>`; create accepts the image by digest (bare name or team-scoped) and reports it team-scoped with the same digest; commands run as the image's `USER`, root without one (`USER 1000` gave uid 1000); `WORKDIR` is the session's cwd and `ENV` is applied; no `sudo` in the template images, so prepare and seal run without `sudo: true` (fixed). `base` showed `Preparing` 5 s after its push; creates 20 s and 4 s after a push were accepted. **Still open**: the `image_not_ready` body (never reached), and the CI route (OIDC exchange) for a push |
 | R14 | No `429` and no `402` body was recorded; `Retry-After` on `429` is known only from the provider's SDK source | `vercel-client` treats both headers as optional and falls back to `x-ratelimit-reset`; `soak` records a real `429` |
 | R15 | The command API's stream gives output only with `logs: true`, and a detached command's output only through a second call. A bootstrap command that fails silently would be invisible | `vercel-backend` sends `wait: true, logs: true` and puts the output in the error |
 
@@ -573,17 +580,17 @@ or a named risk of §11.
 | WebSocket message size | **Verified 2026-12-02.** 32 MiB in one message passes unchanged; no limit found |
 | WebSocket at session end | **Verified 2026-12-02.** TCP FIN without a close frame at the timeout; afterwards the port URL answers `502`, then `410`. §4 |
 | Does `sudo: true` need `sudo` in the image | **Verified 2026-12-02: yes.** It executes the image's `sudo`; without it `400 executable_not_found`. R4 |
-| Which user a custom image's commands run as | **Risk R13.** No custom image could be pushed. Managed images: uid 1000 (`ubuntu`; `vercel-sandbox` on the legacy runtime), with `sudo` without a password |
+| Which user a custom image's commands run as | **Verified 2026-12-03.** The image's `USER`: root on the `base` template image (no `USER`), uid 1000 on the same image with `USER 1000:1000`; `WORKDIR` becomes the cwd of the session and of commands, `ENV` is applied. Managed images: uid 1000 (`ubuntu`; `vercel-sandbox` on the legacy runtime), with `sudo` without a password |
 | File write: body size | **Verified 2026-12-02.** A 64 MiB `tar.gz` was accepted in 10 s; no limit found (the bootstrap upload is 2.6 MB with `crabd`) |
 | File write: extraction | **Verified 2026-12-02.** GNU `tar` in the guest, into the existing directory named by `x-cwd` (the session's cwd when absent; `400` when it does not exist). File modes (`0600`, `0755`) and symlinks are kept; files end up owned by the command user. An entry with `..` is refused whole (`400`, `tar`'s stderr in `error.stderr`), as is a body that is not gzip |
 | Error body for `429`, and `Retry-After` | **Risk R14.** Not recorded. Every answer carries `x-ratelimit-limit`, `-remaining`, `-reset`; `Retry-After` is read by the provider's SDK on `429` |
 | Error body for `402` | **Risk R14.** Not reachable without spending. Plan limits that were reachable answer `400` (§5.7) |
-| Error body for `image_not_ready` | **Risk R13.** Not reachable without a pushed image. A missing image is `404 not_found` |
+| Error body for `image_not_ready` | **Risk R13.** Not reached: creates 20 s and 4 s after a push were accepted. The documentation names the code; a missing image is `404 not_found` |
 | Error body in general, `403`, `404` | **Verified 2026-12-02.** `{"error":{"code","message",…}}`. Invalid or missing token is `403 forbidden` (`invalidToken` / `missingToken`), not `401`. Unknown session, sandbox or command is `404 not_found` |
 | Does a stopped non-persistent sandbox leave metadata | **Verified 2026-12-02: yes.** It stays listed as `stopped` and keeps its name until deleted, for at least a day. After the delete, list and status no longer know it |
 | `/v2` or `/v3` | **Verified 2026-12-02.** Create answers on both (and on `/v1`, `/v4`) with the same body; they differ in the default image. The provider's SDK 5.1.0 creates at `/v3` and calls everything else at `/v2`; the backend does the same. Which the provider keeps longest is its decision: paths stay in one file (R10) |
 | `allow-all` with denied CIDRs | **Verified 2026-12-02.** Refused in that form (`400`); the same effect is `{"allow":["*"],"subnets":{"deny":[…]}}`, stored as `custom`, at create or on a running session. §7 |
-| Push to the registry without the provider's CLI | **Risk R13.** Not with the account token: `docker login` gets `404`. The documented route without the CLI is an OIDC token exchange from a CI provider, with the team id as the user name; not tried |
+| Push to the registry | **Verified 2026-12-03** with plain `docker push` after `vercel vcr login docker` (a 12 h token in Docker's credential store), to `vcr.vercel.com/<team-slug>/<project>/<name>`. Without the provider's CLI: **risk R13**, the account token is not accepted by `docker login` (`404`); the documented route is an OIDC token exchange from a CI provider, not tried |
 
 ## 13. Per flow step
 

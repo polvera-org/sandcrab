@@ -358,9 +358,10 @@ What else differs from a local backend:
   file is ever written as the sandbox user. Without `user` a sandbox runs as
   `[vercel] sandbox_user` (default `1001:1001`); a `user` needs no `allow_sandbox_uids`
   range. Uid or gid 0 still needs `allow_root_user`. The uid the provider runs commands as
-  (`[vercel] command_user_uid`, default `1000`) is refused with `POLICY_UNENFORCEABLE`, as a
-  `user` and as `sandbox_user`: it has password-less `sudo`, so tools would be root in the
-  sandbox and could undo the seal of a read-only mount. `[vercel] allow_command_user = true`
+  (`[vercel] command_user_uid`: by default root in image mode, `1000` in upload mode) is
+  refused with `POLICY_UNENFORCEABLE`, as a `user` and as `sandbox_user`: it is root or has
+  password-less `sudo`, so tools would be root in the sandbox and could undo the seal of a
+  read-only mount. `[vercel] allow_command_user = true`
   allows it.
 - **Not served.** Forwards (`POLICY_UNENFORCEABLE`), `resources` the provider does not offer
   (`vcpu` 1 or an even number, 2048 MiB per vCPU), and the self-test: it needs forwards, so

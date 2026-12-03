@@ -35,6 +35,7 @@ One JSON file per exchange:
 | `<PORT_HOST>`, `<PORT_SUBDOMAIN>` | Host name and subdomain of a port URL |
 | `cmd_<ID>` | A command id |
 | `sha256:<DIGEST>` | An image digest |
+| `<TEAM_SLUG>`, `<PROJECT_SLUG>` | The team slug and project name in a team-scoped image reference |
 | `<OPAQUE>` | Any other opaque value (the list cursor) |
 
 `sc-contract-…` names and `sbx_doesnotexist` are made up by the spike and are not secrets.
@@ -49,12 +50,13 @@ nothing for this directory. It also reads this file, which is why the patterns a
 | Files | What |
 | --- | --- |
 | `create_v2_deny_all`, `create_v3_no_image`, `create_v3_image_custom_policy` | Create at `/v2` without an image (legacy runtime), at `/v3` without one (managed Ubuntu image) and at `/v3` with a managed image and the policy "all but link-local" |
+| `create_v3_template_image_by_digest` | Create at `/v3` from the `base` template image that `templates/push-vercel.sh` pushed, by digest with the bare repository name; the answer reports it team-scoped (recorded 2026-12-03 by the live e2e in image mode) |
 | `create_*_err_*` | Refusals of create: missing project, unknown field, timeout, vCPUs, tags, plan limit, name taken, image not found |
 | `auth_err_403_*` | Invalid and missing token: `403`, not `401` |
 | `session_get_*`, `sandbox_get_*` | Status by session id and by name: running, stopped on request, stopped by timeout, not found |
 | `list_*` | Listing by name prefix (needs `sortBy=name`), by tag, by cursor; a stopped sandbox still listed; a `limit` above 50 refused (recorded 2026-12-03 by the live e2e) |
 | `fs_mkdir`, `fs_write*` | File write (`tar.gz`, `x-cwd`), its refusals, a 64 MiB body |
-| `cmd_*` | Command with `wait` and `logs` (stream), detached, status, logs, `sudo`, refusals |
+| `cmd_*` | Command with `wait` and `logs` (stream), detached, status, logs, `sudo`, refusals. `cmd_*_template_image`: on that template image, commands run as root in its `WORKDIR` and there is no `sudo`; `crabd prepare` without `sudo: true` (2026-12-03) |
 | `policy_*` | Network policy changed on a running session, every form tried |
 | `extend_timeout*`, `stop*`, `delete*` | TTL change, stop (twice), delete (twice), delete of a running sandbox |
 

@@ -1,0 +1,66 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v2/sandboxes/sessions/<SESSION_ID>/cmd?teamId=<TEAM_ID>",
+    "headers": {
+      "authorization": "<AUTHORIZATION>",
+      "content-type": "application/json"
+    },
+    "body": {
+      "args": [
+        "prepare",
+        "--config",
+        "/tmp/sandcrab-boot/prepare.json"
+      ],
+      "command": "/opt/sandcrab/crabd",
+      "logs": true,
+      "wait": true
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/x-ndjson",
+      "x-ratelimit-limit": "1000",
+      "x-ratelimit-remaining": "<varies>",
+      "x-ratelimit-reset": "<varies>"
+    },
+    "body": [
+      {
+        "command": {
+          "id": "cmd_<ID>",
+          "name": "/opt/sandcrab/crabd",
+          "args": [
+            "prepare",
+            "--config",
+            "/tmp/sandcrab-boot/prepare.json"
+          ],
+          "cwd": "/workspace",
+          "sessionId": "<SESSION_ID>",
+          "startedAt": 1796300197713,
+          "exitCode": null
+        }
+      },
+      {
+        "data": "{\"serve_pid\":13,\"uid\":1001,\"gid\":1001}\n",
+        "stream": "stdout"
+      },
+      {
+        "command": {
+          "id": "cmd_<ID>",
+          "name": "/opt/sandcrab/crabd",
+          "args": [
+            "prepare",
+            "--config",
+            "/tmp/sandcrab-boot/prepare.json"
+          ],
+          "cwd": "/workspace",
+          "sessionId": "<SESSION_ID>",
+          "startedAt": 1796300197713,
+          "exitCode": 0,
+          "durationMs": 25
+        }
+      }
+    ]
+  }
+}

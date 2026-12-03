@@ -159,13 +159,12 @@ For the whole branch. Each item is built; none has been shown to work in the way
 
 **At the provider**
 
-- **Image mode** (`crabd = "image"`, the config default). No image was pushed to the provider's
-  registry or booted from it (risk R13; flow step `template-image`, which needs a credential
-  that can push). With it: the command user of a custom image, whether the default sandbox user
-  has no `sudo` there (review L1), `USER` and `WORKDIR`, the time until an image is ready, the
-  `image_not_ready` answer.
-- **The spawn target of 2 s.** 5.8 to 8.2 s in upload mode through a relay. No run without the
-  relay, none in image mode (flow step `e2e-live` stays open).
+- **Image mode** (`crabd = "image"`, the config default): verified after this report, on
+  2026-12-03 in flow step `template-image`, with the `base` template only
+  ([ci.md](../ci.md#live-vercel-e2e-e2e-vercelyml)). Still not seen: the `image_not_ready`
+  answer, the other templates as images.
+- **The spawn target of 2 s.** 5.8 to 8.2 s in upload mode, 2.6 to 3.8 s in image mode, both
+  through a relay. No run without the relay (flow step `e2e-live` stays open).
 - **The soak** (flow step `soak`, deferred): more than a few sandboxes at once, a sandbox or a
   connection older than a few minutes through Sandcrab, a connection idle for 2 h, forced
   network drops, a long process across a drop, a create burst into the quota, a mass destroy

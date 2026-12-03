@@ -711,20 +711,24 @@ async fn a_crabd_that_fails_its_pin_is_never_uploaded() {
         "nothing was sent to the provider"
     );
 
-    // Image mode is supported and unexercised against the real provider (risk R13): here
-    // the image carries crabd, nothing is uploaded but the token and the config.
+    // Image mode: the image carries crabd, nothing is uploaded but the token and the config.
+    // As on the real provider with a template image (2026-12-03, R13): commands run as root
+    // and the image has no `sudo`, so `crabd prepare` is sent without `sudo: true`.
     let env = Env::start_with(|s| {
         s.config.crabd = CrabdDelivery::Image;
         s.config.crabd_path = None;
         s.config.crabd_sha256 = None;
-        s.guest = s.guest.clone().with_crabd_in_image();
+        s.guest = s.guest.clone().with_crabd_in_image().with_root_commands();
     })
     .await;
+    env.fake.set_has_sudo(false);
     let sb = env.mgr.spawn(env.config()).await.unwrap();
     let name = env.name(&sb);
-    assert_eq!(
-        env.fake.sandbox(&name).unwrap().commands[0].command,
-        "/opt/sandcrab/crabd"
+    let prepare = &env.fake.sandbox(&name).unwrap().commands[0];
+    assert_eq!(prepare.command, "/opt/sandcrab/crabd");
+    assert!(
+        !prepare.sudo,
+        "no sudo on an image whose commands run as root"
     );
     assert!(
         !env.guest
