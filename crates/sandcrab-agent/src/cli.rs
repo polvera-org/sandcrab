@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use sandcrab_sdk::{MountMode, NetworkPolicy, WorkspaceMount};
 
 use crate::llm::provider::{ProviderArg, parse_provider};
@@ -289,6 +289,15 @@ pub fn host_workspace_name(dir: &Path) -> String {
     format!("host-{slug}").chars().take(56).collect()
 }
 
+/// Template used when none is given (and none is stored with a resumed session).
+pub const DEFAULT_TEMPLATE: &str = "ts-dev";
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum Command {
+    /// List stored sessions (id, last activity, turns, directory, mounts), newest first.
+    Sessions,
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "crabagent",
@@ -297,7 +306,9 @@ pub fn host_workspace_name(dir: &Path) -> String {
     long_about = "Minimal coding agent: Claude working inside a Sandcrab sandbox.\n\n\
         One ephemeral sandbox per session; persistent workspaces survive across sessions. \
         Without -p: interactive REPL (/exit, /reset, /ports, /cost, /help). \
-        With -p: run one task to completion (exit 0 = done, 1 = not done, 130 = Ctrl-C).",
+        With -p: run one task to completion (exit 0 = done, 1 = not done, 130 = Ctrl-C). \
+        Every session is saved: --continue or --resume <id> picks one up again in a new \
+        sandbox with the same mounts; `crabagent sessions` lists them.",
     after_help = "Example (landing page):\n  crabagent --workspace landing --template ts-dev \
         --mount-host docs/site:/kit:ro --network unrestricted --port 5173 \
         --backend docker\n\n\
@@ -307,25 +318,30 @@ pub fn host_workspace_name(dir: &Path) -> String {
         Work on host directories (mounted at /work/<name>; the first --rw is the working \
         directory):\n  crabagent --backend libkrun --rw ~/code/app --rw ~/code/lib \
         --ro ~/code/design-system\n\n\
+        Pick up the last session of this directory (or of these mounts):\n  \
+        crabagent --backend libkrun --continue\n\n\
         Model provider: --provider, else CRABAGENT_PROVIDER, else the one of ANTHROPIC_API_KEY / \
         OPENCODE_API_KEY / OPENROUTER_API_KEY that is set (more than one: an error, name the \
         provider). Base URL, key variable and model each: the flag, else its CRABAGENT_* \
         variable, else the provider's default. Variables are read from the environment, then \
         a .env file (cwd up to the repo root).\n\n\
         One OpenCode Console key:\n  OPENCODE_API_KEY=... crabagent --provider opencode \
-        --backend docker\n\
+        --model <id> --backend docker\n\
         Any OpenAI-compatible server:\n  crabagent --provider openai-compatible --base-url \
         http://127.0.0.1:11434/v1 --model <id> --backend docker"
 )]
 pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
     /// Persistent workspace mounted read-write at --cwd (default /workspace); created if
     /// missing.
     #[arg(long, short = 'w')]
     pub workspace: Option<String>,
 
-    /// Sandbox template.
-    #[arg(long, short = 't', default_value = "ts-dev")]
-    pub template: String,
+    /// Sandbox template (default: ts-dev; with --resume / --continue, the session's).
+    #[arg(long, short = 't')]
+    pub template: Option<String>,
 
     /// Mount an existing workspace: `<workspace>:<guest_path>[:rw|ro]`. Repeatable.
     #[arg(long = "mount", short = 'm', value_parser = parse_mount)]
@@ -375,7 +391,7 @@ pub struct Cli {
     pub allow_insecure: bool,
 
     /// Sandcrab state root. Default: $SANDCRAB_HOME, else ~/.sandcrab.
-    #[arg(long, env = "SANDCRAB_HOME")]
+    #[arg(long, env = "SANDCRAB_HOME", global = true)]
     pub state_dir: Option<PathBuf>,
 
     /// Template directory; repeatable, first wins. Default: ./templates, then
@@ -404,20 +420,22 @@ pub struct Cli {
     #[arg(long, value_name = "VAR")]
     pub api_key_env: Option<String>,
 
-    /// Model id. Default: claude-sonnet-5-5 (anthropic, opencode); none for
-    /// openai-compatible and openrouter.
+    /// Model id. Default: claude-sonnet-5-5 for anthropic; required for every other
+    /// provider.
     #[arg(long, env = "CRABAGENT_MODEL")]
     pub model: Option<String>,
 
     /// OpenAI-compatible providers: send the model's reasoning back with its earlier
-    /// messages (some servers need it, some reject it). Also CRABAGENT_ECHO_REASONING.
-    #[arg(long)]
-    pub echo_reasoning: bool,
+    /// messages (some servers need it, some reject it). `--echo-reasoning` or
+    /// `--echo-reasoning=false`. Also CRABAGENT_ECHO_REASONING. Default: on for openrouter.
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub echo_reasoning: Option<bool>,
 
-    /// OpenAI-compatible providers: send `cache_control` breakpoints (for servers that
-    /// route to models with explicit prompt caching). Also CRABAGENT_CACHE_CONTROL.
-    #[arg(long)]
-    pub cache_control: bool,
+    /// OpenAI-compatible providers: send `cache_control` breakpoints. `--cache-control` or
+    /// `--cache-control=false`. Also CRABAGENT_CACHE_CONTROL. Default: on for openrouter
+    /// with an `anthropic/` model.
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub cache_control: Option<bool>,
 
     /// Effort (output_config.effort). Default: the model's default.
     #[arg(long, env = "CRABAGENT_EFFORT", value_parser = ["low", "medium", "high", "xhigh", "max"])]
@@ -436,9 +454,20 @@ pub struct Cli {
     #[arg(long)]
     pub no_fallback: bool,
 
-    /// Transcript path (JSONL). Default: <state root>/transcripts/<session>.jsonl.
+    /// Resume the stored session ID in a new sandbox with the mounts it was started with
+    /// (`crabagent sessions` lists ids).
+    #[arg(long, value_name = "ID", conflicts_with = "continue_last")]
+    pub resume: Option<String>,
+
+    /// Resume the most recent session: the one with the mounts given on this command
+    /// line, or, when none are given, the one started from the current directory.
+    #[arg(long = "continue")]
+    pub continue_last: bool,
+
+    /// With --resume / --continue: use the mounts of this command line although they
+    /// differ from the session's (without it, that is an error).
     #[arg(long)]
-    pub transcript: Option<PathBuf>,
+    pub override_mounts: bool,
 
     /// Run one task and exit (`-` reads it from stdin). Without it: interactive REPL.
     #[arg(long, short = 'p')]
@@ -673,11 +702,45 @@ mod tests {
         assert_eq!(c.base_url.as_deref(), Some("http://127.0.0.1:11434/v1"));
         assert_eq!(c.api_key_env.as_deref(), Some("MY_KEY"));
         assert_eq!(c.max_tokens, Some(4096));
-        assert!(c.echo_reasoning && !c.cache_control);
+        assert_eq!((c.echo_reasoning, c.cache_control), (Some(true), None));
+        let c = Cli::try_parse_from([
+            "crabagent",
+            "--cache-control=false",
+            "--echo-reasoning=false",
+            "-p",
+            "go",
+        ])
+        .unwrap();
+        assert_eq!(
+            (c.echo_reasoning, c.cache_control),
+            (Some(false), Some(false))
+        );
+        assert_eq!(c.prompt.as_deref(), Some("go"));
         for p in ["anthropic", "opencode", "openrouter"] {
             assert!(Cli::try_parse_from(["crabagent", "--provider", p]).is_ok());
         }
         assert!(Cli::try_parse_from(["crabagent", "--provider", "bedrock"]).is_err());
+    }
+
+    #[test]
+    fn resume_flags_and_the_sessions_command() {
+        let c = Cli::try_parse_from(["crabagent", "--resume", "20261202-101500-ab12cd"]).unwrap();
+        assert_eq!(c.resume.as_deref(), Some("20261202-101500-ab12cd"));
+        assert!(!c.continue_last && !c.override_mounts);
+        assert_eq!(c.template, None, "no default: a resume uses the stored one");
+        let c = Cli::try_parse_from(["crabagent", "--continue", "--rw", "a", "--override-mounts"])
+            .unwrap();
+        assert!(c.continue_last && c.override_mounts && c.resume.is_none());
+        assert!(Cli::try_parse_from(["crabagent", "--continue", "--resume", "x"]).is_err());
+
+        let c = Cli::try_parse_from(["crabagent", "sessions"]).unwrap();
+        assert_eq!(c.command, Some(Command::Sessions));
+        let c = Cli::try_parse_from(["crabagent", "sessions", "--state-dir", "/s"]).unwrap();
+        assert_eq!(c.state_dir, Some(PathBuf::from("/s")));
+        // A task that happens to be the word is still a task.
+        let c = Cli::try_parse_from(["crabagent", "-p", "sessions"]).unwrap();
+        assert_eq!(c.command, None);
+        assert_eq!(c.prompt.as_deref(), Some("sessions"));
     }
 
     #[test]
@@ -711,7 +774,8 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(cli.workspace.as_deref(), Some("landing"));
-        assert_eq!(cli.template, "ts-dev");
+        assert_eq!(cli.template.as_deref(), Some("ts-dev"));
+        assert_eq!(cli.command, None);
         assert_eq!(cli.mount_hosts.len(), 1);
         assert_eq!(cli.network, Some(NetworkPolicy::Unrestricted));
         assert_eq!(cli.ports, [5173]);
@@ -737,8 +801,6 @@ mod tests {
             "claude-opus-5-5",
             "--effort",
             "high",
-            "--transcript",
-            "/tmp/t.jsonl",
             "-e",
             "A=1",
             "--cwd",

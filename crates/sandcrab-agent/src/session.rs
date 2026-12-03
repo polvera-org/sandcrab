@@ -1,5 +1,6 @@
-//! The `crabagent` front end: resolve workspaces, start the sandbox and the session engine,
-//! render the engine's events in a REPL or for a one-shot task, tear everything down.
+//! The `crabagent` front end: resolve workspaces (or a stored session to resume), start the
+//! sandbox and the session engine, render the engine's events in a REPL or for a one-shot
+//! task, tear everything down.
 //!
 //! The conversation lives in [`crate::engine`]; this module only sends it operations and
 //! prints its events.
@@ -15,21 +16,24 @@ use sandcrab_sdk::{
     BackendCapabilities, MountMode, SandboxConfig, SandboxError, Sandcrab, WorkspaceBacking,
     WorkspaceClient, WorkspaceMount, WorkspaceRef,
 };
-use serde_json::json;
 
-use crate::cli::{Cli, HostMount, host_workspace_name, truthy};
+use crate::cli::{Cli, Command, DEFAULT_TEMPLATE, HostMount, host_workspace_name, truthy};
 use crate::cost::UsageTotals;
 use crate::engine::timing::{human_us, us};
 use crate::engine::{
     self, EngineConfig, EngineHandle, Event, EventKind, Events, ExecutorInfo, SandboxExecutor,
     ToolExecutor as _, TurnOutcome,
 };
+use crate::instructions;
 use crate::interrupt::Interrupt;
 use crate::llm::LlmClient;
 use crate::llm::provider::{self, ClientOptions, ProviderRequest};
 use crate::prompt::{MountInfo, PromptContext, system_prompt};
+use crate::store::{
+    self, LoadedSession, MountSource, MountSpec, Record, SessionHeader, SessionSpec,
+    SessionSummary, SessionWriter,
+};
 use crate::tools::anthropic_tools;
-use crate::transcript::{self, Transcript};
 use crate::ui::Ui;
 
 /// Deprecated, no-op docker opt-in (warned about, otherwise ignored) kept for one release.
@@ -124,10 +128,27 @@ pub fn find_dotenv(start: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Which stored session to resume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeTarget {
+    /// `--resume <id>`.
+    Id(String),
+    /// `--continue`: the most recent session with the mounts asked for, or, when none are
+    /// asked for, the most recent one started from [`SessionOptions::dir`].
+    Latest,
+}
+
+/// What the model is told with the first prompt after a resume.
+pub const RESUME_NOTE: &str = "[This session was resumed in a new sandbox. Processes started \
+    earlier are gone, and so is everything outside the mounts ($HOME, /tmp, packages installed \
+    system-wide). The mounted directories are as they were left, unless they were changed from \
+    outside in the meantime: look before you rely on what you remember.]";
+
 /// Everything a session needs besides the backend and the model.
 #[derive(Debug, Clone, Default)]
 pub struct SessionOptions {
     pub workspace: Option<String>,
+    /// Empty: [`DEFAULT_TEMPLATE`], or the stored session's on a resume.
     pub template: String,
     pub mounts: Vec<WorkspaceMount>,
     pub host_mounts: Vec<HostMount>,
@@ -136,7 +157,13 @@ pub struct SessionOptions {
     pub ports: Vec<u16>,
     pub env: Vec<(String, String)>,
     pub max_turns: u32,
-    pub transcript: Option<PathBuf>,
+    /// Continue a stored session instead of starting a new one.
+    pub resume: Option<ResumeTarget>,
+    /// On a resume: accept mounts that differ from the stored ones.
+    pub override_mounts: bool,
+    /// Host directory the command was started from (stored with the session; what
+    /// `--continue` without mounts matches on).
+    pub dir: PathBuf,
     /// One-shot task; `None` = REPL.
     pub prompt: Option<String>,
     /// One-shot only: seconds to keep the sandbox up after the task (0 = destroy at once).
@@ -154,9 +181,17 @@ impl SessionOptions {
     /// Fails when a `--rw` / `--ro` directory is missing or two of them share a guest path.
     pub fn from_cli(cli: &Cli) -> anyhow::Result<Self> {
         let host_mounts = cli.host_mounts().map_err(anyhow::Error::msg)?;
+        let resume = match (&cli.resume, cli.continue_last) {
+            (Some(id), _) => Some(ResumeTarget::Id(id.clone())),
+            (None, true) => Some(ResumeTarget::Latest),
+            (None, false) => None,
+        };
+        if cli.override_mounts && resume.is_none() {
+            bail!("--override-mounts only applies to --resume / --continue");
+        }
         Ok(Self {
             workspace: cli.workspace.clone(),
-            template: cli.template.clone(),
+            template: cli.template.clone().unwrap_or_default(),
             mounts: cli.mounts.clone(),
             host_mounts,
             cwd: cli.cwd.clone(),
@@ -164,7 +199,11 @@ impl SessionOptions {
             ports: cli.ports.clone(),
             env: cli.env.clone(),
             max_turns: cli.max_turns,
-            transcript: cli.transcript.clone(),
+            resume,
+            override_mounts: cli.override_mounts,
+            dir: std::env::current_dir()
+                .and_then(std::fs::canonicalize)
+                .unwrap_or_default(),
             prompt: cli.prompt.clone(),
             keep_alive_secs: cli.keep_alive,
             ssh_host: None,
@@ -180,7 +219,11 @@ impl SessionOptions {
 pub struct SessionReport {
     pub exit_code: u8,
     pub outcome: Option<TurnOutcome>,
-    pub transcript: Option<PathBuf>,
+    /// The session id (`--resume <id>` continues it).
+    pub session_id: String,
+    /// The session's journal, when it was saved.
+    pub journal: Option<PathBuf>,
+    /// Usage of the whole session, earlier runs of a resumed one included.
     pub usage_summary: String,
     pub sandbox_id: String,
 }
@@ -279,6 +322,206 @@ pub fn check_guest_paths(mounts: &[(PathBuf, String)]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The mounts `opts` asks for, in the form they are stored with a session. Host directories
+/// are canonical (absolute when they no longer exist).
+#[must_use]
+pub fn mount_specs(opts: &SessionOptions) -> Vec<MountSpec> {
+    let mut out = Vec::new();
+    if let Some(name) = &opts.workspace {
+        out.push(MountSpec {
+            source: MountSource::Primary {
+                workspace: name.clone(),
+            },
+            guest: PathBuf::from(opts.cwd.as_deref().unwrap_or(DEFAULT_GUEST_WORKSPACE)),
+            read_only: false,
+        });
+    }
+    for m in &opts.mounts {
+        out.push(MountSpec {
+            source: MountSource::Workspace {
+                workspace: m.workspace.to_string(),
+            },
+            guest: m.guest_path.clone(),
+            read_only: m.mode == MountMode::ReadOnly,
+        });
+    }
+    for h in &opts.host_mounts {
+        let host = std::fs::canonicalize(&h.host)
+            .or_else(|_| std::path::absolute(&h.host))
+            .unwrap_or_else(|_| h.host.clone());
+        out.push(MountSpec {
+            source: MountSource::Host { host },
+            guest: h.guest.clone(),
+            read_only: h.mode == MountMode::ReadOnly,
+        });
+    }
+    out
+}
+
+fn mount_list(mounts: &[MountSpec]) -> String {
+    if mounts.is_empty() {
+        return "    (none)".into();
+    }
+    mounts
+        .iter()
+        .map(|m| format!("    {m}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Find the session `opts.resume` names and point `opts` at it: what the command line
+/// left open (mounts, template, network, working directory, ports) comes from the stored
+/// session. `None` when no resume was asked for.
+///
+/// Refused: mounts on the command line that differ from the stored ones (unless
+/// `override_mounts`), and a mounted host directory that no longer exists.
+pub fn resolve_resume(
+    sessions: &Path,
+    opts: &mut SessionOptions,
+) -> anyhow::Result<Option<LoadedSession>> {
+    let Some(target) = opts.resume.clone() else {
+        return Ok(None);
+    };
+    let asked = mount_specs(opts);
+    let loaded = match target {
+        ResumeTarget::Id(id) => store::load_id(sessions, &id)?,
+        ResumeTarget::Latest => {
+            let all = store::list(sessions)?;
+            let found = all.iter().find(|s| {
+                if asked.is_empty() {
+                    !opts.dir.as_os_str().is_empty() && s.spec.dir == opts.dir
+                } else {
+                    store::same_mounts(&s.spec.mounts, &asked)
+                }
+            });
+            let Some(found) = found else {
+                let which = if asked.is_empty() {
+                    format!("was started from {}", opts.dir.display())
+                } else {
+                    "has the mounts of this command line".to_owned()
+                };
+                bail!(
+                    "--continue: no stored session {which} (`crabagent sessions` lists them, \
+                     --resume <id> picks one)"
+                );
+            };
+            store::load_id(sessions, &found.id)?
+        }
+    };
+    let (id, spec) = (&loaded.header.id, &loaded.spec);
+    if asked.is_empty() {
+        opts.workspace = None;
+        for m in &spec.mounts {
+            let mode = if m.read_only {
+                MountMode::ReadOnly
+            } else {
+                MountMode::ReadWrite
+            };
+            match &m.source {
+                MountSource::Primary { workspace } => opts.workspace = Some(workspace.clone()),
+                MountSource::Workspace { workspace } => opts.mounts.push(WorkspaceMount {
+                    workspace: WorkspaceRef::parse(workspace),
+                    guest_path: m.guest.clone(),
+                    mode,
+                }),
+                MountSource::Host { host } => opts.host_mounts.push(HostMount {
+                    host: host.clone(),
+                    guest: m.guest.clone(),
+                    mode,
+                }),
+            }
+        }
+    }
+    if opts.template.is_empty() {
+        opts.template.clone_from(&spec.template);
+    }
+    if opts.network.is_none() {
+        opts.network = spec.network.as_deref().and_then(|n| n.parse().ok());
+    }
+    if opts.cwd.is_none() {
+        opts.cwd.clone_from(&spec.cwd);
+    }
+    if opts.ports.is_empty() {
+        opts.ports.clone_from(&spec.ports);
+    }
+    let now = mount_specs(opts);
+    if !store::same_mounts(&now, &spec.mounts) && !opts.override_mounts {
+        bail!(
+            "session {id} was started with other mounts than this command line asks for.\n  \
+             stored:\n{}\n  asked for:\n{}\nLeave the mount flags out to use the stored ones, \
+             or pass --override-mounts to resume with the ones given here",
+            mount_list(&spec.mounts),
+            mount_list(&now)
+        );
+    }
+    for m in &now {
+        if let MountSource::Host { host } = &m.source
+            && !host.is_dir()
+        {
+            bail!(
+                "session {id}: the directory mounted at {} no longer exists: {}. Put it back, \
+                 or resume with the mounts you want and --override-mounts",
+                m.guest.display(),
+                host.display()
+            );
+        }
+    }
+    Ok(Some(loaded))
+}
+
+/// A resumed session's workspaces must still be there: `-w` would otherwise quietly create
+/// an empty one in place of the one the conversation is about.
+fn check_resumed_workspaces(
+    ws: &WorkspaceClient,
+    id: &str,
+    mounts: &[MountSpec],
+) -> anyhow::Result<()> {
+    for m in mounts {
+        let (MountSource::Primary { workspace } | MountSource::Workspace { workspace }) = &m.source
+        else {
+            continue;
+        };
+        match ws.get(WorkspaceRef::parse(workspace)) {
+            Ok(_) => {}
+            Err(SandboxError::NotFound { .. }) => bail!(
+                "session {id}: workspace `{workspace}` (mounted at {}) no longer exists. Resume \
+                 with the mounts you want and --override-mounts",
+                m.guest.display()
+            ),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// `crabagent sessions`: one block per stored session, most recently active first.
+#[must_use]
+pub fn format_sessions(all: &[SessionSummary]) -> String {
+    let mut out = String::new();
+    for s in all {
+        let when = chrono::DateTime::parse_from_rfc3339(&s.last_active).map_or_else(
+            |_| s.last_active.clone(),
+            |t| {
+                t.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            },
+        );
+        out.push_str(&format!(
+            "{}  {when}  {} turn{}  {}  {}\n",
+            s.id,
+            s.turns,
+            if s.turns == 1 { "" } else { "s" },
+            s.spec.template,
+            s.spec.dir.display()
+        ));
+        for m in &s.spec.mounts {
+            out.push_str(&format!("    {m}\n"));
+        }
+    }
+    out
+}
+
 fn spawn_error(template: &str, message: &str) -> anyhow::Error {
     anyhow::anyhow!("spawning a `{template}` sandbox: {message}")
 }
@@ -292,7 +535,7 @@ fn spawn_error(template: &str, message: &str) -> anyhow::Error {
 pub async fn run_session(
     sc: &Sandcrab,
     llm: Arc<dyn LlmClient>,
-    opts: SessionOptions,
+    mut opts: SessionOptions,
     intr: &Interrupt,
 ) -> anyhow::Result<SessionReport> {
     let mut ui = if opts.quiet {
@@ -302,6 +545,55 @@ pub async fn run_session(
     };
     ui.timings = opts.timings;
     let ws = sc.workspaces();
+
+    // 0. A stored session to continue: it says which mounts this run has. Its journal is
+    // opened (and locked) before anything is spawned.
+    let sessions = store::sessions_dir(sc.state_dir());
+    let resumed = match resolve_resume(&sessions, &mut opts)? {
+        Some(loaded) => {
+            let id = loaded.header.id.clone();
+            check_resumed_workspaces(&ws, &id, &mount_specs(&opts))?;
+            let writer = SessionWriter::resume(&loaded.path, loaded.valid_len)?;
+            ui.info(&format!(
+                "resuming session {id}: {} turn(s), {} message(s)",
+                loaded.turns,
+                loaded.messages.len()
+            ));
+            if loaded.truncated {
+                ui.line(
+                    "warning: the session's journal ended in an incomplete record (a crash \
+                     while it was written); that record is dropped",
+                );
+            }
+            if loaded.model != llm.model() {
+                ui.line(&format!(
+                    "warning: the session ran on model {}, this run uses {}",
+                    loaded.model,
+                    llm.model()
+                ));
+            }
+            Some((loaded, writer))
+        }
+        None => None,
+    };
+    if opts.template.is_empty() {
+        opts.template = DEFAULT_TEMPLATE.to_owned();
+    }
+    // A caller that does not say where it runs from leaves a resumed session where it was.
+    if opts.dir.as_os_str().is_empty()
+        && let Some((loaded, _)) = &resumed
+    {
+        opts.dir.clone_from(&loaded.spec.dir);
+    }
+    let spec = SessionSpec {
+        dir: opts.dir.clone(),
+        template: opts.template.clone(),
+        backend: sc.backend_kind().to_string(),
+        network: opts.network.map(|n| n.to_string()),
+        cwd: opts.cwd.clone(),
+        ports: opts.ports.clone(),
+        mounts: mount_specs(&opts),
+    };
 
     // 1. Mounts.
     let mut mounts = Vec::new();
@@ -358,6 +650,20 @@ pub async fn run_session(
             .map(|m| m.guest_path.display().to_string());
     }
 
+    // Project instruction files of the mounted host directories, read here on the host.
+    let roots: Vec<(PathBuf, String)> = opts
+        .host_mounts
+        .iter()
+        .map(|h| (h.host.clone(), h.guest.display().to_string()))
+        .collect();
+    let found = instructions::load(&roots);
+    for f in &found.files {
+        ui.info(&format!("project instructions: {}", f.describe()));
+    }
+    for s in &found.skipped {
+        ui.line(&format!("warning: project instructions not loaded: {s}"));
+    }
+
     // 2. Spawn, next to the session.
     let mut config = SandboxConfig::from_template(&opts.template);
     config.mounts.clone_from(&mounts);
@@ -407,7 +713,6 @@ pub async fn run_session(
     let front = Front {
         ui,
         template: opts.template.clone(),
-        backend: sc.backend_kind().to_string(),
         model: llm.model().to_owned(),
         network,
         infos,
@@ -417,23 +722,26 @@ pub async fn run_session(
             (true, 0) => "  — live only while the task runs (--keep-alive SECS to hold it)",
             (true, _) => "  — live while the task runs and during --keep-alive",
         },
-        transcript: None,
-        usage: UsageTotals::default(),
+        session: String::new(),
+        journal: None,
+        usage: resumed
+            .as_ref()
+            .map(|(r, _)| r.totals.clone())
+            .unwrap_or_default(),
         sandbox: None,
         spawn_error: None,
         destroyed: None,
     };
-    let state_root = sc.state_dir().to_path_buf();
-    let session = drive(
-        front,
-        Arc::new(exec),
-        llm,
-        &opts,
+    let start = Start {
         cwd,
         cache_dir,
-        &state_root,
-        intr,
-    );
+        state_root: sc.state_dir().to_path_buf(),
+        sessions,
+        spec,
+        preamble: found.render(),
+        resumed,
+    };
+    let session = drive(front, Arc::new(exec), llm, &opts, start, intr);
     let ((), report) = tokio::join!(spawn, session);
     report
 }
@@ -443,13 +751,14 @@ pub async fn run_session(
 struct Front {
     ui: Ui,
     template: String,
-    backend: String,
     model: String,
     network: String,
     infos: Vec<MountInfo>,
     ssh_host: Option<String>,
     lifetime: &'static str,
-    transcript: Option<PathBuf>,
+    session: String,
+    /// The journal of the session, when it is being saved.
+    journal: Option<PathBuf>,
     usage: UsageTotals,
     sandbox: Option<ExecutorInfo>,
     spawn_error: Option<String>,
@@ -487,9 +796,7 @@ impl Front {
                 ui.info(&format!("     tunnel: ssh -L {hp}:127.0.0.1:{hp} {h}"));
             }
         }
-        if let Some(t) = &self.transcript {
-            ui.info(&format!("   transcript {}", t.display()));
-        }
+        ui.info(&format!("   session {}", self.session));
         ui.timing(&format!("sandbox ready in {}", human_us(us(info.spawn))));
     }
 
@@ -719,17 +1026,37 @@ impl Front {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What `run_session` worked out before the engine starts.
+struct Start {
+    cwd: Option<String>,
+    cache_dir: Option<String>,
+    state_root: PathBuf,
+    /// The session store's directory.
+    sessions: PathBuf,
+    spec: SessionSpec,
+    /// Project instruction files, rendered.
+    preamble: Option<String>,
+    /// The stored session to continue and its (locked) journal.
+    resumed: Option<(LoadedSession, SessionWriter)>,
+}
+
 async fn drive(
     mut front: Front,
     exec: Arc<SandboxExecutor>,
     llm: Arc<dyn LlmClient>,
     opts: &SessionOptions,
-    cwd: Option<String>,
-    cache_dir: Option<String>,
-    state_root: &Path,
+    start: Start,
     intr: &Interrupt,
 ) -> anyhow::Result<SessionReport> {
+    let Start {
+        cwd,
+        cache_dir,
+        state_root,
+        sessions,
+        spec,
+        preamble,
+        resumed,
+    } = start;
     // The system prompt is fixed for the session, so it is written before the first
     // request. It names the published host ports, which exist only once the sandbox is up:
     // with --port (or a working directory that cannot be told in advance) wait for it.
@@ -747,21 +1074,6 @@ async fn drive(
         None => (cwd.unwrap_or_default(), Vec::new()),
     };
 
-    let session = transcript::new_session_id();
-    let tpath = match &opts.transcript {
-        Some(p) => p.clone(),
-        None => transcript::default_path(state_root, &session),
-    };
-    let transcript = Transcript::open(&tpath)
-        .map_err(|e| {
-            front.ui.line(&format!(
-                "warning: no transcript ({}): {e}",
-                tpath.display()
-            ));
-        })
-        .ok();
-    front.transcript = transcript.as_ref().map(|t| t.path().to_path_buf());
-
     let one_shot = opts.prompt.is_some();
     let defs = sandcrab_sdk::tool_definitions();
     let system = system_prompt(&PromptContext {
@@ -775,19 +1087,45 @@ async fn drive(
         keep_alive_secs: opts.keep_alive_secs,
         cache_dir,
     });
+    // The session store: the journal of the session being resumed, or a new one (its file
+    // appears with the first finished turn).
+    let (session, writer, seed) = match resumed {
+        Some((loaded, mut writer)) => {
+            if loaded.spec != spec {
+                // Other mounts (or template, ...) than last time: the journal says so, and
+                // `--continue` finds the session under them from now on.
+                let record = Record::Spec {
+                    ts: store::now_ts(),
+                    spec,
+                };
+                if let Err(e) = writer.append(&record) {
+                    front.ui.line(&format!("warning: {e}"));
+                }
+            }
+            (loaded.header.id.clone(), writer, Some(loaded))
+        }
+        None => {
+            let id = store::new_session_id();
+            let header = SessionHeader::new(&id, llm.model(), &system, spec);
+            let writer = SessionWriter::create(&store::journal_path(&sessions, &id), header);
+            (id, writer, None)
+        }
+    };
+    front.session.clone_from(&session);
+    front.journal = Some(writer.path().to_path_buf());
+
     let mut cfg = EngineConfig::new(llm, exec, system, anthropic_tools(&defs));
     cfg.session_id = session;
     cfg.max_turns = opts.max_turns.max(1);
-    cfg.transcript = transcript;
+    cfg.store = Some(writer);
+    cfg.preamble = preamble;
     cfg.process_start = opts.process_start;
-    cfg.session_meta = json!({
-        "template": front.template,
-        "backend": front.backend,
-        "cwd": cwd,
-        "network": front.network,
-        "mounts": front.infos.iter().map(|m| json!({"guest": m.guest_path, "read_only": m.read_only, "desc": m.description})).collect::<Vec<_>>(),
-        "ports": ports.iter().map(|(g, h)| json!({"guest": g, "host": h})).collect::<Vec<_>>(),
-    });
+    if let Some(loaded) = seed {
+        cfg.history = loaded.messages;
+        cfg.usage = loaded.totals;
+        cfg.turns = loaded.turns;
+        cfg.prompt_note = Some(RESUME_NOTE.to_owned());
+    }
     let (engine, mut events) = engine::start(cfg);
 
     let result = async {
@@ -824,9 +1162,6 @@ async fn drive(
     let usage_summary = front.usage.summary();
     if result.is_ok() {
         front.ui.info(&format!("usage: {usage_summary}"));
-        if let Some(p) = &front.transcript {
-            front.ui.info(&format!("transcript: {}", p.display()));
-        }
     }
     // Teardown (always): the engine destroys its sandbox, waiting for a spawn that is still
     // under way. The caller's `Sandcrab::shutdown` is the final safety net.
@@ -835,11 +1170,21 @@ async fn drive(
         .until(&mut events, |k| matches!(k, EventKind::Closed { .. }))
         .await;
 
+    // The journal exists once a turn has finished: only then is there something to resume.
+    let journal = front.journal.take().filter(|p| p.is_file());
+    if journal.is_some() {
+        front.ui.info(&format!(
+            "session {0} saved (continue it with --resume {0}, or --continue)",
+            front.session
+        ));
+    }
+
     let (exit_code, outcome) = result?;
     Ok(SessionReport {
         exit_code,
         outcome,
-        transcript: front.transcript.clone(),
+        session_id: front.session.clone(),
+        journal,
         usage_summary,
         sandbox_id: front
             .sandbox
@@ -1065,6 +1410,20 @@ fn default_ssh_host(dot: &DotEnv) -> Option<String> {
 
 /// The `crabagent` command. `started` is when the process began (for the start-up marks).
 pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
+    if cli.command == Some(Command::Sessions) {
+        let state = match &cli.state_dir {
+            Some(d) => d.clone(),
+            None => sandcrab_sdk::core::default_state_root()?,
+        };
+        let dir = store::sessions_dir(&state);
+        let all = store::list(&dir)?;
+        if all.is_empty() {
+            println!("no stored sessions in {}", dir.display());
+        } else {
+            print!("{}", format_sessions(&all));
+        }
+        return Ok(0);
+    }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let dot = DotEnv::load(cli.env_file.as_deref(), &cwd)?;
     let lookup = |k: &str| dot.lookup(k);

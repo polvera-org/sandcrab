@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::llm::Usage;
 
 /// USD per million tokens.
@@ -56,9 +58,11 @@ pub fn cost(model: &str, u: &Usage) -> Option<f64> {
 }
 
 /// Usage per served model (a refusal fallback can switch models mid-session).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageTotals {
+    #[serde(default)]
     pub by_model: BTreeMap<String, Usage>,
+    #[serde(default)]
     pub requests: u64,
 }
 
