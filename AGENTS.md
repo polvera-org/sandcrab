@@ -136,7 +136,8 @@ backend (flow `vercel-backend`, branch `feat/vercel-backend`) are complete; see
 [`docs/plans/sdk-milestone.flow.yaml`](docs/plans/sdk-milestone.flow.yaml) and
 [`docs/plans/vercel-backend.flow.yaml`](docs/plans/vercel-backend.flow.yaml). Four backends ship: Docker (Linux, and macOS
 over the `tcp` transport), Firecracker (Linux KVM), libkrun (Apple Silicon macOS and Linux KVM) and Vercel Sandbox (cloud:
-one provider microVM per sandbox, synced mounts, verified in `crabd` upload mode only). `sandcrab server` serves Docker,
+one provider microVM per sandbox, synced mounts, verified live in `crabd` upload mode and in image mode with the `base`
+template). `sandcrab server` serves Docker,
 libkrun and vercel to the TypeScript SDK over a Unix socket (**server API 1.1**, which still serves 1.0 clients;
 **protocol 0.4** to `crabd`, which refuses a 0.3 peer, so host and `crabd` always come from one build); operator guide
 [`docs/server.md`](docs/server.md), wire reference
@@ -148,21 +149,27 @@ the combined verification run and the not-verified list
 [`docs/reviews/vercel-backend-results.md`](docs/reviews/vercel-backend-results.md). Host setup for every backend:
 [`docs/hosting.md`](docs/hosting.md).
 
+The coding agent `crabagent` (branch `feat/agent-engine`) is done too: model providers (Anthropic, OpenAI Chat
+Completions presets, OpenAI Responses), a session engine and journal with resume, `crabagent acp` (Agent Client
+Protocol), MCP tools from the host, cancellation that reaches the sandbox, context management. Guide
+[`docs/crabagent.md`](docs/crabagent.md), provider design [`docs/design/agent-providers.md`](docs/design/agent-providers.md),
+review [`docs/reviews/agent-harness-review.md`](docs/reviews/agent-harness-review.md). Both tracks ship in release 0.2.0.
+
 Known limits to keep in mind when touching the server: a program that kills its supervisor leaves its tree until the
 sandbox is destroyed (`crabd serve` is not a subreaper, review M1); `backend_exit` is sent on vercel only (Docker and
 libkrun do not notice a container or VM that died); libkrun x86_64 boots at most 4 mount devices; a server restart ends
 every run; on vercel a synced mount is served only to the server's own uid (one server per user).
 
-Known limits of the vercel backend: only `crabd = "upload"` is verified (a spawn takes 5.8 to 8.2 s because of the
-upload; image mode needs flow step `template-image`); memory is fixed at 2048 MiB per vCPU, so callers pass resources
+Known limits of the vercel backend: image mode is verified with the `base` template only (`templates/push-vercel.sh`;
+a spawn takes 2.6 to 3.8 s there, 5.8 to 8.2 s in upload mode, both through a relay; the 2 s target without a relay is
+not shown); memory is fixed at 2048 MiB per vCPU, so callers pass resources
 (the templates' own are refused); no forwards, no published ports, no self-test; nothing was measured at scale (the
 soak is deferred). The live e2e (`vercel_e2e`, `e2e-vercel.yml`) spends money and holds secrets: never run it on a
 push, and never put a provider token, team id, project id or port URL in a fixture, a log or a commit.
 
 **Next**, roughly in this order:
 1. **Python SDK** on the same server API (1.1), mirroring the TypeScript SDK's outcomes and e2e.
-2. **Vercel backend, to close the flow**: `template-image` (needs a credential that can push to the provider's registry,
-   R13), then `e2e-live` again in image mode without a relay (spawn target 2 s), the first run of `e2e-vercel.yml` on
+2. **Vercel backend, to close the flow**: `e2e-live` again in image mode without a relay (spawn target 2 s), the first run of `e2e-vercel.yml` on
    GitHub (environment `vercel-e2e` and its secrets do not exist yet), and the `soak` on a paid plan (its minimal scope
    is in the flow step).
 3. **The egress allowlist** and the secret-injection proxy (Phase 3); with it `egress_restricted` in the server API and

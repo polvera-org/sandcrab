@@ -6,10 +6,11 @@ This document captures the detailed technical blueprint for executing Sandcrab a
 
 ## Status
 
-State on branch `feat/vercel-backend`: Phase 1 (V1) is done, Phase 2 is partly done (the
+State at release 0.2.0: Phase 1 (V1) is done, Phase 2 is partly done (the
 libkrun backend, plus the Firecracker backend validated on real KVM), the server and
-TypeScript SDK milestone, pulled ahead from Phase 3, is done, and the first cloud backend
-(Vercel Sandbox, issue #3) is built and verified in upload mode.
+TypeScript SDK milestone, pulled ahead from Phase 3, is done, the first cloud backend
+(Vercel Sandbox, issue #3) is built and verified live in upload and image mode, and
+`crabagent` is a coding agent with several model providers, an ACP mode and MCP tools.
 Execution flows:
 [`plans/phase-1-mvp.flow.yaml`](plans/phase-1-mvp.flow.yaml),
 [`plans/libkrun-backend.flow.yaml`](plans/libkrun-backend.flow.yaml),
@@ -99,7 +100,7 @@ Review: [reviews/sdk-milestone-review.md](reviews/sdk-milestone-review.md).
   and `mac-m2` (server as a child); the adopter's conformance suite through a pilot adapter on
   both backends. Targets (forward 50 MB/s, warm Docker exec p50 30 ms) met on every host.
 
-### Cloud backend on Vercel Sandbox: done in upload mode, three steps open
+### Cloud backend on Vercel Sandbox: done in upload and image mode, two steps open
 
 Guide: [cloud-vercel.md](cloud-vercel.md). Design with its as-built table:
 [design/cloud-backend-vercel.md](design/cloud-backend-vercel.md#as-built-what-changed-against-this-design).
@@ -138,6 +139,23 @@ ran on the integrated branch, and what was not verified:
   is estimated without the relay, no such run was made; and the manual workflow has never run
   on GitHub), and
   `soak` (deferred: it needs a paid plan; nothing is measured at scale).
+
+### Coding agent (`crabagent`): done
+
+Guide: [crabagent.md](crabagent.md). Provider design and terms research:
+[design/agent-providers.md](design/agent-providers.md). QA and security review:
+[reviews/agent-harness-review.md](reviews/agent-harness-review.md).
+
+- **Model providers** through owned clients behind one `LlmClient` boundary: Anthropic
+  Messages, OpenAI Chat Completions (OpenRouter, OpenCode and any compatible server) and the
+  OpenAI Responses API (`openai`; `codex` refused without an explicit opt-in).
+- **Session engine** (operations in, ordered events out), a per-session journal written every
+  step, `--resume` / `--continue`, project instruction files from mounted host directories.
+- **`crabagent acp`**: an Agent Client Protocol server on stdio, bounded exit, an orphan
+  watcher for a killed agent's Docker sandboxes; MCP tools from the host over streamable HTTP
+  (run on the host, not through `crabd`: a documented exception to invariant 2).
+- **Cancellation reaches the sandbox** (`bash` through `crabd`'s process API), context window
+  management with automatic compaction, per-prompt limits.
 
 ### Next
 
