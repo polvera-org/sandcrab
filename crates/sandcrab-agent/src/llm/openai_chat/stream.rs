@@ -698,7 +698,11 @@ mod tests {
         // the history, the tool-call updates and the permission gate are keyed by it.
         let id = |r: &Response| r.content[0]["id"].as_str().unwrap().to_owned();
         let again = feed(&[delta(call.clone(), Some("stop"))]).unwrap();
-        assert!(id(&r).starts_with("call_") && id(&r).ends_with("_0"), "{}", id(&r));
+        assert!(
+            id(&r).starts_with("call_") && id(&r).ends_with("_0"),
+            "{}",
+            id(&r)
+        );
         assert_ne!(id(&r), id(&again), "synthetic ids repeat across responses");
         let two = json!({"tool_calls": [
             {"index": 0, "function": {"name": "bash", "arguments": "{}"}},

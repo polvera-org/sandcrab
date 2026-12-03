@@ -69,6 +69,26 @@ impl History {
     }
 }
 
+/// The `(id, name)` of the tool calls of the last message when nothing answers them: the
+/// history then cannot be sent (every `tool_use` needs its `tool_result`). That is how a
+/// journal ends whose process died while a round of tool calls was running.
+#[must_use]
+pub fn unanswered_calls(messages: &[Value]) -> Vec<(String, String)> {
+    let Some(last) = messages.last().filter(|m| m["role"] == "assistant") else {
+        return Vec::new();
+    };
+    last["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|b| b["type"] == "tool_use")
+        .map(|b| {
+            let s = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
+            (s("id"), s("name"))
+        })
+        .collect()
+}
+
 /// What to send back for an assistant turn: the content as produced, except that after a
 /// mid-output refusal fallback the declined model's `thinking` / `redacted_thinking` /
 /// `tool_use` blocks before the last `fallback` block are omitted (the block itself stays).

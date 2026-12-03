@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use sandcrab_agent::cost::UsageTotals;
 use sandcrab_agent::engine::exec::fake::FakeExecutor;
 use sandcrab_agent::engine::history::count_images;
 use sandcrab_agent::engine::{
@@ -12,6 +13,9 @@ use sandcrab_agent::engine::{
 };
 use sandcrab_agent::llm::fake::{ScriptedLlm, bad_request, reply, text, tool_use};
 use sandcrab_agent::llm::{EventSink, LlmClient, LlmEvent, LlmStream, Request, Response};
+use sandcrab_agent::store::{
+    Record, SessionHeader, SessionSpec, SessionWriter, StepRecord, now_ts,
+};
 use serde_json::{Value, json};
 
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -790,12 +794,38 @@ fn percentile(sorted: &[u64], p: usize) -> u64 {
     sorted[(sorted.len() * p / 100).min(sorted.len() - 1)]
 }
 
-/// The harness numbers a fake-driven run can show: the model and the tools answer at once,
-/// so what the marks report is the engine's own work (history bookkeeping, events, joining
-/// tool tasks). Run with `--nocapture` to see them. The asserted bounds are the budgets of
-/// the design (10 ms per step, 5 ms to first token), far above what is measured.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn harness_overhead_stays_inside_the_budget() {
+/// Sorted samples of one fake-driven run: harness overhead per step, harness time to first
+/// token and tool round trips, in microseconds, and how many messages the history reached.
+struct Overhead {
+    step: Vec<u64>,
+    first_token: Vec<u64>,
+    round_trip: Vec<u64>,
+    messages: usize,
+}
+
+impl Overhead {
+    fn print(&self, what: &str) {
+        let line = |what: &str, v: &[u64]| {
+            println!(
+                "  {what}: p50 {} us, p95 {} us, max {} us (n = {})",
+                percentile(v, 50),
+                percentile(v, 95),
+                v[v.len() - 1],
+                v.len()
+            );
+        };
+        println!(
+            "{what}: fake model, fake executor; history grows to {} messages",
+            self.messages
+        );
+        line("harness overhead per step", &self.step);
+        line("harness time to first token", &self.first_token);
+        line("tool round trip (fake executor)", &self.round_trip);
+    }
+}
+
+/// 20 turns of 10 tool rounds (two calls each) and a final answer, with the journal given.
+async fn measure_overhead(store: Option<SessionWriter>) -> Overhead {
     const TURNS: usize = 20;
     const STEPS: usize = 10;
     let mut script = Vec::new();
@@ -814,36 +844,119 @@ async fn harness_overhead_stays_inside_the_budget() {
         script.push(reply(vec![text("done")], "end_turn"));
     }
     let llm = Arc::new(ScriptedLlm::new(script));
-    let mut r = rig(llm.clone(), Arc::new(FakeExecutor::new()));
-    let (mut overhead, mut first_token, mut round_trip) = (Vec::new(), Vec::new(), Vec::new());
+    let mut cfg = EngineConfig::new(
+        llm.clone(),
+        Arc::new(FakeExecutor::new()),
+        "sys",
+        Vec::new(),
+    );
+    cfg.store = store;
+    let mut r = rig_with(cfg);
+    let mut o = Overhead {
+        step: Vec::new(),
+        first_token: Vec::new(),
+        round_trip: Vec::new(),
+        messages: 0,
+    };
     for turn in 0..TURNS {
         let done = r.turn(&format!("task {turn}")).await;
         assert_eq!(done.outcome, TurnOutcome::Done);
         assert_eq!(done.timings.steps.len(), STEPS + 1);
-        first_token.push(done.timings.harness_first_token_us().unwrap());
-        overhead.extend(done.timings.steps.iter().map(|s| s.overhead_us()));
-        round_trip.extend(done.timings.tools().map(ToolTiming::round_trip_us));
+        o.first_token
+            .push(done.timings.harness_first_token_us().unwrap());
+        o.step
+            .extend(done.timings.steps.iter().map(|s| s.overhead_us()));
+        o.round_trip
+            .extend(done.timings.tools().map(ToolTiming::round_trip_us));
     }
-    let messages = llm.requests().last().unwrap().len();
+    o.messages = llm.requests().last().unwrap().len();
     r.close().await;
-    for v in [&mut overhead, &mut first_token, &mut round_trip] {
+    for v in [&mut o.step, &mut o.first_token, &mut o.round_trip] {
         v.sort_unstable();
     }
-    let line = |what: &str, v: &[u64]| {
-        println!(
-            "{what}: p50 {} us, p95 {} us, max {} us (n = {})",
-            percentile(v, 50),
-            percentile(v, 95),
-            v[v.len() - 1],
-            v.len()
-        );
-    };
-    println!("fake model, fake executor; history grows to {messages} messages");
-    line("harness overhead per step", &overhead);
-    line("harness time to first token", &first_token);
-    line("tool round trip (fake executor)", &round_trip);
-    assert!(percentile(&overhead, 50) < 10_000, "{overhead:?}");
-    assert!(percentile(&first_token, 50) < 5_000, "{first_token:?}");
+    o
+}
+
+/// The harness numbers a fake-driven run can show: the model and the tools answer at once,
+/// so what the marks report is the engine's own work (history bookkeeping, events, joining
+/// tool tasks). Run with `--nocapture` to see them. The asserted bounds are the budgets of
+/// the design (10 ms per step, 5 ms to first token), far above what is measured.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn harness_overhead_stays_inside_the_budget() {
+    let o = measure_overhead(None).await;
+    o.print("no journal");
+    assert!(percentile(&o.step, 50) < 10_000, "{:?}", o.step);
+    assert!(
+        percentile(&o.first_token, 50) < 5_000,
+        "{:?}",
+        o.first_token
+    );
+}
+
+/// M2: the journal is written at every step (two records per tool round), and that must
+/// not slow the loop down: a step record is one `write` of what changed, its `fdatasync`
+/// runs off the engine's task. Budget: 1 ms added per step (two records at most), asserted
+/// on the write itself; the two whole runs are printed for comparison only (they differ by
+/// more than the journal costs from one run to the next). Run with `--nocapture` to see the numbers next to a run without one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_journaling_stays_inside_the_per_step_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bench.jsonl");
+    let header = SessionHeader::new("bench", "fake-model", "sys", SessionSpec::default());
+    let plain = measure_overhead(None).await;
+    let journaled = measure_overhead(Some(SessionWriter::create(&path, header))).await;
+    plain.print("no journal");
+    journaled.print("step journal");
+    let records = std::fs::read_to_string(&path).unwrap().lines().count();
+    println!(
+        "journal: {records} records, {} bytes",
+        std::fs::metadata(&path).unwrap().len()
+    );
+    // Header, 20 turns of (10 rounds x 2 step records + the last answer's + the turn's), end.
+    assert_eq!(records, 1 + 20 * (10 * 2 + 2) + 1);
+    // The write itself, measured alone: a step record with a 4 KiB tool result, appended
+    // to a journal that the background flush is working on.
+    let bench = dir.path().join("append.jsonl");
+    let mut w = SessionWriter::create(
+        &bench,
+        SessionHeader::new("append", "fake-model", "sys", SessionSpec::default()),
+    );
+    let mut sync = sandcrab_agent::store::BackgroundSync::start();
+    let message = json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "t1", "content": "x".repeat(4096)},
+    ]});
+    let mut appends = Vec::new();
+    for n in 0..500u32 {
+        let record = Record::Step(StepRecord {
+            ts: now_ts(),
+            turn: 1,
+            step: n,
+            model: "fake-model".into(),
+            base: n as usize,
+            messages: std::borrow::Cow::Borrowed(std::slice::from_ref(&message)),
+            totals: UsageTotals::default(),
+        });
+        let at = Instant::now();
+        w.append_unsynced(&record).unwrap();
+        if let Some(file) = w.sync_file() {
+            sync.request(file);
+        }
+        appends.push(at.elapsed().as_micros() as u64);
+        if n % 50 == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    sync.stop().await;
+    appends.sort_unstable();
+    println!(
+        "one step record (4 KiB), write + flush request: p50 {} us, p95 {} us, max {} us (n = {})",
+        percentile(&appends, 50),
+        percentile(&appends, 95),
+        appends[appends.len() - 1],
+        appends.len()
+    );
+    // The budget: 1 ms per step. A step writes at most two records.
+    assert!(percentile(&appends, 95) < 500, "{appends:?}");
 }
 
 #[tokio::test]

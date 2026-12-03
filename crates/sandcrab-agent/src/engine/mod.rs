@@ -14,8 +14,9 @@
 //!                       └─────────────────────────────────────────┘
 //! ```
 //!
-//! The engine is also the one writer of the session's journal ([`crate::store`]): the
-//! history is committed to it once per turn, right before [`EventKind::TurnFinished`].
+//! The engine is also the one writer of the session's journal ([`crate::store`]): every
+//! assistant message and every round of tool results is appended as it completes, and the
+//! turn is closed in it right before [`EventKind::TurnFinished`].
 
 mod bash;
 pub mod exec;
@@ -474,6 +475,7 @@ async fn run(cfg: EngineConfig, mut ops: mpsc::UnboundedReceiver<Op>, out: Arc<E
         }
     }
 
+    s.stop_sync().await;
     s.end();
     drop(s);
     // The watcher only reports; `close` itself waits for a spawn that is still in flight.

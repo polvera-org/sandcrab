@@ -1166,18 +1166,26 @@ mod tests {
         assert!(e.message.contains("gone"));
         // A sign-in problem is the class the provider layer gave the failure, never words
         // in its text: a model error that only quotes `HTTP 401` is an internal error.
-        let failed = |m: &str, class| {
-            prompt_result(&TurnOutcome::Failed(m.into()), &u, class).unwrap_err()
-        };
-        let e = failed("API error (HTTP 401, authentication_error): bad key", Some(ErrorClass::Auth));
+        let failed =
+            |m: &str, class| prompt_result(&TurnOutcome::Failed(m.into()), &u, class).unwrap_err();
+        let e = failed(
+            "API error (HTTP 401, authentication_error): bad key",
+            Some(ErrorClass::Auth),
+        );
         assert_eq!(e.code, AUTH_REQUIRED);
-        assert_eq!(e.data, Some(json!({"kind": "model_error", "class": "auth"})));
+        assert_eq!(
+            e.data,
+            Some(json!({"kind": "model_error", "class": "auth"}))
+        );
         let quoted = "API error (HTTP 400, invalid_request_error): the tool result said \
             `HTTP 401 authentication_error` and that is not valid here";
         let e = failed(quoted, Some(ErrorClass::InvalidRequest));
         assert_eq!(e.code, INTERNAL_ERROR);
         assert_eq!(e.data.unwrap()["class"], "invalid_request");
-        let e = failed("API error (HTTP 529, overloaded_error): busy", Some(ErrorClass::Transient));
+        let e = failed(
+            "API error (HTTP 529, overloaded_error): busy",
+            Some(ErrorClass::Transient),
+        );
         assert_eq!(e.code, INTERNAL_ERROR);
         assert_eq!(failed("no class", None).code, INTERNAL_ERROR);
         // `TurnTimings` is not part of the answer; the type is here so a new outcome

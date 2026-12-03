@@ -7,18 +7,32 @@
 //!
 //! - `session`: the header, always the first line: id, model, system prompt and the
 //!   [`SessionSpec`] (template, backend, mounts, ...) a resume needs to rebuild the sandbox.
-//! - `turn`: written once per user turn, when it ends. It carries the change the turn made
-//!   to the history as `base` + `messages`: keep the first `base` messages, replace
-//!   everything after them with `messages`. A plain turn has `base` = the previous length;
-//!   a turn that rewrote earlier messages (image elision, a rejected image, a rollback) has
-//!   a smaller `base`. Also the outcome, the usage, the running totals and the timing marks.
+//! - `step`: written during a turn, each time the history reaches a state worth keeping:
+//!   after every assistant message, and after every round of tool results. It carries the
+//!   change since the last record as `base` + `messages`: keep the first `base` messages,
+//!   replace everything after them with `messages`. A plain step has `base` = the previous
+//!   length; one that rewrote earlier messages (image elision, a rejected image) has a
+//!   smaller `base`. Also the running usage totals, so a crash loses no cost either.
+//! - `turn`: written once per user turn, when it ends: what the steps have not written yet
+//!   (usually nothing; after a rollback a smaller `base`), in the same `base` + `messages`
+//!   form, with the outcome, the turn's usage, the running totals and the timing marks.
 //! - `reset`: the conversation was forgotten.
 //! - `spec`: the session was resumed with another [`SessionSpec`] (other mounts, another
 //!   template); the last one is the session's.
 //! - `end`: the session was closed (a resumed session has one per run).
 //!
-//! A record counts once its newline is on disk. A crash can only leave an incomplete last
-//! line, which [`load`] drops; the turn that was running is lost, nothing before it is.
+//! A record counts once its newline is in the file. A crash can only leave an incomplete
+//! last line, which [`load`] drops. A process that dies in the middle of a turn therefore
+//! leaves every finished step of it: the session resumes with the assistant messages and
+//! the tool rounds that completed, and a round that was running is answered as interrupted
+//! by the engine that resumes it.
+//!
+//! How durable a record is: `turn`, `reset`, `spec` and `end` records are followed by
+//! `fdatasync` before the engine goes on. A `step` record is one `write`, which is what
+//! survives the death of the process (the common case: a kill, a crash), and its
+//! `fdatasync` runs off the engine's task ([`BackgroundSync`]): at once when the last one
+//! is [`SYNC_INTERVAL`] old, else that long after it. So a power cut can cost the last
+//! step or two, and the turn loop never waits for a disk.
 //!
 //! This module names no backend and no terminal: the engine writes through
 //! [`SessionWriter`], front ends read with [`load`] and [`list`].
@@ -27,6 +41,8 @@ use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,8 +51,12 @@ use crate::cost::UsageTotals;
 use crate::engine::{InFlight, TurnOutcome, TurnTimings};
 use crate::llm::Usage;
 
-/// Journal format version, in the header.
-pub const FORMAT_VERSION: u32 = 1;
+/// Journal format version, in the header. Version 2 added the `step` record; a journal of
+/// version 1 is read as it is and continued with `step` records.
+pub const FORMAT_VERSION: u32 = 2;
+
+/// The oldest format version [`load`] reads.
+pub const OLDEST_FORMAT_VERSION: u32 = 1;
 
 /// `<state root>/agent/sessions`.
 #[must_use]
@@ -217,11 +237,30 @@ pub struct TurnRecord<'a> {
     pub timings: TurnTimings,
 }
 
+/// A state the history reached inside a turn, and how it differs from the record before.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepRecord<'a> {
+    pub ts: String,
+    /// The turn this belongs to.
+    pub turn: u64,
+    /// The model request of the turn it follows (0: written outside a turn).
+    pub step: u32,
+    /// Model the requests are sent with.
+    pub model: String,
+    /// Messages of the history before this record that stay as they are.
+    pub base: usize,
+    /// The exact API messages that follow them.
+    pub messages: Cow<'a, [Value]>,
+    /// Usage of the whole session so far, per served model.
+    pub totals: UsageTotals,
+}
+
 /// One line of a journal. Every record carries a wall-clock `ts`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Record<'a> {
     Session(SessionHeader),
+    Step(StepRecord<'a>),
     Turn(TurnRecord<'a>),
     Reset {
         ts: String,
@@ -307,6 +346,78 @@ pub struct SessionWriter {
     file: Option<File>,
     /// Written before the first record of a new session.
     header: Option<SessionHeader>,
+    /// See [`Self::sync_file`].
+    dup: Option<Arc<File>>,
+}
+
+/// The shortest time between two background `fdatasync`s of a journal. A write to a file
+/// can wait for an `fdatasync` of it that is under way, so they are kept apart: steps that
+/// are seconds apart (a model request in between) are each flushed at once, a burst of
+/// faster ones is flushed together.
+pub const SYNC_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Flushes a journal to the disk off the task that writes it.
+///
+/// [`Self::request`] returns at once. The flush runs on a blocking thread, immediately when
+/// the last one was at least [`SYNC_INTERVAL`] ago, else when that time is over; requests
+/// made in between are covered by the same flush. [`Self::stop`] returns once no flush is
+/// running, so the file's lock is then held by its writer alone.
+#[derive(Debug)]
+pub struct BackgroundSync {
+    tx: Option<tokio::sync::mpsc::UnboundedSender<Arc<File>>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl BackgroundSync {
+    /// Start the worker. Must be called inside a Tokio runtime.
+    #[must_use]
+    pub fn start() -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Arc<File>>();
+        let task = tokio::spawn(async move {
+            let mut last: Option<tokio::time::Instant> = None;
+            while let Some(mut file) = rx.recv().await {
+                if let Some(due) = last.map(|t| t + SYNC_INTERVAL) {
+                    loop {
+                        tokio::select! {
+                            () = tokio::time::sleep_until(due) => break,
+                            next = rx.recv() => match next {
+                                Some(f) => file = f,
+                                // Stopped: the writer flushes what is left itself.
+                                None => return,
+                            },
+                        }
+                    }
+                }
+                while let Ok(f) = rx.try_recv() {
+                    file = f;
+                }
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = file.sync_data();
+                })
+                .await;
+                last = Some(tokio::time::Instant::now());
+            }
+        });
+        Self {
+            tx: Some(tx),
+            task: Some(task),
+        }
+    }
+
+    /// Ask for what was written to `file` so far to be flushed.
+    pub fn request(&self, file: Arc<File>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(file);
+        }
+    }
+
+    /// Stop: a flush that is running is waited for, one that is only due is dropped.
+    pub async fn stop(&mut self) {
+        self.tx = None;
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
 }
 
 impl SessionWriter {
@@ -317,6 +428,7 @@ impl SessionWriter {
             path: path.to_owned(),
             file: None,
             header: Some(header),
+            dup: None,
         }
     }
 
@@ -333,6 +445,7 @@ impl SessionWriter {
             path: path.to_owned(),
             file: Some(file),
             header: None,
+            dup: None,
         })
     }
 
@@ -349,6 +462,27 @@ impl SessionWriter {
 
     /// Append one record: a single write of the whole line, then `fdatasync`.
     pub fn append(&mut self, record: &Record<'_>) -> Result<(), StoreError> {
+        self.write(record, true)
+    }
+
+    /// Append one record with a single write of the whole line and no `fdatasync`: it is in
+    /// the file for every reader and outlives this process, but not yet a power cut. For
+    /// records written on a hot path; flush it off that path ([`BackgroundSync`]).
+    pub fn append_unsynced(&mut self, record: &Record<'_>) -> Result<(), StoreError> {
+        self.write(record, false)
+    }
+
+    /// A second handle on the journal's open file, for flushing it from another thread
+    /// ([`BackgroundSync`]). It shares the lock, which is held until this writer and every
+    /// clone of the handle are dropped. `None` when nothing was written yet.
+    pub fn sync_file(&mut self) -> Option<Arc<File>> {
+        if self.dup.is_none() {
+            self.dup = self.file.as_ref()?.try_clone().ok().map(Arc::new);
+        }
+        self.dup.clone()
+    }
+
+    fn write(&mut self, record: &Record<'_>, sync: bool) -> Result<(), StoreError> {
         let mut buf = Vec::new();
         let mut line = |r: &Record<'_>| -> Result<(), StoreError> {
             serde_json::to_writer(&mut buf, r)
@@ -365,7 +499,7 @@ impl SessionWriter {
         }
         let file = self.file.as_mut().expect("opened above");
         file.write_all(&buf)
-            .and_then(|()| file.sync_data())
+            .and_then(|()| if sync { file.sync_data() } else { Ok(()) })
             .map_err(|e| StoreError::io(&self.path, e))?;
         self.header = None;
         Ok(())
@@ -381,13 +515,17 @@ pub struct LoadedSession {
     pub spec: SessionSpec,
     /// The conversation, exactly as it was last sent to the model plus the last reply.
     pub messages: Vec<Value>,
-    /// Turns run so far (the next turn is `turns + 1`).
+    /// Turns run so far (the next turn is `turns + 1`). A turn that was cut short by the
+    /// death of the process counts.
     pub turns: u64,
     pub totals: UsageTotals,
     /// Model of the last turn (the header's when there is none).
     pub model: String,
     /// Time of the last record.
     pub last_ts: String,
+    /// The turn the journal stops in the middle of: its steps are there, its `turn` record
+    /// is not (the process died in it). `messages` then ends where that turn got to.
+    pub cut_turn: Option<u64>,
     /// The file ended in an incomplete line, which was ignored.
     pub truncated: bool,
     /// Bytes of the file that hold complete records.
@@ -423,6 +561,7 @@ pub fn load(path: &Path) -> Result<LoadedSession, StoreError> {
     let mut messages: Vec<Value> = Vec::new();
     let (mut turns, mut totals, mut model) = (0, UsageTotals::default(), String::new());
     let mut last_ts = String::new();
+    let mut cut_turn = None;
     let mut valid_len = 0;
     let count = lines.len();
     for (n, start, line) in lines {
@@ -438,7 +577,7 @@ pub fn load(path: &Path) -> Result<LoadedSession, StoreError> {
         };
         match record {
             Record::Session(h) if n == 1 => {
-                if h.v != FORMAT_VERSION {
+                if !(OLDEST_FORMAT_VERSION..=FORMAT_VERSION).contains(&h.v) {
                     return Err(corrupt(n, format!("unsupported format version {}", h.v)));
                 }
                 last_ts.clone_from(&h.ts);
@@ -449,16 +588,11 @@ pub fn load(path: &Path) -> Result<LoadedSession, StoreError> {
             _ if header.is_none() => {
                 return Err(corrupt(n, "the first line is not a session header".into()));
             }
-            Record::Turn(t) => {
+            Record::Step(t) => {
                 if t.base > messages.len() {
                     return Err(corrupt(
                         n,
-                        format!(
-                            "turn {} keeps {} messages but only {} exist",
-                            t.turn,
-                            t.base,
-                            messages.len()
-                        ),
+                        bad_base("step of turn", t.turn, t.base, &messages),
                     ));
                 }
                 messages.truncate(t.base);
@@ -467,10 +601,24 @@ pub fn load(path: &Path) -> Result<LoadedSession, StoreError> {
                 totals = t.totals;
                 model = t.model;
                 last_ts = t.ts;
+                cut_turn = Some(t.turn);
+            }
+            Record::Turn(t) => {
+                if t.base > messages.len() {
+                    return Err(corrupt(n, bad_base("turn", t.turn, t.base, &messages)));
+                }
+                messages.truncate(t.base);
+                messages.extend(t.messages.into_owned());
+                turns = turns.max(t.turn);
+                totals = t.totals;
+                model = t.model;
+                last_ts = t.ts;
+                cut_turn = None;
             }
             Record::Reset { ts } => {
                 messages.clear();
                 last_ts = ts;
+                cut_turn = None;
             }
             Record::Spec { ts, spec: s } => {
                 spec = Some(s);
@@ -492,9 +640,17 @@ pub fn load(path: &Path) -> Result<LoadedSession, StoreError> {
         totals,
         model,
         last_ts,
+        cut_turn,
         truncated,
         valid_len,
     })
+}
+
+fn bad_base(what: &str, turn: u64, base: usize, messages: &[Value]) -> String {
+    format!(
+        "{what} {turn} keeps {base} messages but only {} exist",
+        messages.len()
+    )
 }
 
 /// Load a session by id.
@@ -556,7 +712,7 @@ pub fn summarize(path: &Path) -> Result<SessionSummary, StoreError> {
             break;
         };
         match r.kind.as_str() {
-            "turn" => turns = turns.max(r.turn),
+            "turn" | "step" => turns = turns.max(r.turn),
             "spec" => {
                 if let Ok(Record::Spec { spec: s, .. }) = serde_json::from_slice(line) {
                     spec = s;
@@ -657,7 +813,7 @@ mod tests {
     fn records_have_a_stable_wire_shape() {
         let h = serde_json::to_value(Record::Session(header("s1"))).unwrap();
         assert_eq!(h["type"], "session");
-        assert_eq!(h["v"], 1);
+        assert_eq!(h["v"], 2);
         assert_eq!(
             h["spec"]["mounts"][0],
             json!({"kind": "host", "host": "/home/dev/app", "guest": "/work/app", "read_only": false})
@@ -806,6 +962,109 @@ mod tests {
         // Nor is a file without a header.
         fs::write(&path, b"{\"type\":\"sess").unwrap();
         assert!(load(&path).is_err());
+    }
+
+    fn step(turn: u64, n: u32, base: usize, messages: Vec<Value>) -> Record<'static> {
+        let mut totals = UsageTotals::default();
+        for _ in 0..n {
+            totals.add("fake-model", &Usage::default());
+        }
+        Record::Step(StepRecord {
+            ts: now_ts(),
+            turn,
+            step: n,
+            model: "fake-model".into(),
+            base,
+            messages: Cow::Owned(messages),
+            totals,
+        })
+    }
+
+    /// M2: what a turn did is in the journal step by step, so a process that dies in the
+    /// middle of a turn loses none of the steps that finished.
+    #[test]
+    fn steps_are_replayed_and_a_journal_cut_mid_turn_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = journal_path(dir.path(), "s1");
+        let mut w = SessionWriter::create(&path, header("s1"));
+        // The file appears with the first step, not with the first finished turn.
+        w.append_unsynced(&step(1, 1, 0, vec![user("a"), user("b")]))
+            .unwrap();
+        let s = load(&path).unwrap();
+        assert_eq!(s.messages, [user("a"), user("b")]);
+        assert_eq!((s.turns, s.cut_turn, s.totals.requests), (1, Some(1), 1));
+        assert_eq!(summarize(&path).unwrap().turns, 1);
+        // A step that rewrote message 1, then the end of the turn (nothing left to write).
+        w.append_unsynced(&step(1, 2, 1, vec![user("B"), user("c")]))
+            .unwrap();
+        w.sync_file().expect("a file to flush").sync_data().unwrap();
+        assert_eq!(
+            load(&path).unwrap().messages,
+            [user("a"), user("B"), user("c")]
+        );
+        w.append(&turn(1, 3, vec![])).unwrap();
+        let s = load(&path).unwrap();
+        assert_eq!(s.messages, [user("a"), user("B"), user("c")]);
+        assert_eq!((s.turns, s.cut_turn), (1, None));
+        // The next turn is cut after its first step: the steps stay, the turn counts.
+        w.append_unsynced(&step(2, 1, 3, vec![user("d")])).unwrap();
+        drop(w);
+        let s = load(&path).unwrap();
+        assert_eq!(s.messages.len(), 4);
+        assert_eq!((s.turns, s.cut_turn), (2, Some(2)));
+        // A step whose base is past the end is corruption.
+        let mut w = SessionWriter::resume(&path, s.valid_len).unwrap();
+        w.append(&step(2, 2, 9, vec![])).unwrap();
+        let e = load(&path).unwrap_err().to_string();
+        assert!(e.contains("step of turn 2 keeps 9 messages"), "{e}");
+    }
+
+    /// A journal of format version 1 (no `step` records) still loads.
+    #[test]
+    fn a_version_1_journal_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = journal_path(dir.path(), "old");
+        let mut h = header("old");
+        h.v = 1;
+        let mut w = SessionWriter::create(&path, h);
+        w.append(&turn(1, 0, vec![user("a")])).unwrap();
+        drop(w);
+        let s = load(&path).unwrap();
+        assert_eq!((s.header.v, s.turns, s.cut_turn), (1, 1, None));
+        let mut h = header("new");
+        h.v = FORMAT_VERSION + 1;
+        let newer = journal_path(dir.path(), "new");
+        SessionWriter::create(&newer, h)
+            .append(&turn(1, 0, vec![]))
+            .unwrap();
+        let e = load(&newer).unwrap_err().to_string();
+        assert!(e.contains("unsupported format version 3"), "{e}");
+    }
+
+    /// Background flushes are kept apart and never outlive `stop`: after it the journal's
+    /// lock is the writer's alone, so the next process (or session) can take it.
+    #[tokio::test]
+    async fn background_sync_flushes_and_releases_the_file_on_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = journal_path(dir.path(), "s1");
+        let mut w = SessionWriter::create(&path, header("s1"));
+        assert!(w.sync_file().is_none(), "no file before the first record");
+        let mut sync = BackgroundSync::start();
+        let started = std::time::Instant::now();
+        for n in 1..=50 {
+            w.append_unsynced(&step(1, n, 0, vec![user("a")])).unwrap();
+            sync.request(w.sync_file().unwrap());
+        }
+        // Fifty requests did not wait for fifty flushes.
+        assert!(started.elapsed() < SYNC_INTERVAL, "{:?}", started.elapsed());
+        sync.stop().await;
+        drop(w);
+        // Nothing holds the lock any more.
+        let s = load(&path).unwrap();
+        assert_eq!(s.totals.requests, 50);
+        SessionWriter::resume(&path, s.valid_len).unwrap();
+        // Stopping twice, and requesting after a stop, are harmless.
+        sync.stop().await;
     }
 
     #[test]

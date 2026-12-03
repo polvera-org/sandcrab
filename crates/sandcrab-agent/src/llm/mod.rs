@@ -490,35 +490,65 @@ mod tests {
         let cases = [
             // The context window, as each provider says it.
             (
-                api(400, inv, "prompt is too long: 215001 tokens > 200000 maximum"),
+                api(
+                    400,
+                    inv,
+                    "prompt is too long: 215001 tokens > 200000 maximum",
+                ),
                 ContextTooLong,
             ),
             (
-                api(400, inv, "input length and `max_tokens` exceed context limit: 1 + 2 > 3"),
+                api(
+                    400,
+                    inv,
+                    "input length and `max_tokens` exceed context limit: 1 + 2 > 3",
+                ),
                 ContextTooLong,
             ),
-            (api(413, "request_too_large", "Request too large"), ContextTooLong),
+            (
+                api(413, "request_too_large", "Request too large"),
+                ContextTooLong,
+            ),
             (api(400, KIND_CONTEXT, "anything at all"), ContextTooLong),
             (
-                api(400, inv, "This model's maximum context length is 128000 tokens."),
+                api(
+                    400,
+                    inv,
+                    "This model's maximum context length is 128000 tokens.",
+                ),
                 ContextTooLong,
             ),
             (stream(KIND_CONTEXT, "Too long."), ContextTooLong),
             (stream(inv, "prompt is too long"), ContextTooLong),
             // An image, as each provider says it.
             (
-                api(400, inv, "messages.2.content.0.content.1.image.source.base64: too big"),
+                api(
+                    400,
+                    inv,
+                    "messages.2.content.0.content.1.image.source.base64: too big",
+                ),
                 ImageRejected,
             ),
             (api(400, inv, "Could not process image"), ImageRejected),
-            (api(400, inv, "Invalid image_url: unsupported format"), ImageRejected),
+            (
+                api(400, inv, "Invalid image_url: unsupported format"),
+                ImageRejected,
+            ),
             // Words that used to be read as "image" or as a sign-in problem and are neither.
             (
-                api(400, inv, "tools.3.custom.name: media_player is not a valid tool name"),
+                api(
+                    400,
+                    inv,
+                    "tools.3.custom.name: media_player is not a valid tool name",
+                ),
                 InvalidRequest,
             ),
             (
-                api(400, inv, "messages.4: the file /work/image.png was named twice"),
+                api(
+                    400,
+                    inv,
+                    "messages.4: the file /work/image.png was named twice",
+                ),
                 InvalidRequest,
             ),
             (api(500, "api_error", "image service down"), Transient),
@@ -526,8 +556,14 @@ mod tests {
             // Status and type decide the rest.
             (api(401, "authentication_error", "bad key"), Auth),
             (api(403, "http_error", "prompt is too long"), Auth),
-            (api(400, openai_chat::KIND_NO_CREDITS, "out of credits"), Credits),
-            (api(400, openai_chat::KIND_MODEL, "no such model"), ModelUnavailable),
+            (
+                api(400, openai_chat::KIND_NO_CREDITS, "out of credits"),
+                Credits,
+            ),
+            (
+                api(400, openai_chat::KIND_MODEL, "no such model"),
+                ModelUnavailable,
+            ),
             (api(429, "rate_limit_error", "slow down"), RateLimited),
             (api(404, "not_found_error", "nothing here"), Other),
             (stream("overloaded_error", "busy"), Transient),

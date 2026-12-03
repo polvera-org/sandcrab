@@ -26,13 +26,14 @@ use tokio::task::JoinSet;
 use super::exec::{CancelToken, ToolCallRef, ToolExecutor};
 use super::history::{
     History, count_images, echo_content, replace_images, short, strip_thinking_from,
+    unanswered_calls,
 };
 use super::timing::{Clock, StepTimings, ToolTiming, TurnTimings};
 use super::{Emitter, EngineConfig, EventKind, InFlight, Notice, TurnOutcome};
 use crate::cost::UsageTotals;
 use crate::llm::{ErrorClass, LlmClient, LlmError, LlmEvent, Request, Response, Usage};
 use crate::media;
-use crate::store::{Record, SessionWriter, TurnRecord, now_ts};
+use crate::store::{BackgroundSync, Record, SessionWriter, StepRecord, TurnRecord, now_ts};
 use crate::tools::ToolOutcome;
 
 const MAX_TOKENS_TOOL: &str = "Your response hit the max_tokens limit while writing this tool \
@@ -63,6 +64,10 @@ async fn give_up(deadline: Option<tokio::time::Instant>, force: &CancelToken) {
     }
 }
 
+/// The result of a tool call that a resumed journal shows as started and never answered.
+const PROCESS_STOPPED: &str = "the agent process stopped while this tool call was running; \
+    whether it ran, and how far it got, is not known. Check the state before repeating it";
+
 const NOT_STARTED: &str = "the user interrupted the turn before this tool call started; \
     it was not run";
 const ABANDONED: &str = "the user interrupted this tool call; it did not stop in time and \
@@ -85,6 +90,8 @@ pub(crate) struct Session {
     cancel_wait: Duration,
     /// What kind of model failure ended the running turn, for [`EventKind::TurnFinished`].
     failure: Option<ErrorClass>,
+    /// Flushes the step records to the disk off this task. Started with the first one.
+    sync: Option<BackgroundSync>,
 }
 
 /// What ended the model request of a step.
@@ -96,13 +103,34 @@ enum Reply {
 
 impl Session {
     pub(crate) fn new(cfg: EngineConfig, out: Arc<Emitter>) -> Self {
+        // A resumed conversation is what the store holds already.
+        let mut history = History::stored(cfg.history);
+        // A journal that stops inside a round of tool calls (the process died there): the
+        // calls are answered as interrupted, so the history can be sent again and the
+        // model knows what it cannot rely on. Written with the next record.
+        let open = unanswered_calls(history.as_slice());
+        if !open.is_empty() {
+            let blocks: Vec<Value> = open
+                .iter()
+                .map(|(id, name)| {
+                    ToolOutcome::harness_error(
+                        id,
+                        name,
+                        Value::Null,
+                        "interrupted",
+                        PROCESS_STOPPED,
+                    )
+                    .result_block()
+                })
+                .collect();
+            history.push(json!({"role": "user", "content": blocks}));
+        }
         Self {
             llm: cfg.llm,
             exec: cfg.exec,
             system: cfg.system,
             tools: cfg.tools,
-            // A resumed conversation is what the store holds already.
-            history: History::stored(cfg.history),
+            history,
             max_turns: cfg.max_turns.max(1),
             usage: cfg.usage,
             store: cfg.store,
@@ -112,6 +140,7 @@ impl Session {
             turns: cfg.turns,
             cancel_wait: cfg.cancel_wait,
             failure: None,
+            sync: None,
         }
     }
 
@@ -137,14 +166,60 @@ impl Session {
         }
     }
 
-    /// Bring the journal up to date with the history, as one `turn` record.
+    /// Bring the journal up to date with the history inside a turn, as one `step` record:
+    /// "keep `base` messages, then these". Called whenever the history reached a state
+    /// worth keeping: after an assistant message, after a round of tool results.
     ///
-    /// This is the only point where messages are persisted. During a turn the history is
-    /// not a resumable state (a `tool_use` waits for its result, a rejected request may
-    /// still be rolled back, an image may still be dropped), so nothing is written then;
-    /// at the end of the turn it is sendable again, and whatever the turn did to it
-    /// (appends, and the bounded rewrites of earlier messages) collapses into "keep `base`
-    /// messages, then these". A crash mid-turn loses that turn and nothing else.
+    /// This is on the turn's hot path, so it is one `write` of what changed since the last
+    /// record (not of the history) and no wait for the disk: the record is in the file at
+    /// once, which is what a killed or crashed process leaves behind, and its `fdatasync`
+    /// runs on a blocking thread ([`BackgroundSync`]).
+    ///
+    /// A state between an assistant message and its tool results is written on purpose:
+    /// a resume answers the open calls as interrupted ([`Session::new`]).
+    fn journal_step(&mut self, step: u32) {
+        let Some(mut store) = self.store.take() else {
+            return;
+        };
+        let (base, messages) = self.history.pending();
+        if messages.is_empty() && base == self.history.len() {
+            self.store = Some(store);
+            return;
+        }
+        let res = store.append_unsynced(&Record::Step(StepRecord {
+            ts: now_ts(),
+            turn: self.turns,
+            step,
+            model: self.llm.model().to_owned(),
+            base,
+            messages: std::borrow::Cow::Borrowed(messages),
+            totals: self.usage.clone(),
+        }));
+        match res {
+            Ok(()) => {
+                if let Some(file) = store.sync_file() {
+                    self.sync
+                        .get_or_insert_with(BackgroundSync::start)
+                        .request(file);
+                }
+                self.store = Some(store);
+                self.history.mark_stored();
+            }
+            Err(e) => self.store_failed(&e),
+        }
+    }
+
+    /// The session is closing: wait for a background flush of the journal that is running.
+    /// After this nothing but the session's writer holds the journal.
+    pub(crate) async fn stop_sync(&mut self) {
+        if let Some(mut sync) = self.sync.take() {
+            sync.stop().await;
+        }
+    }
+
+    /// Close the turn in the journal, as one `turn` record: what the steps have not
+    /// written yet (after a rollback, a smaller `base`), the outcome, the usage and the
+    /// timing marks, followed by `fdatasync`. When this returns the whole turn is on disk.
     fn commit(
         &mut self,
         turn: u64,
@@ -191,7 +266,7 @@ impl Session {
 
     /// The session is closing.
     pub(crate) fn end(&mut self) {
-        // A session that never finished a turn has no journal, and gets none now.
+        // A session that never got an answer has no journal, and gets none now.
         if self.store.as_ref().is_some_and(SessionWriter::started) {
             let record = Record::End {
                 ts: now_ts(),
@@ -270,6 +345,11 @@ impl Session {
                 ..StepTimings::default()
             });
             let (end, in_flight) = self.step(step, turn_start, stop, clock, timings).await;
+            // The step's tool results (or whatever else it left) are in the journal before
+            // the next model request starts.
+            if end.is_none() {
+                self.journal_step(step);
+            }
             if let Some(t) = timings.steps.last_mut() {
                 t.end_us = clock.now();
             }
@@ -364,6 +444,8 @@ impl Session {
             self.history
                 .push(json!({"role": "assistant", "content": content}));
         }
+        // The prompt and the model's answer are in the journal before any tool runs.
+        self.journal_step(step);
 
         match resp.stop_reason.as_deref().unwrap_or("end_turn") {
             "refusal" => {
