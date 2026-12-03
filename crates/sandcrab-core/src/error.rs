@@ -91,6 +91,19 @@ pub enum SandboxError {
     #[error("connection lost: {0}")]
     ConnectionLost(String),
 
+    /// A workspace sync ([`crate::sync`]) did not complete: the copy into the sandbox at
+    /// spawn, or the copy back on demand or at destroy. The host is untouched by the failed
+    /// copy; the message names each mount. After a failed copy back at an explicit destroy
+    /// the sandbox is still there.
+    #[error("sync failed: {0}")]
+    SyncFailed(String),
+
+    /// A sync was refused because it would collide: another sync of the same sandbox is
+    /// running, or (as the reason of a mount in a [`crate::SyncReport`]) the host tree
+    /// changed since it was copied in.
+    #[error("sync conflict: {0}")]
+    SyncConflict(String),
+
     /// A pinned image/rootfs digest does not match the artifact actually present.
     #[error("digest mismatch for `{image}`: expected {expected}, got {actual}")]
     DigestMismatch {
@@ -152,6 +165,8 @@ impl Clone for SandboxError {
             Self::Unavailable(s) => Self::Unavailable(s.clone()),
             Self::Lost(s) => Self::Lost(s.clone()),
             Self::ConnectionLost(s) => Self::ConnectionLost(s.clone()),
+            Self::SyncFailed(s) => Self::SyncFailed(s.clone()),
+            Self::SyncConflict(s) => Self::SyncConflict(s.clone()),
             Self::DigestMismatch {
                 image,
                 expected,

@@ -297,11 +297,13 @@ pub(crate) fn map_err(e: SandboxError, template: &str) -> ApiError {
         | SandboxError::WorkspaceRootChanged(_)
         | SandboxError::TooLarge(_)
         | SandboxError::WorkspaceBusy(_) => invalid(e.to_string()),
+        SandboxError::SyncConflict(_) => ApiError::Conflict(detail(&e)),
         SandboxError::Backend { .. }
         | SandboxError::Unavailable(_)
         | SandboxError::Lost(_)
-        // Its own code (`CONNECTION_LOST`) comes with server API 1.1.
+        // Their own codes (`CONNECTION_LOST`, `SYNC_FAILED`) come with server API 1.1.
         | SandboxError::ConnectionLost(_)
+        | SandboxError::SyncFailed(_)
         | SandboxError::Transport(_)
         | SandboxError::Timeout { .. }
         | SandboxError::Io(_) => ApiError::Unavailable(detail(&e)),

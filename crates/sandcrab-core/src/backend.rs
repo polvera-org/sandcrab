@@ -27,6 +27,8 @@ pub enum BackendKind {
     /// the pre-rename name `docker-dev` is still accepted on read.
     #[serde(alias = "docker-dev")]
     Docker,
+    /// Cloud backend on Vercel Sandbox: one provider microVM per sandbox.
+    Vercel,
 }
 
 impl fmt::Display for BackendKind {
@@ -36,6 +38,7 @@ impl fmt::Display for BackendKind {
             Self::CloudHypervisor => "cloud-hypervisor",
             Self::Libkrun => "libkrun",
             Self::Docker => "docker",
+            Self::Vercel => "vercel",
         })
     }
 }
@@ -83,6 +86,23 @@ pub struct BackendCapabilities {
     pub mount_identity_checked: bool,
     #[serde(default)]
     pub nproc_scope: NprocScope,
+    /// Mounts can be delivered by sync through `crabd` ([`crate::sync`]): copied in after
+    /// spawn, copied back on demand and at destroy. The backend starts `crabd` with every
+    /// [`crate::ResolvedMount`] whose `sync` is set as a sync root, and implements
+    /// [`SandboxHandle::seal_read_only`]. [`Self::supports_host_dir_mounts`] keeps meaning
+    /// "live"; a backend that copies workspaces through its own drives (Firecracker)
+    /// reports `false` here.
+    #[serde(default)]
+    pub supports_sync: bool,
+}
+
+impl BackendCapabilities {
+    /// Registered workspaces are delivered by core's sync on this backend: it syncs and
+    /// cannot share a host directory live.
+    #[must_use]
+    pub fn syncs_workspaces(&self) -> bool {
+        self.supports_sync && !self.supports_host_dir_mounts
+    }
 }
 
 /// The options added for the server (forwards, host mounts, `/tmp`, process limits) that a
@@ -243,9 +263,22 @@ pub trait SandboxHandle: Send + Sync {
         None
     }
 
+    /// Make every directory in `guest_paths` read-only for the sandbox's user. The manager
+    /// calls it once, after it copied the read-only synced mounts in and before the sandbox
+    /// is handed to the caller; an error fails the spawn. A backend that reports
+    /// [`BackendCapabilities::supports_sync`] must implement it: the default refuses, so a
+    /// read-only mount is never left writable without anyone noticing.
+    async fn seal_read_only(&self, guest_paths: &[PathBuf]) -> Result<()> {
+        let _ = guest_paths;
+        Err(SandboxError::Unimplemented(
+            "sealing read-only synced mounts on this backend",
+        ))
+    }
+
     /// Tear down and release every resource (container/VM, sockets, run dir, taps, ...),
-    /// syncing rw workspaces back first where the backend copies them. The manager marks
-    /// `TeardownFinished` after this returns.
+    /// syncing rw workspaces back first where the backend copies them itself (mounts with
+    /// [`crate::ResolvedMount::sync`] set are synced by the manager before this is called).
+    /// The manager marks `TeardownFinished` after this returns.
     async fn destroy(self: Box<Self>) -> Result<()>;
 }
 
@@ -290,7 +323,31 @@ mod tests {
         )
         .unwrap();
         assert!(!caps.supports_forwards && !caps.supports_host_mounts);
+        assert!(!caps.supports_sync && !caps.syncs_workspaces());
         assert_eq!(caps.nproc_scope, NprocScope::HostUid);
+    }
+
+    #[test]
+    fn vercel_kind_and_sync_capability() {
+        assert_eq!(BackendKind::Vercel.to_string(), "vercel");
+        assert_eq!(
+            serde_json::to_string(&BackendKind::Vercel).unwrap(),
+            "\"vercel\""
+        );
+        assert_eq!(
+            serde_json::from_str::<BackendKind>("\"vercel\"").unwrap(),
+            BackendKind::Vercel
+        );
+        let mut caps: BackendCapabilities = serde_json::from_str(
+            r#"{"hardware_isolated":true,"multi_tenant_safe":true,
+                "supports_snapshots":false,"supports_host_dir_mounts":false,
+                "supports_sync":true}"#,
+        )
+        .unwrap();
+        assert!(caps.syncs_workspaces());
+        // A backend that shares live keeps doing so, whatever else it can do.
+        caps.supports_host_dir_mounts = true;
+        assert!(!caps.syncs_workspaces());
     }
 
     #[test]
@@ -306,6 +363,7 @@ mod tests {
             supports_process_limits: false,
             mount_identity_checked: false,
             nproc_scope: NprocScope::Sandbox,
+            supports_sync: false,
         };
         RequestedOptions::default()
             .check(BackendKind::Firecracker, &none)

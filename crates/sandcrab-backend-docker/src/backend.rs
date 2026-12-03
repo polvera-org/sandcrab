@@ -591,6 +591,8 @@ impl RuntimeBackend for DockerBackend {
             mount_identity_checked: cfg!(target_os = "linux"),
             // Containers share the kernel's per-uid process accounting.
             nproc_scope: NprocScope::HostUid,
+            // Mounts are live bind mounts; `crabd` is started without sync roots.
+            supports_sync: false,
         }
     }
 
@@ -890,6 +892,7 @@ mod tests {
                 supports_process_limits: true,
                 mount_identity_checked: cfg!(target_os = "linux"),
                 nproc_scope: NprocScope::HostUid,
+                supports_sync: false,
             }
         );
     }

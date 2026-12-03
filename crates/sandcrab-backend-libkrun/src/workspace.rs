@@ -291,6 +291,7 @@ mod tests {
             mode,
             generation: 1,
             root_identity: Some(RootIdentity { dev: 7, ino: 9 }),
+            sync: None,
         }
     }
 
@@ -444,6 +445,7 @@ mod tests {
             mode,
             generation: 0,
             root_identity: None,
+            sync: None,
         }
     }
 

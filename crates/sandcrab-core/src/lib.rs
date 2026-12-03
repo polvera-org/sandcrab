@@ -24,6 +24,7 @@ pub mod process;
 pub mod reconnect;
 pub mod registry;
 pub mod sandbox;
+pub mod sync;
 pub mod template;
 #[cfg(any(test, feature = "test-util"))]
 pub mod testing;
@@ -72,6 +73,11 @@ pub use sandbox::{
     DEFAULT_TTL_SECS, MAX_LABEL_VALUE_LEN, MAX_LABELS, SandboxConfig, SandboxId,
     validate_label_key, validate_labels,
 };
+pub use sync::{
+    DestroyOptions, DestroySync, LostMount, MountSyncReport, OnConflict, SyncConfig, SyncEngine,
+    SyncOutOptions, SyncReport, SyncStats, SyncStatus, SyncTarget, SyncedMountInfo,
+    TreeFingerprint,
+};
 pub use template::{
     ImageArch, ImageVerifier, PinStatus, ResourceLimits, Template, TemplateManifest, TemplateMeta,
     TemplateNetwork, TemplateRegistry, ToolConfig, WorkspaceDefaults, check_digest,
@@ -82,8 +88,8 @@ pub use tunnel::{
     ForwarderConfig, MAX_PUBLISHED_PORTS, PortForwarder, PortForwards, StopSignal, validate_ports,
 };
 pub use workspace::{
-    MountMode, RootIdentity, SafeRelPath, Workspace, WorkspaceBacking, WorkspaceId, WorkspaceMount,
-    WorkspaceRef, WorkspaceState, validate_workspace_name,
+    MountDelivery, MountMode, RootIdentity, SafeRelPath, SyncSpec, Workspace, WorkspaceBacking,
+    WorkspaceId, WorkspaceMount, WorkspaceRef, WorkspaceState, validate_workspace_name,
 };
 
 /// Where `scripts/build-crabd.sh` puts the static `crabd` for the host arch:

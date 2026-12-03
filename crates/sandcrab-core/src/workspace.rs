@@ -232,12 +232,59 @@ pub struct RootIdentity {
     pub ino: u64,
 }
 
+/// How a synced mount is copied ([`crate::sync`]). Only meaningful on a backend that
+/// delivers the mount by sync; asking for ignore patterns on a live mount is refused.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SyncSpec {
+    /// Glob patterns matched against the path relative to the mount root; a trailing `/`
+    /// means the directory and everything in it. A match is left out in both directions:
+    /// it is not copied in, not copied back, and the host path is left as it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore: Vec<String>,
+}
+
+impl SyncSpec {
+    #[must_use]
+    pub fn ignoring<I, S>(patterns: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            ignore: patterns.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// How an ad-hoc host mount reaches the sandbox.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MountDelivery {
+    /// Shared with the guest (bind mount, virtio-fs): host edits show up during the run.
+    #[default]
+    Live,
+    /// Copied in at spawn, copied back on demand and at destroy ([`crate::sync`]). Never
+    /// chosen for the caller: a backend that cannot share refuses a `Live` mount.
+    Synced,
+}
+
+impl MountDelivery {
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        *self == Self::Live
+    }
+}
+
 /// Mount instruction binding a workspace into a sandbox at spawn time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceMount {
     pub workspace: WorkspaceRef,
     pub guest_path: PathBuf,
     pub mode: MountMode,
+    /// Sync options. A registered workspace is synced without this on a backend that
+    /// delivers workspaces by sync; it only carries the ignore patterns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncSpec>,
 }
 
 impl WorkspaceMount {
@@ -262,6 +309,7 @@ impl WorkspaceMount {
             workspace: WorkspaceRef::parse(ws),
             guest_path: PathBuf::from(guest),
             mode,
+            sync: None,
         })
     }
 }

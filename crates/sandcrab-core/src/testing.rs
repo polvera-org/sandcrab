@@ -521,6 +521,7 @@ impl FakeBackend {
                 supports_process_limits: true,
                 mount_identity_checked: false,
                 nproc_scope: NprocScope::Sandbox,
+                supports_sync: false,
             },
             enforced: vec![NetworkPolicy::Disabled],
             mock: MockCrabd::default(),
