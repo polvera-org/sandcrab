@@ -15,7 +15,7 @@ use crate::cli::{AcpArgs, Cli, DEFAULT_TEMPLATE};
 use crate::engine::SandboxExecutor;
 use crate::engine::exec::fake::FakeExecutor;
 use crate::llm::LlmClient;
-use crate::llm::anthropic::{AnthropicClient, AnthropicConfig};
+use crate::llm::anthropic::{AnthropicClient, AnthropicConfig, DEFAULT_MODEL};
 use crate::session::build_sandcrab_with;
 
 /// Model ids offered as values of the `model` option, besides the configured one. Any other
@@ -129,13 +129,17 @@ fn mode_of(read_only: bool) -> MountMode {
 #[async_trait]
 impl Host for SandboxHost {
     fn default_model(&self) -> String {
-        self.cli.model.clone()
+        self.cli
+            .model
+            .clone()
+            .unwrap_or_else(|| DEFAULT_MODEL.to_owned())
     }
 
     fn models(&self) -> Vec<String> {
-        let mut out = vec![self.cli.model.clone()];
+        let first = self.default_model();
+        let mut out = vec![first.clone()];
         for m in KNOWN_MODELS {
-            if m != self.cli.model {
+            if m != first {
                 out.push(m.to_owned());
             }
         }
@@ -149,7 +153,9 @@ impl Host for SandboxHost {
             ));
         };
         let mut cfg = AnthropicConfig::new(key.clone(), model);
-        cfg.max_tokens = self.cli.max_tokens;
+        if let Some(n) = self.cli.max_tokens {
+            cfg.max_tokens = n;
+        }
         cfg.effort.clone_from(&self.cli.effort);
         cfg.fallback = !self.cli.no_fallback;
         if let Some(url) = &self.base_url {

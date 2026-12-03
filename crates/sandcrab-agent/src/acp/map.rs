@@ -995,7 +995,7 @@ mod tests {
                     input_tokens: 1_000_000,
                     output_tokens: 10,
                     cache_read_input_tokens: 90,
-                    cache_creation_input_tokens: 0,
+                    ..Usage::default()
                 },
             },
             &never,
@@ -1029,6 +1029,7 @@ mod tests {
             output_tokens: 2,
             cache_creation_input_tokens: 3,
             cache_read_input_tokens: 5,
+            cost_nanousd: None,
         };
         let stop = |o: TurnOutcome| prompt_result(&o, &u).unwrap()["stopReason"].clone();
         assert_eq!(stop(TurnOutcome::Done), "end_turn");
