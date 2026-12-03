@@ -16,13 +16,20 @@
 //!
 //! - [`session`]: workspace resolution, resume, sandbox spawn, REPL / one-shot.
 //! - [`ui`]: terminal rendering of events. [`cli`]: arguments. [`interrupt`]: signals.
+//!
+//! The `crabagent acp` front end, another consumer:
+//!
+//! - [`acp`]: an Agent Client Protocol agent on stdio (sessions, modes, permissions).
+//! - [`mcp`]: the client for the MCP servers a session brings (streamable HTTP).
 
+pub mod acp;
 pub mod cli;
 pub mod cost;
 pub mod engine;
 pub mod instructions;
 pub mod interrupt;
 pub mod llm;
+pub mod mcp;
 pub mod media;
 pub mod prompt;
 pub mod session;

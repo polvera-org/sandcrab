@@ -296,6 +296,31 @@ pub const DEFAULT_TEMPLATE: &str = "ts-dev";
 pub enum Command {
     /// List stored sessions (id, last activity, turns, directory, mounts), newest first.
     Sessions,
+    /// Serve the Agent Client Protocol (v1) on stdin / stdout for a host program: one
+    /// sandbox per session, mounts from the session's directories. Backend, template, model
+    /// and state root come from the top-level flags or their environment variables.
+    Acp(AcpArgs),
+}
+
+/// Flags of `crabagent acp`.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct AcpArgs {
+    /// The mode a session starts in: `ask` (the client approves commands and file changes)
+    /// or `auto` (no questions).
+    #[arg(long, env = "CRABAGENT_ACP_MODE", default_value = "ask", value_parser = ["ask", "auto"])]
+    pub mode: String,
+
+    /// Seconds the client has to answer a permission request before the call is refused.
+    #[arg(long, env = "CRABAGENT_PERMISSION_TIMEOUT_SECS", default_value_t = 600)]
+    pub permission_timeout_secs: u64,
+
+    /// Where session journals are written. Default: `<state root>/agent/sessions`.
+    #[arg(long, env = "CRABAGENT_SESSIONS_DIR")]
+    pub sessions_dir: Option<PathBuf>,
+
+    /// Run tools in a scripted stand-in instead of a sandbox (protocol tests only).
+    #[arg(long, hide = true)]
+    pub fake_executor: bool,
 }
 
 #[derive(Debug, Clone, Parser)]
