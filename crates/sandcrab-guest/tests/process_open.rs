@@ -236,11 +236,11 @@ async fn first_line(s: &mut UnixStream) -> String {
 }
 
 #[tokio::test]
-async fn hello_reports_0_3_features_and_refuses_0_2() {
+async fn hello_reports_features_and_refuses_another_version() {
     let t = target().await;
-    let r = call(&t, "hello", json!({"protocol_version": "0.3"})).await;
+    let r = call(&t, "hello", json!({"protocol_version": "0.4"})).await;
     let v = result_of(&r);
-    assert_eq!(v["protocol_version"], "0.3");
+    assert_eq!(v["protocol_version"], "0.4");
     let features: Vec<String> = serde_json::from_value(v["features"].clone()).unwrap();
     assert!(
         features.contains(&"process.open".to_owned()),
@@ -257,10 +257,21 @@ async fn hello_reports_0_3_features_and_refuses_0_2() {
             .contains(&json!("process.open"))
     );
 
-    let r = call(&t, "hello", json!({"protocol_version": "0.2"})).await;
+    // The start id is the same on every connection of one daemon.
+    let id = v["start_id"].as_str().expect("start_id").to_owned();
+    assert!(!id.is_empty());
+    let again = call(&t, "hello", json!({})).await;
+    assert_eq!(result_of(&again)["start_id"], json!(id));
+    // The sync verbs are not served yet, so the feature is not listed.
+    assert!(
+        !features.contains(&"workspace.sync".to_owned()),
+        "{features:?}"
+    );
+
+    let r = call(&t, "hello", json!({"protocol_version": "0.3"})).await;
     let (code, data) = error_of(&r);
     assert_eq!(code, codes::UNSUPPORTED_VERSION);
-    assert_eq!(data, json!({"crabd": "0.3", "host": "0.2"}));
+    assert_eq!(data, json!({"crabd": "0.4", "host": "0.3"}));
     // Without a version it is still answered.
     result_of(&call(&t, "hello", json!({})).await);
 }

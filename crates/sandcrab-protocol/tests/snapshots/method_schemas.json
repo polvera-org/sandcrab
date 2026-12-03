@@ -47,6 +47,13 @@
           "description": "Protocol version spoken by `crabd` (see [`crate::PROTOCOL_VERSION`]).",
           "type": "string"
         },
+        "start_id": {
+          "description": "Identifies this run of the daemon: random, chosen once at start, the same on every connection. A host that reconnects compares it to tell a restarted `crabd` from the one it knew. `None` from a `crabd` before 0.4.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "tools": {
           "description": "Tool methods this daemon implements.",
           "items": {
@@ -580,6 +587,271 @@
         "stderr_tail",
         "timed_out",
         "tree_clean"
+      ],
+      "type": "object"
+    },
+    "result": null
+  },
+  {
+    "method": "workspace.import",
+    "kind": "connection",
+    "params": {
+      "additionalProperties": false,
+      "properties": {
+        "compression": {
+          "default": "none",
+          "description": "How the archive bytes in the chunks are encoded.",
+          "oneOf": [
+            {
+              "description": "The tar stream as is.",
+              "enum": [
+                "none"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "One gzip stream of the tar stream.",
+              "enum": [
+                "gzip"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "guest_path": {
+          "description": "Directory the archive is unpacked into. Absolute, beneath a sync root of the daemon, and absent or an empty directory.",
+          "type": "string"
+        },
+        "limits": {
+          "additionalProperties": false,
+          "default": {
+            "max_bytes": 2147483648,
+            "max_entries": 200000,
+            "max_file_bytes": 1073741824
+          },
+          "description": "Bounds on one sync, checked by the sender before the first byte and again by the receiver. All count the uncompressed tree. Each is at least 1.",
+          "properties": {
+            "max_bytes": {
+              "default": 2147483648,
+              "description": "Total bytes of file content. Default 2 GiB.",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_entries": {
+              "default": 200000,
+              "description": "Entries (directories, files and symlinks). Default 200 000.",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_file_bytes": {
+              "default": 1073741824,
+              "description": "Bytes of one file. Default 1 GiB.",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "mode": {
+          "default": "rw",
+          "description": "Whether the imported tree stays writable in the guest.",
+          "oneOf": [
+            {
+              "description": "Writable.",
+              "enum": [
+                "rw"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "To be sealed read-only after the import. The import itself only records the intent; sealing is a separate privileged step of the backend.",
+              "enum": [
+                "ro"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "owner": {
+          "additionalProperties": false,
+          "description": "Owner of everything created. Default: the daemon's own user.",
+          "properties": {
+            "gid": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "uid": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "gid",
+            "uid"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "guest_path"
+      ],
+      "type": "object"
+    },
+    "result": {
+      "properties": {
+        "format": {
+          "description": "Always [`crate::init::archive::FORMAT`].",
+          "type": "string"
+        }
+      },
+      "required": [
+        "format"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "method": "workspace.export",
+    "kind": "connection",
+    "params": {
+      "additionalProperties": false,
+      "properties": {
+        "compression": {
+          "default": "none",
+          "description": "How the archive bytes in the chunks are encoded.",
+          "oneOf": [
+            {
+              "description": "The tar stream as is.",
+              "enum": [
+                "none"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "One gzip stream of the tar stream.",
+              "enum": [
+                "gzip"
+              ],
+              "type": "string"
+            }
+          ]
+        },
+        "guest_path": {
+          "description": "Directory to pack. Absolute and beneath a sync root of the daemon.",
+          "type": "string"
+        },
+        "ignore": {
+          "default": [],
+          "description": "Glob patterns matched against the path relative to `guest_path`; a trailing `/` means the directory and everything in it. Matches are left out.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "limits": {
+          "additionalProperties": false,
+          "default": {
+            "max_bytes": 2147483648,
+            "max_entries": 200000,
+            "max_file_bytes": 1073741824
+          },
+          "description": "Bounds on one sync, checked by the sender before the first byte and again by the receiver. All count the uncompressed tree. Each is at least 1.",
+          "properties": {
+            "max_bytes": {
+              "default": 2147483648,
+              "description": "Total bytes of file content. Default 2 GiB.",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_entries": {
+              "default": 200000,
+              "description": "Entries (directories, files and symlinks). Default 200 000.",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "max_file_bytes": {
+              "default": 1073741824,
+              "description": "Bytes of one file. Default 1 GiB.",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "guest_path"
+      ],
+      "type": "object"
+    },
+    "result": {
+      "properties": {
+        "bytes": {
+          "description": "Apparent size: bytes of file content the pre-check counted (uncompressed).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "entries": {
+          "description": "Entries the pre-check counted.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "format": {
+          "description": "Always [`crate::init::archive::FORMAT`].",
+          "type": "string"
+        }
+      },
+      "required": [
+        "bytes",
+        "entries",
+        "format"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "method": "workspace.import:done",
+    "kind": "final",
+    "params": {
+      "properties": {
+        "bytes": {
+          "description": "Bytes of file content written (uncompressed).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "entries": {
+          "description": "Entries created (directories, files and symlinks).",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bytes",
+        "entries"
+      ],
+      "type": "object"
+    },
+    "result": null
+  },
+  {
+    "method": "workspace.export:done",
+    "kind": "final",
+    "params": {
+      "properties": {
+        "bytes": {
+          "description": "Bytes of file content packed (uncompressed).",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "entries": {
+          "description": "Entries packed.",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bytes",
+        "entries"
       ],
       "type": "object"
     },

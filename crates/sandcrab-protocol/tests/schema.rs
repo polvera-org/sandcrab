@@ -46,6 +46,10 @@ fn method_schemas_cover_the_non_tool_methods() {
         METHOD_FORWARD_ACCEPT,
         METHOD_FORWARD_INCOMING,
         METHOD_FORWARD_REJECT,
+        METHOD_WORKSPACE_IMPORT,
+        METHOD_WORKSPACE_EXPORT,
+        "workspace.import:done",
+        "workspace.export:done",
     ] {
         assert!(names.contains(&m), "{m}");
         assert!(!TOOL_NAMES.contains(&m), "{m} must not be a tool");
