@@ -1312,6 +1312,12 @@ fn require_crabd(backend: crate::cli::BackendArg, crabd: &Path) -> anyhow::Resul
 
 /// Build a [`Sandcrab`] on the explicitly selected backend. Never falls back: a backend
 /// whose prerequisites are missing is an error naming them.
+pub fn build_sandcrab(cli: &Cli) -> anyhow::Result<Sandcrab> {
+    build_sandcrab_with(cli, None)
+}
+
+/// [`build_sandcrab`], with the policy that allows ad-hoc host mounts
+/// (`SandboxConfig::host_mount`); without one every such mount is refused.
 #[cfg_attr(
     not(any(
         feature = "docker",
@@ -1323,7 +1329,10 @@ fn require_crabd(backend: crate::cli::BackendArg, crabd: &Path) -> anyhow::Resul
     )),
     allow(unreachable_code, unused_imports)
 )]
-pub fn build_sandcrab(cli: &Cli) -> anyhow::Result<Sandcrab> {
+pub fn build_sandcrab_with(
+    cli: &Cli,
+    mount_policy: Option<sandcrab_sdk::MountPolicy>,
+) -> anyhow::Result<Sandcrab> {
     use crate::cli::BackendArg;
 
     let env = std::env::var(DEPRECATED_INSECURE_ENV).ok();
@@ -1342,6 +1351,9 @@ pub fn build_sandcrab(cli: &Cli) -> anyhow::Result<Sandcrab> {
         None => sandcrab_sdk::core::default_state_root()?,
     };
     let mut builder = Sandcrab::builder().state_dir(&state);
+    if let Some(policy) = mount_policy {
+        builder = builder.mount_policy(policy);
+    }
     let dirs = if cli.templates_dirs.is_empty() {
         [PathBuf::from("templates"), state.join("templates")]
             .into_iter()
@@ -1454,6 +1466,10 @@ fn default_ssh_host(dot: &DotEnv) -> Option<String> {
 
 /// The `crabagent` command. `started` is when the process began (for the start-up marks).
 pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
+    if let Some(Command::Acp(args)) = &cli.command {
+        let args = args.clone();
+        return crate::acp::main(cli, args, started).await;
+    }
     if cli.command == Some(Command::Sessions) {
         let state = match &cli.state_dir {
             Some(d) => d.clone(),

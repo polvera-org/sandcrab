@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 
-pub use self::exec::{ExecutorInfo, SandboxExecutor, SandboxSlot, ToolExecutor};
+pub use self::exec::{ExecutorInfo, SandboxExecutor, SandboxSlot, ToolCallRef, ToolExecutor};
 pub use self::timing::{StepTimings, ToolTiming, TurnTimings};
 use self::turn::Session;
 use crate::cost::UsageTotals;

@@ -251,8 +251,13 @@ error or lost sandbox) and `130` on Ctrl-C.
 cargo test -p sandcrab-agent                     # unit tests, the engine on a fake model + fake executor, the session on core's fake backend
 cargo test -p sandcrab-agent --test engine harness_overhead -- --nocapture   # harness overhead numbers
 cargo test -p sandcrab-agent --test sessions     # session store: round trip, crash-cut journal, resume, mounts, instruction files
+cargo test -p sandcrab-agent --test acp          # ACP mode: the binary on pipes, loopback model and MCP server
 cargo test -p sandcrab-agent --test docker_e2e -- --ignored   # fake LLM against a real Docker sandbox
 cargo test -p sandcrab-agent --test libkrun_e2e -- --ignored  # fake LLM in a libkrun microVM, host dir over virtio-fs
 ```
+
+`crabagent acp` serves the Agent Client Protocol on stdio for a host program (sessions,
+modes, permission requests, MCP servers over HTTP):
+[docs/crabagent.md](../../docs/crabagent.md#acp-mode).
 
 Full guide (mounts, ports, caches, images, live-check findings): [docs/crabagent.md](../../docs/crabagent.md).

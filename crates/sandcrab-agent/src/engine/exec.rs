@@ -25,6 +25,15 @@ pub struct ExecutorInfo {
     pub spawn: Duration,
 }
 
+/// A tool call as the model made it: what [`ToolExecutor::dispatch_call`] is told besides
+/// the input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolCallRef<'a> {
+    /// The id of the `tool_use` block (the id of the call's start and finish events).
+    pub id: &'a str,
+    pub name: &'a str,
+}
+
 /// Runs tool calls for the engine.
 #[async_trait]
 pub trait ToolExecutor: Send + Sync + 'static {
@@ -36,6 +45,16 @@ pub trait ToolExecutor: Send + Sync + 'static {
     /// (`{"error": {"code", "message"}}`); `Err` with [`ToolError::fatal`] means the
     /// executor is gone.
     async fn dispatch(&self, name: &str, input: Value) -> Result<Value, ToolError>;
+
+    /// Run a tool call the model made. The engine calls this, after the call's
+    /// [`ToolCallStarted`](super::EventKind::ToolCallStarted) event, for every call of a
+    /// response; calls it makes on its own behalf (fetching an image a tool named) go to
+    /// [`Self::dispatch`]. The default runs the call. An executor that decides per call
+    /// (asking for permission, say) overrides it and answers a call it does not run with a
+    /// rendered error.
+    async fn dispatch_call(&self, call: ToolCallRef<'_>, input: Value) -> Result<Value, ToolError> {
+        self.dispatch(call.name, input).await
+    }
 
     /// Tear down. Returns the id of what was destroyed, if anything was up.
     async fn close(&self) -> Result<Option<String>, String>;
