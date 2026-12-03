@@ -1,7 +1,9 @@
 // Shared setup of the end-to-end tests: a real `sandcrab server`, started as a child process
 // with a private socket and state directory, and driven only through the public SDK.
 //
-// The backend comes from `SANDCRAB_E2E_BACKEND`: `docker` (the default) or `libkrun`.
+// The backend comes from `SANDCRAB_E2E_BACKEND`: `docker` (the default) or `libkrun`. The
+// vercel backend has its own suite and setup (`vercel.test.ts`, `vercel-harness.ts`), which
+// start a server here with `backend: "vercel"`.
 //
 // Needs: `SANDCRAB_BIN` (the `sandcrab` binary) and the pinned `ts-dev` template
 // (`templates/build.sh ts-dev`). Docker: a Docker daemon; each server gets a private
@@ -103,6 +105,10 @@ export interface ServerOptions {
   configToml?: string;
   /** Reuse this directory (state, socket, log): a second server after one was killed. */
   dir?: string;
+  /** Another backend than `SANDCRAB_E2E_BACKEND`, with a private state directory and home. */
+  backend?: string;
+  /** More environment for the server. */
+  env?: Record<string, string>;
 }
 
 /**
@@ -110,8 +116,8 @@ export interface ServerOptions {
  * rootfs cache under the state root, so every libkrun server uses the prepared home (one at a
  * time, like the files); Docker servers get a private one.
  */
-export function stateDirOf(dir: string): string {
-  return BACKEND === "libkrun" ? SHARED_HOME : path.join(dir, "state");
+export function stateDirOf(dir: string, backend: string = BACKEND): string {
+  return backend === "libkrun" ? SHARED_HOME : path.join(dir, "state");
 }
 
 export class TestServer {
@@ -122,9 +128,9 @@ export class TestServer {
   readonly #child: ChildProcess;
   readonly #exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 
-  private constructor(dir: string, child: ChildProcess) {
+  private constructor(dir: string, child: ChildProcess, backend: string) {
     this.dir = dir;
-    this.stateDir = stateDirOf(dir);
+    this.stateDir = stateDirOf(dir, backend);
     this.socketPath = path.join(dir, "sock", "server.sock");
     this.logPath = path.join(dir, "server.log");
     this.#child = child;
@@ -140,7 +146,8 @@ export class TestServer {
     // Short paths: the Docker backend puts sockets under the state directory (108-byte limit).
     const dir = o.dir ?? mkdtempSync(path.join(tmpdir(), "scts-"));
     mkdirSync(path.join(dir, "home"), { recursive: true });
-    const args = [`--backend=${BACKEND}`, "--state-dir", stateDirOf(dir), "--templates-dir", path.join(REPO, "templates"), "server", "--socket", path.join(dir, "sock", "server.sock"), "--lifeline-stdin"];
+    const backend = o.backend ?? BACKEND;
+    const args = [`--backend=${backend}`, "--state-dir", stateDirOf(dir, backend), "--templates-dir", path.join(REPO, "templates"), "server", "--socket", path.join(dir, "sock", "server.sock"), "--lifeline-stdin"];
     for (const r of o.mountRoots ?? []) args.push("--mount-root", r);
     for (const u of o.allowUids ?? []) args.push("--allow-uid", String(u));
     if (o.configToml !== undefined) {
@@ -151,16 +158,17 @@ export class TestServer {
     const env: Record<string, string> = {
       PATH: process.env.PATH ?? "/usr/bin:/bin",
       HOME: process.env.HOME ?? homedir(),
-      SANDCRAB_HOME: BACKEND === "libkrun" ? SHARED_HOME : path.join(dir, "home"),
+      SANDCRAB_HOME: backend === "libkrun" ? SHARED_HOME : path.join(dir, "home"),
       SANDCRAB_TEMPLATE_PINS: process.env.SANDCRAB_TEMPLATE_PINS ?? path.join(homedir(), ".sandcrab", "template-pins"),
     };
     if (process.env.SANDCRAB_CRABD) env.SANDCRAB_CRABD = process.env.SANDCRAB_CRABD;
     if (process.env.RUST_LOG) env.RUST_LOG = process.env.RUST_LOG;
+    Object.assign(env, o.env);
     const log = openSync(path.join(dir, "server.log"), "a");
     const child = spawn(BIN, args, { env, stdio: ["pipe", log, log] });
     live.add(child);
     child.stdin?.on("error", () => {});
-    const server = new TestServer(dir, child);
+    const server = new TestServer(dir, child, backend);
     const until = Date.now() + STARTUP_MS;
     for (;;) {
       if (await canConnect(server.socketPath)) return server;
