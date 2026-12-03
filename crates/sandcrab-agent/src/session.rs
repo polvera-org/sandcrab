@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use sandcrab_sdk::{
@@ -784,8 +784,29 @@ pub async fn run_session(
         resumed,
     };
     let session = drive(front, Arc::new(exec), llm, &opts, start, intr);
-    let ((), report) = tokio::join!(spawn, session);
-    report
+    tokio::pin!(spawn, session);
+    let mut spawned = false;
+    loop {
+        tokio::select! {
+            () = &mut spawn, if !spawned => spawned = true,
+            report = &mut session => {
+                if !spawned {
+                    spawn.await;
+                }
+                return report;
+            }
+            sig = intr.terminated() => {
+                // The front end is not waited for (the REPL may be blocked reading a
+                // terminal that is gone); dropping it closes the engine, which destroys
+                // its sandbox. A spawn in flight is waited for: only a sandbox that is up
+                // can be destroyed, and the caller's `Sandcrab::shutdown` does that next.
+                if !spawned {
+                    spawn.await;
+                }
+                bail!("terminated by signal {sig}");
+            }
+        }
+    }
 }
 
 /// The terminal side of a session: renders the engine's events and keeps what the REPL
@@ -885,7 +906,7 @@ impl Front {
         prompt: &str,
         intr: &Interrupt,
     ) -> anyhow::Result<TurnOutcome> {
-        let base = intr.count();
+        let mut base = intr.count();
         engine.prompt(prompt)?;
         let mut cancelled = false;
         loop {
@@ -907,7 +928,10 @@ impl Front {
                         };
                     }
                 }
-                () = intr.beyond(base), if !cancelled => {
+                // Every Ctrl-C is a cancel: the second one ends the engine's wait for the
+                // tool calls to stop.
+                () = intr.beyond(base) => {
+                    base = intr.count();
                     cancelled = true;
                     let _ = engine.cancel();
                 }
@@ -1452,6 +1476,13 @@ fn default_ssh_host(dot: &DotEnv) -> Option<String> {
     (!host.is_empty()).then(|| format!("{user}@{host}"))
 }
 
+/// From a terminating signal to the exit of the process: the sandbox is destroyed within
+/// this, or the process says that it could not and exits anyway.
+pub const TERMINATE_BOUND: Duration = Duration::from_secs(8);
+/// At a normal exit: how long the last cleanup may take (the engine's own close is bounded
+/// separately, see [`crate::engine::DEFAULT_CLOSE_WAIT`]).
+pub const EXIT_CLEANUP_BOUND: Duration = Duration::from_secs(8);
+
 /// The `crabagent` command. `started` is when the process began (for the start-up marks).
 pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
     if cli.command == Some(Command::Sessions) {
@@ -1519,20 +1550,40 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
         tokio::spawn(async move { run_session(&sc, llm, opts, &intr).await })
     };
     let joined = tokio::select! {
-        j = &mut task => j,
-        sig = intr.terminated() => {
-            // SIGTERM / SIGHUP / SIGQUIT: destroy every sandbox, then exit. Don't wait for
-            // the session task: the REPL may be blocked reading a (possibly gone) terminal.
-            eprintln!("crabagent: received signal {sig}; destroying the sandbox");
-            if let Err(e) = sc.shutdown().await {
-                eprintln!("warning: sandbox cleanup: {e}");
-            }
-            std::process::exit(128 + sig);
-        }
+        j = &mut task => Some(j),
+        _ = intr.terminated() => None,
     };
-    // Safety net: whatever happened above (error, panic), no sandbox outlives us.
-    if let Err(e) = sc.shutdown().await {
-        eprintln!("warning: sandbox cleanup: {e}");
+    if let Some(sig) = intr.termination() {
+        // SIGTERM / SIGHUP / SIGQUIT: destroy every sandbox, then exit, all within
+        // `TERMINATE_BOUND`. The session returns as soon as a spawn in flight has settled
+        // (it does not wait for a REPL blocked on a terminal that may be gone).
+        eprintln!("crabagent: received signal {sig}; destroying the sandbox");
+        let teardown = async {
+            if joined.is_none() {
+                let _ = (&mut task).await;
+            }
+            sc.shutdown().await
+        };
+        match tokio::time::timeout(TERMINATE_BOUND, teardown).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("warning: sandbox cleanup: {e}"),
+            Err(_) => eprintln!(
+                "warning: sandbox cleanup not finished after {TERMINATE_BOUND:?}; exiting"
+            ),
+        }
+        std::process::exit(128 + sig);
+    }
+    let Some(joined) = joined else {
+        bail!("the termination signal was lost");
+    };
+    // Safety net: whatever happened above (error, panic), no sandbox outlives us. The
+    // engine has destroyed its own already; this waits for a teardown still under way.
+    match tokio::time::timeout(EXIT_CLEANUP_BOUND, sc.shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("warning: sandbox cleanup: {e}"),
+        Err(_) => {
+            eprintln!("warning: sandbox cleanup not finished after {EXIT_CLEANUP_BOUND:?}; exiting")
+        }
     }
     match joined {
         Ok(Ok(report)) => Ok(report.exit_code),
