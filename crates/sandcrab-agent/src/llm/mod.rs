@@ -1,12 +1,15 @@
 //! LLM client abstraction. [`anthropic::AnthropicClient`] talks to the Anthropic Messages
 //! API (streaming); [`openai_chat::OpenAiChatClient`] talks to any OpenAI-compatible Chat
-//! Completions server and translates at its boundary; [`fake::ScriptedLlm`] replays a
-//! script for tests. [`provider`] picks one and holds the credential.
+//! Completions server and [`openai_responses::OpenAiResponsesClient`] to the OpenAI
+//! Responses API, each translating at its boundary; [`fake::ScriptedLlm`] replays a script
+//! for tests. [`provider`] picks one and holds the credential; [`retry`] is the retry
+//! policy they share.
 
 pub mod anthropic;
 pub mod fake;
 pub mod openai_chat;
 pub mod provider;
+pub mod retry;
 pub mod sse;
 
 use std::collections::HashMap;
@@ -295,7 +298,8 @@ impl LlmError {
 /// Which provider a client talks to, for the session record. Never a credential.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderId {
-    /// `anthropic`, `openai-compatible`, `opencode`, `openrouter`; empty for a test double.
+    /// `anthropic`, `openai-compatible`, `opencode`, `openrouter`, `openai`, `codex`; empty
+    /// for a test double.
     pub name: String,
     pub base_url: String,
 }
