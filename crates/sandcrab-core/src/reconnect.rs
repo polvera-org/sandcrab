@@ -51,11 +51,11 @@ pub(crate) type StartIdFn = fn(&HelloResult) -> Option<String>;
 /// report different ids talk to two different daemons: the first one is gone, and with it
 /// every background process and all state it held.
 ///
-/// `None` until `hello` carries the field (protocol 0.4): the check is then skipped, and a
-/// restarted `crabd` is not told from the old one.
+/// `None` from a `crabd` older than protocol 0.4: the check is then skipped, and a restarted
+/// `crabd` is not told from the old one.
 #[must_use]
-pub fn hello_start_id(_hello: &HelloResult) -> Option<String> {
-    None
+pub fn hello_start_id(hello: &HelloResult) -> Option<String> {
+    hello.start_id.clone()
 }
 
 /// How a dropped control connection is opened again.
