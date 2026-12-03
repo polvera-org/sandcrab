@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/sandcrab-protocol",
+    "crates/sandcrab-archive",
     "crates/sandcrab-core",
     "crates/sandcrab-guest",
     "crates/sandcrab-backend-docker",
@@ -26,6 +27,7 @@ authors = ["Polvera Org"]
 [workspace.dependencies]
 # Internal workspace crates
 sandcrab-protocol = { path = "crates/sandcrab-protocol" }
+sandcrab-archive = { path = "crates/sandcrab-archive" }
 sandcrab-core = { path = "crates/sandcrab-core" }
 sandcrab-backend-docker = { path = "crates/sandcrab-backend-docker" }
 sandcrab-rootfs = { path = "crates/sandcrab-rootfs" }
