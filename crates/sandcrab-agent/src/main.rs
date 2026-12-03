@@ -8,7 +8,7 @@ use sandcrab_agent::cli::{Cli, Command};
 fn main() -> ExitCode {
     let started = std::time::Instant::now();
     let cli = Cli::parse();
-    // The orphan watcher of `crabagent acp`: no logging, no runtime until there is work.
+    // The orphan watcher of `crabagent acp`: no logging, and it sets up its own runtime.
     if let Some(Command::ReapOnExit(args)) = &cli.command {
         return ExitCode::from(sandcrab_agent::acp::reaper::run(&cli, args));
     }
