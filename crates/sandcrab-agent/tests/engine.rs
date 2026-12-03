@@ -2,7 +2,7 @@
 //! a scripted fake model and a fake tool executor: no network, no sandbox.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sandcrab_agent::engine::exec::fake::FakeExecutor;
 use sandcrab_agent::engine::history::count_images;
@@ -396,27 +396,47 @@ async fn cancel_during_tools_reports_the_running_calls_and_keeps_the_history_val
         ),
         reply(vec![text("stopped")], "end_turn"),
     ]));
+    // A call that does not react to its cancel token: the engine waits, then drops it.
     let exec = Arc::new(FakeExecutor::new().slow("bash", Duration::from_secs(600)));
-    let mut r = rig(llm.clone(), exec);
+    let wait = Duration::from_millis(150);
+    let mut cfg = EngineConfig::new(llm.clone(), exec.clone(), "sys", Vec::new());
+    cfg.cancel_wait = wait;
+    let mut r = rig_with(cfg);
     r.engine.prompt("go").unwrap();
     r.until(|k| matches!(k, EventKind::ToolCallFinished { outcome, .. } if outcome.id == "fast"))
         .await;
+    let cancelled_at = Instant::now();
     r.engine.cancel().unwrap();
     let done = r.finish().await;
+    assert!(
+        cancelled_at.elapsed() >= wait,
+        "the call gets the whole wait"
+    );
     assert_eq!(done.outcome, TurnOutcome::Interrupted);
     assert_eq!(
         done.in_flight,
         Some(InFlight::Tools {
             step: 1,
             running: vec![("slow".into(), "bash".into())],
+            unconfirmed: vec!["slow".into()],
         })
     );
+    assert!(exec.stopped().is_empty());
     // Both calls are answered: the finished one with its result, the other as interrupted.
     let h = r.history().await;
     let results = h.last().unwrap()["content"].as_array().unwrap();
     assert_eq!(results.len(), 2);
     assert_eq!(results[0]["tool_use_id"], "slow");
-    assert_eq!(result_json(&results[0])["error"]["code"], "interrupted");
+    assert_eq!(results[0]["is_error"], true);
+    let slow = result_json(&results[0]);
+    assert_eq!(slow["error"]["code"], "interrupted");
+    assert!(
+        slow["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("abandoned"),
+        "{slow}"
+    );
     assert_eq!(results[1]["tool_use_id"], "fast");
     assert_eq!(result_json(&results[1])["error"]["code"], "unimplemented");
     // Only the call that ran has a timing.
@@ -426,6 +446,158 @@ async fn cancel_during_tools_reports_the_running_calls_and_keeps_the_history_val
     assert_eq!(r.turn("and now?").await.outcome, TurnOutcome::Done);
     assert_eq!(llm.requests()[1][..3], h[..]);
     r.close().await;
+}
+
+fn one_slow_bash() -> Arc<ScriptedLlm> {
+    Arc::new(ScriptedLlm::new(vec![
+        reply(
+            vec![tool_use("slow", "bash", json!({"command": "sleep 600"}))],
+            "tool_use",
+        ),
+        reply(vec![text("stopped")], "end_turn"),
+    ]))
+}
+
+/// The cancel token reaches the running call; what it returns when it stops is its result.
+#[tokio::test]
+async fn cancel_stops_a_running_call_and_records_its_partial_result() {
+    let llm = one_slow_bash();
+    let exec = Arc::new(
+        FakeExecutor::new()
+            .slow("bash", Duration::from_secs(600))
+            .stoppable("bash"),
+    );
+    // The wait is far longer than the test's deadline: only a stopped call ends the turn.
+    let mut cfg = EngineConfig::new(llm.clone(), exec.clone(), "sys", Vec::new());
+    cfg.cancel_wait = Duration::from_secs(3600);
+    let mut r = rig_with(cfg);
+    r.engine.prompt("go").unwrap();
+    r.until(|k| matches!(k, EventKind::ToolCallStarted { .. }))
+        .await;
+    r.engine.cancel().unwrap();
+    let finished = r
+        .until(|k| matches!(k, EventKind::ToolCallFinished { .. }))
+        .await;
+    match finished.kind {
+        EventKind::ToolCallFinished { outcome, timing } => {
+            assert!(outcome.cancelled() && !outcome.is_error, "{outcome:?}");
+            assert!(timing.is_some(), "a call that returned has its timing");
+        }
+        _ => unreachable!(),
+    }
+    let done = r.finish().await;
+    assert_eq!(done.outcome, TurnOutcome::Interrupted);
+    assert_eq!(
+        done.in_flight,
+        Some(InFlight::Tools {
+            step: 1,
+            running: vec![("slow".into(), "bash".into())],
+            unconfirmed: Vec::new(),
+        })
+    );
+    assert_eq!(exec.stopped(), ["bash"]);
+    let h = r.history().await;
+    let results = h.last().unwrap()["content"].as_array().unwrap();
+    let slow = result_json(&results[0]);
+    assert_eq!(slow["cancelled"], true);
+    assert_eq!(slow["stdout"], "partial");
+    assert!(results[0].get("is_error").is_none());
+
+    // The history is valid: the session goes on from it.
+    assert_eq!(r.turn("and now?").await.outcome, TurnOutcome::Done);
+    assert_eq!(llm.requests()[1][..3], h[..]);
+    r.close().await;
+}
+
+/// The wait for a call that does not stop ends at a second cancel, and at a close.
+#[tokio::test]
+async fn a_second_cancel_or_a_close_ends_the_wait() {
+    let stuck = || {
+        let exec = Arc::new(FakeExecutor::new().slow("bash", Duration::from_secs(600)));
+        let mut cfg = EngineConfig::new(one_slow_bash(), exec.clone(), "sys", Vec::new());
+        cfg.cancel_wait = Duration::from_secs(3600);
+        (rig_with(cfg), exec)
+    };
+
+    let (mut r, _exec) = stuck();
+    r.engine.prompt("go").unwrap();
+    r.until(|k| matches!(k, EventKind::ToolCallStarted { .. }))
+        .await;
+    r.engine.cancel().unwrap();
+    // The engine is waiting for the call: nothing more arrives.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), r.events.recv())
+            .await
+            .is_err()
+    );
+    r.engine.cancel().unwrap();
+    let done = r.finish().await;
+    assert_eq!(done.outcome, TurnOutcome::Interrupted);
+    assert!(
+        matches!(&done.in_flight, Some(InFlight::Tools { unconfirmed, .. }) if unconfirmed == &["slow"]),
+        "{:?}",
+        done.in_flight
+    );
+    // More cancels change nothing.
+    r.engine.cancel().unwrap();
+    r.close().await;
+
+    let (mut r, exec) = stuck();
+    r.engine.prompt("go").unwrap();
+    r.until(|k| matches!(k, EventKind::ToolCallStarted { .. }))
+        .await;
+    r.engine.cancel().unwrap();
+    let all = r.close().await;
+    let names: Vec<String> = all.iter().map(|e| name(&e.kind)).collect();
+    assert_eq!(names[names.len() - 2..], ["turn_finished:1", "closed"]);
+    assert!(exec.is_closed());
+
+    // A close with no cancel before it does not wait either.
+    let (mut r, exec) = stuck();
+    r.engine.prompt("go").unwrap();
+    r.until(|k| matches!(k, EventKind::ToolCallStarted { .. }))
+        .await;
+    r.close().await;
+    assert!(exec.is_closed());
+}
+
+/// A cancel while the sandbox is still starting: no call was dispatched, the turn ends at
+/// once, and closing the session still tears the executor down.
+#[tokio::test]
+async fn cancel_while_the_sandbox_starts_runs_nothing_and_close_tears_it_down() {
+    let exec = Arc::new(FakeExecutor::not_ready());
+    let mut cfg = EngineConfig::new(one_slow_bash(), exec.clone(), "sys", Vec::new());
+    cfg.cancel_wait = Duration::from_secs(3600);
+    let mut r = rig_with(cfg);
+    r.engine.prompt("go").unwrap();
+    r.until(|k| matches!(k, EventKind::Usage { .. })).await;
+    r.engine.cancel().unwrap();
+    let done = r.finish().await;
+    assert_eq!(done.outcome, TurnOutcome::Interrupted);
+    assert_eq!(
+        done.in_flight,
+        Some(InFlight::Tools {
+            step: 1,
+            running: vec![("slow".into(), "bash".into())],
+            unconfirmed: Vec::new(),
+        })
+    );
+    assert!(exec.calls().is_empty());
+    let h = r.history().await;
+    let res = result_json(&h.last().unwrap()["content"][0]);
+    assert_eq!(res["error"]["code"], "interrupted");
+    assert!(
+        res["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not run"),
+        "{res}"
+    );
+    // The "spawn" finishes after the cancel: the sandbox is the session's, and closing it
+    // destroys it.
+    exec.set_ready(Ok(()));
+    r.close().await;
+    assert!(exec.is_closed());
 }
 
 #[tokio::test]

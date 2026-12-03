@@ -7,8 +7,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use std::sync::atomic::Ordering;
+
 use sandcrab_agent::engine::{
-    self, EngineConfig, EngineHandle, EventKind, Events, SandboxExecutor, TurnOutcome,
+    self, CancelSource, CancelToken, EngineConfig, EngineHandle, EventKind, Events,
+    SandboxExecutor, ToolExecutor, TurnOutcome,
 };
 use sandcrab_agent::interrupt::Interrupt;
 use sandcrab_agent::llm::fake::{ScriptedLlm, bad_request, reply, text, tool_use};
@@ -472,4 +475,110 @@ async fn transient_failure_keeps_the_history() {
     assert_eq!(r.turn("b").await, TurnOutcome::Done);
     assert_eq!(llm.requests()[1].len(), 2);
     r.close(&sc).await;
+}
+
+/// Poll until `done` holds (the mock `crabd` works on its own tasks).
+async fn eventually(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never happened: {what}");
+}
+
+/// `bash` runs as a `process.open` program of the same `crabd`: a cancel is a
+/// `process.cancel` there, and a dropped call closes the program's connection.
+#[tokio::test]
+async fn a_cancelled_bash_is_cancelled_in_the_sandbox_and_a_dropped_one_is_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sc, backend) = setup(dir.path());
+    let sb = sc
+        .spawn(SandboxConfig::from_template("base"))
+        .await
+        .unwrap();
+    let mock = backend.mock_of(sb.id()).unwrap();
+    let exec = Arc::new(SandboxExecutor::ready(sb));
+    let slow = json!({"command": "sleep:60000:x"});
+
+    // The result format of the tool, from a program.
+    let out = exec
+        .dispatch("bash", json!({"command": "echo hi"}), CancelToken::never())
+        .await
+        .unwrap();
+    assert_eq!(out["stdout"], "echo hi");
+    assert_eq!(out["exit_code"], 0);
+    assert_eq!(out["timed_out"], false);
+    assert!(out.get("cancelled").is_none(), "{out}");
+    assert_eq!(mock.processes.opened.load(Ordering::SeqCst), 1);
+
+    let source = CancelSource::new();
+    let call = {
+        let (exec, token, input) = (exec.clone(), source.token(), slow.clone());
+        tokio::spawn(async move { exec.dispatch("bash", input, token).await })
+    };
+    eventually("the program runs", || mock.processes.live() == 1).await;
+    source.cancel();
+    let out = tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .expect("a cancelled call returns")
+        .unwrap()
+        .unwrap();
+    assert_eq!(out["cancelled"], true, "{out}");
+    assert_eq!(out["exit_code"], Value::Null);
+    assert_eq!(out["signal"], 15);
+    assert_eq!(mock.processes.cancels.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.processes.live(), 0);
+    assert_eq!(mock.processes.closed_by_host.load(Ordering::SeqCst), 0);
+
+    // Dropped without a cancel (the engine stopped waiting): the connection closes, which
+    // is what makes `crabd` stop the program.
+    let call = {
+        let (exec, input) = (exec.clone(), slow);
+        tokio::spawn(async move { exec.dispatch("bash", input, CancelToken::never()).await })
+    };
+    eventually("the second program runs", || mock.processes.live() == 1).await;
+    call.abort();
+    eventually("its connection is closed", || {
+        mock.processes.closed_by_host.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(mock.processes.cancels.load(Ordering::SeqCst), 1);
+
+    assert!(exec.close().await.unwrap().is_some());
+    assert!(sc.list_sandboxes().is_empty());
+}
+
+/// A close that gives up on a spawn in flight does not leak the sandbox: it is destroyed
+/// when it arrives.
+#[tokio::test]
+async fn closing_while_the_sandbox_starts_destroys_it_when_it_arrives() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sc, _backend) = setup(dir.path());
+    let (slot, mut exec) = SandboxExecutor::pending();
+    exec.close_wait = Duration::from_millis(50);
+    let started = std::time::Instant::now();
+    let e = exec.close().await.unwrap_err();
+    assert!(e.contains("still starting"), "{e}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    let sb = sc
+        .spawn(SandboxConfig::from_template("base"))
+        .await
+        .unwrap();
+    assert_eq!(sc.list_sandboxes().len(), 1);
+    slot.fulfil(Ok(sb));
+    assert!(exec.ready().await.is_err());
+    eventually("the late sandbox is destroyed", || {
+        sc.list_sandboxes().is_empty()
+    })
+    .await;
+    // Nothing runs on a closed executor.
+    let e = exec
+        .dispatch("bash", json!({"command": "ls"}), CancelToken::never())
+        .await
+        .unwrap_err();
+    assert!(e.fatal, "{e:?}");
+    sc.shutdown().await.unwrap();
 }

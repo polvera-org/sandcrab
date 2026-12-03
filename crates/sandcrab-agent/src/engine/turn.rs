@@ -18,13 +18,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use super::exec::ToolExecutor;
+use super::exec::{CancelToken, ToolExecutor};
 use super::history::{
     History, count_images, echo_content, replace_images, short, strip_thinking_from,
 };
@@ -44,12 +43,30 @@ const MAX_TOKENS_CONTINUE: &str = "(Your previous response was cut off by the ma
 /// `(id, name, input)` of a `tool_use` block.
 type Call = (String, String, Value);
 
-/// Resolves when the turn is cancelled. Never resolves if the canceller is gone.
-async fn cancelled(rx: &mut watch::Receiver<bool>) {
-    if rx.wait_for(|c| *c).await.is_err() {
-        std::future::pending::<()>().await;
+/// How a running turn is told to stop.
+pub(crate) struct TurnStop {
+    /// The turn is cancelled: drop the model stream, stop the tool calls. Every tool call
+    /// gets a clone.
+    pub(crate) cancel: CancelToken,
+    /// Do not wait for the tool calls to confirm (a second cancel, or the session closes).
+    pub(crate) force: CancelToken,
+}
+
+/// Resolves at `deadline`, or as soon as the wait itself is called off.
+async fn give_up(deadline: Option<tokio::time::Instant>, force: &CancelToken) {
+    match deadline {
+        Some(at) => tokio::select! {
+            () = tokio::time::sleep_until(at) => {}
+            () = force.cancelled() => {}
+        },
+        None => std::future::pending().await,
     }
 }
+
+const NOT_STARTED: &str = "the user interrupted the turn before this tool call started; \
+    it was not run";
+const ABANDONED: &str = "the user interrupted this tool call; it did not stop in time and \
+    was abandoned (its effects are unknown)";
 
 /// The state one session task owns.
 pub(crate) struct Session {
@@ -65,6 +82,7 @@ pub(crate) struct Session {
     prompt_note: Option<String>,
     out: Arc<Emitter>,
     turns: u64,
+    cancel_wait: Duration,
 }
 
 /// What ended the model request of a step.
@@ -90,6 +108,7 @@ impl Session {
             prompt_note: cfg.prompt_note.filter(|p| !p.is_empty()),
             out,
             turns: cfg.turns,
+            cancel_wait: cfg.cancel_wait,
         }
     }
 
@@ -189,7 +208,7 @@ impl Session {
     }
 
     /// Run one user turn to completion: `TurnStarted` … `TurnFinished`.
-    pub(crate) async fn run_turn(&mut self, prompt: String, cancel: &mut watch::Receiver<bool>) {
+    pub(crate) async fn run_turn(&mut self, prompt: String, stop: &TurnStop) {
         let clock = Clock::start();
         let started = now_ts();
         self.turns += 1;
@@ -197,7 +216,7 @@ impl Session {
         self.emit(EventKind::TurnStarted { turn });
         let before = self.usage.total();
         let mut timings = TurnTimings::default();
-        let (outcome, in_flight) = self.turn_loop(&prompt, cancel, &clock, &mut timings).await;
+        let (outcome, in_flight) = self.turn_loop(&prompt, stop, &clock, &mut timings).await;
         timings.total_us = clock.now();
         let usage = usage_since(&self.usage.total(), &before);
         self.commit(turn, started, &outcome, in_flight.as_ref(), usage, &timings);
@@ -213,7 +232,7 @@ impl Session {
     async fn turn_loop(
         &mut self,
         prompt: &str,
-        cancel: &mut watch::Receiver<bool>,
+        stop: &TurnStop,
         clock: &Clock,
         timings: &mut TurnTimings,
     ) -> (TurnOutcome, Option<InFlight>) {
@@ -244,7 +263,7 @@ impl Session {
                 start_us: clock.now(),
                 ..StepTimings::default()
             });
-            let (end, in_flight) = self.step(step, turn_start, cancel, clock, timings).await;
+            let (end, in_flight) = self.step(step, turn_start, stop, clock, timings).await;
             if let Some(t) = timings.steps.last_mut() {
                 t.end_us = clock.now();
             }
@@ -263,7 +282,7 @@ impl Session {
         &mut self,
         step: u32,
         turn_start: usize,
-        cancel: &mut watch::Receiver<bool>,
+        stop: &TurnStop,
         clock: &Clock,
         timings: &mut TurnTimings,
     ) -> (Option<TurnOutcome>, Option<InFlight>) {
@@ -272,7 +291,7 @@ impl Session {
         let mut retried = false;
         let reply = loop {
             let t = timings.steps.last_mut().expect("step pushed");
-            let r = self.request(cancel, clock, t, &mut block_stops).await;
+            let r = self.request(stop, clock, t, &mut block_stops).await;
             match r {
                 // One automatic retry per request, without the images.
                 Reply::Failed(e) if !retried && e.is_image_rejection() => {
@@ -364,21 +383,25 @@ impl Session {
             "pause_turn" => (None, None),
             _ if !calls.is_empty() => {
                 let t = timings.steps.last_mut().expect("step pushed");
-                let (results, running, lost) = self
+                let (results, interrupted, lost) = self
                     .run_tools(
                         &calls,
                         &resp.invalid_tool_inputs,
-                        cancel,
+                        stop,
                         clock,
                         t,
                         &block_stops,
                     )
                     .await;
                 self.push_results(&results);
-                if let Some(running) = running {
+                if let Some((running, unconfirmed)) = interrupted {
                     return (
                         Some(TurnOutcome::Interrupted),
-                        Some(InFlight::Tools { step, running }),
+                        Some(InFlight::Tools {
+                            step,
+                            running,
+                            unconfirmed,
+                        }),
                     );
                 }
                 if let Some(msg) = lost.or_else(|| fatal_message(&results)) {
@@ -393,7 +416,7 @@ impl Session {
     /// Send the history and follow the stream to its end, forwarding progress as events.
     async fn request(
         &self,
-        cancel: &mut watch::Receiver<bool>,
+        stop: &TurnStop,
         clock: &Clock,
         t: &mut StepTimings,
         block_stops: &mut HashMap<String, u64>,
@@ -408,7 +431,7 @@ impl Session {
         loop {
             let ev = tokio::select! {
                 biased;
-                () = cancelled(cancel) => {
+                () = stop.cancel.cancelled() => {
                     // Dropping the stream aborts the request: nothing of it is kept.
                     drop(stream);
                     return Reply::Cancelled { blocks };
@@ -575,21 +598,26 @@ impl Session {
         self.notice(Notice::RolledBack);
     }
 
-    /// Run every call of one response concurrently; results in call order. Also returns the
-    /// calls still running when the turn was cancelled (`Some`), and the reason when the
+    /// Run every call of one response concurrently; results in call order. Also returns,
+    /// when the turn was cancelled, the calls that were in flight then and the ids of those
+    /// that had not returned [`EngineConfig::cancel_wait`] later; and the reason when the
     /// sandbox never came up.
+    ///
+    /// On cancel every running call sees its token fire. A call that returns within the
+    /// wait is recorded with what it returned (a stopped `bash` returns its partial
+    /// output); one that does not is dropped and answered with a note.
     #[allow(clippy::type_complexity)]
     async fn run_tools(
         &mut self,
         calls: &[Call],
         invalid: &HashMap<String, String>,
-        cancel: &mut watch::Receiver<bool>,
+        stop: &TurnStop,
         clock: &Clock,
         t: &mut StepTimings,
         block_stops: &HashMap<String, u64>,
     ) -> (
         Vec<Arc<ToolOutcome>>,
-        Option<Vec<(String, String)>>,
+        Option<(Vec<(String, String)>, Vec<String>)>,
         Option<String>,
     ) {
         let mut slots: Vec<Option<Arc<ToolOutcome>>> = vec![None; calls.len()];
@@ -601,7 +629,7 @@ impl Session {
         let waited = Instant::now();
         let ready = tokio::select! {
             biased;
-            () = cancelled(cancel) => None,
+            () = stop.cancel.cancelled() => None,
             r = self.exec.ready() => Some(r),
         };
         t.sandbox_wait_us = super::timing::us(waited.elapsed());
@@ -637,13 +665,14 @@ impl Session {
                     input: input.clone(),
                 });
                 let exec = self.exec.clone();
+                let token = stop.cancel.clone();
                 let (id, name, input) = (id.clone(), name.clone(), input.clone());
                 set.spawn(async move {
                     let start = Instant::now();
-                    let reply = exec.dispatch(&name, input.clone()).await;
+                    let reply = exec.dispatch(&name, input.clone(), token.clone()).await;
                     let mut o =
                         ToolOutcome::from_dispatch(&id, &name, input, reply, start.elapsed());
-                    attach_media(&*exec, &mut o).await;
+                    attach_media(&*exec, &mut o, &token).await;
                     let end = Instant::now();
                     o.elapsed = end.duration_since(start);
                     (i, o, start, end)
@@ -651,6 +680,10 @@ impl Session {
             }
         }
 
+        // Set at the cancel: which calls were in flight, and when to stop waiting for them.
+        let mut in_flight: Option<Vec<bool>> = interrupted.then(|| vec![true; calls.len()]);
+        let mut deadline = None;
+        let dispatched = !set.is_empty();
         loop {
             tokio::select! {
                 next = set.join_next() => match next {
@@ -671,15 +704,29 @@ impl Session {
                     Some(Err(e)) if e.is_cancelled() => {}
                     Some(Err(e)) => tracing::warn!("tool task failed: {e}"),
                 },
-                () = cancelled(cancel), if !interrupted => {
+                () = stop.cancel.cancelled(), if !interrupted => {
                     interrupted = true;
+                    in_flight = Some(slots.iter().map(Option::is_none).collect());
+                    deadline = Some(tokio::time::Instant::now() + self.cancel_wait);
+                }
+                // Not confirmed in time, or nobody waits any more: dropping a call closes
+                // what it holds in the sandbox.
+                () = give_up(deadline, &stop.force), if deadline.is_some() => {
+                    deadline = None;
                     set.abort_all();
                 }
             }
         }
         t.tools = marks.into_iter().flatten().collect();
 
-        let mut running = Vec::new();
+        let running: Vec<(String, String)> = in_flight
+            .iter()
+            .flatten()
+            .zip(calls)
+            .filter(|(running, _)| **running)
+            .map(|(_, (id, name, _))| (id.clone(), name.clone()))
+            .collect();
+        let mut unconfirmed = Vec::new();
         let results = slots
             .into_iter()
             .zip(calls)
@@ -687,9 +734,11 @@ impl Session {
                 slot.unwrap_or_else(|| {
                     let (code, msg) = if let Some(m) = &lost {
                         ("sandbox_unavailable", m.as_str())
+                    } else if interrupted && dispatched {
+                        unconfirmed.push(id.clone());
+                        ("interrupted", ABANDONED)
                     } else if interrupted {
-                        running.push((id.clone(), name.clone()));
-                        ("interrupted", "the user interrupted this tool call")
+                        ("interrupted", NOT_STARTED)
                     } else {
                         ("internal_error", "the tool call crashed in the harness")
                     };
@@ -708,7 +757,7 @@ impl Session {
                 })
             })
             .collect();
-        (results, interrupted.then_some(running), lost)
+        (results, interrupted.then_some((running, unconfirmed)), lost)
     }
 
     fn finish_tool(&mut self, o: &Arc<ToolOutcome>, timing: Option<ToolTiming>) {
@@ -746,7 +795,7 @@ fn usage_since(now: &Usage, before: &Usage) -> Usage {
 
 /// Images reach the model as `image` blocks, never as base64 text: a `download` is
 /// reshaped; a binary `file_read` of an image path fetches the bytes with `download`.
-async fn attach_media(exec: &dyn ToolExecutor, o: &mut ToolOutcome) {
+async fn attach_media(exec: &dyn ToolExecutor, o: &mut ToolOutcome, cancel: &CancelToken) {
     if o.is_error {
         return;
     }
@@ -756,8 +805,11 @@ async fn attach_media(exec: &dyn ToolExecutor, o: &mut ToolOutcome) {
             let Some(path) = media::file_read_image_path(&o.input, &o.output) else {
                 return;
             };
+            if cancel.is_cancelled() {
+                return;
+            }
             let params = json!({"path": path, "max_bytes": media::MAX_IMAGE_BYTES});
-            let dl = match exec.dispatch("download", params).await {
+            let dl = match exec.dispatch("download", params, cancel.clone()).await {
                 Ok(v) => v,
                 Err(e) => e.to_json(),
             };
