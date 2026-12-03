@@ -472,20 +472,17 @@ Sections: `provider-contract` §11, §12; `archive-crate` §3.3, §3.4; `protoco
 `template-image` §5.5; `vercel-backend` §5, §7; `sdk-wiring` §3.6; `api-types-11`, `server-sync` and
 `ts-sdk` §3.6; `e2e-live`, `ts-e2e` and `soak` §10.
 
-## Open questions for the owner
+## Decisions of the owner
 
-1. **`multi_tenant_safe` on this backend.** Recommended: `true`. The tenant boundary is the provider's
-   microVM and Sandcrab adds no shared host. The alternative is `false` until our own review, as for
-   Firecracker without the jailer.
-2. **Synced ad-hoc mounts need an explicit `delivery: "synced"`.** Recommended: yes. A client that expects
-   host edits to show up mid-run gets an error instead of a stale copy. The alternative is to sync
-   whenever the backend cannot share.
-3. **A destroy whose sync-out fails keeps the sandbox until its TTL.** Recommended: yes; it holds the only
-   copy of the work, and `sync: "skip"` is there for a caller that does not care. The alternative is to
-   destroy and report the loss.
-4. **`egress_restricted` in the server API now.** Recommended: no. The backend enforces it for the Rust SDK
-   in this milestone; the server API and the TypeScript SDK get it with the egress allowlist milestone, where
-   its meaning on the other backends is settled.
-5. **A server restart ends every cloud run.** Recommended: keep that rule for this milestone, measure in the
-   soak, and make "re-adopt running sandboxes from a `0600` state file" its own follow-up. The alternative
-   costs a persisted token per sandbox and a recovery path in the manager now.
+Approved 2026-12-02; each answer is the recommended one.
+
+1. **`multi_tenant_safe` on this backend: `true`.** The tenant boundary is the provider's microVM and
+   Sandcrab adds no shared host.
+2. **Synced ad-hoc mounts need an explicit `delivery: "synced"`.** A client that expects host edits to show
+   up mid-run gets an error instead of a stale copy.
+3. **A destroy whose sync-out fails keeps the sandbox until its TTL.** It holds the only copy of the work;
+   `sync: "skip"` is there for a caller that does not care.
+4. **`egress_restricted` stays out of the server API in this milestone.** The backend enforces it for the
+   Rust SDK; the server API and the TypeScript SDK get it with the egress allowlist milestone.
+5. **A server restart ends every cloud run.** Measured in the soak; re-adopting running sandboxes from a
+   `0600` state file is a follow-up.

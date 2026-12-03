@@ -35,7 +35,7 @@ steps:
     agent: nova
     title: "Owner approval of the design and answers to its five open questions (multi_tenant_safe, explicit synced delivery, destroy on failed sync, egress_restricted in the server API, server restart)"
     depends_on: [vb-design]
-    status: todo
+    status: done
     notes: >-
       Acceptance: each open question has an answer recorded in the design; the design is revised where an answer
       differs from the recommendation. Verify: the "Open questions" section is replaced by "Decisions of the owner".
