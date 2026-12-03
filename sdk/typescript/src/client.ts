@@ -5,11 +5,11 @@ import { AbortedError, CODE_UNSUPPORTED_VERSION, ConnectionError, InvalidSpecErr
 import { ForwardRegistry } from "./forwards.ts";
 import { encodeFrame, FrameDecoder } from "./framing.ts";
 import { API_VERSION } from "./generated/api.ts";
-import type { Capabilities, DestroyReason, Methods, SandboxInfo, SelftestReport, ServerHelloResult, UnsupportedVersionData } from "./generated/api.ts";
+import type { DestroyReason, Methods, SandboxInfo, SelftestReport, ServerHelloResult, UnsupportedVersionData } from "./generated/api.ts";
 import { createSandbox, SandboxImpl, validateLabels } from "./sandbox.ts";
 import type { Labels, Sandbox, SandboxSpec } from "./sandbox.ts";
 import { CapabilityCache } from "./selftest.ts";
-import type { CapabilitiesSnapshot } from "./selftest.ts";
+import type { CapabilitiesSnapshot, ServerCapabilities } from "./selftest.ts";
 
 /** The oldest server API version this SDK works with. */
 export const MIN_SERVER_API_VERSION = "1.0";
@@ -43,7 +43,8 @@ export interface SandcrabClient {
   sandbox(id: string): Sandbox;
   listSandboxes(filter?: { labels?: Labels; createdAfter?: Date; createdBefore?: Date }): Promise<SandboxInfo[]>;
   destroyByLabel(labels: Labels): Promise<{ matched: number; destroyed: number; remaining: string[]; empty: boolean }>;
-  capabilities(template?: string): Promise<Capabilities>;
+  /** The wire answer, plus `mountsLive` and `mountsSynced`, which are set for every server version. */
+  capabilities(template?: string): Promise<ServerCapabilities>;
   /** The last capabilities seen for this template, refreshed in the background. Never throws. */
   capabilitiesSnapshot(template: string): CapabilitiesSnapshot;
   selftest(template: string, o?: { maxAgeMs?: number }): Promise<SelftestReport>;
@@ -52,7 +53,8 @@ export interface SandcrabClient {
   on(event: "shutdown", listener: (e: ServerShutdownEvent) => void): this;
   /**
    * A sandbox of this uid is gone (`sandbox.destroyed`): destroyed by a client, its TTL ran out
-   * (`"ttl"`), or the backend lost it. Only seen while the control connection is up.
+   * (`"ttl"`), or the backend lost it (`"backend_exit"`). `mountsLost` names the read-write synced
+   * mounts whose changes went with it. Only seen while the control connection is up.
    */
   on(event: "sandboxDestroyed", listener: (e: SandboxDestroyedEvent) => void): this;
   /**
@@ -69,6 +71,11 @@ export interface ServerShutdownEvent {
 export interface SandboxDestroyedEvent {
   sandboxId: string;
   reason: DestroyReason;
+  /**
+   * The read-write synced mounts whose changes were lost with the sandbox, by resolved path.
+   * Each host folder is intact and as old as its last committed sync. Absent: nothing was lost.
+   */
+  mountsLost?: readonly { path: string }[];
 }
 
 type ControlMethod = { [M in keyof Methods]: Methods[M]["kind"] extends "control" ? M : never }[keyof Methods];
@@ -94,7 +101,7 @@ export function versionMismatch(server: string, min: string): string | null {
   return `sandcrab server speaks API ${server}, this SDK needs ${min} or later: upgrade the server`;
 }
 
-/** Why the server cannot serve `feature` (`"mounts"`, `"forwards"`, `"selftest"`), or `null`. */
+/** Why the server cannot serve `feature` (`"mounts"`, `"forwards"`, `"selftest"`, `"sync"`), or `null`. */
 export function featureMissing(features: readonly string[], feature: string): string | null {
   if (features.includes(feature)) return null;
   return `the sandcrab server does not offer "${feature}" (it offers: ${features.join(", ") || "nothing"}): upgrade the server`;
@@ -280,7 +287,11 @@ export class ClientImpl extends EventEmitter implements SandcrabClient {
     if (msg.method === "forward.incoming") this._forwards.incoming(params);
     else if (msg.method === "sandbox.destroyed" && typeof params.sandbox_id === "string") {
       this._forwards.drop(params.sandbox_id);
-      this.#emitSafely("sandboxDestroyed", { sandboxId: params.sandbox_id, reason: params.reason as DestroyReason });
+      const lost = Array.isArray(params.mounts_lost) ? (params.mounts_lost as { path?: unknown }[]) : [];
+      const mountsLost = lost.filter((m) => typeof m?.path === "string").map((m) => ({ path: m.path as string }));
+      const event: SandboxDestroyedEvent = { sandboxId: params.sandbox_id, reason: params.reason as DestroyReason };
+      if (mountsLost.length > 0) event.mountsLost = mountsLost;
+      this.#emitSafely("sandboxDestroyed", event);
     } else if (msg.method === "server.shutdown") {
       this.#emitSafely("shutdown", { graceMs: typeof params.grace_ms === "number" ? params.grace_ms : 0 });
     }
@@ -370,7 +381,7 @@ export class ClientImpl extends EventEmitter implements SandcrabClient {
     return { matched: r.matched, destroyed: r.destroyed, remaining: r.remaining, empty: r.empty };
   }
 
-  capabilities(template?: string): Promise<Capabilities> {
+  capabilities(template?: string): Promise<ServerCapabilities> {
     return this.#caps.capabilities(template);
   }
 

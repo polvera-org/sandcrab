@@ -207,7 +207,7 @@ steps:
     title: "TypeScript SDK on API 1.1: synced mounts with ignore, sandbox.sync, destroy with sync, mountsLive / mountsSynced, SyncFailedError and ConnectionLostError, the sync feature check"
     depends_on: [api-types-11]
     artifacts: [sdk/typescript/src, sdk/typescript/test]
-    status: todo
+    status: done
     notes: >-
       Acceptance: a synced mount is not sent to a server without the sync feature; unit tests cover the new
       errors and the 1.0 server case. Verify: cd sdk/typescript && pnpm test && pnpm build
