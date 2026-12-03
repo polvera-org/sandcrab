@@ -52,7 +52,7 @@ nothing for this directory. It also reads this file, which is why the patterns a
 | `create_*_err_*` | Refusals of create: missing project, unknown field, timeout, vCPUs, tags, plan limit, name taken, image not found |
 | `auth_err_403_*` | Invalid and missing token: `403`, not `401` |
 | `session_get_*`, `sandbox_get_*` | Status by session id and by name: running, stopped on request, stopped by timeout, not found |
-| `list_*` | Listing by name prefix (needs `sortBy=name`), by tag, by cursor; a stopped sandbox still listed |
+| `list_*` | Listing by name prefix (needs `sortBy=name`), by tag, by cursor; a stopped sandbox still listed; a `limit` above 50 refused (recorded 2026-12-03 by the live e2e) |
 | `fs_mkdir`, `fs_write*` | File write (`tar.gz`, `x-cwd`), its refusals, a 64 MiB body |
 | `cmd_*` | Command with `wait` and `logs` (stream), detached, status, logs, `sudo`, refusals |
 | `policy_*` | Network policy changed on a running session, every form tried |
