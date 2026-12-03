@@ -27,7 +27,15 @@ Jobs:
    fake-VMM tests run instead of skipping. Only non-ignored tests run here.
 4. **`crabd-musl`**: `scripts/build-crabd.sh` for x86_64 and aarch64; the static `crabd` and its
    `.sha256` are uploaded as workflow artifacts (kept 3 days).
-5. **`ci-ok`** always reports. It fails if any job above failed or was cancelled; skipped jobs
+5. **`sdk-typescript`** (`ubuntu-24.04`, Node 26): `pnpm typecheck` and `pnpm test` in
+   `sdk/typescript`, then `pnpm test:e2e:vercel`: the SDK's synced-mount cases
+   (`test/e2e/vercel.test.ts`) through the real `sandcrab server` binary on the vercel backend.
+   The provider is `fake-vercel-provider`, an example of `sandcrab-backend-vercel` (test code,
+   loopback only, in no release), whose sandboxes are a real `crabd` each with its own
+   directory tree. No secret, no Docker. `SANDCRAB_VERCEL_REQUIRED=1` turns a skipped suite
+   into a failure. The SDK's Docker and libkrun e2e files need template images or a
+   hypervisor and stay a local run (`sdk/typescript/test/e2e/README.md`).
+6. **`ci-ok`** always reports. It fails if any job above failed or was cancelled; skipped jobs
    (docs-only PRs) count as success.
 
 **Branch protection: require only `ci-ok`.** It reports on every PR, including docs-only ones,
@@ -132,8 +140,11 @@ The only workflow that holds secrets and the only one that spends money: it crea
 sandboxes at the provider. So it never runs on a push, a pull request or a schedule.
 
 - **Trigger**: `workflow_dispatch` only. Inputs: `image` (another image by digest; empty means
-  the managed image pinned in the test) and `max_session_secs` (the plan's session limit,
-  default 2700 for Hobby).
+  the managed image pinned in the test), `max_session_secs` (the plan's session limit,
+  default 2700 for Hobby) and `typescript` (off by default: also run the TypeScript SDK's
+  `test/e2e/vercel.test.ts` through `sandcrab server` against the provider; three more
+  sandboxes, one at a time. **Not run yet** as of 2026-12-03: CI runs the same file on the
+  fake provider only).
 - **Approval**: the job runs in the GitHub environment `vercel-e2e`. A run waits there until a
   reviewer approves it, and sees no secret before that.
 - **One run at a time** (a fixed concurrency group): two runs against one project would remove
@@ -148,7 +159,8 @@ One-time setup, in the repository settings:
 2. Add three **environment** secrets (not repository secrets): `VERCEL_TOKEN`, `VERCEL_TEAM_ID`
    and `VERCEL_PROJECT_ID`. Use a project that holds nothing else.
 
-The secrets are passed to the two steps that talk to the provider and to no other step.
+The secrets are passed to the steps that talk to the provider (the live e2e, the cleanup and,
+with `typescript`, the SDK's e2e) and to no other step.
 
 What a run does:
 
