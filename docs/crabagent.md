@@ -72,6 +72,10 @@ crabagent --workspace landing --template ts-dev \
 # Hardware-isolated microVM on a Mac (or Linux): work on a host directory, live over virtio-fs
 crabagent --template base --mount-host ~/code/myrepo:/workspace:rw --network disabled \
   --backend libkrun
+
+# Several host directories: read-write ones to work in, read-only ones to read from.
+# They land at /work/app, /work/lib and /work/design-system; /work/app is the working directory.
+crabagent --backend libkrun --rw ~/code/app --rw ~/code/lib --ro ~/code/design-system
 ```
 
 `SANDCRAB_BACKEND=<backend>` can replace the flag.
@@ -109,6 +113,8 @@ crabagent -w landing --port 5173 --network unrestricted --backend docker \
 | `-t, --template <name>` | `ts-dev` | Sandbox template |
 | `-m, --mount <ws>:<path>[:rw\|ro]` | none | Mount an existing workspace (default `rw`). Repeatable |
 | `--mount-host <dir>:<path>[:ro\|rw]` | `ro` | Register a host directory as a workspace and mount it. Repeatable |
+| `--rw <dir>[:<path>]` | guest path `/work/<dir name>` | Mount a host directory read-write. Repeatable |
+| `--ro <dir>[:<path>]` | guest path `/work/<dir name>` | Mount a host directory read-only. Repeatable |
 | `--cwd <path>` | `/workspace` with `-w`, else the first rw mount, else the template workdir | Working directory in the sandbox |
 | `--network disabled\|unrestricted` | template's (`disabled` for all four) | Network policy |
 | `--port <n>` | none | Publish a guest port on host `127.0.0.1:<random>`. Repeatable |
@@ -127,6 +133,7 @@ crabagent -w landing --port 5173 --network unrestricted --backend docker \
 | `-p, --prompt <task>` | REPL | One task; `-` reads it from stdin |
 | `--keep-alive <secs>` | `0` | Requires `-p`; see above |
 | `--env-file <path>` | first `.env` from cwd up to the repo root | Where `ANTHROPIC_API_KEY` is read |
+| `--timings` | off | Print timing marks: start-up, sandbox spawn, and per turn the time to first token, each tool round trip and the harness overhead of every step |
 | `-v` / `-vv` | off | Debug logs to stderr |
 
 ## Mounts
@@ -136,6 +143,14 @@ crabagent -w landing --port 5173 --network unrestricted --backend docker \
   `host-<basename>` (suffix `-2`, `-3`... on name clashes) and mounts it, **read-only by
   default**. Running it again for the same canonical directory reuses the registration.
   Sandcrab never deletes a registered host directory.
+- `--rw dir[:/path]` and `--ro dir[:/path]` are the short form of `--mount-host`: the mode
+  comes from the flag and the guest path defaults to `/work/<directory name>`. With
+  several of them, `--rw` mounts come before `--ro` mounts, each in command-line order;
+  the first read-write mount of the session is the working directory unless `--cwd` (or
+  `-w`) says otherwise. A directory that does not exist, and two host mounts that would
+  land on the same guest path (two directories with the same name), are errors before
+  anything starts; give one of them its own path, e.g. `--ro ~/other/app:/work/app-2`.
+- Two mounts of any kind on one guest path are refused before the sandbox is spawned.
 - **Overlap is refused.** A `--mount-host` directory that is inside another workspace's
   directory, or that contains one, is an error (nested workspaces are unsafe). The message
   says what to do instead: mount the parent workspace with `--mount <ws>:/parent:ro` and
@@ -219,12 +234,29 @@ on the first run.
 Every session writes JSONL to `--transcript`, default
 `<state root>/transcripts/<session>.jsonl`. Events: `session_start` (system prompt, tools,
 mounts, ports, model), `user`, `request` (new messages only), `response` (content, usage,
-timing), `tool` (input, output, timing), `interrupted`, `error`, `session_end` (exit
-code, outcome, usage, cost). Transcripts contain everything the model saw and wrote:
-treat them as sensitive and scan before sharing.
+timing), `tool` (input, output, timing), `turn` (outcome, usage and the timing marks of
+the turn), `interrupted`, `error`, `session_end` (last outcome, usage, cost). Transcripts
+contain everything the model saw and wrote: treat them as sensitive and scan before sharing.
 
 ## How it works
 
+- **Engine and front end.** The conversation lives in a session engine
+  (`sandcrab_agent::engine`): one task per session owns the history and the sandbox. A
+  front end sends it operations (`Prompt`, `Cancel`, `Reset`, `Close`) and reads an ordered
+  stream of events (turn started, text and thinking deltas, tool call started and
+  finished, usage, turn finished with its timing marks, errors). The REPL and `-p` are one
+  consumer of that stream; the tests are another, with a fake model and a fake tool
+  executor. The engine has no terminal code.
+- **Start-up.** Mounts are checked first, so their errors are immediate. The sandbox is
+  then spawned while the session starts: the prompt is ready and the first model request
+  leaves without waiting for it, and only the first tool call waits. The banner is printed
+  when the sandbox is up. One exception: with `--port` the system prompt names the host
+  addresses, which exist only after the spawn, so the session waits for the sandbox.
+- **Ctrl-C** cancels the turn: the model stream is dropped (nothing of that response is
+  kept) and running tool calls are abandoned on the host side and answered as
+  interrupted. A program already running in the sandbox is not stopped by this.
+- **Timing marks** are always recorded and returned with every finished turn; `--timings`
+  prints them (see below).
 - Each tool definition maps to `{name, description, input_schema}`. A `tool_use` goes to
   `Sandbox::tool_dispatch(name, input)`; a reply of `{"error": {...}}` is marked
   `is_error`. Inputs that are not valid JSON, or cut off by `max_tokens`, get an error
@@ -235,6 +267,29 @@ treat them as sensitive and scan before sharing.
   and `overloaded_error`.
 - Each call prints one line (`▸ bash  npm run build  (1.2s, exit 0)`) and at most 8 output
   lines. The model receives the full, crabd-bounded output.
+
+### `--timings`
+
+```text
+⏱ prompt ready 12 ms after process start
+⏱ sandbox ready in 161 ms
+⏱ turn 4.31 s  first token 640 ms (harness 0.35 ms, model 639 ms)  harness overhead 1.10 ms over 2 step(s)
+⏱   step 1: 2.90 s  model 2.85 s  overhead 0.62 ms  tools 48 ms (bash 48 ms, file_read 3.10 ms)
+⏱   step 2: 1.41 s  model 1.41 s  overhead 0.48 ms
+```
+
+(The numbers above show the format; they are not measurements.)
+
+| Mark | Meaning |
+| --- | --- |
+| prompt ready | Process start to the REPL accepting input. With `-p`: `engine ready`, process start to the engine accepting the task |
+| sandbox ready | Spawn request to a sandbox whose `crabd` answers |
+| first token | Prompt accepted to the first streamed token. `harness` is our share (prompt accepted to request handed to the HTTP client, plus first byte to first decoded event); `model` is the rest: request in flight to first byte, then first event to first token |
+| step | One model request and its tool calls. `model`: request sent to complete message, retries included. `tools`: first dispatch to last result (calls run side by side), then each call's round trip |
+| overhead | Step wall time minus model time, tool time and the time the first tool call waited for the sandbox. What is left is the harness |
+| waited for sandbox | Shown on the step whose tool calls had to wait for the spawn |
+
+The same marks are in the `turn` record of the transcript, in microseconds.
 
 ## What the live check found
 
@@ -259,7 +314,8 @@ From [bench/live-check.md](bench/live-check.md) (Docker on a 2-vCPU VPS, model
 ## Tests
 
 ```sh
-cargo test -p sandcrab-agent                                  # unit tests + fake LLM on core's fake backend
+cargo test -p sandcrab-agent                                  # unit tests, the engine on a fake model and a fake executor, the session on core's fake backend
+cargo test -p sandcrab-agent --test engine harness_overhead -- --nocapture   # harness overhead numbers, no model and no sandbox
 cargo test -p sandcrab-agent --test docker_e2e -- --ignored   # fake LLM against a real Docker sandbox
 cargo test -p sandcrab-agent --test libkrun_e2e -- --ignored  # fake LLM in a libkrun microVM, host dir over virtio-fs
 ```

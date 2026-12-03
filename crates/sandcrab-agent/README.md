@@ -59,6 +59,19 @@ The host directory is shared live over virtio-fs. The session prints the backend
 (hardware isolated or not, live host-dir mounts or copy-in) before it spawns.
 `--backend firecracker` works the same on a Linux KVM host. See [docs/crabagent.md](../../docs/crabagent.md).
 
+### Host directories: `--rw` and `--ro`
+
+```sh
+crabagent --backend libkrun --rw ~/code/app --rw ~/code/lib --ro ~/code/design-system
+```
+
+Each directory is mounted at `/work/<directory name>` (here `/work/app`, `/work/lib`,
+`/work/design-system`); write `dir:/guest/path` to choose the path. `--rw` mounts are
+read-write, `--ro` mounts read-only. The first read-write mount is the working directory
+unless `--cwd` says otherwise. A missing directory, or two directories that would land on the
+same guest path, is an error before anything starts. Both flags are short for `--mount-host`,
+which stays.
+
 ### One-shot
 
 ```sh
@@ -87,7 +100,10 @@ error or lost sandbox) and `130` on Ctrl-C.
 | `-t, --template <name>` | `ts-dev` | Sandbox template. |
 | `-m, --mount ws:/path[:rw\|ro]` | none | Mount an existing workspace. Repeatable. |
 | `--mount-host dir:/path[:ro\|rw]` | `ro` | Register a host directory as a workspace and mount it. Repeatable. |
-| `--cwd <path>` | `/workspace` | Working directory in the sandbox. |
+| `--rw dir[:/path]` | `/work/<dir name>` | Mount a host directory read-write. Repeatable. |
+| `--ro dir[:/path]` | `/work/<dir name>` | Mount a host directory read-only. Repeatable. |
+| `--cwd <path>` | `/workspace` with `-w`, else the first read-write mount | Working directory in the sandbox. |
+| `--timings` | off | Print timing marks: start-up, sandbox spawn, time to first token, each tool round trip, harness overhead per step. |
 | `--network disabled\|unrestricted` | template's | Network policy. |
 | `--port <n>` | none | Publish a guest port on host loopback. Repeatable. |
 | `-e KEY=VALUE` | none | Sandbox environment variable. |
@@ -104,6 +120,35 @@ error or lost sandbox) and `130` on Ctrl-C.
 
 ## How it works
 
+- **Engine.** The crate is a session engine (`sandcrab_agent::engine`, a library with no
+  terminal code) and the `crabagent` front end on top of it. One task per session owns the
+  history and the sandbox. A front end sends operations and reads an ordered stream of
+  events; the REPL is one consumer, the tests are another.
+
+  | Operation | |
+  | --- | --- |
+  | `Prompt { content }` | Start a user turn. One turn at a time. |
+  | `Cancel` | Stop the running turn: the model stream is dropped, running tool calls are abandoned on the host side and answered as interrupted. |
+  | `Reset` | Forget the conversation, keep the sandbox. |
+  | `History` | A copy of the conversation, between turns. |
+  | `Close` | End the session and destroy the sandbox. |
+  | `Steer`, `Compact` | Reserved; answered with an error. |
+
+  Events, each with the session id and a gapless sequence number: `Ready`, `SandboxReady` /
+  `SandboxFailed`, `TurnStarted`, `BlockStarted`, `TextDelta`, `ThinkingDelta`,
+  `BlockFinished`, `Retry`, `Usage`, `ToolCallStarted`, `ToolCallFinished` (result and
+  timing), `Notice`, `Error`, `TurnFinished` (outcome, usage, timing marks, and what was in
+  flight if the turn was cancelled), `HistoryReset`, `Closed`.
+- **Model layer.** `LlmClient::send` returns a stream of events: each content block as soon
+  as it is finished, then the complete message. It is the only boundary between the loop
+  and a provider; the Anthropic client behind it is owned code (`llm/anthropic.rs`).
+- **Start-up.** The sandbox is spawned while the session starts. The first model request
+  does not wait for it; the first tool call does. With `--port` the session does wait,
+  because the system prompt names the published host addresses.
+- **Timing marks** are always recorded: process start to prompt ready, sandbox spawn, time
+  to first token (harness and model shares), each tool round trip, and per step the harness
+  overhead (wall time minus model time, tool time and the wait for the sandbox). They come
+  with every `TurnFinished` event, go into the transcript, and `--timings` prints them.
 - **Tools.** Each `ToolDefinition` maps to `{name, description, input_schema}` with
   `eager_input_streaming: true`. A `tool_use` goes to `tool_dispatch(name, input)`, and the
   JSON reply goes back as a `tool_result` with string content. Images from `download` (or a
@@ -123,12 +168,14 @@ error or lost sandbox) and `130` on Ctrl-C.
   crabd has already bounded.
 - **Transcript.** The JSONL file records `session_start` (system prompt, tools, mounts),
   `user`, `request` (new messages only), `response` (content, usage, timing), `tool` (input,
-  output, timing), `interrupted`, `error` and `session_end` (usage and cost).
+  output, timing), `turn` (outcome, usage, timing marks), `interrupted`, `error` and
+  `session_end` (usage and cost).
 
 ## Tests
 
 ```sh
-cargo test -p sandcrab-agent                     # unit tests + fake LLM against core's fake backend
+cargo test -p sandcrab-agent                     # unit tests, the engine on a fake model + fake executor, the session on core's fake backend
+cargo test -p sandcrab-agent --test engine harness_overhead -- --nocapture   # harness overhead numbers
 cargo test -p sandcrab-agent --test docker_e2e -- --ignored   # fake LLM against a real Docker sandbox
 cargo test -p sandcrab-agent --test libkrun_e2e -- --ignored  # fake LLM in a libkrun microVM, host dir over virtio-fs
 ```
