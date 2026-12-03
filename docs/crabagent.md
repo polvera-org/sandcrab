@@ -518,9 +518,22 @@ project instructions: /work/kit/CLAUDE.md (truncated: first 32.0 KiB of 51.4 KiB
   leaves without waiting for it, and only the first tool call waits. The banner is printed
   when the sandbox is up. One exception: with `--port` the system prompt names the host
   addresses, which exist only after the spawn, so the session waits for the sandbox.
-- **Ctrl-C** cancels the turn: the model stream is dropped (nothing of that response is
-  kept) and running tool calls are abandoned on the host side and answered as
-  interrupted. A program already running in the sandbox is not stopped by this.
+- **Ctrl-C** cancels the turn, in the sandbox too. The model stream is dropped (nothing of
+  that response is kept). A running `bash` command is stopped with every process it
+  started (`SIGTERM`, 500 ms, `SIGKILL`), and its result is what it had printed, marked
+  `"cancelled": true`. This works because the agent runs `bash` through `crabd`'s process
+  API (`process.open`, `process.cancel`) with the `bash` tool's result format, not through
+  the `bash` tool call, which cannot be cancelled. The engine waits up to 2 s for the
+  sandbox to confirm; a call that has not returned by then is dropped (for `bash` that
+  closes its connection, which stops the command as well) and answered as interrupted. A
+  second Ctrl-C ends the wait at once. The file and search tools cannot be interrupted:
+  they finish what they were doing (a `grep` or `glob` over a large tree walks on until
+  its result limit), and their result is kept if it arrives within the wait.
+- **Exit.** The sandbox is destroyed on every way out: `/exit`, Ctrl-D or end of input,
+  the end of a `-p` run, and `SIGTERM` / `SIGHUP` / `SIGQUIT` (exit code `128 + signal`,
+  within 8 s). The engine waits at most 4 s for a sandbox that is still starting and 4 s
+  for the destroy, then reports what it could not finish; the last cleanup before the
+  process exits waits up to 8 s more.
 - **Timing marks** are always recorded and returned with every finished turn; `--timings`
   prints them (see below).
 - Each tool definition maps to `{name, description, input_schema}`. A `tool_use` goes to
