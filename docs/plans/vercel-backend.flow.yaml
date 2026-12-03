@@ -47,7 +47,7 @@ steps:
     title: "Second spike against the real provider: push a template image with crabd to its registry and boot it by digest; root command on an image without sudo; create at /v2 and /v3; the error bodies for 429, 402 and image_not_ready; a WebSocket idle for 2 h with pings; record sanitized responses as fixtures"
     depends_on: [vb-approve]
     artifacts: [crates/sandcrab-backend-vercel/tests/fixtures/, docs/design/cloud-backend-vercel.md]
-    status: todo
+    status: done
     notes: >-
       Retires R2, R4, R6, R10. On demand, needs provider credentials; at most 5 sandboxes. Acceptance: every
       "not verified" line of design §12 is answered or moved to a named risk; fixtures hold no token, team id,
@@ -60,7 +60,7 @@ steps:
     title: "New crate sandcrab-archive: unpack_safe and limits from core, pack_tree / scan_tree from the guest, pack_dir from the Firecracker backend, as one packer and one unpacker; ignore globs both ways; gzip; the chunk codec; core re-exports its old paths"
     depends_on: [vb-approve]
     artifacts: [crates/sandcrab-archive/, crates/sandcrab-core/src/archive.rs, crates/sandcrab-guest/src/init/export.rs, crates/sandcrab-backend-firecracker/src/workspace.rs, Cargo.toml]
-    status: todo
+    status: done
     notes: >-
       Acceptance: the existing archive, export and Firecracker workspace tests pass unchanged against the moved
       code; new tests cover ignore (also: an ignored host path survives a mirror apply), gzip round trip, and a
@@ -73,7 +73,7 @@ steps:
     title: "sandcrab-protocol 0.4: workspace.import and workspace.export params, acks and final frames; hello feature workspace.sync and the crabd start id; schema snapshots; docs/protocol.md"
     depends_on: [vb-approve]
     artifacts: [crates/sandcrab-protocol/src, crates/sandcrab-protocol/tests/snapshots, docs/protocol.md]
-    status: todo
+    status: done
     notes: >-
       Acceptance: PROTOCOL_VERSION is 0.4; a 0.3 hello without the new fields still parses; snapshots updated
       and reviewed. Verify: cargo test -p sandcrab-protocol
@@ -84,7 +84,7 @@ steps:
     title: "crabd serve --ws: ListenAddr::Ws, upgrade on /crabd only, binary messages as a byte stream behind AsyncRead + AsyncWrite, ping every 15 s and close after 45 s of silence, no start without a token file, counted in the pre-auth budget; tokio-tungstenite without TLS"
     depends_on: [vb-approve]
     artifacts: [crates/sandcrab-guest/src/ws.rs, crates/sandcrab-guest/src/server.rs, crates/sandcrab-guest/src/main.rs, crates/sandcrab-guest/Cargo.toml, .github/workflows/ci.yml]
-    status: todo
+    status: done
     notes: >-
       Retires R12. Acceptance: the auth, tool, process.open and tunnel tests of the guest also pass over the
       WebSocket transport; a text message, an oversized message, a wrong path and a silent peer are each closed
@@ -97,7 +97,7 @@ steps:
     title: "sandcrab-core: a control client that reconnects (backoff 100 ms to 5 s, 30 s budget), opt-in per backend handle; calls in flight fail with ConnectionLost and are never retried; the start id detects a restarted crabd; a status probe on the handle turns a dead backend into backend_exit"
     depends_on: [vb-approve]
     artifacts: [crates/sandcrab-core/src/client.rs, crates/sandcrab-core/src/manager.rs, crates/sandcrab-core/src/backend.rs, crates/sandcrab-core/src/error.rs, crates/sandcrab-core/src/testing.rs]
-    status: todo
+    status: done
     notes: >-
       Retires R1 (first half). Until protocol-04 merges, the start id check is behind an Option. Acceptance: with
       a proxy that cuts the connection, the call in flight fails with ConnectionLost, the next call succeeds on
@@ -139,6 +139,8 @@ steps:
     artifacts: [templates/push-vercel.sh, docs/template-pins.md]
     status: todo
     notes: >-
+      Deferred by the owner (2026-12-02): the registry push is unproven (risk R13); the first version ships
+      with crabd upload mode only, and this step follows once a credential that can push exists.
       Retires R2 (second half). Acceptance: the script refuses an unpinned template image and a crabd whose
       SHA-256 does not match; a sandbox created from the printed reference answers hello with the expected
       crabd version. Verify: bash -n templates/push-vercel.sh && shellcheck templates/push-vercel.sh; the live
@@ -227,7 +229,7 @@ steps:
     phase: verify
     agent: nova
     title: "On-demand e2e against real sandboxes: spawn from the pinned image, tools, a process, sync both ways including an attack archive from the guest, sealed read-only mount, the three network modes, link-local unreachable, TTL extension, reap by prefix; a workflow_dispatch workflow in an approval-gated environment"
-    depends_on: [sdk-wiring, template-image]
+    depends_on: [sdk-wiring]
     artifacts: [crates/sandcrab-backend-vercel/tests/vercel_e2e.rs, .github/workflows/e2e-vercel.yml, docs/ci.md]
     status: todo
     notes: >-
