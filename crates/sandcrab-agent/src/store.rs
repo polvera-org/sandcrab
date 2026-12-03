@@ -253,6 +253,11 @@ pub enum StoreError {
     },
     #[error("session journal {} is in use by another crabagent", path.display())]
     Locked { path: PathBuf },
+    #[error(
+        "session journal {} was written by another crabagent while it was being resumed; try again",
+        path.display()
+    )]
+    Changed { path: PathBuf },
 }
 
 impl StoreError {
@@ -264,7 +269,7 @@ impl StoreError {
     }
 }
 
-fn create_private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     let mut b = fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]
@@ -322,18 +327,62 @@ impl SessionWriter {
 
     /// Continue the journal [`load`] read: an incomplete last line (everything after
     /// `valid_len`) is cut off first. The file is locked: a second writer is refused.
+    ///
+    /// `valid_len` is what an earlier [`load`] saw, read without the lock. If the journal
+    /// holds other complete records by now (another process wrote it in between), nothing is
+    /// cut and the resume fails with [`StoreError::Changed`]: load again. Prefer
+    /// [`Self::resume_locked`], which reads under the lock in the first place.
     pub fn resume(path: &Path, valid_len: u64) -> Result<Self, StoreError> {
-        let file = open_append(path)?;
+        let (loaded, writer) = Self::resume_locked(path)?;
+        if loaded.valid_len != valid_len {
+            return Err(StoreError::Changed {
+                path: path.to_owned(),
+            });
+        }
+        Ok(writer)
+    }
+
+    /// Lock the journal, then read it: what is returned is what the file holds while no
+    /// other `crabagent` can write it. Only an incomplete last line (a write cut by a crash)
+    /// is removed. A complete last line that does not parse is not a torn write (a record is
+    /// one write that ends with its newline): it is a record of a newer version, or damage,
+    /// and the session is refused rather than cut.
+    pub fn resume_locked(path: &Path) -> Result<(LoadedSession, Self), StoreError> {
+        let mut opts = OpenOptions::new();
+        opts.append(true);
+        let file = opts.open(path).map_err(|e| StoreError::io(path, e))?;
+        match file.try_lock() {
+            Ok(()) | Err(fs::TryLockError::Error(_)) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(StoreError::Locked {
+                    path: path.to_owned(),
+                });
+            }
+        }
+        let loaded = load(path)?;
         let len = file.metadata().map_err(|e| StoreError::io(path, e))?.len();
-        if len > valid_len {
-            file.set_len(valid_len)
+        if len > loaded.valid_len {
+            if loaded.unparsed_tail {
+                return Err(StoreError::Corrupt {
+                    path: path.to_owned(),
+                    line: loaded.records + 1,
+                    message: "the last record is complete but not understood (written by a \
+                              newer crabagent, or damaged); the session is not continued, so \
+                              that nothing is cut off"
+                        .into(),
+                });
+            }
+            file.set_len(loaded.valid_len)
                 .map_err(|e| StoreError::io(path, e))?;
         }
-        Ok(Self {
-            path: path.to_owned(),
-            file: Some(file),
-            header: None,
-        })
+        Ok((
+            loaded,
+            Self {
+                path: path.to_owned(),
+                file: Some(file),
+                header: None,
+            },
+        ))
     }
 
     #[must_use]
@@ -392,6 +441,11 @@ pub struct LoadedSession {
     pub truncated: bool,
     /// Bytes of the file that hold complete records.
     pub valid_len: u64,
+    /// Records read.
+    pub records: usize,
+    /// What follows `valid_len` is a complete line that does not parse, not a line cut by a
+    /// crash: reading goes on without it, writing does not ([`SessionWriter::resume_locked`]).
+    pub unparsed_tail: bool,
 }
 
 /// `(line number, start offset, bytes without the newline)`.
@@ -424,14 +478,16 @@ pub fn load(path: &Path) -> Result<LoadedSession, StoreError> {
     let (mut turns, mut totals, mut model) = (0, UsageTotals::default(), String::new());
     let mut last_ts = String::new();
     let mut valid_len = 0;
+    let (mut records, mut unparsed_tail) = (0, false);
     let count = lines.len();
     for (n, start, line) in lines {
         let record: Record<'static> = match serde_json::from_slice(line) {
             Ok(r) => r,
-            // A torn write can also end in a newline that belongs to the lost record's
-            // payload only if it is the last thing in the file.
+            // A complete last line that does not parse: not read (a reader loses nothing by
+            // going on without it), and never cut off by a writer.
             Err(_) if n == count && n > 1 && !truncated => {
                 truncated = true;
+                unparsed_tail = true;
                 break;
             }
             Err(e) => return Err(corrupt(n, e.to_string())),
@@ -479,6 +535,7 @@ pub fn load(path: &Path) -> Result<LoadedSession, StoreError> {
             Record::End { ts, .. } => last_ts = ts,
         }
         valid_len = (start + line.len() + 1) as u64;
+        records = n;
     }
     let Some(header) = header else {
         return Err(corrupt(1, "no session header".into()));
@@ -494,6 +551,8 @@ pub fn load(path: &Path) -> Result<LoadedSession, StoreError> {
         last_ts,
         truncated,
         valid_len,
+        records,
+        unparsed_tail,
     })
 }
 
@@ -781,15 +840,22 @@ mod tests {
             assert_eq!(s.messages, [user("a")]);
             assert_eq!(s.turns, 1);
         }
-        // Garbage that ends in a newline, at the very end, is a torn write too.
+        // A complete last line that does not parse (a record of a newer version, damage) is
+        // not read either. It is not a torn write, though: a writer does not cut it off.
         let mut torn = whole[..good as usize].to_vec();
         torn.extend(b"{\"type\":\"turn\",\"ts\":\n");
         fs::write(&path, &torn).unwrap();
         let s = load(&path).unwrap();
-        assert!(s.truncated);
-        assert_eq!(s.valid_len, good);
+        assert!(s.truncated && s.unparsed_tail);
+        assert_eq!((s.valid_len, s.records), (good, 2));
+        let e = SessionWriter::resume(&path, s.valid_len).unwrap_err();
+        assert!(matches!(e, StoreError::Corrupt { line: 3, .. }), "{e}");
+        assert_eq!(fs::read(&path).unwrap(), torn, "nothing was cut");
 
-        // Resuming cuts the tail off, so the next record starts on its own line.
+        // Resuming cuts an incomplete tail off, so the next record starts on its own line.
+        fs::write(&path, &whole[..good as usize + 40]).unwrap();
+        let s = load(&path).unwrap();
+        assert!(s.truncated && !s.unparsed_tail);
         let mut w = SessionWriter::resume(&path, s.valid_len).unwrap();
         w.append(&turn(2, 1, vec![user("c")])).unwrap();
         let s = load(&path).unwrap();
