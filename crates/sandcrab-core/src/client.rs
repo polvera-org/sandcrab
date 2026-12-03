@@ -103,12 +103,11 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn register(&self, id: i64, tx: oneshot::Sender<RpcResponse>) -> Result<()> {
+    /// `Err`: the message of the transport error (the connection is already closed).
+    fn register(&self, id: i64, tx: oneshot::Sender<RpcResponse>) -> Result<(), String> {
         let mut st = self.lock();
         if let Some(reason) = &st.closed {
-            return Err(SandboxError::Transport(format!(
-                "crabd connection closed: {reason}"
-            )));
+            return Err(format!("crabd connection closed: {reason}"));
         }
         st.pending.insert(id, tx);
         Ok(())
@@ -226,37 +225,59 @@ impl CrabdClient {
 
     /// Send any [`Call`] and wait for its raw `result` value.
     pub async fn request(&self, call: &Call, timeout: Duration) -> Result<Value> {
+        self.request_classified(call, timeout)
+            .await
+            .map_err(RequestFailure::into_error)
+    }
+
+    /// [`Self::request`], telling a request that never left this process from one whose
+    /// connection ended while it was in flight.
+    pub(crate) async fn request_classified(
+        &self,
+        call: &Call,
+        timeout: Duration,
+    ) -> Result<Value, RequestFailure> {
         let method = call.method();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let frame = encode_frame(&call.to_request(id)).map_err(ProtocolError::from)?;
+        let frame = encode_frame(&call.to_request(id))
+            .map_err(|e| RequestFailure::Other(ProtocolError::from(e).into()))?;
         let outbox = self
             .outbox
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-            .ok_or_else(|| SandboxError::Transport("crabd client is closed".into()))?;
+            .ok_or_else(|| RequestFailure::NotSent("crabd client is closed".into()))?;
 
         let (tx, rx) = oneshot::channel();
-        self.shared.register(id, tx)?;
+        self.shared
+            .register(id, tx)
+            .map_err(RequestFailure::NotSent)?;
         let _guard = PendingGuard {
             shared: &self.shared,
             id,
         };
 
         let exchange = async {
-            outbox.send(frame).await.map_err(|_| self.closed_error())?;
-            rx.await.map_err(|_| self.closed_error())
+            // A refused send hands the frame back: the writer never saw it.
+            outbox
+                .send(frame)
+                .await
+                .map_err(|_| RequestFailure::NotSent(self.closed_message()))?;
+            rx.await
+                .map_err(|_| RequestFailure::Lost(self.closed_message()))
         };
         let response = match tokio::time::timeout(timeout, exchange).await {
             Ok(r) => r?,
             Err(_) => {
-                return Err(SandboxError::Timeout {
+                return Err(RequestFailure::Other(SandboxError::Timeout {
                     what: format!("crabd `{method}` call"),
                     after: timeout,
-                });
+                }));
             }
         };
-        Ok(response.into_result()?)
+        response
+            .into_result()
+            .map_err(|e| RequestFailure::Other(e.into()))
     }
 
     /// `hello` handshake.
@@ -294,19 +315,9 @@ impl CrabdClient {
     /// the tree is left, so the call waits up to the grace plus the guest's force loop plus
     /// [`CALL_TIMEOUT_GRACE`].
     pub async fn process_cancel(&self, params: ProcessCancelParams) -> Result<ProcessCancelResult> {
-        let timeout = Duration::from_millis(params.effective_grace_ms())
-            + Duration::from_millis(FORCE_LOOP_MS)
-            + CALL_TIMEOUT_GRACE;
-        let value = self
-            .request(
-                &Call::ProcessCancel(params),
-                timeout.max(self.default_timeout),
-            )
-            .await?;
-        match Reply::from_method_value(METHOD_PROCESS_CANCEL, value)? {
-            Reply::ProcessCancel(r) => Ok(r),
-            other => Err(unexpected(METHOD_PROCESS_CANCEL, &other)),
-        }
+        let timeout = cancel_timeout(&params, self.default_timeout);
+        let value = self.request(&Call::ProcessCancel(params), timeout).await?;
+        decode_cancel(value)
     }
 
     /// `fs.identity`: `(dev, ino)` of each absolute guest path, in order.
@@ -317,15 +328,7 @@ impl CrabdClient {
         let value = self
             .request(&Call::FsIdentity(params), self.default_timeout)
             .await?;
-        match Reply::from_method_value(METHOD_FS_IDENTITY, value)? {
-            Reply::FsIdentity(r) if r.0.len() == n => Ok(r.0),
-            Reply::FsIdentity(r) => Err(ProtocolError::Internal(format!(
-                "`fs.identity` answered {} identities for {n} paths",
-                r.0.len()
-            ))
-            .into()),
-            other => Err(unexpected(METHOD_FS_IDENTITY, &other)),
-        }
+        decode_identities(value, n)
     }
 
     /// `forward.stats`: per forward port, connections accepted and refused since start.
@@ -333,10 +336,7 @@ impl CrabdClient {
         let value = self
             .request(&Call::ForwardStats, self.default_timeout)
             .await?;
-        match Reply::from_method_value(METHOD_FORWARD_STATS, value)? {
-            Reply::ForwardStats(r) => Ok(r.0),
-            other => Err(unexpected(METHOD_FORWARD_STATS, &other)),
-        }
+        decode_forward_stats(value)
     }
 
     /// Close the connection: fail in-flight calls, flush and shut down the writer.
@@ -362,12 +362,33 @@ impl CrabdClient {
         }
     }
 
-    fn closed_error(&self) -> SandboxError {
-        SandboxError::Transport(format!(
+    fn closed_message(&self) -> String {
+        format!(
             "crabd connection closed: {}",
             self.closed_reason()
                 .unwrap_or_else(|| "unknown reason".into())
-        ))
+        )
+    }
+}
+
+/// Why a request got no response from `crabd`.
+#[derive(Debug)]
+pub(crate) enum RequestFailure {
+    /// The connection was already closed and the request was never written: nothing ran.
+    NotSent(String),
+    /// The connection ended after the request was handed to the writer: it may have run.
+    Lost(String),
+    /// A timeout, an error answer from `crabd`, or a frame that could not be encoded.
+    Other(SandboxError),
+}
+
+impl RequestFailure {
+    /// The error a plain [`CrabdClient`] reports: both closed cases are `Transport`.
+    pub(crate) fn into_error(self) -> SandboxError {
+        match self {
+            Self::NotSent(m) | Self::Lost(m) => SandboxError::Transport(m),
+            Self::Other(e) => e,
+        }
     }
 }
 
@@ -387,6 +408,42 @@ impl Drop for CrabdClient {
 
 fn unexpected(method: &str, reply: &Reply) -> SandboxError {
     ProtocolError::Internal(format!("unexpected `{method}` reply {reply:?}")).into()
+}
+
+/// How long a `process.cancel` may take: the grace, the guest's force loop and
+/// [`CALL_TIMEOUT_GRACE`], and never less than `default`.
+pub(crate) fn cancel_timeout(params: &ProcessCancelParams, default: Duration) -> Duration {
+    (Duration::from_millis(params.effective_grace_ms())
+        + Duration::from_millis(FORCE_LOOP_MS)
+        + CALL_TIMEOUT_GRACE)
+        .max(default)
+}
+
+pub(crate) fn decode_cancel(value: Value) -> Result<ProcessCancelResult> {
+    match Reply::from_method_value(METHOD_PROCESS_CANCEL, value)? {
+        Reply::ProcessCancel(r) => Ok(r),
+        other => Err(unexpected(METHOD_PROCESS_CANCEL, &other)),
+    }
+}
+
+/// The answer to an `fs.identity` for `n` paths.
+pub(crate) fn decode_identities(value: Value, n: usize) -> Result<Vec<FileIdentity>> {
+    match Reply::from_method_value(METHOD_FS_IDENTITY, value)? {
+        Reply::FsIdentity(r) if r.0.len() == n => Ok(r.0),
+        Reply::FsIdentity(r) => Err(ProtocolError::Internal(format!(
+            "`fs.identity` answered {} identities for {n} paths",
+            r.0.len()
+        ))
+        .into()),
+        other => Err(unexpected(METHOD_FS_IDENTITY, &other)),
+    }
+}
+
+pub(crate) fn decode_forward_stats(value: Value) -> Result<Vec<ForwardPortStats>> {
+    match Reply::from_method_value(METHOD_FORWARD_STATS, value)? {
+        Reply::ForwardStats(r) => Ok(r.0),
+        other => Err(unexpected(METHOD_FORWARD_STATS, &other)),
+    }
 }
 
 /// Timeout for a tool call: `bash` with an explicit `timeout_ms` gets that plus
@@ -479,13 +536,36 @@ pub struct ReadyClient {
 const BACKOFF_START: Duration = Duration::from_millis(2);
 const BACKOFF_CAP: Duration = Duration::from_millis(20);
 
+/// The pause between two attempts of [`wait_ready_with`]: `start`, multiplied by `factor`
+/// after each attempt, at most `cap`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Backoff {
+    pub start: Duration,
+    pub factor: f64,
+    pub cap: Duration,
+}
+
 /// Retry connect + `hello` until it succeeds or `deadline` passes.
 ///
 /// A protocol version mismatch and an auth refusal (`PermissionDenied` from the connector)
 /// are fatal (no retry).
 pub async fn wait_ready(connector: &dyn Connector, deadline: Instant) -> Result<ReadyClient> {
+    let backoff = Backoff {
+        start: BACKOFF_START,
+        factor: 1.5,
+        cap: BACKOFF_CAP,
+    };
+    wait_ready_with(connector, deadline, backoff).await
+}
+
+/// [`wait_ready`] with another backoff (a reconnect waits longer between attempts).
+pub(crate) async fn wait_ready_with(
+    connector: &dyn Connector,
+    deadline: Instant,
+    pace: Backoff,
+) -> Result<ReadyClient> {
     let started = Instant::now();
-    let mut backoff = BACKOFF_START;
+    let mut backoff = pace.start;
     let mut attempts = 0u32;
     let mut last_err = String::from("no attempt made");
     loop {
@@ -547,7 +627,7 @@ pub async fn wait_ready(connector: &dyn Connector, deadline: Instant) -> Result<
         }
         let sleep = backoff.min(deadline.saturating_duration_since(Instant::now()));
         tokio::time::sleep(sleep).await;
-        backoff = (backoff.mul_f64(1.5)).min(BACKOFF_CAP);
+        backoff = (backoff.mul_f64(pace.factor)).min(pace.cap);
     }
 }
 
