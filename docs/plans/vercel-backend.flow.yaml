@@ -275,7 +275,7 @@ steps:
     title: "QA and security review, MVP posture (fix medium and up, backlog the rest): the public port and the token, unpack in both directions, sync roots, the sealed read-only mount, credentials and URL in logs, quota and payment errors, leaked sandboxes, no backend fallback, capabilities reported honestly"
     depends_on: [e2e-live, ts-e2e]
     artifacts: [docs/reviews/vercel-backend-review.md]
-    status: todo
+    status: done
     notes: >-
       Retires R8. Acceptance: findings ranked; fmt, clippy, unit and fake-provider suites green. Verify: cargo fmt
       --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
