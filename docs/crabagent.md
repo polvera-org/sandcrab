@@ -6,8 +6,11 @@ any model behind an OpenAI-compatible Chat Completions server, see
 workspaces that survive across sessions. It is the V1 test harness. It drives the SDK the
 way a real agent product would. Crate: [`crates/sandcrab-agent`](../crates/sandcrab-agent/README.md).
 
-Backends, chosen explicitly with `--backend` (no default, never a fallback), compiled in exactly as in the
-`sandcrab` CLI ([cli.md](cli.md)):
+Backends, compiled in exactly as in the `sandcrab` CLI ([cli.md](cli.md)). The command line uses `--backend`
+(or `SANDCRAB_BACKEND`), else the saved default (`crabagent config set backend <name>`), else the platform's:
+**libkrun on Apple Silicon macOS, Docker elsewhere**. The choice is printed at start, and a backend that is not
+ready ends the run: there is never a fallback to another one ([Zero-config start](#zero-config-start)).
+`crabagent acp` has no default: its host names the backend.
 
 | `--backend` | Where | Isolation |
 | --- | --- | --- |
@@ -42,7 +45,8 @@ see [hosting.md](hosting.md).
 cargo build --release -p sandcrab-agent      # binary: target/release/crabagent
 ```
 
-The API key comes from the environment or a `.env` file. Without `--env-file`, crabagent
+The API key comes from the environment, a `.env` file, or the keys saved by `/login`
+([Saved settings and `/login`](#saved-settings-and-login)). Without `--env-file`, crabagent
 uses the first `.env` from the current directory up to the repository root.
 
 ```sh
@@ -54,6 +58,82 @@ echo 'CRABAGENT_SSH_HOST=user@your-dev-host' >> .env
 **Never commit `.env`.** It is in `.gitignore`. Debug output redacts its values. The
 key never enters the sandbox: crabagent calls the API from the host. `ANTHROPIC_BASE_URL`
 in the environment or `.env` overrides the API endpoint.
+
+## Zero-config start
+
+```sh
+cd ~/code/app
+crabagent          # the same as `crabagent .`
+```
+
+With no mount, workspace or resume on the command line, crabagent mounts the current
+directory read-write at `/work/<directory name>` and works there, with no other mount.
+`crabagent <dir>` does the same for another directory (like a first `--rw <dir>`, and it can
+be combined with other mount flags).
+
+The backend is the platform's default unless `--backend` or a saved default says otherwise,
+and the first line says which and why:
+
+```text
+crabagent: backend docker (the default on this platform; --backend or `crabagent config set backend` changes it)
+```
+
+Before the session starts the backend is checked: the microVM backends verify their helper,
+libraries and `crabd` as they are built, and Docker must answer. A backend that is not ready
+ends the run with exit code 1 and the reason, for example:
+
+```text
+error: backend libkrun (saved default; `crabagent config unset backend` drops it) is not ready: ...
+crabagent never falls back to another backend: fix it (`sandcrab doctor --backend libkrun` lists what it needs) or choose another with --backend <docker, firecracker, libkrun>
+```
+
+Provider, model and key come from the saved settings when no flag or variable sets them
+([Precedence](#precedence)). On a terminal, with no key anywhere, crabagent offers
+`/login` before the session starts; without a terminal (`-p`, a pipe) the error says to save
+a key with `/login` or to set the variable.
+
+## Saved settings and `/login`
+
+The command line keeps two files under the state root (`$SANDCRAB_HOME`, else `~/.sandcrab`):
+
+| File | Holds | Written by |
+| --- | --- | --- |
+| `agent/settings.json` | default backend, default provider, default model of each provider | `crabagent config set`, `/login` (the provider), `/model` |
+| `agent/credentials.json` | saved API keys, by provider | `/login`, `/logout` |
+
+Both are written whole (a temporary file, then a rename) with mode 0600 in a 0700
+directory. A `credentials.json` that another user can read is refused, like an `ssh` key:
+the run goes on without saved settings and says `chmod 600 <file>`. Keys are never printed.
+An OS keychain is a later step.
+
+REPL commands:
+
+- `/login [provider]` lists `anthropic`, `openai`, `opencode` and `openrouter` (marking those
+  with a saved key), takes a pasted key without echoing it, and checks it with one request
+  that spends no tokens: the model list (`GET /v1/models` on Anthropic, `GET <base>/models`
+  on OpenAI and OpenCode) or, on OpenRouter, `GET <base>/key` (its model list is public and
+  proves nothing). Only a key the provider accepted is saved; a refused key, or one that
+  could not be checked (network, server error), is not. The provider becomes the saved
+  default. For the provider of the running session, the session uses the new key from the
+  next request on; another provider is used from the next start, since a conversation cannot
+  move between providers.
+- `/model [text]` lists the provider's models (those containing `text`), numbered, and takes
+  a number or an id from the list. The session uses it from the next request on, and it is
+  saved as that provider's default model. `/model <exact id>` takes it at once.
+- `/logout [provider]` removes a saved key (and the default provider, when it was that one).
+  A running session keeps the key it holds until it ends.
+
+`crabagent config` prints the saved defaults and the providers with a saved key;
+`crabagent config set backend|provider <value>` and `crabagent config unset backend|provider`
+change them. Models are saved by `/model`, keys by `/login`.
+
+Only pasted keys. None of these providers offers a sign-in that a third-party client may use
+here, and reusing the Codex CLI's stored ChatGPT sign-in is not allowed by OpenAI's terms
+([agent-providers.md](design/agent-providers.md), part C), so `codex` is not in the list and
+cannot be a saved default. `openai-compatible` has no address of its own and is not in the
+list either.
+
+`crabagent acp` does not read these files: it takes everything from its host's environment.
 
 ## Model providers
 
@@ -97,13 +177,13 @@ to be accepted as another spelling of `openai-compatible`; it is now the OpenAI 
 
 Each setting is settled on its own, in this order:
 
-| Setting | 1. Flag | 2. Variable | 3. Otherwise |
-| --- | --- | --- | --- |
-| Provider | `--provider` | `CRABAGENT_PROVIDER` | The one of `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` that is set. More than one set: an error that asks for `--provider`. None: an error. `openai` and `codex` are never chosen this way: `OPENAI_API_KEY` is set on many machines for other tools |
-| Wire API | `--wire-api chat\|responses` | `CRABAGENT_WIRE_API` | The provider's. Only `openai-compatible` has a choice; naming another API for any other provider is an error |
-| Base URL | `--base-url` | `CRABAGENT_BASE_URL` (then `ANTHROPIC_BASE_URL`, for `anthropic` only) | The provider's |
-| Key variable | `--api-key-env <VAR>` | `CRABAGENT_API_KEY_ENV` | The provider's |
-| Model | `--model` | `CRABAGENT_MODEL` | `claude-sonnet-5-5` for `anthropic`; required for every other provider |
+| Setting | 1. Flag | 2. Variable | 3. Saved (command line only) | 4. Otherwise |
+| --- | --- | --- | --- | --- |
+| Provider | `--provider` | `CRABAGENT_PROVIDER`, else the one of `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` that is set. More than one set: an error that asks for `--provider`. `openai` and `codex` are never chosen this way: `OPENAI_API_KEY` is set on many machines for other tools | The saved default provider, else the provider of the only saved key (more than one saved and no default: an error that asks for `--provider`) | An error |
+| Wire API | `--wire-api chat\|responses` | `CRABAGENT_WIRE_API` | | The provider's. Only `openai-compatible` has a choice; naming another API for any other provider is an error |
+| Base URL | `--base-url` | `CRABAGENT_BASE_URL` (then `ANTHROPIC_BASE_URL`, for `anthropic` only) | | The provider's |
+| Key | `--api-key-env <VAR>` names the variable | `CRABAGENT_API_KEY_ENV` names it; else the provider's own variable | The key `/login` saved for the provider; never when a key variable is named | An error (`openai-compatible`: no key) |
+| Model | `--model` | `CRABAGENT_MODEL` | The provider's model saved by `/model` | `claude-sonnet-5-5` for `anthropic`; required for every other provider |
 
 Variables are read from the process environment, then from the `.env` file; an empty value
 counts as unset. A base URL without a provider is an error: the URL does not say which API
@@ -119,14 +199,15 @@ The key itself is never printed: it is held in a type whose `Debug` output is
 `<redacted>`, sent only in the `Authorization: Bearer` header, and replaced by `<redacted>`
 in any error text a server echoes it into. It does not appear in session journals or events.
 
-**A `.env` file cannot send an exported key somewhere else.** The file is found by walking
+**A `.env` file cannot send an exported or saved key somewhere else.** The file is found by walking
 up from the current directory, so it can be a file someone else wrote (a cloned
 repository). When the key's value comes from the process environment, the base URL
 (`CRABAGENT_BASE_URL`, `ANTHROPIC_BASE_URL`) and the name of the key variable
 (`CRABAGENT_API_KEY_ENV`) must come from a flag, the environment or the provider's default:
 a `.env` that sets one of them ends the run with `a .env file may not decide where an
-exported key is sent`, before any request. A file that holds the key itself may say where
-it goes. Whenever the base URL is not the provider's own, the start-up line above is
+exported key is sent`, before any request. The same holds for a key saved by `/login`
+(`a .env file may not decide where a saved key is sent`). A file that holds the key itself
+may say where it goes. Whenever the base URL is not the provider's own, the start-up line above is
 printed, also for `anthropic`.
 
 A base URL with user info (`https://user:password@host/`) is refused, and the message does
@@ -365,7 +446,8 @@ REPL commands: `/exit` (or Ctrl-D) quits, destroys the sandbox and keeps the wor
 `/reset` forgets the conversation and keeps the sandbox; `/compact` replaces the older part
 of the conversation by a summary (see [Context window and compaction](#context-window-and-compaction));
 `/ports` lists published ports; `/cost` shows token usage, estimated cost and how full the
-context window is; `/help`. Ctrl-C interrupts the current turn
+context window is; `/login`, `/logout` and `/model` save a key, remove one and pick the model
+([Saved settings and `/login`](#saved-settings-and-login)); `/help`. Ctrl-C interrupts the current turn
 (model call or running tools). REPL history is saved at `<state root>/crabagent_history`.
 Quitting does not lose the conversation: `--continue` or `--resume <id>` picks it up again.
 
@@ -385,27 +467,28 @@ crabagent -w landing --port 5173 --network unrestricted --backend docker \
 
 | Flag | Default | |
 | --- | --- | --- |
+| `[DIR]` (positional) | the current directory, when no mount, workspace or resume is given | A host directory mounted read-write as the working directory, like a first `--rw` (`<dir>[:<path>]`). See [Zero-config start](#zero-config-start) |
 | `-w, --workspace <name>` | none | Persistent workspace, created if missing, mounted read-write at `--cwd` (default `/workspace`) |
 | `-t, --template <name>` | `ts-dev`; on a resume, the session's | Sandbox template |
 | `-m, --mount <ws>:<path>[:rw\|ro]` | none | Mount an existing workspace (default `rw`). Repeatable |
 | `--mount-host <dir>:<path>[:ro\|rw]` | `ro` | Register a host directory as a workspace and mount it. Repeatable |
 | `--rw <dir>[:<path>]` | guest path `/work/<dir name>` | Mount a host directory read-write. Repeatable |
 | `--ro <dir>[:<path>]` | guest path `/work/<dir name>` | Mount a host directory read-only. Repeatable |
-| `--cwd <path>` | `/workspace` with `-w`, else the first rw mount, else the template workdir | Working directory in the sandbox |
+| `--cwd <path>` | `/workspace` with `-w`, else the first rw mount, else the first mount, else the template workdir | Working directory in the sandbox |
 | `--network disabled\|unrestricted` | template's (`disabled` for all four) | Network policy |
 | `--port <n>` | none | Publish a guest port on host `127.0.0.1:<random>`. Repeatable |
 | `-e, --env KEY=VALUE` | none | Sandbox environment variable. Repeatable |
-| `--backend docker\|libkrun\|firecracker` | none (required) | Only backends compiled into the build parse. Also `SANDCRAB_BACKEND` |
+| `--backend docker\|libkrun\|firecracker` | the saved default, else libkrun on Apple Silicon macOS, Docker elsewhere | Only backends compiled into the build parse. Also `SANDCRAB_BACKEND`. Printed at start; one that is not ready ends the run, never a fallback |
 | `--allow-insecure` | off | **Deprecated no-op**, hidden from `--help`: prints a warning, no other effect. Same for `SANDCRAB_ALLOW_INSECURE` |
 | `--state-dir <dir>` | `$SANDCRAB_HOME`, else `~/.sandcrab` | State root |
 | `--templates-dir <dir>` | `./templates`, then `<state root>/templates` | Repeatable, first wins |
 | `--crabd <path>` | `$SANDCRAB_CRABD`, else `<target dir>/<arch>-unknown-linux-musl/release/crabd` (target dir: `$CARGO_TARGET_DIR`, else `target/`) | Static `crabd` |
-| `--provider anthropic\|openai-compatible\|opencode\|openrouter\|openai\|codex` | the one of the first, third and fourth whose key is set | See [Model providers](#model-providers). Also `CRABAGENT_PROVIDER` |
+| `--provider anthropic\|openai-compatible\|opencode\|openrouter\|openai\|codex` | the one of the first, third and fourth whose key is set, else the saved default | See [Model providers](#model-providers). Also `CRABAGENT_PROVIDER` |
 | `--wire-api chat\|responses` | `chat` | `openai-compatible` only: the API the server is spoken to in. Also `CRABAGENT_WIRE_API` |
 | `--allow-codex-token-reuse` | off | Allows `--provider codex`, which [OpenAI's terms do not allow](#the-codex-provider-not-allowed-by-openais-terms). No variable |
 | `--base-url <url>` | the provider's | Needs a provider. Also `CRABAGENT_BASE_URL` |
 | `--api-key-env <VAR>` | the provider's | Name of the variable that holds the key. Also `CRABAGENT_API_KEY_ENV` |
-| `--model <id>` | `claude-sonnet-5-5` on `anthropic`; required otherwise | Also `CRABAGENT_MODEL` |
+| `--model <id>` | the model saved by `/model`, else `claude-sonnet-5-5` on `anthropic`; required otherwise | Also `CRABAGENT_MODEL` |
 | `--effort low\|medium\|high\|xhigh\|max` | model default | `output_config.effort`; `reasoning_effort` on Chat Completions; `reasoning.effort` on Responses. Also `CRABAGENT_EFFORT` |
 | `--max-tokens <n>` | `64000` on `anthropic`; not sent otherwise | Per model response. Never sent on `codex` |
 | `--echo-reasoning[=true\|false]` | on for `openrouter` and on the Responses API, off otherwise | OpenAI paths: send reasoning back. Also `CRABAGENT_ECHO_REASONING` |
@@ -430,10 +513,13 @@ crabagent -w landing --port 5173 --network unrestricted --backend docker \
 | `--timings` | off | Print timing marks: start-up, sandbox spawn, and per turn the time to first token, each tool round trip and the harness overhead of every step |
 | `-v` / `-vv` | off | Debug logs to stderr |
 
-`crabagent sessions` lists the stored sessions (it takes `--state-dir`).
+`crabagent sessions` lists the stored sessions (it takes `--state-dir`). `crabagent config`
+shows and changes the saved defaults ([Saved settings and `/login`](#saved-settings-and-login)).
 
 ## Mounts
 
+- No mount, workspace or resume at all: the current directory is mounted read-write at
+  `/work/<directory name>` and is the working directory (`crabagent` is `crabagent .`).
 - `-w <name>` mounts the workspace read-write at `/workspace` (or `--cwd`).
 - `--mount-host dir:/path[:ro|rw]` registers `dir` as a host-dir workspace named
   `host-<basename>` (suffix `-2`, `-3`... on name clashes) and mounts it, **read-only by
@@ -443,7 +529,7 @@ crabagent -w landing --port 5173 --network unrestricted --backend docker \
   comes from the flag and the guest path defaults to `/work/<directory name>`. With
   several of them, `--rw` mounts come before `--ro` mounts, each in command-line order;
   the first read-write mount of the session is the working directory unless `--cwd` (or
-  `-w`) says otherwise. A directory that does not exist, and two host mounts that would
+  `-w`) says otherwise; with no read-write mount, the first mount is. A directory that does not exist, and two host mounts that would
   land on the same guest path (two directories with the same name), are errors before
   anything starts; give one of them its own path, e.g. `--ro ~/other/app:/work/app-2`.
 - Two mounts of any kind on one guest path are refused before the sandbox is spawned.
@@ -753,7 +839,9 @@ crabagent --backend docker --template base acp
 ```
 
 The backend is explicit, by `--backend` or `SANDCRAB_BACKEND`: without one the process
-exits with an error before it reads a message. It never picks one. Docker and libkrun can
+exits with an error before it reads a message. It never picks one, and the command line's
+saved settings (default backend, provider, model, keys saved by `/login`) are not read in
+ACP mode. Docker and libkrun can
 mount a session's directories; Firecracker cannot (block volumes only), and `session/new`
 says so.
 

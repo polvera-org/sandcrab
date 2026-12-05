@@ -984,6 +984,59 @@ fn sign_in_problems_are_authentication_required() {
     assert!(!stderr.contains("bad-key"), "{stderr}");
 }
 
+/// ACP takes everything from its host's environment: the command line's saved defaults
+/// and keys (`/login`, `crabagent config`) are not read.
+#[test]
+fn saved_settings_are_ignored_in_acp_mode() {
+    let dirs = Dirs::new();
+    let agent = dirs.root.join("state/agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        r#"{"backend": "docker", "provider": "anthropic", "models": {"anthropic": "m"}}"#,
+    )
+    .unwrap();
+    let creds = agent.join("credentials.json");
+    std::fs::write(&creds, r#"{"keys": {"anthropic": "ant-saved-secret"}}"#).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&creds, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    // The saved key is not used: no key, no session.
+    let mut a = Agent::spawn(&dirs, None, None, &[]);
+    a.initialize();
+    let r = a.call(
+        "session/new",
+        json!({"cwd": dirs.path("work"), "mcpServers": []}),
+    );
+    assert_eq!(r["error"]["code"], -32000, "{r}");
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Authentication required"),
+        "{r}"
+    );
+    let (code, stderr, _) = a.finish();
+    assert_eq!(code, 0);
+    assert!(!stderr.contains("ant-saved-secret"), "{stderr}");
+
+    // The saved backend is not used either: none given, none picked.
+    let out = Command::new(env!("CARGO_BIN_EXE_crabagent"))
+        .env_clear()
+        .env("SANDCRAB_HOME", dirs.root.join("state"))
+        .env("ANTHROPIC_API_KEY", "k")
+        .current_dir(dirs.root.join("work"))
+        .arg("acp")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("no backend selected"), "{stderr}");
+}
+
 #[test]
 fn a_session_is_resumed_or_loaded_by_a_new_process() {
     let dirs = Dirs::new();
