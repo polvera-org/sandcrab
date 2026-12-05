@@ -29,6 +29,7 @@ pub mod engine;
 pub mod instructions;
 pub mod interrupt;
 pub mod llm;
+pub mod login;
 pub mod mcp;
 pub mod media;
 pub mod prompt;

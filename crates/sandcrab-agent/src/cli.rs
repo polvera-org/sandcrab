@@ -118,6 +118,92 @@ pub fn parse_backend(s: &str) -> Result<BackendArg, String> {
     }
 }
 
+/// The backend the command line uses when none is given and none is saved: libkrun on
+/// Apple Silicon macOS, Docker elsewhere (when compiled in). Stated at start, and never a
+/// fallback: a default that is not ready ends the run.
+#[cfg(all(feature = "libkrun", target_os = "macos", target_arch = "aarch64"))]
+pub fn platform_default_backend() -> Result<BackendArg, String> {
+    Ok(BackendArg::Libkrun)
+}
+
+/// The backend the command line uses when none is given and none is saved: libkrun on
+/// Apple Silicon macOS, Docker elsewhere (when compiled in). Stated at start, and never a
+/// fallback: a default that is not ready ends the run.
+#[cfg(all(
+    feature = "docker",
+    not(all(feature = "libkrun", target_os = "macos", target_arch = "aarch64"))
+))]
+pub fn platform_default_backend() -> Result<BackendArg, String> {
+    Ok(BackendArg::Docker)
+}
+
+/// The backend the command line uses when none is given and none is saved: libkrun on
+/// Apple Silicon macOS, Docker elsewhere (when compiled in). This build has neither.
+#[cfg(not(any(
+    feature = "docker",
+    all(feature = "libkrun", target_os = "macos", target_arch = "aarch64")
+)))]
+pub fn platform_default_backend() -> Result<BackendArg, String> {
+    Err(format!(
+        "this build has no default backend: pass --backend <{}>",
+        compiled_backends()
+    ))
+}
+
+/// Where the backend of a run came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendSource {
+    /// `--backend` or `SANDCRAB_BACKEND`.
+    Flag,
+    /// `crabagent config set backend`.
+    Saved,
+    /// [`platform_default_backend`].
+    PlatformDefault,
+}
+
+impl BackendSource {
+    /// For the start-up line.
+    #[must_use]
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Flag => "chosen with --backend / SANDCRAB_BACKEND",
+            Self::Saved => "saved default; `crabagent config unset backend` drops it",
+            Self::PlatformDefault => {
+                "the default on this platform; --backend or `crabagent config set backend` \
+                 changes it"
+            }
+        }
+    }
+}
+
+/// The backend of a command-line run: `--backend` (or its variable), else the saved
+/// default, else [`platform_default_backend`].
+pub fn choose_backend(
+    given: Option<BackendArg>,
+    saved: Option<&str>,
+) -> Result<(BackendArg, BackendSource), String> {
+    if let Some(b) = given {
+        return Ok((b, BackendSource::Flag));
+    }
+    if let Some(s) = saved {
+        return parse_backend(s)
+            .map(|b| (b, BackendSource::Saved))
+            .map_err(|e| format!("saved default backend: {e}"));
+    }
+    platform_default_backend().map(|b| (b, BackendSource::PlatformDefault))
+}
+
+/// The working directory when none is given: the first read-write mount, else the first
+/// mount. `None`: no mounts (the template's directory).
+#[must_use]
+pub fn default_cwd(mounts: &[WorkspaceMount]) -> Option<String> {
+    mounts
+        .iter()
+        .find(|m| m.mode == MountMode::ReadWrite)
+        .or_else(|| mounts.first())
+        .map(|m| m.guest_path.display().to_string())
+}
+
 /// `<workspace>:<guest_path>[:rw|ro]`.
 pub fn parse_mount(s: &str) -> Result<WorkspaceMount, String> {
     WorkspaceMount::parse_spec(s).map_err(|e| e.to_string())
@@ -307,6 +393,32 @@ pub enum Command {
     /// that process left.
     #[command(name = "reap-on-exit", hide = true)]
     ReapOnExit(ReaperArgs),
+    /// Show the saved defaults of the command line (backend, provider, model per provider,
+    /// the providers with a saved key), or change one. `crabagent acp` does not use them.
+    Config(ConfigArgs),
+}
+
+/// Flags of `crabagent config`.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    pub action: Option<ConfigAction>,
+}
+
+/// `crabagent config set|unset`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum ConfigAction {
+    /// Save a default: `backend <docker|libkrun|firecracker>` or `provider <name>`.
+    Set { key: ConfigKey, value: String },
+    /// Drop a saved default.
+    Unset { key: ConfigKey },
+}
+
+/// What `crabagent config set` can save (models: `/model`; keys: `/login`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ConfigKey {
+    Backend,
+    Provider,
 }
 
 /// Flags of the internal `crabagent reap-on-exit`.
@@ -398,6 +510,12 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
 
+    /// A host directory to work in, mounted read-write as the working directory, like a
+    /// first `--rw`: `<dir>[:<guest_path>]`. With no mount, workspace or resume at all, the
+    /// current directory is mounted this way (`crabagent` alone is `crabagent .`).
+    #[arg(value_name = "DIR", value_parser = parse_dir_mount)]
+    pub dir: Option<DirMount>,
+
     /// Persistent workspace mounted read-write at --cwd (default /workspace); created if
     /// missing.
     #[arg(long, short = 'w')]
@@ -428,7 +546,7 @@ pub struct Cli {
     pub ro: Vec<DirMount>,
 
     /// Working directory in the sandbox (default: /workspace with --workspace, else the
-    /// first rw mount, else the template workdir).
+    /// first rw mount, else the first mount, else the template workdir).
     #[arg(long)]
     pub cwd: Option<String>,
 
@@ -641,10 +759,30 @@ impl Cli {
         }
     }
 
-    /// Every host directory to mount: `--mount-host`, then `--rw`, then `--ro`. Fails on a
-    /// missing `--rw` / `--ro` directory and on two host mounts with one guest path.
+    /// Every host directory to mount: `--mount-host`, then `DIR`, then `--rw`, then `--ro`.
+    /// With no mount of any kind, no workspace and no resume: the current directory,
+    /// read-write. Fails on a missing directory and on two host mounts with one guest path.
     pub fn host_mounts(&self) -> Result<Vec<HostMount>, String> {
-        resolve_dir_mounts(&self.mount_hosts, &self.rw, &self.ro)
+        let zero_config = self.dir.is_none()
+            && self.workspace.is_none()
+            && self.mounts.is_empty()
+            && self.mount_hosts.is_empty()
+            && self.rw.is_empty()
+            && self.ro.is_empty()
+            && self.resume.is_none()
+            && !self.continue_last;
+        let here = zero_config.then(|| DirMount {
+            host: PathBuf::from("."),
+            guest: None,
+        });
+        let rw: Vec<DirMount> = self
+            .dir
+            .iter()
+            .chain(here.iter())
+            .chain(self.rw.iter())
+            .cloned()
+            .collect();
+        resolve_dir_mounts(&self.mount_hosts, &rw, &self.ro)
     }
 
     /// What the flags say about the provider. The variables are read by
@@ -800,6 +938,143 @@ mod tests {
             &[dm(&other_app, Some("/work/app-2"))],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn no_arguments_or_a_dot_mount_the_current_directory_read_write() {
+        // `cargo test` runs in the crate's directory.
+        let name = std::env::current_dir()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_owned();
+        let only_cwd = vec![HostMount {
+            host: PathBuf::from("."),
+            guest: Path::new(DEFAULT_DIR_MOUNT_ROOT).join(&name),
+            mode: MountMode::ReadWrite,
+        }];
+        for args in [
+            &["crabagent"][..],
+            &["crabagent", "."],
+            &["crabagent", "-p", "go"],
+        ] {
+            let c = Cli::try_parse_from(args).unwrap();
+            assert_eq!(c.host_mounts().unwrap(), only_cwd, "{args:?}");
+            assert!(c.mounts.is_empty() && c.workspace.is_none(), "{args:?}");
+        }
+        // `.` next to other mounts: the current directory comes first.
+        let c = Cli::try_parse_from(["crabagent", ".", "--ro", "src:/kit"]).unwrap();
+        let m = c.host_mounts().unwrap();
+        assert_eq!(m[0], only_cwd[0]);
+        assert_eq!((m.len(), m[1].mode), (2, MountMode::ReadOnly));
+        // Any mount, a workspace or a resume: nothing is added.
+        for args in [
+            &["crabagent", "--ro", "src"][..],
+            &["crabagent", "-w", "site"],
+            &["crabagent", "-m", "lib:/lib"],
+            &["crabagent", "--mount-host", "src:/src"],
+            &["crabagent", "--continue"],
+            &["crabagent", "--resume", "x"],
+        ] {
+            let c = Cli::try_parse_from(args).unwrap();
+            assert!(
+                !c.host_mounts()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.host == Path::new(".")),
+                "{args:?}"
+            );
+        }
+        // The subcommands are still subcommands.
+        let c = Cli::try_parse_from(["crabagent", "sessions"]).unwrap();
+        assert_eq!((c.command, c.dir), (Some(Command::Sessions), None));
+        assert!(Cli::try_parse_from(["crabagent", ".", "..", "x"]).is_err());
+    }
+
+    #[test]
+    fn the_backend_is_the_flag_then_the_saved_one_then_the_platform_default() {
+        let platform = platform_default_backend();
+        if cfg!(feature = "docker") || LIBKRUN_COMPILED {
+            let p = platform.unwrap();
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) && LIBKRUN_COMPILED {
+                assert_eq!(p.name(), "libkrun");
+            } else if cfg!(feature = "docker") {
+                assert_eq!(p.name(), "docker");
+            }
+            let (b, src) = choose_backend(None, None).unwrap();
+            assert_eq!((b, src), (p, BackendSource::PlatformDefault));
+            assert!(src.describe().contains("default on this platform"));
+        }
+        #[cfg(feature = "docker")]
+        {
+            let (b, src) = choose_backend(None, Some("docker")).unwrap();
+            assert_eq!((b, src), (BackendArg::Docker, BackendSource::Saved));
+            assert!(src.describe().contains("saved default"));
+            let (b, src) = choose_backend(Some(BackendArg::Docker), Some("qemu")).unwrap();
+            assert_eq!((b, src), (BackendArg::Docker, BackendSource::Flag));
+        }
+        #[cfg(all(feature = "docker", feature = "libkrun", target_os = "linux"))]
+        {
+            let (b, _) = choose_backend(Some(BackendArg::Docker), Some("libkrun")).unwrap();
+            assert_eq!(b, BackendArg::Docker);
+            let (b, _) = choose_backend(None, Some("libkrun")).unwrap();
+            assert_eq!(b, BackendArg::Libkrun);
+        }
+        let e = choose_backend(None, Some("qemu")).unwrap_err();
+        assert!(
+            e.contains("saved default backend") && e.contains("unknown backend"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn the_working_directory_is_the_first_rw_mount_else_the_first_mount() {
+        let m = |guest: &str, mode| WorkspaceMount {
+            workspace: WorkspaceRef::parse("w"),
+            guest_path: PathBuf::from(guest),
+            mode,
+            sync: None,
+        };
+        let (ro, rw) = (MountMode::ReadOnly, MountMode::ReadWrite);
+        assert_eq!(
+            default_cwd(&[m("/kit", ro), m("/work/app", rw)]).as_deref(),
+            Some("/work/app")
+        );
+        // Only read-only mounts: the first of them, not the template's directory.
+        assert_eq!(
+            default_cwd(&[m("/work/docs", ro), m("/kit", ro)]).as_deref(),
+            Some("/work/docs")
+        );
+        assert_eq!(default_cwd(&[]), None);
+    }
+
+    #[test]
+    fn config_subcommand_parses() {
+        let c = Cli::try_parse_from(["crabagent", "config"]).unwrap();
+        assert_eq!(
+            c.command,
+            Some(Command::Config(ConfigArgs { action: None }))
+        );
+        let c = Cli::try_parse_from(["crabagent", "config", "set", "backend", "docker"]).unwrap();
+        assert_eq!(
+            c.command,
+            Some(Command::Config(ConfigArgs {
+                action: Some(ConfigAction::Set {
+                    key: ConfigKey::Backend,
+                    value: "docker".into()
+                })
+            }))
+        );
+        let c = Cli::try_parse_from(["crabagent", "config", "unset", "provider"]).unwrap();
+        assert_eq!(
+            c.command,
+            Some(Command::Config(ConfigArgs {
+                action: Some(ConfigAction::Unset {
+                    key: ConfigKey::Provider
+                })
+            }))
+        );
+        assert!(Cli::try_parse_from(["crabagent", "config", "set", "colour", "x"]).is_err());
     }
 
     #[test]

@@ -1,0 +1,869 @@
+//! `/login`, `/logout` and `/model`: save a pasted API key after one cheap request has
+//! accepted it, remove a saved key, pick a model from the provider's own list.
+//!
+//! The flows talk to the person through [`Prompter`] and to the provider through
+//! [`Catalog`], so they run the same in the REPL, before a session when no key is set at
+//! all, and in tests. Keys are saved by [`SettingsStore`] (mode 0600 under the state root).
+//!
+//! Only pasted keys: none of these providers offers a sign-in that a third-party client may
+//! use for this, and reusing another program's stored sign-in (the Codex CLI's) is not
+//! allowed by its terms (`docs/design/agent-providers.md`, part C).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+
+use crate::llm::anthropic;
+use crate::llm::http::{client_builder, cut_message, error_body};
+use crate::llm::provider::{
+    ClientOptions, LOGIN_PROVIDERS, ProviderArg, ResolvedProvider, Secret, parse_provider,
+};
+use crate::settings::SettingsStore;
+
+/// How the flows ask and tell. `None` from an `ask`: the person cancelled (end of input,
+/// Ctrl-C).
+pub trait Prompter: Send {
+    fn say(&mut self, text: &str);
+    fn ask(&mut self, prompt: &str) -> Option<String>;
+    /// Like [`Prompter::ask`], without showing what is typed.
+    fn ask_secret(&mut self, prompt: &str) -> Option<String>;
+}
+
+/// Why the provider did not answer a check or a list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogError {
+    /// 401 or 403: the key is not accepted.
+    Rejected(String),
+    /// Anything else: the network, the server, a limit. Says nothing about the key.
+    Failed(String),
+}
+
+impl std::fmt::Display for CatalogError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(m) | Self::Failed(m) => f.write_str(m),
+        }
+    }
+}
+
+/// What the flows ask a provider.
+#[async_trait]
+pub trait Catalog: Send + Sync + std::fmt::Debug {
+    /// One cheap request that succeeds only with a valid key (no tokens are spent).
+    async fn check_key(
+        &self,
+        provider: ProviderArg,
+        base_url: &str,
+        key: &Secret,
+    ) -> Result<(), CatalogError>;
+
+    /// The ids of the models the provider offers, sorted.
+    async fn models(
+        &self,
+        provider: ProviderArg,
+        base_url: &str,
+        key: Option<&Secret>,
+    ) -> Result<Vec<String>, CatalogError>;
+}
+
+/// Largest model list read.
+const LIST_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Pages of the Anthropic model list read at most.
+const ANTHROPIC_PAGES_MAX: usize = 20;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// [`Catalog`] over HTTP: the Anthropic API's `GET /v1/models`, the OpenAI-style
+/// `GET <base>/models`, and OpenRouter's `GET <base>/key` for the check (its model list
+/// does not prove a key).
+#[derive(Debug, Clone)]
+pub struct HttpCatalog {
+    http: reqwest::Client,
+}
+
+impl HttpCatalog {
+    pub fn new() -> anyhow::Result<Self> {
+        Ok(Self {
+            http: client_builder().timeout(REQUEST_TIMEOUT).build()?,
+        })
+    }
+
+    async fn get(
+        &self,
+        provider: ProviderArg,
+        url: &str,
+        key: Option<&Secret>,
+    ) -> Result<serde_json::Value, CatalogError> {
+        let redact = |s: String| key.map_or_else(|| s.clone(), |k| k.redact(&s));
+        let mut req = self.http.get(url);
+        if let Some(k) = key {
+            req = if provider == ProviderArg::Anthropic {
+                req.header("x-api-key", k.expose())
+                    .header("anthropic-version", anthropic::API_VERSION)
+            } else {
+                req.bearer_auth(k.expose())
+            };
+        }
+        let mut resp = req
+            .send()
+            .await
+            .map_err(|e| CatalogError::Failed(redact(format!("{url}: {e}"))))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = cut_message(&redact(error_body(&mut resp).await));
+            let m = format!("{url} answered {status}: {}", body.trim());
+            return Err(match status.as_u16() {
+                401 | 403 => CatalogError::Rejected(m),
+                _ => CatalogError::Failed(m),
+            });
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| CatalogError::Failed(redact(format!("{url}: {e}"))))?
+        {
+            if bytes.len() + chunk.len() > LIST_MAX_BYTES {
+                return Err(CatalogError::Failed(format!(
+                    "{url}: the answer is larger than {LIST_MAX_BYTES} bytes"
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|e| CatalogError::Failed(format!("{url}: not JSON: {e}")))
+    }
+}
+
+fn ids(v: &serde_json::Value) -> impl Iterator<Item = String> + '_ {
+    v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["id"].as_str().map(str::to_owned))
+}
+
+#[async_trait]
+impl Catalog for HttpCatalog {
+    async fn check_key(
+        &self,
+        provider: ProviderArg,
+        base_url: &str,
+        key: &Secret,
+    ) -> Result<(), CatalogError> {
+        if provider == ProviderArg::Openrouter {
+            let url = format!("{}/key", base_url.trim_end_matches('/'));
+            return self.get(provider, &url, Some(key)).await.map(|_| ());
+        }
+        self.models(provider, base_url, Some(key)).await.map(|_| ())
+    }
+
+    async fn models(
+        &self,
+        provider: ProviderArg,
+        base_url: &str,
+        key: Option<&Secret>,
+    ) -> Result<Vec<String>, CatalogError> {
+        let base = base_url.trim_end_matches('/');
+        let mut out = Vec::new();
+        match provider {
+            ProviderArg::Codex => {
+                return Err(CatalogError::Failed(
+                    "the codex endpoint has no model list".into(),
+                ));
+            }
+            ProviderArg::Anthropic => {
+                let mut after: Option<String> = None;
+                for _ in 0..ANTHROPIC_PAGES_MAX {
+                    let mut url = format!("{base}/v1/models?limit=1000");
+                    if let Some(a) = &after {
+                        url.push_str(&format!("&after_id={a}"));
+                    }
+                    let page = self.get(provider, &url, key).await?;
+                    out.extend(ids(&page));
+                    after = page["last_id"].as_str().map(str::to_owned);
+                    if page["has_more"] != serde_json::Value::Bool(true) || after.is_none() {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                let list = self.get(provider, &format!("{base}/models"), key).await?;
+                out.extend(ids(&list));
+            }
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+}
+
+/// What the REPL commands need besides the terminal. Built by the command line only.
+#[derive(Debug, Clone)]
+pub struct Account {
+    pub store: SettingsStore,
+    pub catalog: Arc<dyn Catalog>,
+    /// The provider the session runs on, as it is now (`/login` and `/model` change it).
+    pub resolved: ResolvedProvider,
+    pub options: ClientOptions,
+    /// The client the engine calls; `/login` and `/model` switch what is behind it.
+    pub switch: Arc<crate::acp::llm::SwitchLlm>,
+}
+
+impl Account {
+    /// The address a provider's key is checked at: the session's own for its provider
+    /// (it may come from `--base-url`), else the provider's default.
+    #[must_use]
+    pub fn base_url(&self, p: ProviderArg) -> String {
+        if p == self.resolved.provider {
+            self.resolved.base_url.clone()
+        } else {
+            p.default_base_url().unwrap_or_default().to_owned()
+        }
+    }
+}
+
+/// A key `/login` checked and saved.
+#[derive(Debug, Clone)]
+pub struct LoggedIn {
+    pub provider: ProviderArg,
+    pub key: Secret,
+}
+
+fn pick_provider(
+    p: &mut dyn Prompter,
+    given: Option<&str>,
+    choices: &[ProviderArg],
+    saved: &[String],
+) -> Option<ProviderArg> {
+    let answer = match given {
+        Some(g) => g.to_owned(),
+        None => {
+            for (i, c) in choices.iter().enumerate() {
+                let mark = if saved.iter().any(|s| s == c.name()) {
+                    "  (key saved)"
+                } else {
+                    ""
+                };
+                p.say(&format!("  {}  {}{mark}", i + 1, c.name()));
+            }
+            p.ask("provider (number or name; empty cancels)› ")?
+        }
+    };
+    let answer = answer.trim();
+    if answer.is_empty() {
+        return None;
+    }
+    let chosen = answer
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|i| choices.get(i).copied())
+        .or_else(|| parse_provider(answer).ok().filter(|c| choices.contains(c)));
+    if chosen.is_none() {
+        let names: Vec<&str> = choices.iter().map(|c| c.name()).collect();
+        p.say(&format!("`{answer}` is not one of {}", names.join(", ")));
+    }
+    chosen
+}
+
+/// `/login [provider]`: list the providers, take a pasted key, check it with one cheap
+/// request, save it and make the provider the default. A key the provider refuses, or one
+/// that could not be checked, is not saved. `Ok(None)`: nothing was saved.
+pub async fn login(
+    p: &mut dyn Prompter,
+    store: &SettingsStore,
+    catalog: &dyn Catalog,
+    base_url: &(dyn Fn(ProviderArg) -> String + Sync),
+    given: Option<&str>,
+) -> anyhow::Result<Option<LoggedIn>> {
+    let saved = store.saved_key_providers()?;
+    let Some(provider) = pick_provider(p, given, &LOGIN_PROVIDERS, &saved) else {
+        return Ok(None);
+    };
+    let Some(key) = p.ask_secret(&format!(
+        "paste the {} API key (not shown; empty cancels)› ",
+        provider.name()
+    )) else {
+        return Ok(None);
+    };
+    let key = Secret::new(key.trim());
+    if key.expose().is_empty() {
+        p.say("cancelled; nothing saved");
+        return Ok(None);
+    }
+    let url = base_url(provider);
+    p.say(&format!("checking the key at {url}…"));
+    match catalog.check_key(provider, &url, &key).await {
+        Ok(()) => {}
+        Err(CatalogError::Rejected(m)) => {
+            p.say(&format!(
+                "{} refused the key ({m}); nothing saved",
+                provider.name()
+            ));
+            return Ok(None);
+        }
+        Err(CatalogError::Failed(m)) => {
+            p.say(&format!(
+                "the key could not be checked ({m}); nothing saved"
+            ));
+            return Ok(None);
+        }
+    }
+    store.set_key(provider, &key)?;
+    store.update(|s| s.provider = Some(provider.name().to_owned()))?;
+    p.say(&format!(
+        "key saved in {} (readable by you only); {} is the default provider",
+        store.credentials_path().display(),
+        provider.name()
+    ));
+    if std::env::var(provider.default_key_env()).is_ok_and(|v| !v.trim().is_empty()) {
+        p.say(&format!(
+            "note: ${} is set in the environment and comes before the saved key",
+            provider.default_key_env()
+        ));
+    }
+    Ok(Some(LoggedIn { provider, key }))
+}
+
+/// `/logout [provider]`: remove a saved key (and the default provider, when it was that
+/// one). `Ok(None)`: nothing was removed.
+pub fn logout(
+    p: &mut dyn Prompter,
+    store: &SettingsStore,
+    given: Option<&str>,
+) -> anyhow::Result<Option<ProviderArg>> {
+    let saved = store.saved_key_providers()?;
+    let choices: Vec<ProviderArg> = saved
+        .iter()
+        .filter_map(|s| parse_provider(s).ok())
+        .collect();
+    if choices.is_empty() {
+        p.say(&format!(
+            "no key is saved ({})",
+            store.credentials_path().display()
+        ));
+        return Ok(None);
+    }
+    let Some(provider) = pick_provider(p, given, &choices, &saved) else {
+        return Ok(None);
+    };
+    store.remove_key(provider)?;
+    store.update(|s| {
+        if s.provider.as_deref() == Some(provider.name()) {
+            s.provider = None;
+        }
+    })?;
+    p.say(&format!("the saved key of {} is removed", provider.name()));
+    Ok(Some(provider))
+}
+
+/// Most models listed at once by `/model`.
+pub const MODELS_SHOWN: usize = 40;
+
+/// `/model [text]`: the provider's models (those containing `text`), numbered; the answer
+/// is a number or an id from the list. An exact id as `text` is taken at once. `Ok(None)`:
+/// nothing picked.
+pub async fn pick_model(
+    p: &mut dyn Prompter,
+    catalog: &dyn Catalog,
+    provider: ProviderArg,
+    base_url: &str,
+    key: Option<&Secret>,
+    current: &str,
+    filter: Option<&str>,
+) -> Option<String> {
+    let all = match catalog.models(provider, base_url, key).await {
+        Ok(all) if !all.is_empty() => all,
+        Ok(_) => {
+            p.say(&format!("{} lists no models", provider.name()));
+            return None;
+        }
+        Err(e) => {
+            p.say(&format!("the model list could not be read: {e}"));
+            return None;
+        }
+    };
+    let filter = filter.map(str::trim).filter(|f| !f.is_empty());
+    if let Some(f) = filter
+        && all.iter().any(|m| m == f)
+    {
+        return Some(f.to_owned());
+    }
+    let shown: Vec<&String> = match filter {
+        Some(f) => {
+            let f = f.to_ascii_lowercase();
+            all.iter()
+                .filter(|m| m.to_ascii_lowercase().contains(&f))
+                .collect()
+        }
+        None => all.iter().collect(),
+    };
+    if shown.is_empty() {
+        p.say(&format!(
+            "no model of {} contains `{}`",
+            provider.name(),
+            filter.unwrap_or_default()
+        ));
+        return None;
+    }
+    for (i, m) in shown.iter().take(MODELS_SHOWN).enumerate() {
+        let mark = if *m == current { "  (current)" } else { "" };
+        p.say(&format!("  {:>2}  {m}{mark}", i + 1));
+    }
+    if shown.len() > MODELS_SHOWN {
+        p.say(&format!(
+            "  … and {} more: narrow the list with /model <text>",
+            shown.len() - MODELS_SHOWN
+        ));
+    }
+    let answer = p.ask("model (number or id; empty cancels)› ")?;
+    let answer = answer.trim();
+    if answer.is_empty() {
+        return None;
+    }
+    let picked = answer
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|i| shown.iter().take(MODELS_SHOWN).nth(i).map(|m| (*m).clone()))
+        .or_else(|| all.iter().find(|m| *m == answer).cloned());
+    if picked.is_none() {
+        p.say(&format!(
+            "`{answer}` is not in the list of {}",
+            provider.name()
+        ));
+    }
+    picked
+}
+
+/// Read one line from the terminal without echoing it (stdin not a terminal: a plain
+/// line). `None` at the end of input.
+pub fn read_secret_line(prompt: &str) -> Option<String> {
+    use std::io::{BufRead as _, Write as _};
+    let stdin = std::io::stdin();
+    let mut err = std::io::stderr();
+    let _ = write!(err, "{prompt}");
+    let _ = err.flush();
+    let saved = rustix::termios::tcgetattr(&stdin).ok();
+    if let Some(t) = &saved {
+        let mut quiet = t.clone();
+        quiet.local_modes.remove(rustix::termios::LocalModes::ECHO);
+        let _ = rustix::termios::tcsetattr(&stdin, rustix::termios::OptionalActions::Now, &quiet);
+    }
+    let mut line = String::new();
+    let read = stdin.lock().read_line(&mut line);
+    if let Some(t) = &saved {
+        let _ = rustix::termios::tcsetattr(&stdin, rustix::termios::OptionalActions::Now, t);
+        let _ = writeln!(err);
+    }
+    match read {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(line.trim_end_matches(['\r', '\n']).to_owned()),
+    }
+}
+
+/// [`Prompter`] on the terminal: questions through the line editor (without history),
+/// secrets with echo off, messages on stderr. Blocks the calling thread while it waits for
+/// the person, so it is used from a multi-threaded runtime only (`block_in_place`).
+pub struct TermPrompter<'a> {
+    pub ed: &'a mut rustyline::DefaultEditor,
+}
+
+impl Prompter for TermPrompter<'_> {
+    fn say(&mut self, text: &str) {
+        eprintln!("{text}");
+    }
+
+    fn ask(&mut self, prompt: &str) -> Option<String> {
+        tokio::task::block_in_place(|| self.ed.readline(prompt).ok())
+    }
+
+    fn ask_secret(&mut self, prompt: &str) -> Option<String> {
+        tokio::task::block_in_place(|| read_secret_line(prompt))
+    }
+}
+
+/// Is `line` the command `name`, alone or with an argument? Returns the argument.
+#[must_use]
+pub fn command_arg<'l>(line: &'l str, name: &str) -> Option<Option<&'l str>> {
+    let rest = line.strip_prefix(name)?;
+    if rest.is_empty() {
+        return Some(None);
+    }
+    rest.starts_with(char::is_whitespace)
+        .then(|| Some(rest.trim()).filter(|r| !r.is_empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
+
+    /// Scripted answers; everything said is kept.
+    #[derive(Default)]
+    struct Script {
+        answers: VecDeque<Option<&'static str>>,
+        said: Vec<String>,
+        asked_secret: usize,
+    }
+
+    impl Script {
+        fn new(answers: &[Option<&'static str>]) -> Self {
+            Self {
+                answers: answers.iter().copied().collect(),
+                ..Self::default()
+            }
+        }
+        fn text(&self) -> String {
+            self.said.join("\n")
+        }
+    }
+
+    impl Prompter for Script {
+        fn say(&mut self, text: &str) {
+            self.said.push(text.to_owned());
+        }
+        fn ask(&mut self, prompt: &str) -> Option<String> {
+            self.said.push(prompt.to_owned());
+            self.answers.pop_front().flatten().map(str::to_owned)
+        }
+        fn ask_secret(&mut self, prompt: &str) -> Option<String> {
+            self.asked_secret += 1;
+            self.ask(prompt)
+        }
+    }
+
+    /// One request as the fake provider saw it.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        line: String,
+        head: String,
+    }
+
+    /// A provider on loopback: `route(path, head)` gives the status and body.
+    async fn provider(
+        route: fn(&str, &str) -> (u16, String),
+    ) -> (String, Arc<std::sync::Mutex<Vec<Seen>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Arc<std::sync::Mutex<Vec<Seen>>> = Arc::default();
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let head = loop {
+                    let mut chunk = [0u8; 4096];
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break None;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(String::from_utf8_lossy(&buf[..end]).into_owned());
+                    }
+                };
+                let Some(head) = head else { continue };
+                let line = head.lines().next().unwrap_or_default().to_owned();
+                let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+                let (status, body) = route(&path, &head.to_ascii_lowercase());
+                log.lock().unwrap().push(Seen { line, head });
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: \
+                     {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        (url, seen)
+    }
+
+    const GOOD: &str = "sk-good-key";
+
+    fn openai_like(path: &str, head: &str) -> (u16, String) {
+        if !head.contains(&format!("authorization: bearer {GOOD}")) {
+            return (401, r#"{"error":{"message":"bad key sk-bad-key"}}"#.into());
+        }
+        match path {
+            "/v1/models" => (
+                200,
+                r#"{"object":"list","data":[{"id":"zeta-1"},{"id":"alpha-2"},{"id":"alpha-1"}]}"#
+                    .into(),
+            ),
+            "/v1/key" => (200, r#"{"data":{"label":"k"}}"#.into()),
+            _ => (404, "{}".into()),
+        }
+    }
+
+    fn anthropic_like(path: &str, head: &str) -> (u16, String) {
+        if !head.contains(&format!("x-api-key: {GOOD}")) || !head.contains("anthropic-version") {
+            return (401, r#"{"type":"error"}"#.into());
+        }
+        if path.contains("after_id=m2") {
+            return (
+                200,
+                r#"{"data":[{"id":"m3"}],"has_more":false,"last_id":"m3"}"#.into(),
+            );
+        }
+        (
+            200,
+            r#"{"data":[{"id":"m1"},{"id":"m2"}],"has_more":true,"last_id":"m2"}"#.into(),
+        )
+    }
+
+    fn store() -> (tempfile::TempDir, SettingsStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SettingsStore::new(dir.path());
+        (dir, s)
+    }
+
+    #[tokio::test]
+    async fn login_checks_the_key_then_saves_it_privately() {
+        let (url, seen) = provider(openai_like).await;
+        let (_d, store) = store();
+        let cat = HttpCatalog::new().unwrap();
+        let base = format!("{url}/v1");
+        let base_url = |_: ProviderArg| base.clone();
+        // The list, then the choice by number (openai is the second), then the key.
+        let mut p = Script::new(&[Some("2"), Some("  sk-good-key ")]);
+        let done = login(&mut p, &store, &cat, &base_url, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.provider, ProviderArg::Openai);
+        assert_eq!(p.asked_secret, 1);
+        let text = p.text();
+        for name in ["anthropic", "openai", "opencode", "openrouter"] {
+            assert!(text.contains(name), "{text}");
+        }
+        assert!(text.contains("key saved in"), "{text}");
+        assert!(!text.contains(GOOD), "{text}");
+        // One cheap request, with the key.
+        let first = seen.lock().unwrap().clone();
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].line, "GET /v1/models HTTP/1.1");
+        // Saved, 0600, and the provider is the default now.
+        let saved = store.saved().unwrap();
+        assert_eq!(saved.key(ProviderArg::Openai).unwrap().expose(), GOOD);
+        assert_eq!(saved.provider, Some(ProviderArg::Openai));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.credentials_path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // OpenRouter is checked at /key (its model list proves nothing).
+        let mut p = Script::new(&[Some(GOOD)]);
+        login(&mut p, &store, &cat, &base_url, Some("openrouter"))
+            .await
+            .unwrap()
+            .unwrap();
+        let last = url_last(&seen);
+        assert_eq!(last, "GET /v1/key HTTP/1.1");
+        let saved = store.saved().unwrap();
+        assert_eq!(saved.provider, Some(ProviderArg::Openrouter));
+        assert!(saved.key(ProviderArg::Openai).is_some());
+    }
+
+    fn url_last(seen: &std::sync::Mutex<Vec<Seen>>) -> String {
+        seen.lock().unwrap().last().unwrap().line.clone()
+    }
+
+    #[tokio::test]
+    async fn a_rejected_key_is_not_saved() {
+        let (url, _) = provider(openai_like).await;
+        let (_d, store) = store();
+        let cat = HttpCatalog::new().unwrap();
+        let base = format!("{url}/v1");
+        let base_url = |_: ProviderArg| base.clone();
+        let mut p = Script::new(&[Some("sk-bad-key")]);
+        let done = login(&mut p, &store, &cat, &base_url, Some("opencode"))
+            .await
+            .unwrap();
+        assert!(done.is_none());
+        let text = p.text();
+        assert!(
+            text.contains("refused the key") && text.contains("nothing saved"),
+            "{text}"
+        );
+        // The server echoed the key: it is not repeated.
+        assert!(!text.contains("sk-bad-key"), "{text}");
+        assert!(!store.credentials_path().exists());
+        assert_eq!(store.load().unwrap().provider, None);
+
+        // A provider that cannot be reached: not checked, not saved.
+        let nowhere = |_: ProviderArg| "http://127.0.0.1:9/v1".to_owned();
+        let mut p = Script::new(&[Some(GOOD)]);
+        assert!(
+            login(&mut p, &store, &cat, &nowhere, Some("openai"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(p.text().contains("could not be checked"), "{}", p.text());
+        assert!(!store.credentials_path().exists());
+
+        // Cancelled at either question: nothing happens.
+        for answers in [&[None][..], &[Some("")], &[Some("1"), None], &[Some("9")]] {
+            let mut p = Script::new(answers);
+            assert!(
+                login(&mut p, &store, &cat, &base_url, None)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(!store.credentials_path().exists());
+    }
+
+    #[tokio::test]
+    async fn the_anthropic_key_is_checked_with_its_own_header_and_pages() {
+        let (url, seen) = provider(anthropic_like).await;
+        let cat = HttpCatalog::new().unwrap();
+        let key = Secret::new(GOOD);
+        let all = cat
+            .models(ProviderArg::Anthropic, &url, Some(&key))
+            .await
+            .unwrap();
+        assert_eq!(all, ["m1", "m2", "m3"]);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen[0].line.starts_with("GET /v1/models?limit=1000 "),
+            "{seen:?}"
+        );
+        assert!(seen[1].line.contains("after_id=m2"), "{seen:?}");
+        assert!(!seen[0].head.to_ascii_lowercase().contains("authorization"));
+        let e = cat
+            .check_key(ProviderArg::Anthropic, &url, &Secret::new("nope"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, CatalogError::Rejected(_)), "{e:?}");
+    }
+
+    #[test]
+    fn logout_removes_a_saved_key() {
+        let (_d, store) = store();
+        let mut p = Script::new(&[]);
+        assert!(logout(&mut p, &store, None).unwrap().is_none());
+        assert!(p.text().contains("no key is saved"), "{}", p.text());
+
+        store
+            .set_key(ProviderArg::Anthropic, &Secret::new("a"))
+            .unwrap();
+        store
+            .set_key(ProviderArg::Openrouter, &Secret::new("o"))
+            .unwrap();
+        store
+            .update(|s| s.provider = Some("openrouter".into()))
+            .unwrap();
+        // Asked which; the list holds the saved ones only.
+        let mut p = Script::new(&[Some("2")]);
+        assert_eq!(
+            logout(&mut p, &store, None).unwrap(),
+            Some(ProviderArg::Openrouter)
+        );
+        assert!(!p.text().contains("opencode"), "{}", p.text());
+        let saved = store.saved().unwrap();
+        assert!(saved.key(ProviderArg::Openrouter).is_none());
+        assert!(saved.key(ProviderArg::Anthropic).is_some());
+        // It was the default: not any more.
+        assert_eq!(saved.provider, None);
+        // By name; one without a saved key is refused.
+        let mut p = Script::new(&[]);
+        assert!(logout(&mut p, &store, Some("openai")).unwrap().is_none());
+        assert_eq!(
+            logout(&mut p, &store, Some("anthropic")).unwrap(),
+            Some(ProviderArg::Anthropic)
+        );
+        assert!(store.saved_key_providers().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn model_is_picked_from_the_providers_list() {
+        let (url, _) = provider(openai_like).await;
+        let cat = HttpCatalog::new().unwrap();
+        let key = Secret::new(GOOD);
+        let base = format!("{url}/v1");
+        let pick = |answers: &[Option<&'static str>], filter: Option<&'static str>| {
+            let (cat, base, key) = (cat.clone(), base.clone(), key.clone());
+            let answers = answers.to_vec();
+            async move {
+                let mut p = Script::new(&answers);
+                let m = pick_model(
+                    &mut p,
+                    &cat,
+                    ProviderArg::Openai,
+                    &base,
+                    Some(&key),
+                    "alpha-2",
+                    filter,
+                )
+                .await;
+                (m, p.text())
+            }
+        };
+        // Sorted, numbered, the current one marked; a number picks.
+        let (m, text) = pick(&[Some("3")], None).await;
+        assert_eq!(m.as_deref(), Some("zeta-1"));
+        assert!(
+            text.contains(" 1  alpha-1") && text.contains(" 2  alpha-2  (current)"),
+            "{text}"
+        );
+        // An id from the list picks; one that is not in it does not.
+        assert_eq!(
+            pick(&[Some("alpha-1")], None).await.0.as_deref(),
+            Some("alpha-1")
+        );
+        let (m, text) = pick(&[Some("gpt-9")], None).await;
+        assert_eq!(m, None);
+        assert!(text.contains("not in the list"), "{text}");
+        // A filter narrows the list; numbers count in the narrowed list.
+        let (m, text) = pick(&[Some("1")], Some("zeta")).await;
+        assert_eq!(m.as_deref(), Some("zeta-1"));
+        assert!(!text.contains("alpha"), "{text}");
+        // An exact id is taken without a question.
+        assert_eq!(
+            pick(&[], Some("alpha-2")).await.0.as_deref(),
+            Some("alpha-2")
+        );
+        // Empty: cancelled.
+        assert_eq!(pick(&[Some("")], None).await.0, None);
+        // A list that cannot be read is said, and nothing is picked.
+        let mut p = Script::new(&[]);
+        let m = pick_model(
+            &mut p,
+            &cat,
+            ProviderArg::Openai,
+            &base,
+            Some(&Secret::new("wrong")),
+            "x",
+            None,
+        )
+        .await;
+        assert_eq!(m, None);
+        assert!(p.text().contains("could not be read"), "{}", p.text());
+    }
+
+    #[test]
+    fn commands_and_their_argument() {
+        assert_eq!(command_arg("/login", "/login"), Some(None));
+        assert_eq!(
+            command_arg("/login  openrouter ", "/login"),
+            Some(Some("openrouter"))
+        );
+        assert_eq!(command_arg("/loginx", "/login"), None);
+        assert_eq!(command_arg("/model", "/login"), None);
+    }
+}

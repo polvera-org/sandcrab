@@ -28,6 +28,7 @@ use crate::instructions;
 use crate::interrupt::Interrupt;
 use crate::llm::provider;
 use crate::llm::{LlmClient, ProviderId};
+use crate::login;
 use crate::prompt::{MountInfo, PromptContext, system_prompt};
 use crate::store::{
     self, LoadedSession, MountSource, MountSpec, Record, SessionHeader, SessionSpec,
@@ -242,6 +243,9 @@ pub struct SessionOptions {
     pub timings: bool,
     /// When the process started, for the start-up marks.
     pub process_start: Option<Instant>,
+    /// What `/login`, `/logout` and `/model` need. `None` (tests, library use): the
+    /// commands say they are not available.
+    pub account: Option<crate::login::Account>,
 }
 
 impl SessionOptions {
@@ -278,6 +282,7 @@ impl SessionOptions {
             quiet: false,
             timings: cli.timings,
             process_start: None,
+            account: None,
         })
     }
 }
@@ -758,10 +763,7 @@ pub async fn run_session(
         });
     }
     if cwd.is_none() {
-        cwd = mounts
-            .iter()
-            .find(|m| m.mode == MountMode::ReadWrite)
-            .map(|m| m.guest_path.display().to_string());
+        cwd = crate::cli::default_cwd(&mounts);
     }
 
     // Project instruction files of the mounted host directories, read here on the host.
@@ -806,7 +808,8 @@ pub async fn run_session(
             |t| t.manifest.network.default_policy.to_string(),
         ),
     };
-    // Same precedence as the spawn: --cwd, the first read-write mount, the template's workdir.
+    // Same precedence as the spawn: --cwd, the first read-write mount, the first mount, the
+    // template's workdir.
     let cwd = cwd.or_else(|| {
         template
             .as_ref()
@@ -846,6 +849,7 @@ pub async fn run_session(
         sandbox: None,
         spawn_error: None,
         destroyed: None,
+        account: opts.account.clone(),
     };
     let start = Start {
         cwd,
@@ -902,6 +906,8 @@ struct Front {
     spawn_error: Option<String>,
     /// The sandbox the engine destroyed at close.
     destroyed: Option<String>,
+    /// For `/login`, `/logout`, `/model`.
+    account: Option<crate::login::Account>,
 }
 
 impl Front {
@@ -1183,6 +1189,18 @@ impl Front {
                         }
                     }
                 },
+                cmd if login::command_arg(cmd, "/login").is_some() => {
+                    let arg = login::command_arg(cmd, "/login").flatten();
+                    self.login(&mut ed, arg).await;
+                }
+                cmd if login::command_arg(cmd, "/logout").is_some() => {
+                    let arg = login::command_arg(cmd, "/logout").flatten();
+                    self.logout(&mut ed, arg);
+                }
+                cmd if login::command_arg(cmd, "/model").is_some() => {
+                    let arg = login::command_arg(cmd, "/model").flatten();
+                    self.pick_model(&mut ed, arg).await;
+                }
                 cmd if cmd.starts_with('/') => {
                     self.ui.info(&format!("unknown command {cmd}; /help"));
                 }
@@ -1198,7 +1216,122 @@ impl Front {
         let _ = ed.save_history(history);
         Ok(())
     }
+
+    /// `/login [provider]`: save a checked key. For the provider of this session, the
+    /// session uses it from the next request on; another provider becomes the default of
+    /// the next start (a conversation cannot move between providers).
+    async fn login(&mut self, ed: &mut rustyline::DefaultEditor, arg: Option<&str>) {
+        let Some(mut acc) = self.account.clone() else {
+            self.ui.info(NO_ACCOUNT);
+            return;
+        };
+        let mut p = login::TermPrompter { ed };
+        let base = |x| acc.base_url(x);
+        let done = match login::login(&mut p, &acc.store, acc.catalog.as_ref(), &base, arg).await {
+            Ok(Some(done)) => done,
+            Ok(None) => return,
+            Err(e) => {
+                self.ui.line(&format!("error: {e:#}"));
+                return;
+            }
+        };
+        if done.provider != acc.resolved.provider {
+            self.ui.info(&format!(
+                "this session stays on {}: a conversation cannot move to another provider. \
+                 {} is used from the next start",
+                acc.resolved.provider.name(),
+                done.provider.name()
+            ));
+            return;
+        }
+        let mut r = acc.resolved.clone();
+        r.key = Some(done.key);
+        r.key_saved = true;
+        r.model = acc.switch.model().to_owned();
+        match provider::build_client(&r, &acc.options) {
+            Ok(client) => {
+                acc.switch.switch(client);
+                acc.resolved = r;
+                self.account = Some(acc);
+                self.ui
+                    .info("this session uses the new key from the next request on");
+            }
+            Err(e) => self.ui.line(&format!(
+                "warning: the new key is saved, but this session keeps the old one: {e}"
+            )),
+        }
+    }
+
+    /// `/logout [provider]`: remove a saved key.
+    fn logout(&mut self, ed: &mut rustyline::DefaultEditor, arg: Option<&str>) {
+        let Some(acc) = &self.account else {
+            self.ui.info(NO_ACCOUNT);
+            return;
+        };
+        let mut p = login::TermPrompter { ed };
+        match login::logout(&mut p, &acc.store, arg) {
+            Ok(Some(gone)) if gone == acc.resolved.provider && acc.resolved.key_saved => {
+                self.ui
+                    .info("this session keeps the key it holds until it ends");
+            }
+            Ok(_) => {}
+            Err(e) => self.ui.line(&format!("error: {e:#}")),
+        }
+    }
+
+    /// `/model [text]`: pick a model from the provider's list; used from the next request
+    /// on and saved as the provider's default model.
+    async fn pick_model(&mut self, ed: &mut rustyline::DefaultEditor, arg: Option<&str>) {
+        let Some(mut acc) = self.account.clone() else {
+            self.ui.info(NO_ACCOUNT);
+            return;
+        };
+        let r = acc.resolved.clone();
+        let mut p = login::TermPrompter { ed };
+        let current = acc.switch.model().to_owned();
+        let Some(id) = login::pick_model(
+            &mut p,
+            acc.catalog.as_ref(),
+            r.provider,
+            &r.base_url,
+            r.key.as_ref(),
+            &current,
+            arg,
+        )
+        .await
+        else {
+            return;
+        };
+        let mut next = r.clone();
+        next.model.clone_from(&id);
+        let client = match provider::build_client(&next, &acc.options) {
+            Ok(c) => c,
+            Err(e) => {
+                self.ui.line(&format!("error: {e}"));
+                return;
+            }
+        };
+        acc.switch.switch(client);
+        acc.resolved = next;
+        let saved = acc.store.update(|s| {
+            s.models.insert(r.provider.name().to_owned(), id.clone());
+        });
+        self.account = Some(acc);
+        self.model.clone_from(&id);
+        match saved {
+            Ok(_) => self.ui.info(&format!(
+                "model {id} from the next request on; saved as the default model of {}",
+                r.provider.name()
+            )),
+            Err(e) => self.ui.line(&format!(
+                "model {id} from the next request on; not saved: {e:#}"
+            )),
+        }
+    }
 }
+
+const NO_ACCOUNT: &str = "not available here: /login, /logout and /model belong to the \
+                          crabagent command line";
 
 /// What `run_session` worked out before the engine starts.
 struct Start {
@@ -1408,6 +1541,9 @@ const HELP: &str = "/exit  quit (destroys the sandbox; the workspace persists)\n
                     /compact  replace the older part of the conversation by a summary\n\
                     /ports  published ports\n\
                     /cost   token usage, cost and context window so far\n\
+                    /login [provider]  save an API key (checked first; mode 0600)\n\
+                    /logout [provider]  remove a saved key\n\
+                    /model [text]  pick the model from the provider's list\n\
                     Ctrl-C during a turn interrupts it; Ctrl-D quits.";
 
 /// `--crabd`, else `$SANDCRAB_CRABD`, else `<target dir>/<arch>-unknown-linux-musl/release/crabd`
@@ -1554,6 +1690,126 @@ pub fn build_sandcrab_with(
     })
 }
 
+/// How long the Docker daemon has to answer the readiness check.
+const DOCKER_PING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Build the backend of a command-line run and check that it can start a sandbox: the
+/// backend's own checks (the microVM backends verify their helper, libraries and `crabd`
+/// as they are built), and for Docker an answer from the daemon. A backend that is not
+/// ready ends the run with the reason; there is never a fallback to another one.
+pub async fn ready_sandcrab(
+    cli: &Cli,
+    backend: crate::cli::BackendArg,
+    source: crate::cli::BackendSource,
+) -> anyhow::Result<Sandcrab> {
+    let name = backend.name();
+    let not_ready = |why: String| {
+        anyhow::anyhow!(
+            "backend {name} ({}) is not ready: {why}\ncrabagent never falls back to another \
+             backend: fix it (`sandcrab doctor --backend {name}` lists what it needs) or \
+             choose another with --backend <{}>",
+            source.describe(),
+            crate::cli::compiled_backends()
+        )
+    };
+    let mut cli = cli.clone();
+    cli.backend = Some(backend);
+    // The cause only: the context of `build_sandcrab` repeats what `not_ready` says.
+    let sc = build_sandcrab(&cli).map_err(|e| not_ready(e.root_cause().to_string()))?;
+    #[cfg(feature = "docker")]
+    if let Some(d) = sc.docker_backend() {
+        match tokio::time::timeout(DOCKER_PING_TIMEOUT, d.ping()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(not_ready(e.to_string())),
+            Err(_) => {
+                return Err(not_ready(format!(
+                    "the Docker daemon did not answer within {DOCKER_PING_TIMEOUT:?}"
+                )));
+            }
+        }
+    }
+    Ok(sc)
+}
+
+/// The state root: `--state-dir` / `$SANDCRAB_HOME`, else `~/.sandcrab`.
+pub fn state_root(cli: &Cli) -> anyhow::Result<PathBuf> {
+    match &cli.state_dir {
+        Some(d) => Ok(d.clone()),
+        None => Ok(sandcrab_sdk::core::default_state_root()?),
+    }
+}
+
+/// `crabagent config`: show the saved defaults, or change one. Returns what to print.
+pub fn config_command(
+    store: &crate::settings::SettingsStore,
+    args: &crate::cli::ConfigArgs,
+) -> anyhow::Result<String> {
+    use crate::cli::{ConfigAction, ConfigKey};
+    match &args.action {
+        None => {}
+        Some(ConfigAction::Set {
+            key: ConfigKey::Backend,
+            value,
+        }) => {
+            let b = crate::cli::parse_backend(value).map_err(anyhow::Error::msg)?;
+            store.update(|s| s.backend = Some(b.name().to_owned()))?;
+            return Ok(format!("default backend: {}\n", b.name()));
+        }
+        Some(ConfigAction::Set {
+            key: ConfigKey::Provider,
+            value,
+        }) => {
+            let p = provider::parse_provider(value).map_err(anyhow::Error::msg)?;
+            if p == provider::ProviderArg::Codex {
+                bail!(
+                    "provider codex cannot be a default: it needs {} on each command line",
+                    provider::CODEX_OPT_IN_FLAG
+                );
+            }
+            store.update(|s| s.provider = Some(p.name().to_owned()))?;
+            return Ok(format!("default provider: {}\n", p.name()));
+        }
+        Some(ConfigAction::Unset { key }) => {
+            store.update(|s| match key {
+                ConfigKey::Backend => s.backend = None,
+                ConfigKey::Provider => s.provider = None,
+            })?;
+            return Ok(format!(
+                "default {} removed\n",
+                match key {
+                    ConfigKey::Backend => "backend",
+                    ConfigKey::Provider => "provider",
+                }
+            ));
+        }
+    }
+    let s = store.load()?;
+    let keys = store.saved_key_providers()?;
+    let unset = "(not set)";
+    let mut out = format!("{}\n", store.settings_path().display());
+    out.push_str(&format!(
+        "  backend   {}\n",
+        s.backend.as_deref().unwrap_or(unset)
+    ));
+    out.push_str(&format!(
+        "  provider  {}\n",
+        s.provider.as_deref().unwrap_or(unset)
+    ));
+    for (p, m) in &s.models {
+        out.push_str(&format!("  model     {m} ({p})\n"));
+    }
+    out.push_str(&format!(
+        "{}\n  keys saved for: {}\n",
+        store.credentials_path().display(),
+        if keys.is_empty() {
+            "none (/login saves one)".to_owned()
+        } else {
+            keys.join(", ")
+        }
+    ));
+    Ok(out)
+}
+
 /// The session's backend line: what the backend does and does not isolate, from its declared
 /// [`BackendCapabilities`]. Prefixed with `warning:` when the sandbox is not hardware isolated
 /// or the template's `disk_mb` is not enforced.
@@ -1627,11 +1883,9 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
         let code = tokio::task::spawn_blocking(move || crate::acp::reaper::run(&cli, &args));
         return Ok(code.await.unwrap_or(1));
     }
+    let state = state_root(&cli)?;
+    let store = crate::settings::SettingsStore::new(&state);
     if cli.command == Some(Command::Sessions) {
-        let state = match &cli.state_dir {
-            Some(d) => d.clone(),
-            None => sandcrab_sdk::core::default_state_root()?,
-        };
         let dir = store::sessions_dir(&state);
         let all = store::list(&dir)?;
         if all.is_empty() {
@@ -1641,14 +1895,78 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
         }
         return Ok(0);
     }
+    if let Some(Command::Config(args)) = &cli.command {
+        print!("{}", config_command(&store, args)?);
+        return Ok(0);
+    }
+
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let dot = DotEnv::load(cli.env_file.as_deref(), &cwd)?;
     let lookup = |k: &str| dot.lookup(k);
-    let chosen =
-        provider::resolve(&cli.provider_request(), &lookup).map_err(|e| match &dot.path {
-            Some(p) => anyhow::anyhow!("{e} (.env: {})", p.display()),
-            None => anyhow::anyhow!("{e}"),
-        })?;
+    let mut saved = match store.saved() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("warning: saved settings are not used: {e:#}");
+            provider::Saved::default()
+        }
+    };
+    let backend_saved = store.load()?.backend;
+    let settings_file = store.settings_path();
+    let catalog: Arc<dyn login::Catalog> = Arc::new(login::HttpCatalog::new()?);
+    let interactive = cli.prompt.is_none()
+        && std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let mut req = cli.provider_request();
+    req.saved = Some(&saved);
+    let resolved = match provider::resolve(&req, &lookup) {
+        // No key anywhere: on a terminal, /login before the session.
+        Err(e @ (provider::ResolveError::NoKey | provider::ResolveError::MissingKey { .. }))
+            if interactive =>
+        {
+            let given = match &e {
+                provider::ResolveError::MissingKey { provider, .. }
+                    if provider::LOGIN_PROVIDERS.contains(provider)
+                        && cli.api_key_env.is_none() =>
+                {
+                    Some(provider.name())
+                }
+                provider::ResolveError::MissingKey { .. } => None,
+                _ => None,
+            };
+            let login_here = matches!(e, provider::ResolveError::NoKey) || given.is_some();
+            if !login_here {
+                return Err(anyhow::anyhow!("{e}"));
+            }
+            eprintln!("crabagent: {e}\nSave a key now (/login), or press Enter to stop.");
+            let mut ed = rustyline::DefaultEditor::new().context("starting the line editor")?;
+            let mut p = login::TermPrompter { ed: &mut ed };
+            let base =
+                |x: provider::ProviderArg| x.default_base_url().unwrap_or_default().to_owned();
+            if login::login(&mut p, &store, catalog.as_ref(), &base, given)
+                .await?
+                .is_none()
+            {
+                return Err(anyhow::anyhow!("{e}"));
+            }
+            saved = store.saved()?;
+            let mut req = cli.provider_request();
+            req.saved = Some(&saved);
+            provider::resolve(&req, &lookup)
+        }
+        other => other,
+    };
+    let chosen = resolved.map_err(|e| {
+        let hint = match e {
+            provider::ResolveError::NoKey | provider::ResolveError::MissingKey { .. } => {
+                "; or run crabagent in a terminal and save a key with /login"
+            }
+            provider::ResolveError::Invalid(_) => "",
+        };
+        match &dot.path {
+            Some(p) => anyhow::anyhow!("{e}{hint} (.env: {})", p.display()),
+            None => anyhow::anyhow!("{e}{hint}"),
+        }
+    })?;
     let process_env = |k: &str| std::env::var(k).ok();
     if let Err(e) = check_env_file_redirect(
         &dot,
@@ -1662,16 +1980,29 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
     // Anthropic by its own key at its own address is what crabagent always did; anything
     // else is announced, so that a base URL from a variable or a file is never silent.
     if chosen.inferred
+        || chosen.provider_saved
+        || chosen.key_saved
         || chosen.provider != provider::ProviderArg::Anthropic
         || Some(chosen.base_url.as_str()) != chosen.provider.default_base_url()
     {
         eprintln!("crabagent: {}", chosen.notice());
     }
-    let llm = provider::build_client(&chosen, &cli.client_options(&lookup))?;
+    let options = cli.client_options(&lookup);
+    let switch = Arc::new(crate::acp::llm::SwitchLlm::new(provider::build_client(
+        &chosen, &options,
+    )?));
+    let llm: Arc<dyn LlmClient> = switch.clone();
 
     let mut opts = SessionOptions::from_cli(&cli)?;
     opts.process_start = Some(started);
     opts.ssh_host = default_ssh_host(&dot);
+    opts.account = Some(login::Account {
+        store,
+        catalog,
+        resolved: chosen,
+        options,
+        switch,
+    });
     if opts.prompt.as_deref() == Some("-") {
         let mut s = String::new();
         std::io::stdin()
@@ -1680,7 +2011,17 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
         opts.prompt = Some(s);
     }
 
-    let sc = Arc::new(build_sandcrab(&cli)?);
+    // The backend: --backend, the saved default, the platform's. Said, then checked: one
+    // that is not ready ends the run here, before a sandbox is asked for.
+    let (backend, source) = crate::cli::choose_backend(cli.backend, backend_saved.as_deref())
+        .map_err(|e| anyhow::anyhow!("{e} ({})", settings_file.display()))?;
+    eprintln!(
+        "crabagent: backend {} ({})",
+        backend.name(),
+        source.describe()
+    );
+    let sc = Arc::new(ready_sandcrab(&cli, backend, source).await?);
+
     let intr = Interrupt::install();
     let mut task = {
         let sc = sc.clone();
