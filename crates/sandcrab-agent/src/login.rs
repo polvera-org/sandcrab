@@ -262,7 +262,8 @@ fn pick_provider(
         .or_else(|| parse_provider(answer).ok().filter(|c| choices.contains(c)));
     if chosen.is_none() {
         let names: Vec<&str> = choices.iter().map(|c| c.name()).collect();
-        p.say(&format!("`{answer}` is not one of {}", names.join(", ")));
+        // Not repeated: it may be a key pasted one question too early.
+        p.say(&format!("that is not one of {}", names.join(", ")));
     }
     chosen
 }
@@ -725,6 +726,22 @@ mod tests {
             );
         }
         assert!(!store.credentials_path().exists());
+
+        // A key pasted where the provider is asked for is refused without being repeated.
+        for (given, answers) in [
+            (Some("sk-pasted-too-early"), &[][..]),
+            (None, &[Some("sk-pasted-too-early")]),
+        ] {
+            let mut p = Script::new(answers);
+            assert!(
+                login(&mut p, &store, &cat, &base_url, given)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(p.text().contains("not one of"), "{}", p.text());
+            assert!(!p.text().contains("sk-pasted"), "{}", p.text());
+        }
     }
 
     #[tokio::test]

@@ -1150,7 +1150,10 @@ impl Front {
             if line.is_empty() {
                 continue;
             }
-            let _ = ed.add_history_entry(line);
+            // `/login` is kept out: its argument may be a key pasted too early.
+            if login::command_arg(line, "/login").is_none() {
+                let _ = ed.add_history_entry(line);
+            }
             match line {
                 "/exit" | "/quit" | "/q" => break,
                 "/help" | "/?" => self.ui.info(HELP),
