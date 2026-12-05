@@ -1691,6 +1691,7 @@ pub fn build_sandcrab_with(
 }
 
 /// How long the Docker daemon has to answer the readiness check.
+#[cfg(feature = "docker")]
 const DOCKER_PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Build the backend of a command-line run and check that it can start a sandbox: the
