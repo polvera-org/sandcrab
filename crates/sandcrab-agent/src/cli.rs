@@ -479,11 +479,15 @@ pub struct AcpArgs {
     about = "Minimal coding agent: Claude working inside a Sandcrab sandbox",
     long_about = "Minimal coding agent: Claude working inside a Sandcrab sandbox.\n\n\
         One ephemeral sandbox per session; persistent workspaces survive across sessions. \
-        Without -p: interactive REPL (/exit, /reset, /compact, /ports, /cost, /help). \
+        Without -p: interactive REPL (/exit, /reset, /compact, /ports, /cost, /login, \
+        /logout, /model, /help). \
         With -p: run one task to completion (exit 0 = done, 1 = not done, 130 = Ctrl-C). \
         Every session is saved: --continue or --resume <id> picks one up again in a new \
         sandbox with the same mounts; `crabagent sessions` lists them.",
-    after_help = "Example (landing page):\n  crabagent --workspace landing --template ts-dev \
+    after_help = "Zero config (the current directory, read-write; the platform's backend, \
+        libkrun on Apple Silicon macOS, Docker elsewhere; with no key, /login saves one):\n  \
+        crabagent\n\n\
+        Example (landing page):\n  crabagent --workspace landing --template ts-dev \
         --mount-host docs/site:/kit:ro --network unrestricted --port 5173 \
         --backend docker\n\n\
         Hardware-isolated microVM (libkrun on Apple Silicon / Linux; `sandcrab libkrun install` \
@@ -496,8 +500,9 @@ pub struct AcpArgs {
         crabagent --backend libkrun --continue\n\n\
         Model provider: --provider, else CRABAGENT_PROVIDER, else the one of ANTHROPIC_API_KEY / \
         OPENCODE_API_KEY / OPENROUTER_API_KEY that is set (more than one: an error, name the \
-        provider). Base URL, key variable and model each: the flag, else its CRABAGENT_* \
-        variable, else the provider's default. Variables are read from the environment, then \
+        provider), else the saved default (/login, `crabagent config`). Base URL, key variable \
+        and model each: the flag, else its CRABAGENT_* variable, else (key, model) what /login \
+        and /model saved, else the provider's default. Variables are read from the environment, then \
         a .env file (cwd up to the repo root).\n\n\
         One OpenCode Console key:\n  OPENCODE_API_KEY=... crabagent --provider opencode \
         --model <id> --backend docker\n\
