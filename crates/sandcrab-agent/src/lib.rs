@@ -33,6 +33,7 @@ pub mod mcp;
 pub mod media;
 pub mod prompt;
 pub mod session;
+pub mod settings;
 pub mod store;
 pub mod tools;
 pub mod ui;

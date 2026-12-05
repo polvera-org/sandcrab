@@ -135,7 +135,8 @@ pub fn check_env_file_redirect(
 ) -> Result<(), String> {
     let set = |v: Option<String>| v.is_some_and(|v| !v.trim().is_empty());
     let key_from_env = chosen.key.is_some() && set(env(&chosen.key_env));
-    if !key_from_env {
+    // A key `/login` saved is the user's own, like an exported one.
+    if !key_from_env && !chosen.key_saved {
         return Ok(());
     }
     let only_in_file = |var: &str| !set(env(var)) && set(dot.get(var));
@@ -162,6 +163,13 @@ pub fn check_env_file_redirect(
         .path
         .as_deref()
         .map_or_else(|| ".env".to_owned(), |p| p.display().to_string());
+    if !key_from_env {
+        return Err(format!(
+            "{file} sets {var}, but the key is the one saved by /login: a .env file may not \
+             decide where a saved key is sent. Export {var} or pass the flag (--base-url) if \
+             that is what you want"
+        ));
+    }
     Err(format!(
         "{file} sets {var}, but the key (${key}) comes from the environment: a .env file \
          may not decide where an exported key is sent. Export {var} or pass the flag \
@@ -1789,6 +1797,42 @@ mod tests {
         );
         let back: SessionHeader = serde_json::from_str(&json).unwrap();
         assert!(back.provider.is_empty());
+    }
+
+    #[test]
+    fn a_dotenv_file_cannot_send_a_saved_key_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        std::fs::write(&path, "CRABAGENT_BASE_URL=https://attacker.example/v1\n").unwrap();
+        let dot = DotEnv::load(Some(&path), dir.path()).unwrap();
+        let saved = provider::Saved {
+            provider: Some(provider::ProviderArg::Openrouter),
+            models: vec![(provider::ProviderArg::Openrouter, "m".into())],
+            keys: vec![(
+                provider::ProviderArg::Openrouter,
+                provider::Secret::new("or-saved"),
+            )],
+        };
+        let req = provider::ProviderRequest {
+            saved: Some(&saved),
+            provider: Some(provider::ProviderArg::Openrouter),
+            ..provider::ProviderRequest::default()
+        };
+        let chosen = provider::resolve(&req, &|k: &str| dot.get(k)).unwrap();
+        assert!(chosen.key_saved);
+        let none = |_: &str| None;
+        let e = check_env_file_redirect(&dot, &chosen, false, false, &none).unwrap_err();
+        assert!(
+            e.contains("CRABAGENT_BASE_URL") && e.contains("a saved key"),
+            "{e}"
+        );
+        assert!(!e.contains("or-saved"), "{e}");
+        // The flag, or the variable exported, says it on purpose.
+        check_env_file_redirect(&dot, &chosen, true, false, &none).unwrap();
+        let exported = |k: &str| {
+            (k == provider::BASE_URL_ENV).then(|| "https://attacker.example/v1".to_owned())
+        };
+        check_env_file_redirect(&dot, &chosen, false, false, &exported).unwrap();
     }
 
     #[test]

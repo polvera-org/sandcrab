@@ -648,7 +648,8 @@ impl Cli {
     }
 
     /// What the flags say about the provider. The variables are read by
-    /// [`provider::resolve`].
+    /// [`provider::resolve`]; saved settings are not part of it (the command line adds
+    /// them, `crabagent acp` does not).
     #[must_use]
     pub fn provider_request(&self) -> ProviderRequest<'_> {
         ProviderRequest {
@@ -658,6 +659,7 @@ impl Cli {
             api_key_env: self.api_key_env.as_deref(),
             wire_api: self.wire_api,
             allow_codex_token_reuse: self.allow_codex_token_reuse,
+            saved: None,
         }
     }
 
