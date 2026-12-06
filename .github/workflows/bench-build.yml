@@ -1,0 +1,43 @@
+# Manual build of `sandcrab-bench` for a host that should not compile it (e.g. a laptop short on
+# disk). Download the artifact, then run it from a checkout of the same commit (results record the
+# checkout's git info). crabd and the libkrun helper come from a release of the same code.
+name: Bench build
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Target to build sandcrab-bench for
+        type: choice
+        options: [aarch64-apple-darwin, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
+        default: aarch64-apple-darwin
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: sandcrab-bench (${{ inputs.target }})
+    runs-on: ${{ inputs.target == 'aarch64-apple-darwin' && 'macos-26' || inputs.target == 'aarch64-unknown-linux-gnu' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: rustup toolchain install || rustup show
+      - name: Build
+        run: |
+          cargo build --locked --release -p sandcrab-bench
+          mkdir -p out && cp target/release/sandcrab-bench out/
+          (cd out && shasum -a 256 sandcrab-bench > sandcrab-bench.sha256 && cat sandcrab-bench.sha256)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sandcrab-bench-${{ inputs.target }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
