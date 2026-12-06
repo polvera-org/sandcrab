@@ -42,6 +42,9 @@ END = "<!-- TLDR-DATA:END -->"
 # and density for its available backends; "density" replaces the host's density data
 # (a density-only rerun). Same files and roles as the full report.
 HOSTS = (
+    ("strix-halo", (
+        ("20261206T112709Z-strix-halo.json", "primary"),
+    )),
     ("kvm-dedicated", (
         ("20261124T183907Z-kvm-dedicated.json", "primary"),
         ("20261125T014108Z-kvm-dedicated.json", "primary"),

@@ -34,6 +34,7 @@ END = "<!-- BENCH-DATA:END -->"
 #   density  - a density-only rerun that replaces the host's primary density data
 # The bool keeps raw per-iteration samples (needed for the distribution charts).
 RUNS = (
+    ("20261206T112709Z-strix-halo.json", "primary", True),
     ("20261123T091401Z-dev-vps.json", "primary", True),
     ("20261123T103824Z-dev-vps.json", "rerun", False),
     ("20261124T183907Z-kvm-dedicated.json", "primary", True),
@@ -144,9 +145,14 @@ def slim_preflight(p: dict | None) -> dict | None:
 
 
 def arch_of(host: dict) -> str | None:
-    """CPU architecture, from the target triple of the crabd binary the run used."""
+    """CPU architecture, from the target triple of the crabd binary the run used. A crabd
+    installed from a release (`~/.sandcrab/dist/current/crabd`) has no triple in its path;
+    then a Debian kernel flavour suffix (`-amd64`, `-arm64`) names it."""
     m = re.search(r"(x86_64|aarch64)-unknown-linux", (host.get("crabd") or {}).get("path") or "")
-    return {"x86_64": "x86_64", "aarch64": "arm64"}[m.group(1)] if m else None
+    if m:
+        return {"x86_64": "x86_64", "aarch64": "arm64"}[m.group(1)]
+    k = re.search(r"-(amd64|arm64)$", host.get("kernel") or "")
+    return {"amd64": "x86_64", "arm64": "arm64"}[k.group(1)] if k else None
 
 
 def slim_run(path: Path, role: str, keep_samples: bool) -> dict:

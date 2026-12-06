@@ -10,8 +10,8 @@ every backend. Each run writes one schema-versioned JSON file into `results/`.
 A backend that cannot run on a host (no usable `/dev/kvm`, missing pinned artifacts, unsigned
 libkrun helper) shows up in the results as `{"status": "unavailable", "reason": "...", "todo": true}`,
 both in `backends[]` and on every matrix cell. It is never replaced by another backend. Current
-results: dev-vps (Docker), kvm-dedicated (Docker, Firecracker, libkrun) and mac-m2 (libkrun, Docker); see
-[`results/README.md`](results/README.md).
+results: strix-halo (libkrun, Docker; the only run valid for Full), dev-vps (Docker), kvm-dedicated (Docker,
+Firecracker, libkrun) and mac-m2 (libkrun, Docker); see [`results/README.md`](results/README.md).
 
 ## Prerequisites
 
@@ -60,6 +60,7 @@ tier fields to files written before tiers existed, changing no other byte (it sp
 rather than re-serializing, so measured floats cannot move). The committed files were rechecked this
 way: only `20261125T014108Z-kvm-dedicated.json` (libkrun, Standard; load 0.38 at start, drift +0.6%,
 0 failures) is valid for its tier; every other file is Full and invalid for its recorded reason.
+`20261206T112709Z-strix-halo.json`, recorded later with tier fields, is valid for Full.
 
 Reuse results instead of re-running: if a backend's code and the host have not changed, its
 last valid Full result still stands. Add the new backend in its own run and say in the README
@@ -289,8 +290,8 @@ in `LEGACY_METRICS`.
 - Rerun Firecracker on kvm-dedicated: its memory/CPU probes landed after the
   `20261124T183907Z-kvm-dedicated.json` run, so FC memory and idle CPU are blank in the report.
 - An interleaved `docker,libkrun` run on mac-m2 in an idle window (the current pair is cross-run).
-- One interleaved `docker,firecracker,libkrun` run on an SSD/NVMe KVM host (kvm-dedicated's HDDs
-  skew Docker).
+- Add Firecracker to an interleaved `docker,firecracker,libkrun` run on an SSD/NVMe KVM host (kvm-dedicated's
+  HDDs skew Docker). strix-halo (NVMe) has `docker,libkrun` only, valid for Full.
 - libkrun on Linux: the guest-RAM mapping is not found in the helper's `smaps`, so
   `mem.vmm_guest_pss_*` / `mem.vmm_overhead*` are `not_measured`.
 - FC probes still missing in `crates/sandcrab-bench/src/backend.rs`: `disk_rw` (the per-VM
