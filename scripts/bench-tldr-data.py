@@ -58,6 +58,10 @@ HOSTS = (
 ORDER = ("libkrun", "firecracker", "docker")
 # Backends a host has not measured yet: shown as "coming soon", never as numbers.
 PENDING = {("mac-m2", "docker")}
+# Speed numbers left off the page (still in the results JSON and the full report): Docker's
+# root on kvm-dedicated is an HDD, so its spawn and teardown measure the disk, not Docker.
+# Its idle memory, CPU and density stay on the page.
+SPEED_OMITTED = {("kvm-dedicated", "docker")}
 
 LEGACY_BACKENDS = {"docker-dev": "docker"}
 LEGACY_METRICS = {"cpu.helper_idle_60s": "cpu.idle_60s"}
@@ -189,6 +193,7 @@ def build_host(hid: str, runs: tuple) -> dict:
                 "hardware_isolated": bool(caps and caps.get("hardware_isolated")),
                 "multi_tenant_safe": bool(caps and caps.get("multi_tenant_safe")),
                 "file": f,
+                "speed_omitted": (hid, b) in SPEED_OMITTED,
             }
     for b, c in backends.items():
         if c["spawn_ready"] is None:
@@ -208,9 +213,9 @@ def check_claims(hosts: list) -> dict:
     kvm, mac = by["kvm-dedicated"], by["mac-m2"]
     sp = lambda c: c["spawn_ready"]["p50"]
     fails = []
-    # 1. libkrun is the fastest backend to a ready sandbox on the host that has all three.
-    if not (sp(kvm["libkrun"]) < sp(kvm["firecracker"]) < sp(kvm["docker"])):
-        fails.append("kvm-dedicated spawn order is not libkrun < firecracker < docker")
+    # 1. libkrun is the fastest microVM to a ready sandbox on the host that has both.
+    if not sp(kvm["libkrun"]) < sp(kvm["firecracker"]):
+        fails.append("kvm-dedicated spawn order is not libkrun < firecracker")
     # 2. Both microVMs reach ready in under a second (p95), with hardware isolation.
     for b in ("libkrun", "firecracker"):
         if not (kvm[b]["hardware_isolated"] and kvm[b]["spawn_ready"]["p95"] < 1e9):

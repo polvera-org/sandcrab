@@ -127,4 +127,4 @@ faces +Z and walks sideways along X. Extra methods: `setPose`, `setWalk(0..1)`,
 ## Palette
 
 `PALETTE`: sand `#F5ECD9` / `#E8D5B0`, teal `#1F7A8C` / `#0F4C5C`, ink `#0B2F38`,
-coral `#FF6B4A` (used only for the crab). Art direction: `../symbology.html`.
+coral `#FF6B4A` (used only for the crab).
