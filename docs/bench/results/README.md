@@ -11,6 +11,7 @@ One JSON file per `sandcrab-bench run` (schema: `schema.json`). Summarise with `
 | `20261125T020230Z-mac-m2.json` | mac-m2 | 18aa046 | false: 1-min load 1.22 > 0.5 at start | density-only rerun, same settings (75% budget, cap 16), after desktop memory pressure eased |
 | `20261206T100950Z-mac-m2.json` | mac-m2 | f613144 | false: 1-min load 2.88 > 0.5 at start; drift +20.2% | **Docker on macOS** (Docker Desktop 29.1.3, `tcp` transport), `base` only; lifecycle, calls, agent-turn, drift (no resources, no density); `--force` |
 | `20261125T014108Z-kvm-dedicated.json` | kvm-dedicated | 97d116c | **valid for Standard**; false for Full: resource n 10 < 30 (by design) | **libkrun on Linux KVM**, Standard tier. Combine with `20261124T183907Z` for Docker/Firecracker on the same host (separate run, not interleaved) |
+| `20261206T112709Z-strix-halo.json` | strix-halo (bare metal, AMD Ryzen AI MAX+ 395 16C/32T, 125 GB, NVMe; shared workstation) | 98af986 | **true** (Full) | **first run valid for Full**, and the first interleaved libkrun vs Docker run on Linux. `base` only; lifecycle, calls, agent-turn, drift (no resources, no density) |
 
 The report (`docs/site/bench-report.html`) shows all of these, grouped by host; see
 [`../README.md`](../README.md#the-bench-report-docssitebench-reporthtml).
@@ -62,6 +63,33 @@ built from 97d116c. Docker and Firecracker were not rerun: reuse `20261124T18390
   extensions (`docs/design/libkrun-backend.md` §12.2). That is most of the gap to the Mac's ~160 ms.
 - The HDD caveat above applies to Docker only; libkrun boots from a cached read-only rootfs image.
 - Cold cells not measured (no root). Hostname and home paths sanitized (`/home/dev`).
+
+## strix-halo (libkrun and Docker on Linux, 2026-12-06)
+
+`20261206T112709Z-strix-halo.json`: `--backends libkrun,docker --templates base --scenarios lifecycle,calls,agent-turn,drift
+--runs 30 --warmups 5 --host-label strix-halo` (the same brief matrix as the mac-m2 Docker run), on a bare-metal AMD Ryzen AI
+MAX+ 395 (Zen 5, 16 cores / 32 threads, 125 GB), Debian 13 based, kernel 6.18, NVMe (btrfs), Docker 29.8.1. Runtime from
+release 0.2.0 (`sandcrab-krun`, crabd, templates); libkrun 1.19.8 built from the pinned source, libkrunfw 5.6.4 from its
+pinned release asset. `sandcrab-bench` built from 98af986 on Debian 13 (glibc 2.41). The run took 6 minutes.
+
+- **Valid for Full** (`valid: true`): N=30 per latency cell, 1-min load 0.18 at start, drift -4.8%, 0 failures. Resources
+  and density were not in the scenario list, so there are no memory, idle-CPU or density figures for this host.
+- **libkrun and Docker were interleaved (ABAB)** in this one run, so their gap compares directly: spawn → ready p50
+  227 ms vs 130 ms (W0), teardown 75 ms vs 48 ms, first call 5.1 ms vs 1.4 ms, agent turn 656 ms vs 281 ms.
+- **Workspaces cost libkrun more than Docker here.** virtio-fs makes `call.grep` over W1 36 ms vs Docker's 6 ms, and
+  `cpu.lifecycle_s` with a workspace 2.0 CPU-s vs 0.64 (W0: 0.51 vs 0.42). `ws_attach` on W2 (5,000 files) is the post-ready
+  `list_dir` walk: 173 ms on libkrun, 3.4 ms on Docker.
+- **No hash on the libkrun spawn path.** Release 0.2.0 checks the pinned libraries, rootfs and helper with one `fstat`
+  against their recorded stat stamps. The kvm-dedicated libkrun run (424 ms) predates that and hashed both libraries on
+  every spawn. The CPU has SHA extensions (`sha_ni`) anyway.
+- **libkrun ran without a cgroup leaf** (no linger, so no delegated user service; `doctor` warns `lk:cgroup`). The helper's
+  VMM overhead was not capped; this does not affect the latency cells.
+- **A shared workstation, not a quiet host.** Other people's services kept running (six Docker containers of a web app
+  stack, a local model server and an app daemon), and a desktop session was logged in: the top process at start was the
+  desktop file indexer (`localsearch-ext`, 20% of one core), so `noise.noisy` is true. The 1-minute load stayed under 0.5
+  at start, and the spreads are tight (libkrun spawn_ready stddev 11 ms, Docker 8 ms).
+- Cold cells and cold-uncached are not measured (no root). The work and output dirs were replaced with `<scratch>`, crabd's
+  path with `~/.sandcrab/...`, and one co-running process name with `app-daemon`.
 
 ## mac-m2 (libkrun on macOS, 2026-11-24)
 

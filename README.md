@@ -73,11 +73,13 @@ Backlog in [docs/ROADMAP.md](docs/ROADMAP.md#next).
 | Snapshots / fork, browser tools | Later |
 
 **Benchmarks (indicative).** Spawn → ready, p50, `base` template, warm cache, no workspace,
-n = 30 per cell. No run is marked valid by the harness (busy host, drift, or a reduced tier),
-and the hosts differ, so read these as indicative, not as a ranking:
+n = 30 per cell. Only the strix-halo run is valid for the Full tier; the others are not (busy host,
+drift, or a reduced tier), and the hosts differ, so read these as indicative, not as a ranking:
 
 | Backend | Host | spawn → ready p50 |
 | --- | --- | --- |
+| Docker | strix-halo (bare-metal AMD Ryzen AI MAX+ 395, NVMe) | 130 ms (teardown ~48 ms, first call ~1.4 ms) |
+| libkrun | strix-halo, same run (interleaved with Docker) | 227 ms (teardown ~75 ms, first call ~5.1 ms) |
 | Docker | dev-vps (2-vCPU VPS, SSD) | 227 ms (teardown ~100 ms, first call ~3.6 ms) |
 | libkrun | mac-m2 (Apple M2 laptop, SSD) | 159 ms (teardown ~29 ms) |
 | Firecracker | kvm-dedicated (bare-metal Xeon D-2141I, HDD RAID1) | 685 ms (teardown ~62 ms) |
