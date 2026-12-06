@@ -382,6 +382,10 @@ built. Serve it over HTTP (the 3D scenes and the landing page do not work from
 python3 -m http.server -d docs/site 8000     # then open http://127.0.0.1:8000/
 ```
 
+Published at <https://polvera-org.github.io/sandcrab/> on every push to `main` that touches
+`docs/site` ([`pages.yml`](.github/workflows/pages.yml)): the landing page at the root, this
+index at `/docs.html`. Preview the exact output with `scripts/build-pages.sh _site`.
+
 ## License
 
 Apache-2.0, as declared for every crate in [`Cargo.toml`](Cargo.toml).
