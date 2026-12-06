@@ -9,6 +9,7 @@ One JSON file per `sandcrab-bench run` (schema: `schema.json`). Summarise with `
 | `20261124T183907Z-kvm-dedicated.json` | kvm-dedicated (bare metal, Xeon D-2141I 8C/16T, 32 GB, **2x HDD RAID1**) | 65f4a2c | false: drift -11.9% (Docker got faster) | **first Docker vs Firecracker run** on real KVM. 0 failures, load 0.42 at start. Docker numbers are HDD-bound; see below |
 | `20261124T222350Z-mac-m2.json` | mac-m2 (Apple M2 8C, 16 GB, macOS 26.2, arm64, internal SSD/APFS; developer laptop) | 18aa046 | false: 1-min load 4.37 > 0.5 at start | **first libkrun run** (Hypervisor.framework). libkrun only: Docker cannot run on macOS (see below). Drift -2.1%, 0 failures. Its density section is void (budget clamped to 0); use the next file |
 | `20261125T020230Z-mac-m2.json` | mac-m2 | 18aa046 | false: 1-min load 1.22 > 0.5 at start | density-only rerun, same settings (75% budget, cap 16), after desktop memory pressure eased |
+| `20261206T100950Z-mac-m2.json` | mac-m2 | f613144 | false: 1-min load 2.88 > 0.5 at start; drift +20.2% | **Docker on macOS** (Docker Desktop 29.1.3, `tcp` transport), `base` only; lifecycle, calls, agent-turn, drift (no resources, no density); `--force` |
 | `20261125T014108Z-kvm-dedicated.json` | kvm-dedicated | 97d116c | **valid for Standard**; false for Full: resource n 10 < 30 (by design) | **libkrun on Linux KVM**, Standard tier. Combine with `20261124T183907Z` for Docker/Firecracker on the same host (separate run, not interleaved) |
 
 The report (`docs/site/bench-report.html`) shows all of these, grouped by host; see
@@ -107,3 +108,19 @@ signed `sandcrab-krun` helper. No reduced N: the full matrix took 1 h 19 min.
   `harness.sampler_cpu_pct` is `null` (there is no cgroup sampler on macOS).
 - The host block was collected with the macOS probes added in this step (sysctl, `vm_stat`, `diskutil`). The
   hostname and paths were replaced with `mac-m2`, a repo-relative crabd path and `<scratch>` for the work/out dirs.
+
+## mac-m2 (Docker on macOS, 2026-12-06)
+
+`20261206T100950Z-mac-m2.json`: Docker only, template `base`, N=30 with 5 warmups per cell, scenarios
+`lifecycle,calls,agent-turn,drift`. Run with `--force` on the same developer laptop as the libkrun run (1-min load
+2.88 at start, desktop session open), so it is invalid for Full like that run; drift +20.2% start→end. The binary
+came from the `Bench build` workflow (same code as release 0.2.0); crabd and the templates from release 0.2.0.
+
+- **Docker vs libkrun on this host is a cross-run comparison** (libkrun: `20261124T222350Z-mac-m2.json`, twelve
+  days earlier, other commit, same laptop). Treat it as indicative. Docker spawn→ready p50 149.5 ms (W0), 155 ms
+  (W1), 160 ms (W2); libkrun 159 ms (W0). Teardown is where they differ: Docker 212 ms, libkrun 29 ms.
+- **No resources, no density.** Docker Desktop runs containers inside its own Linux VM, so the host has no cgroup or
+  process to sample per container (the smoke run recorded every memory/CPU probe as not measured), and the
+  VM's own overhead is not attributed per container. Density was left out because the desktop had ~4 GiB free:
+  the 75% budget would have stopped after one sandbox and measured the laptop, not Docker.
+- Paths were replaced with `<scratch>` for the work/out dirs and `~/.sandcrab/...` for crabd.

@@ -10,7 +10,7 @@ every backend. Each run writes one schema-versioned JSON file into `results/`.
 A backend that cannot run on a host (no usable `/dev/kvm`, missing pinned artifacts, unsigned
 libkrun helper) shows up in the results as `{"status": "unavailable", "reason": "...", "todo": true}`,
 both in `backends[]` and on every matrix cell. It is never replaced by another backend. Current
-results: dev-vps (Docker), kvm-dedicated (Docker, Firecracker, libkrun) and mac-m2 (libkrun); see
+results: dev-vps (Docker), kvm-dedicated (Docker, Firecracker, libkrun) and mac-m2 (libkrun, Docker); see
 [`results/README.md`](results/README.md).
 
 ## Prerequisites
@@ -288,7 +288,7 @@ in `LEGACY_METRICS`.
 
 - Rerun Firecracker on kvm-dedicated: its memory/CPU probes landed after the
   `20261124T183907Z-kvm-dedicated.json` run, so FC memory and idle CPU are blank in the report.
-- Docker on mac-m2 (`--backends docker,libkrun`) in a reserved idle window.
+- An interleaved `docker,libkrun` run on mac-m2 in an idle window (the current pair is cross-run).
 - One interleaved `docker,firecracker,libkrun` run on an SSD/NVMe KVM host (kvm-dedicated's HDDs
   skew Docker).
 - libkrun on Linux: the guest-RAM mapping is not found in the helper's `smaps`, so

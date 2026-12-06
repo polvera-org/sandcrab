@@ -49,6 +49,7 @@ HOSTS = (
     ("mac-m2", (
         ("20261124T222350Z-mac-m2.json", "primary"),
         ("20261125T020230Z-mac-m2.json", "density"),
+        ("20261206T100950Z-mac-m2.json", "primary"),
     )),
     ("dev-vps", (
         ("20261123T091401Z-dev-vps.json", "primary"),
@@ -57,7 +58,7 @@ HOSTS = (
 # Backend order inside a host (fastest-to-ready microVM first is not assumed: fixed order).
 ORDER = ("libkrun", "firecracker", "docker")
 # Backends a host has not measured yet: shown as "coming soon", never as numbers.
-PENDING = {("mac-m2", "docker")}
+PENDING: set[tuple[str, str]] = set()
 # Speed numbers left off the page (still in the results JSON and the full report): Docker's
 # root on kvm-dedicated is an HDD, so its spawn and teardown measure the disk, not Docker.
 # Its idle memory, CPU and density stay on the page.
