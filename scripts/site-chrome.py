@@ -29,8 +29,6 @@ NAV = [
     ("home", "Home", "landing/index.html"),
     ("walkthrough", "Walkthrough", "walkthrough.html"),
     ("bench", "Benchmarks", "benchmarks.html"),
-    ("symbology", "Symbology", "symbology.html"),
-    ("presentation", "Presentation", "presentation.html"),
     ("docs", "Docs", f"{REPO}/tree/main/docs"),
 ]
 # page file → the nav item it marks as current (None: no item)
@@ -39,8 +37,7 @@ PAGES = {
     "walkthrough.html": "walkthrough",
     "bench-report.html": "bench",
     "benchmarks.html": "bench",
-    "symbology.html": "symbology",
-    "presentation.html": "presentation",
+    "presentation.html": None,  # kept, linked from the hub, not in the nav
 }
 
 LOGO = (

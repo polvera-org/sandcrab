@@ -374,8 +374,7 @@ ffmpeg + ImageMagick + Typst).
 | [BRIEF.md](BRIEF.md), [AGENTS.md](AGENTS.md) | Product brief; rules for contributors and coding agents |
 
 **Local site** ([docs/site/](docs/site/index.html)): walkthrough of the repo, a 3D
-presentation, the benchmark report, the crab symbology and the landing page crabagent
-built. Serve it over HTTP (the 3D scenes and the landing page do not work from
+presentation, the benchmark report and the landing page crabagent built. Serve it over HTTP (the 3D scenes and the landing page do not work from
 `file://`):
 
 ```sh

@@ -1,5 +1,5 @@
 /* Sandcrab brand layer for the static pages in docs/site/ (hub, walkthrough, bench report,
-   symbology, presentation). Same fonts and token values as the landing page
+   presentation). Same fonts and token values as the landing page
    (docs/site/landing-src/src/style.css): keep the two in sync.
    Usage, in <head>:
      <meta name="color-scheme" content="light"><meta name="theme-color" content="#FAFAF7">
