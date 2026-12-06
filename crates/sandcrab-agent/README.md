@@ -22,7 +22,13 @@ development work in a sandbox.
 # Build crabd (musl) and the template images once; see the repo README / templates/build.sh
 cargo build -p sandcrab-agent --release
 
-# API key: environment variable or .env (searched from the current directory up to the repo root)
+# Zero config: work on the current directory (mounted read-write at /work/<name>), on the
+# platform's backend (libkrun on Apple Silicon macOS, Docker elsewhere). With no key set,
+# crabagent offers /login: pick a provider, paste a key, it is checked and saved (mode 0600).
+cd ~/code/app && crabagent
+
+# Or the API key from an environment variable or .env (searched from the current directory
+# up to the repo root); flags and variables always come before saved settings
 echo 'ANTHROPIC_API_KEY=sk-ant-...' >> .env
 # Optional: the ssh target printed in port-forward hints
 echo 'CRABAGENT_SSH_HOST=user@your-dev-host' >> .env
@@ -126,7 +132,7 @@ crabagent --backend libkrun --rw ~/code/app --rw ~/code/lib --ro ~/code/design-s
 Each directory is mounted at `/work/<directory name>` (here `/work/app`, `/work/lib`,
 `/work/design-system`); write `dir:/guest/path` to choose the path. `--rw` mounts are
 read-write, `--ro` mounts read-only. The first read-write mount is the working directory
-unless `--cwd` says otherwise. A missing directory, or two directories that would land on the
+unless `--cwd` says otherwise (with none, the first mount is). A missing directory, or two directories that would land on the
 same guest path, is an error before anything starts. Both flags are short for `--mount-host`,
 which stays.
 
@@ -163,30 +169,37 @@ error or lost sandbox) and `130` on Ctrl-C.
 | `/reset` | Forget the conversation and keep the same sandbox. |
 | `/ports` | List published ports. |
 | `/cost` | Show token usage and estimated cost so far. |
+| `/login [provider]` | Save an API key: checked with one request that spends no tokens, saved with mode 0600 under the state root; the provider becomes the default. A refused key is not saved. |
+| `/model [text]` | Pick the model from the provider's list; used from the next request, saved as that provider's default. |
+| `/logout [provider]` | Remove a saved key. |
 | Ctrl-C | Interrupt the current turn (the model call or the running tools). |
 
 ## Options
 
+`crabagent config` shows the saved defaults; `crabagent config set backend|provider <value>`
+and `crabagent config unset backend|provider` change them. `crabagent acp` reads none of them.
+
 | Flag | Default | |
 | --- | --- | --- |
+| `[DIR]` | the current directory, when nothing else is mounted | Host directory mounted read-write as the working directory (`crabagent .`). |
 | `-w, --workspace <name>` | none | Persistent workspace, created if missing, mounted read-write at `--cwd`. |
 | `-t, --template <name>` | `ts-dev`; on a resume, the session's | Sandbox template. |
 | `-m, --mount ws:/path[:rw\|ro]` | none | Mount an existing workspace. Repeatable. |
 | `--mount-host dir:/path[:ro\|rw]` | `ro` | Register a host directory as a workspace and mount it. Repeatable. |
 | `--rw dir[:/path]` | `/work/<dir name>` | Mount a host directory read-write. Repeatable. |
 | `--ro dir[:/path]` | `/work/<dir name>` | Mount a host directory read-only. Repeatable. |
-| `--cwd <path>` | `/workspace` with `-w`, else the first read-write mount | Working directory in the sandbox. |
+| `--cwd <path>` | `/workspace` with `-w`, else the first read-write mount, else the first mount | Working directory in the sandbox. |
 | `--timings` | off | Print timing marks: start-up, sandbox spawn, time to first token, each tool round trip, harness overhead per step. |
 | `--network disabled\|unrestricted` | template's | Network policy. |
 | `--port <n>` | none | Publish a guest port on host loopback. Repeatable. |
 | `-e KEY=VALUE` | none | Sandbox environment variable. |
-| `--backend docker\|libkrun\|firecracker` | none | Backend; always explicit (no default, no fallback). `libkrun`: macOS Apple Silicon and Linux; `firecracker`: Linux. Also `SANDCRAB_BACKEND`. The old `--allow-insecure` / `SANDCRAB_ALLOW_INSECURE` opt-in is a deprecated no-op. |
-| `--provider anthropic\|openai-compatible\|opencode\|openrouter\|openai\|codex` | the one whose key is set (never `openai` or `codex`) | Model provider. Also `CRABAGENT_PROVIDER`. |
+| `--backend docker\|libkrun\|firecracker` | the saved default, else libkrun on Apple Silicon macOS, Docker elsewhere | Backend; printed at start, and one that is not ready ends the run (never a fallback). `libkrun`: macOS Apple Silicon and Linux; `firecracker`: Linux. Also `SANDCRAB_BACKEND`. The old `--allow-insecure` / `SANDCRAB_ALLOW_INSECURE` opt-in is a deprecated no-op. |
+| `--provider anthropic\|openai-compatible\|opencode\|openrouter\|openai\|codex` | the one whose key is set (never `openai` or `codex`), else the saved default | Model provider. Also `CRABAGENT_PROVIDER`. |
 | `--wire-api chat\|responses` | `chat` | `openai-compatible` only. Also `CRABAGENT_WIRE_API`. |
 | `--allow-codex-token-reuse` | off | Allows `--provider codex` (the Codex CLI's stored ChatGPT sign-in). Not allowed by OpenAI's published terms: see the docs. |
 | `--base-url <url>` | provider's | API base URL; needs a provider. Also `CRABAGENT_BASE_URL`. |
 | `--api-key-env <VAR>` | provider's | Variable that holds the key. Also `CRABAGENT_API_KEY_ENV`. |
-| `--model` | `claude-sonnet-5-5` on `anthropic`; required otherwise | Also `CRABAGENT_MODEL`. |
+| `--model` | the one saved by `/model`, else `claude-sonnet-5-5` on `anthropic`; required otherwise | Also `CRABAGENT_MODEL`. |
 | `--effort low\|medium\|high\|xhigh\|max` | model's | `output_config.effort`, or `reasoning_effort`. Also `CRABAGENT_EFFORT`. |
 | `--echo-reasoning[=true\|false]`, `--cache-control[=true\|false]` | on for `openrouter` (cache control: with an `anthropic/` model), off otherwise | OpenAI-compatible providers only. |
 | `--max-turns <n>` | `100` | Model calls per user turn. |

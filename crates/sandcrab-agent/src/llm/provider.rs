@@ -293,6 +293,45 @@ pub struct ProviderRequest<'a> {
     pub wire_api: Option<WireApi>,
     /// [`CODEX_OPT_IN_FLAG`] was given.
     pub allow_codex_token_reuse: bool,
+    /// What `/login` and `/model` saved, used after the flags and the variables. `None`
+    /// where only the environment counts (`crabagent acp`).
+    pub saved: Option<&'a Saved>,
+}
+
+/// The providers `/login` saves a key for: hosted ones, each with its own address.
+/// (`openai-compatible` has no address of its own; `codex` reads another program's
+/// sign-in.)
+pub const LOGIN_PROVIDERS: [ProviderArg; 4] = [
+    ProviderArg::Anthropic,
+    ProviderArg::Openai,
+    ProviderArg::Opencode,
+    ProviderArg::Openrouter,
+];
+
+/// Saved settings, as [`resolve`] uses them. Read from files by `crate::settings`.
+#[derive(Debug, Clone, Default)]
+pub struct Saved {
+    /// The default provider.
+    pub provider: Option<ProviderArg>,
+    /// The default model of each provider.
+    pub models: Vec<(ProviderArg, String)>,
+    /// Saved keys.
+    pub keys: Vec<(ProviderArg, Secret)>,
+}
+
+impl Saved {
+    #[must_use]
+    pub fn model(&self, p: ProviderArg) -> Option<&str> {
+        self.models
+            .iter()
+            .find(|(q, _)| *q == p)
+            .map(|(_, m)| m.as_str())
+    }
+
+    #[must_use]
+    pub fn key(&self, p: ProviderArg) -> Option<&Secret> {
+        self.keys.iter().find(|(q, _)| *q == p).map(|(_, k)| k)
+    }
 }
 
 /// A provider with every choice made.
@@ -308,8 +347,12 @@ pub struct ResolvedProvider {
     pub key: Option<Secret>,
     /// `codex` only: the file the Codex CLI stored its sign-in in. Not read here.
     pub codex_auth_file: Option<PathBuf>,
-    /// The provider was not named: it follows from the one key that is set.
+    /// The provider was not named: it follows from the one key that is set (or saved).
     pub inferred: bool,
+    /// The provider comes from the saved settings (their default, or their only key).
+    pub provider_saved: bool,
+    /// The key is the one `/login` saved, not a variable's.
+    pub key_saved: bool,
 }
 
 impl ResolvedProvider {
@@ -318,6 +361,8 @@ impl ResolvedProvider {
     pub fn notice(&self) -> String {
         let key = if let Some(f) = &self.codex_auth_file {
             format!("the Codex CLI's ChatGPT sign-in from {}", f.display())
+        } else if self.key_saved {
+            "key saved by /login".to_owned()
         } else if self.key.is_some() {
             format!("key from ${}", self.key_env)
         } else {
@@ -329,10 +374,11 @@ impl ResolvedProvider {
         } else {
             String::new()
         };
-        let why = if self.inferred {
-            format!(" (chosen because only ${} is set)", self.key_env)
-        } else {
-            String::new()
+        let why = match (self.inferred, self.provider_saved) {
+            (true, true) => " (chosen because only its key is saved)".to_owned(),
+            (true, false) => format!(" (chosen because only ${} is set)", self.key_env),
+            (false, true) => " (saved default)".to_owned(),
+            (false, false) => String::new(),
         };
         format!(
             "provider {}{wire}{why}: {}, model {}, {key}",
@@ -390,11 +436,13 @@ impl From<String> for ResolveError {
 /// Settle provider, base URL, key and model. `lookup` reads a variable (process
 /// environment, then `.env`); empty values count as unset.
 ///
-/// Precedence, each on its own: a flag, then its `CRABAGENT_*` variable, then the
-/// provider's default. Without a named provider: the one of `ANTHROPIC_API_KEY` /
-/// `OPENCODE_API_KEY` / `OPENROUTER_API_KEY` that is set; more than one set is an error,
-/// never a silent pick. `openai` and `codex` are never inferred: `OPENAI_API_KEY` is set
-/// on many machines for other tools.
+/// Precedence, each on its own: a flag, then its `CRABAGENT_*` variable, then the saved
+/// settings (`req.saved`), then the provider's default. Without a named provider: the one
+/// of `ANTHROPIC_API_KEY` / `OPENCODE_API_KEY` / `OPENROUTER_API_KEY` that is set; more
+/// than one set is an error, never a silent pick; none set: the saved default provider, or
+/// the provider of the only saved key. `openai` and `codex` are never inferred from a
+/// variable: `OPENAI_API_KEY` is set on many machines for other tools. A saved key is used
+/// only when no key variable is named and the provider's own variable is unset.
 pub fn resolve(
     req: &ProviderRequest<'_>,
     lookup: &dyn Fn(&str) -> Option<String>,
@@ -414,8 +462,9 @@ pub fn resolve(
             None => None,
         },
     };
-    let (provider, inferred) = match named {
-        Some(p) => (p, false),
+    let saved = req.saved;
+    let (provider, inferred, provider_saved) = match named {
+        Some(p) => (p, false, false),
         None if base_url_given.is_some() => {
             return Err(format!(
                 "a base URL is set (--base-url / {BASE_URL_ENV}) but no provider: name the API \
@@ -430,9 +479,28 @@ pub fn resolve(
                 .collect();
             match set.as_slice() {
                 // Unchanged from before provider selection existed: not announced.
-                [(ProviderArg::Anthropic, _)] => (ProviderArg::Anthropic, false),
-                [(p, _)] => (*p, true),
-                [] => return Err(ResolveError::NoKey),
+                [(ProviderArg::Anthropic, _)] => (ProviderArg::Anthropic, false, false),
+                [(p, _)] => (*p, true, false),
+                [] => match saved {
+                    Some(Saved {
+                        provider: Some(p), ..
+                    }) => (*p, false, true),
+                    Some(s) => match s.keys.as_slice() {
+                        [(p, _)] => (*p, true, true),
+                        [] => return Err(ResolveError::NoKey),
+                        many => {
+                            let names: Vec<&str> = many.iter().map(|(p, _)| p.name()).collect();
+                            return Err(format!(
+                                "keys are saved for {} and none is the default: choose with \
+                                 --provider {} (or {PROVIDER_ENV})",
+                                names.join(", "),
+                                names.join("|")
+                            )
+                            .into());
+                        }
+                    },
+                    None => return Err(ResolveError::NoKey),
+                },
                 many => {
                     let vars: Vec<&str> = many.iter().map(|(_, v)| *v).collect();
                     let names: Vec<&str> = many.iter().map(|(p, _)| p.name()).collect();
@@ -498,10 +566,18 @@ pub fn resolve(
     let key_env = key_env_named
         .clone()
         .unwrap_or_else(|| provider.default_key_env().to_owned());
+    let mut key_saved = false;
     let key = if provider == ProviderArg::Codex {
         None
     } else {
-        get(&key_env).map(Secret::new)
+        get(&key_env).map(Secret::new).or_else(|| {
+            let k = saved
+                .filter(|_| key_env_named.is_none())
+                .and_then(|s| s.key(provider))
+                .cloned();
+            key_saved = k.is_some();
+            k
+        })
     };
     if key.is_none() && (provider.key_required() || key_env_named.is_some()) {
         return Err(ResolveError::MissingKey { provider, key_env });
@@ -537,6 +613,7 @@ pub fn resolve(
 
     let model = flag(req.model)
         .or_else(|| get(MODEL_ENV))
+        .or_else(|| saved.and_then(|s| s.model(provider)).map(str::to_owned))
         .or_else(|| provider.default_model().map(str::to_owned))
         .ok_or_else(|| {
             format!(
@@ -554,6 +631,8 @@ pub fn resolve(
         key,
         codex_auth_file,
         inferred,
+        provider_saved,
+        key_saved,
     })
 }
 
@@ -782,6 +861,137 @@ mod tests {
             .to_string()
             .to_string();
         assert!(e.contains("unknown provider `bedrock`"), "{e}");
+    }
+
+    #[test]
+    fn saved_settings_come_after_flags_and_variables() {
+        let saved = Saved {
+            provider: Some(ProviderArg::Openrouter),
+            models: vec![
+                (ProviderArg::Openrouter, "saved/model".into()),
+                (ProviderArg::Anthropic, "claude-saved".into()),
+            ],
+            keys: vec![
+                (ProviderArg::Openrouter, Secret::new("or-saved")),
+                (ProviderArg::Anthropic, Secret::new("ant-saved")),
+            ],
+        };
+        let base = ProviderRequest {
+            saved: Some(&saved),
+            ..ProviderRequest::default()
+        };
+        let key = |p: &ResolvedProvider| p.key.as_ref().unwrap().expose().to_owned();
+
+        // Nothing on the command line or in the environment: all of it is the saved one.
+        let p = resolve(&base, &env(&[])).unwrap();
+        assert_eq!(p.provider, ProviderArg::Openrouter);
+        assert_eq!(
+            (p.model.as_str(), key(&p).as_str()),
+            ("saved/model", "or-saved")
+        );
+        assert!(p.provider_saved && p.key_saved && !p.inferred);
+        let n = p.notice();
+        assert!(
+            n.contains("(saved default)") && n.contains("key saved by /login"),
+            "{n}"
+        );
+        assert!(!n.contains("or-saved"), "{n}");
+
+        // The variable names the provider: its saved key and model.
+        let p = resolve(&base, &env(&[(PROVIDER_ENV, "anthropic")])).unwrap();
+        assert_eq!(p.provider, ProviderArg::Anthropic);
+        assert_eq!(
+            (p.model.as_str(), key(&p).as_str()),
+            ("claude-saved", "ant-saved")
+        );
+        assert!(!p.provider_saved && p.key_saved);
+        // The flag beats the variable.
+        let flag = ProviderRequest {
+            provider: Some(ProviderArg::Openrouter),
+            ..base
+        };
+        let p = resolve(&flag, &env(&[(PROVIDER_ENV, "anthropic")])).unwrap();
+        assert_eq!(p.provider, ProviderArg::Openrouter);
+
+        // A key in the environment beats the saved one, and a lone one also picks the
+        // provider over the saved default.
+        let p = resolve(&base, &env(&[(ANTHROPIC_KEY_ENV, "ant-env")])).unwrap();
+        assert_eq!(p.provider, ProviderArg::Anthropic);
+        assert_eq!(key(&p), "ant-env");
+        assert!(!p.key_saved && !p.provider_saved);
+
+        // Model: flag, then variable, then saved, then the provider's default.
+        let p = resolve(&base, &env(&[(MODEL_ENV, "env/model")])).unwrap();
+        assert_eq!(p.model, "env/model");
+        let m = ProviderRequest {
+            model: Some("flag/model"),
+            ..base
+        };
+        let p = resolve(&m, &env(&[(MODEL_ENV, "env/model")])).unwrap();
+        assert_eq!(p.model, "flag/model");
+        let only_key = Saved {
+            keys: vec![(ProviderArg::Anthropic, Secret::new("ant-saved"))],
+            ..Saved::default()
+        };
+        let p = resolve(
+            &ProviderRequest {
+                saved: Some(&only_key),
+                ..ProviderRequest::default()
+            },
+            &env(&[]),
+        )
+        .unwrap();
+        assert_eq!(p.provider, ProviderArg::Anthropic);
+        assert_eq!(p.model, anthropic::DEFAULT_MODEL);
+        assert!(p.inferred && p.provider_saved && p.key_saved);
+        assert!(
+            p.notice().contains("only its key is saved"),
+            "{}",
+            p.notice()
+        );
+
+        // A key variable that is named is never replaced by a saved key.
+        let named = ProviderRequest {
+            api_key_env: Some("MY_KEY"),
+            ..base
+        };
+        assert!(matches!(
+            resolve(&named, &env(&[])),
+            Err(ResolveError::MissingKey { .. })
+        ));
+        // A provider without a saved key needs its variable, as before.
+        let oc = ProviderRequest {
+            provider: Some(ProviderArg::Opencode),
+            model: Some("m"),
+            ..base
+        };
+        assert!(matches!(
+            resolve(&oc, &env(&[])),
+            Err(ResolveError::MissingKey { .. })
+        ));
+        // Two saved keys and no saved default: a choice, never a pick.
+        let two = Saved {
+            provider: None,
+            ..saved.clone()
+        };
+        let e = resolve(
+            &ProviderRequest {
+                saved: Some(&two),
+                ..ProviderRequest::default()
+            },
+            &env(&[]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("keys are saved for") && e.contains("--provider"),
+            "{e}"
+        );
+        // Without saved settings (ACP): nothing changes.
+        assert_eq!(
+            resolve(&req(None), &env(&[])).unwrap_err(),
+            ResolveError::NoKey
+        );
     }
 
     #[test]
