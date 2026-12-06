@@ -35,42 +35,86 @@ section { padding:clamp(48px,6vw,88px) 0 0; }
 .sec-head .num { font:400 11.5px/1.4 var(--mono); text-transform:uppercase; letter-spacing:.16em; color:var(--ink-3); display:block; margin-bottom:8px; }
 .intro { max-width:52em; font-size:15.5px; }
 
-/* host blocks */
-#hosts { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); grid-auto-flow:row dense; gap:0 28px; }
-.host { margin-top:26px; min-width:0; grid-column:span var(--n); }
+/* hero stats: each host's own fastest backend, never compared across hosts */
+.hstats { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr)); gap:0 28px; margin-top:34px; }
+.hstat { border-top:2px solid var(--ink); padding:14px 0 6px; min-width:0; }
+.hstat .k { font:400 11px/1.4 var(--mono); text-transform:uppercase; letter-spacing:.14em; color:var(--ink-3); display:flex; align-items:center; gap:8px; }
+.hstat .k b { font-weight:500; color:var(--ink); }
+.hstat .v { font:800 clamp(52px,6vw,84px)/.95 var(--display); font-stretch:78%; letter-spacing:-.03em; margin:10px 0 6px; font-variant-numeric:tabular-nums; }
+.hstat .v small, .fp-v small, .mini .mv small { font-size:.36em; font-weight:600; font-stretch:100%; letter-spacing:0; color:var(--ink-2); margin-left:.2em; }
+.hstat .w { font:400 12px/1.5 var(--mono); color:var(--ink-3); }
+.hnote { font:400 12px/1.5 var(--mono); color:var(--ink-3); margin:14px 0 0; }
+.bdot { display:inline-block; width:10px; height:10px; border-radius:3px; flex:none; }
+.iso { font:500 10px/1 var(--mono); letter-spacing:.08em; padding:4px 7px; border-radius:999px; border:1px solid var(--line-2); color:var(--ink-2); white-space:nowrap; }
+.iso.hw { border-color:var(--teal); color:var(--teal-text); background:var(--teal-soft); }
+
+/* host panels */
+#hosts { display:grid; gap:34px; margin-top:26px; }
+.host { min-width:0; }
 .host-h { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 14px; padding-bottom:8px; border-bottom:1px solid var(--line); }
 .host-h .hid { font:800 21px/1.1 var(--display); font-stretch:88%; letter-spacing:-.015em; }
 .host-h .hw { font:400 12px/1.4 var(--mono); color:var(--ink-2); }
-.tiles { display:grid; grid-template-columns:repeat(var(--n),minmax(0,1fr)); gap:0 28px; }
-.tile { padding:16px 0 18px; border-bottom:1px solid var(--line); min-width:0; }
-.tile .k { font:400 11px/1.4 var(--mono); text-transform:uppercase; letter-spacing:.14em; color:var(--ink-3); display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
-.tile .k b { font-weight:500; color:var(--ink); }
-.bdot { display:inline-block; width:10px; height:10px; border-radius:3px; flex:none; }
-.iso { font:500 10px/1 var(--mono); letter-spacing:.08em; padding:4px 7px; border-radius:999px; border:1px solid var(--line-2); color:var(--ink-2); }
-.iso.hw { border-color:var(--teal); color:var(--teal-text); background:var(--teal-soft); }
-.tile .v { font:800 clamp(46px,5vw,72px)/.95 var(--display); font-stretch:80%; letter-spacing:-.03em; margin:12px 0 8px; font-variant-numeric:tabular-nums; }
-.tile .v small { font-size:.36em; font-weight:600; font-stretch:100%; letter-spacing:0; color:var(--ink-2); margin-left:.2em; }
-.tile .bar { height:6px; border-radius:3px; background:var(--bg-2); overflow:hidden; margin:0 0 8px; }
-.tile .bar i { display:block; height:100%; border-radius:3px; }
-.tile .p95 { font:400 12px/1.4 var(--mono); color:var(--ink-3); }
-.tile .row { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin-top:12px; padding-top:10px; border-top:1px dashed var(--line); }
-.tile .row dt { font:400 10px/1.3 var(--mono); text-transform:uppercase; letter-spacing:.1em; color:var(--ink-3); }
-.tile .row dd { margin:3px 0 0; font:600 15px/1.2 var(--font); font-variant-numeric:tabular-nums; }
-.tile .note { font-size:13px; color:var(--warn); margin:10px 0 0; }
-.tile.soon .v { color:var(--ink-3); font-size:clamp(30px,3vw,40px); font-stretch:84%; text-transform:uppercase; margin-top:18px; }
-.tile.soon p { font-size:13.5px; color:var(--ink-2); margin:6px 0 0; }
+
+/* the race */
+.race { margin-top:14px; background:var(--surface); border:1px solid var(--line); border-radius:16px; padding:18px clamp(14px,2.4vw,28px) 16px; }
+.race-top { display:flex; flex-wrap:wrap; align-items:center; gap:10px 18px; margin-bottom:14px; }
+.race-top .cl { font:400 11px/1.4 var(--mono); text-transform:uppercase; letter-spacing:.14em; color:var(--ink-3); }
+.clock { font:800 30px/1 var(--display); font-stretch:80%; letter-spacing:-.02em; font-variant-numeric:tabular-nums; min-width:5.2ch; }
+.win { margin-left:auto; font:600 14px/1.3 var(--font); color:var(--ink-2); opacity:0; transform:translateY(4px); transition:opacity .5s, transform .5s; }
+.win b { color:var(--rust-text); font:800 22px/1 var(--display); font-stretch:82%; margin-right:.2em; }
+.race.done .win, .race.static .win { opacity:1; transform:none; }
+.replay { font:500 11px/1 var(--mono); letter-spacing:.1em; text-transform:uppercase; border:1px solid var(--line-2); background:transparent; color:var(--ink-2); border-radius:999px; padding:8px 12px; cursor:pointer; }
+.replay:hover { color:var(--rust-text); border-color:var(--rust); }
+.lane { display:grid; grid-template-columns:204px minmax(0,1fr) 112px; gap:12px; align-items:center; padding:7px 0; }
+.ln { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; font:700 16px/1.2 var(--display); font-stretch:92%; min-width:0; }
+.trk { position:relative; height:30px; border-radius:6px; background:var(--surface-2); box-shadow:inset 0 0 0 1px var(--line); }
+.gl { position:absolute; top:0; bottom:0; width:1px; background:var(--line); }
+.fill { position:absolute; left:0; top:0; bottom:0; width:0; border-radius:6px 3px 3px 6px; }
+.fill::after { content:""; position:absolute; right:-1px; top:-4px; bottom:-4px; width:3px; border-radius:2px; background:var(--ink); }
+.tick { position:absolute; top:6px; bottom:6px; width:2px; margin-left:-1px; background:var(--ink); opacity:0; transition:opacity .5s; }
+.tick::before { content:""; position:absolute; left:-4px; right:-4px; top:50%; height:1px; background:var(--ink); }
+.race.done .tick, .race.static .tick { opacity:.55; }
+.lv { font:800 clamp(24px,2.6vw,32px)/1 var(--display); font-stretch:80%; letter-spacing:-.02em; text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.lv small { font-size:.5em; font-weight:600; font-stretch:100%; color:var(--ink-2); margin-left:.18em; letter-spacing:0; }
+.lane.soon { opacity:.8; }
+.lane.soon .trk { background:repeating-linear-gradient(135deg,var(--bg-2) 0 8px,transparent 8px 16px); border:1px dashed var(--line-2); }
+.lane.soon .lv { font-size:14px; font-stretch:100%; font-weight:600; letter-spacing:.08em; text-transform:uppercase; color:var(--ink-3); }
+.axis { display:grid; grid-template-columns:204px minmax(0,1fr) 112px; gap:12px; margin-top:2px; }
+.axis .ax { position:relative; height:18px; grid-column:2; }
+.axis .ax span { position:absolute; top:0; transform:translateX(-50%); font:400 10.5px/1 var(--mono); color:var(--ink-3); white-space:nowrap; }
+.axis .ax span:first-child { transform:none; }
+.race-note { font:400 12px/1.5 var(--mono); color:var(--ink-3); margin:12px 0 0; }
+.race-note i { display:inline-block; width:2px; height:11px; background:var(--ink); opacity:.55; vertical-align:-1px; margin:0 4px 0 2px; }
+
+/* also measured: three small bar charts */
+.minis { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:0 28px; margin-top:6px; }
+.mini { padding:16px 0 6px; border-bottom:1px solid var(--line); min-width:0; }
+.mini h4 { margin:0 0 10px; font:400 11px/1.4 var(--mono); text-transform:uppercase; letter-spacing:.14em; color:var(--ink-3); }
+.mini h4 em { display:block; font-style:normal; letter-spacing:.02em; text-transform:none; margin-top:2px; }
+.mrow { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:2px 10px; align-items:end; margin-bottom:9px; }
+.mrow .mn { display:flex; align-items:center; gap:7px; font:600 13px/1.2 var(--font); color:var(--ink-2); }
+.mini .mv { font:800 21px/1 var(--display); font-stretch:82%; letter-spacing:-.01em; font-variant-numeric:tabular-nums; }
+.mbar { grid-column:1 / -1; height:7px; border-radius:4px; background:var(--bg-2); overflow:hidden; }
+.b { display:block; height:100%; width:100%; border-radius:4px; transform:scaleX(0); transform-origin:left; transition:transform 1.2s cubic-bezier(.16,.84,.24,1) var(--d,0s); }
+.in .b, .static .b { transform:scaleX(var(--w,1)); }
 
 /* footprint */
-.fp { margin-top:22px; border-top:2px solid var(--ink); }
-.fp-row { display:grid; grid-template-columns:minmax(0,1.25fr) repeat(3,minmax(0,1fr)); gap:16px; padding:14px 0; border-bottom:1px solid var(--line); align-items:start; }
+.fp-host { margin-top:30px; }
+.fp { margin-top:12px; border-top:2px solid var(--ink); }
+.fp-row { display:grid; grid-template-columns:minmax(0,1fr) repeat(3,minmax(0,1.15fr)); gap:16px 26px; padding:16px 0; border-bottom:1px solid var(--line); align-items:start; }
 .fp-head { font:400 10.5px/1.4 var(--mono); text-transform:uppercase; letter-spacing:.14em; color:var(--ink-3); padding:10px 0; }
 .fp-who b { display:flex; align-items:center; gap:8px; font:700 17px/1.2 var(--display); font-stretch:92%; }
 .fp-who span { display:block; font:400 11.5px/1.4 var(--mono); color:var(--ink-3); margin-top:3px; }
-.fp-v { font:800 30px/1 var(--display); font-stretch:82%; letter-spacing:-.02em; font-variant-numeric:tabular-nums; }
-.fp-v small { font-size:.5em; font-weight:600; font-stretch:100%; color:var(--ink-2); margin-left:.15em; letter-spacing:0; }
-.fp-s { font-size:12.5px; color:var(--ink-2); margin-top:4px; line-height:1.4; }
+.fp-v { font:800 32px/1 var(--display); font-stretch:80%; letter-spacing:-.02em; font-variant-numeric:tabular-nums; }
+.fp-v small { font-size:.45em; }
+.fp-bar { height:8px; border-radius:4px; background:var(--bg-2); overflow:hidden; margin:9px 0 6px; }
+.fp-s { font-size:12.5px; color:var(--ink-2); line-height:1.4; }
 .fp-na { font-size:13.5px; color:var(--ink-3); padding-top:6px; }
 .fp-l { display:none; }
+.sq { display:flex; flex-wrap:wrap; gap:3px; margin:9px 0 6px; }
+.sq i { width:11px; height:11px; border-radius:3px; background:var(--bg-2); border:1px solid var(--line); transform:scale(.4); opacity:0; transition:transform .35s cubic-bezier(.3,1.5,.5,1) var(--d,0s), opacity .3s var(--d,0s); }
+.sq i.on { background:var(--c); border-color:var(--c); }
+.in .sq i, .static .sq i { transform:none; opacity:1; }
 
 /* conclusions */
 .means { list-style:none; padding:0; margin:22px 0 0; display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr)); gap:0 28px; counter-reset:m; }
@@ -89,24 +133,29 @@ section { padding:clamp(48px,6vw,88px) 0 0; }
 .runs .hw { color:var(--ink-2); }
 .runs .r { display:block; font:400 12px/1.6 var(--mono); color:var(--ink-3); overflow-wrap:anywhere; }
 
-@media (max-width:980px) {
-  #hosts { grid-template-columns:1fr; }
-  .host { grid-column:auto; }
-}
-@media (max-width:640px) {
-  .tiles { grid-template-columns:1fr; }
+@media (max-width:900px) {
+  .minis { grid-template-columns:1fr; }
 }
 @media (max-width:760px) {
+  .lane { grid-template-columns:minmax(0,1fr) auto; gap:6px 10px; padding:9px 0; }
+  .lane .trk { grid-column:1 / -1; grid-row:2; }
+  .axis { grid-template-columns:minmax(0,1fr); }
+  .axis .ax { grid-column:1; }
+  .win { margin-left:0; flex-basis:100%; }
   .fp-head { display:none; }
   .fp-row { grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px 12px; }
   .fp-who { grid-column:1 / -1; }
   .fp-l { display:block; font:400 9.5px/1.3 var(--mono); text-transform:uppercase; letter-spacing:.1em; color:var(--ink-3); margin-bottom:5px; }
   .fp-v { font-size:24px; }
+  .sq i { width:9px; height:9px; }
   .full { grid-template-columns:1fr; }
 }
 @media (max-width:420px) {
-  .tile .row dd { font-size:14px; }
   .sec-head .g { width:40px; height:40px; }
+  .fp-row { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .b, .sq i, .tick, .win { transition:none; }
 }
 </style>
 </head>
@@ -127,6 +176,8 @@ section { padding:clamp(48px,6vw,88px) 0 0; }
   <p class="kicker">Benchmarks · the short version</p>
   <h1>How fast is a Sandcrab sandbox?</h1>
   <p class="lede" id="lede"></p>
+  <div class="hstats" id="hstats"></div>
+  <p class="hnote">Each number is that host's own fastest backend. Hosts have different hardware, so they are never ranked against each other.</p>
 </div>
 
 <div class="wrap">
@@ -202,58 +253,201 @@ const col = (hid, b) => H[hid].backends.find((c) => c.backend === b && !c.pendin
 /* glyphs */
 document.querySelectorAll('[data-glyph]').forEach((el) => { el.innerHTML = D.glyphs[el.dataset.glyph] || ''; });
 
+/* motion: bars grow, numbers count up, the race runs in proportional time. Reduced motion
+   (or no IntersectionObserver) paints the final state at once. */
+/* rAF, with a timer behind it so a throttled tab or headless capture still advances */
+const frame = (fn) => { let d = false; const f = () => { if (!d) { d = true; fn(performance.now()); } }; requestAnimationFrame(f); setTimeout(f, 40); return 1; };
+const RM = window.matchMedia('(prefers-reduced-motion: reduce)').matches || !('IntersectionObserver' in window) || /[?&]static\b/.test(location.search); /* ?static: final state, for screenshots */
+const RACE_S = 3.4; /* wall seconds the slowest lane of a race takes */
+const ease = (x) => 1 - Math.pow(1 - x, 3);
+const FMT = {
+  ns: (v) => big(nsParts(v)), mib: (v) => big(mibParts(v)), cpu: (v) => big(cpuParts(v)),
+  int: (v) => String(Math.round(v)),
+};
+/* a count-up number: final text is in the DOM from the start (data-final) */
+const cuEl = (kind, v, final, cls = '') => `<span class="cu ${cls}" data-k="${kind}" data-v="${v}" data-final="${esc(final)}">${final}</span>`;
+function countUp(el, dur = 1100, delay = 0) {
+  const k = el.dataset.k, v = +el.dataset.v, final = el.dataset.final;
+  const t0 = performance.now() + delay;
+  const step = (now) => {
+    const x = Math.min(1, Math.max(0, (now - t0) / dur));
+    el.innerHTML = x >= 1 ? final : FMT[k](v * ease(x));
+    if (x < 1) frame(step);
+  };
+  el.innerHTML = FMT[k](0);
+  frame(step);
+}
+
 /* hero */
 {
   const ml = col('mac-m2', 'libkrun'), kl = col('kvm-dedicated', 'libkrun');
   $('lede').innerHTML = `Three backends, three hosts, one SDK. A hardware-isolated <strong>libkrun</strong> microVM is ready in <strong>${ns(ml.spawn_ready.p50)}</strong> on an ${esc(H['mac-m2'].cpu)} and <strong>${ns(kl.spawn_ready.p50)}</strong> on a bare-metal ${esc(H['kvm-dedicated'].cpu)}. Here are the numbers that matter, in one minute.`;
+  /* each host's own fastest backend to a ready sandbox; hosts are never ranked against each other */
+  $('hstats').innerHTML = D.hosts.map((h) => {
+    const live = h.backends.filter((c) => !c.pending && !c.speed_omitted);
+    if (!live.length) return '';
+    const f = live.reduce((a, c) => (c.spawn_ready.p50 < a.spawn_ready.p50 ? c : a));
+    return `<div class="hstat reveal"><div class="k">${bdot(f.backend)}<b>${BLABEL[f.backend]}</b> on ${esc(h.id)}</div>
+      <div class="v">${cuEl('ns', f.spawn_ready.p50, big(nsParts(f.spawn_ready.p50)))}</div>
+      <div class="w">to a ready sandbox, p50<br>${esc(h.label)}</div></div>`;
+  }).join('');
 }
 
 /* 01 · speed */
 const isoTag = (c) => c.hardware_isolated ? '<span class="iso hw">microVM</span>' : '<span class="iso">container</span>';
-function tile(h, c, max) {
-  if (c.pending) {
-    return `<div class="tile soon"><div class="k">${bdot(c.backend)}<b>${BLABEL[c.backend]}</b></div><div class="v">Coming soon</div><p>Docker on macOS is measured next on this host.</p></div>`;
-  }
-  const s = c.spawn_ready;
-  const mini = [['teardown', c.teardown], ['first call', c.first_call], ['agent turn', c.agent_turn]]
-    .map(([k, m]) => `<div><dt>${k}</dt><dd>${m ? ns(m.p50) : '—'}</dd></div>`).join('');
-  return `<div class="tile"><div class="k">${bdot(c.backend)}<b>${BLABEL[c.backend]}</b>${isoTag(c)}</div>
-    <div class="v">${big(nsParts(s.p50))}</div>
-    ${max ? `<div class="bar" aria-hidden="true"><i style="width:${Math.max(3, 100 * s.p50 / max).toFixed(1)}%;background:${BCOLOR[c.backend]}"></i></div>` : ''}
-    <div class="p95">p95 ${ns(s.p95)} · n=${s.n}</div>
-    <dl class="row">${mini}</dl></div>`;
-}
 const hwLine = (h) => `${esc(h.label)} · ${h.kind === 'vm' ? `${h.threads} vCPU` : `${h.cores} cores / ${h.threads} threads`} · ${h.mem_gib} GiB`;
+
+/* a round axis step so the gridlines land on readable times */
+function niceStep(max) {
+  const raw = max / 4, p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p;
+  return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p;
+}
+
+function raceHtml(h, shown) {
+  const live = shown.filter((c) => !c.pending).sort((a, b) => a.spawn_ready.p50 - b.spawn_ready.p50);
+  const soon = shown.filter((c) => c.pending);
+  if (!live.length) return '';
+  const maxP50 = Math.max(...live.map((c) => c.spawn_ready.p50));
+  const axisTop = Math.max(...live.map((c) => c.spawn_ready.p95)) * 1.04;
+  const step = niceStep(axisTop);
+  const marks = [];
+  for (let v = 0; v <= axisTop; v += step) marks.push(v);
+  const pos = (v) => (100 * v / axisTop).toFixed(2);
+  const gl = marks.slice(1).map((v) => `<i class="gl" style="left:${pos(v)}%"></i>`).join('');
+  const lane = (c) => `<div class="lane" data-p50="${c.spawn_ready.p50}"><div class="ln"><span>${bdot(c.backend)}</span><span>${BLABEL[c.backend]}</span>${isoTag(c)}</div>
+      <div class="trk" aria-hidden="true">${gl}<i class="fill" style="background:${BCOLOR[c.backend]}"></i><i class="tick" style="left:${pos(c.spawn_ready.p95)}%"></i></div>
+      <div class="lv"><span aria-hidden="true" class="live">${big(nsParts(c.spawn_ready.p50))}</span><span class="sr-only">${ns(c.spawn_ready.p50)}, p95 ${ns(c.spawn_ready.p95)}, n=${c.spawn_ready.n}</span></div></div>`;
+  const soonLane = (c) => `<div class="lane soon"><div class="ln"><span>${bdot(c.backend)}</span><span>${BLABEL[c.backend]}</span></div><div class="trk" aria-hidden="true"></div><div class="lv">Coming soon</div></div>`;
+  let win = '';
+  if (live.length > 1) {
+    const a = live[0], z = live[live.length - 1], r = z.spawn_ready.p50 / a.spawn_ready.p50;
+    win = `<div class="win"><b>${r >= 10 ? r.toFixed(0) : r.toFixed(1)}×</b>sooner ready: ${BLABEL[a.backend]} vs ${BLABEL[z.backend]}</div>`;
+  }
+  const slow = RACE_S * 1e9 / maxP50;
+  const n = live[0].spawn_ready.n;
+  return `<div class="race reveal" data-max="${maxP50}" data-top="${axisTop}">
+    <div class="race-top"><span class="cl">spawn() →</span><span class="clock" aria-hidden="true">${ns(maxP50)}</span>${win}<button type="button" class="replay" aria-label="Replay the ${esc(h.id)} race">↻ replay</button></div>
+    ${live.map(lane).join('')}${soon.map(soonLane).join('')}
+    <div class="axis"><div class="ax" aria-hidden="true">${marks.map((v, i) => `<span style="left:${pos(v)}%">${i === 0 ? '0' : ns(v)}</span>`).join('')}</div></div>
+    <p class="race-note">Bars fill in proportion to real time, replayed ${slow >= 10 ? slow.toFixed(0) : slow.toFixed(1)}× slower than life. Bar end = median (p50), <i></i>tick = p95, n=${n}.</p></div>`;
+}
+
+const MINIS = [
+  ['teardown', 'Teardown', 'destroy() until gone'],
+  ['first_call', 'First tool call', 'once the sandbox is ready'],
+  ['agent_turn', 'Whole agent turn', 'spawn, 10 tool calls, teardown'],
+];
+function minisHtml(shown) {
+  const live = shown.filter((c) => !c.pending).sort((a, b) => a.spawn_ready.p50 - b.spawn_ready.p50);
+  return `<div class="minis">${MINIS.map(([key, title, sub]) => {
+    const vals = live.map((c) => c[key] && c[key].p50).filter((v) => v != null);
+    if (!vals.length) return '';
+    const max = Math.max(...vals);
+    const rows = live.map((c, i) => {
+      const m = c[key];
+      return `<div class="mrow"><span class="mn">${bdot(c.backend)}${BLABEL[c.backend]}</span><span class="mv">${m ? cuEl('ns', m.p50, big(nsParts(m.p50))) : '—'}</span>
+        ${m ? `<span class="mbar" aria-hidden="true"><i class="b" style="--w:${Math.max(0.012, m.p50 / max).toFixed(4)};--d:${(i * 0.12).toFixed(2)}s;background:${BCOLOR[c.backend]}"></i></span>` : ''}</div>`;
+    }).join('');
+    return `<div class="mini reveal"><h4>${title}<em>${sub}</em></h4>${rows}</div>`;
+  }).join('')}</div>`;
+}
+
 $('hosts').innerHTML = D.hosts.map((h) => {
   // speed_omitted: measured, but not shown here (see the full report); idle footprint still is
   const shown = h.backends.filter((c) => !c.speed_omitted);
-  const live = shown.filter((c) => !c.pending);
-  // the bar compares backends within a host, so a host with one measured backend gets none
-  const max = live.length > 1 ? Math.max(...live.map((c) => c.spawn_ready.p50)) : 0;
-  return `<div class="host" style="--n:${shown.length}"><div class="host-h"><span class="hid">${esc(h.id)}</span><span class="hw">${hwLine(h)}</span></div>
-    <div class="tiles">${shown.map((c) => tile(h, c, max)).join('')}</div></div>`;
+  return `<div class="host"><div class="host-h"><span class="hid">${esc(h.id)}</span><span class="hw">${hwLine(h)}</span></div>
+    ${raceHtml(h, shown)}${minisHtml(shown)}</div>`;
 }).join('');
+
+/* the race: one rAF loop, linear in time so the bar lengths ARE the durations */
+const races = [...document.querySelectorAll('.race')].map((el) => ({
+  el, max: +el.dataset.max, top: +el.dataset.top, t0: null, done: false,
+  clock: el.querySelector('.clock'),
+  lanes: [...el.querySelectorAll('.lane[data-p50]')].map((l) => ({ p50: +l.dataset.p50, fill: l.querySelector('.fill'), live: l.querySelector('.live') })),
+}));
+function paintRace(r, real) {
+  r.clock.textContent = ns(Math.min(real, r.max));
+  for (const l of r.lanes) {
+    const e = Math.min(real, l.p50);
+    l.fill.style.width = (100 * e / r.top).toFixed(3) + '%';
+    l.live.innerHTML = big(nsParts(e));
+  }
+}
+let raf = 0;
+function loop(now) {
+  let more = false;
+  for (const r of races) {
+    if (r.t0 == null || r.done) continue;
+    const real = Math.max(0, (now - r.t0) / 1000 / RACE_S * r.max);
+    paintRace(r, real);
+    if (real >= r.max) { r.done = true; r.el.classList.add('done'); } else more = true;
+  }
+  raf = more ? frame(loop) : 0;
+}
+function startRace(r, delay = 350) {
+  r.done = false; r.el.classList.remove('done');
+  paintRace(r, 0);
+  r.t0 = performance.now() + delay;
+  if (!raf) raf = frame(loop);
+}
+races.forEach((r) => {
+  r.el.querySelector('.replay').addEventListener('click', () => { if (!RM) startRace(r, 150); });
+  if (RM) { r.el.querySelector('.replay').hidden = true; r.el.classList.add('static'); paintRace(r, r.max); } else paintRace(r, 0);
+});
 
 /* 02 · footprint */
 {
-  const anyCol = D.hosts.flatMap((h) => h.backends).find((c) => c.density);
-  const allCapped = D.hosts.every((h) => h.backends.every((c) => c.pending || !c.density || c.density.all_capped));
-  $('fp-intro').innerHTML = `Per sandbox, idle, after spawn. Memory is the backend's own process or cgroup, named under each number. ${allCapped ? `Every density run reached the ${anyCol.density.cap}-sandbox test cap before memory ran out, so density shows a floor, not a limit.` : ''}`;
-  const head = `<div class="fp-row fp-head"><div>Host · backend</div><div>Memory / idle sandbox</div><div>Idle CPU / ${anyCol.cpu_idle ? anyCol.cpu_idle.window_s : 60} s</div><div>Sandboxes alive at once</div></div>`;
+  const dcols = D.hosts.flatMap((h) => h.backends).filter((c) => !c.pending);
+  const anyCol = dcols.find((c) => c.density);
+  const cpuWin = (dcols.find((c) => c.cpu_idle) || {}).cpu_idle;
+  const winS = cpuWin ? cpuWin.window_s : null;
+  const allCapped = anyCol && D.hosts.every((h) => h.backends.every((c) => c.pending || !c.density || c.density.all_capped));
+  $('fp-intro').innerHTML = `Per sandbox, idle, after spawn. Memory is the backend's own process or cgroup, named under each number, and the bars compare backends on the same host only. ${allCapped ? `Every density run reached the ${anyCol.density.cap}-sandbox test cap before memory ran out, so density shows a floor, not a limit.` : ''}`;
+  const head = `<div class="fp-row fp-head"><div>Backend</div><div>Memory / idle sandbox</div><div>Idle CPU${winS ? ` / ${winS} s` : ''}</div><div>Sandboxes alive at once</div></div>`;
   const na = (lbl) => `<div><span class="fp-l">${lbl}</span><div class="fp-na">not probed in this run</div></div>`;
-  const rows = D.hosts.flatMap((h) => h.backends.filter((c) => !c.pending).map((c) => {
-    const mem = c.mem_idle
-      ? `<div><span class="fp-l">Memory / idle sandbox</span><div class="fp-v">${big(mibParts(c.mem_idle.bytes))}</div><div class="fp-s">${esc(c.mem_idle.kind)}${c.shared_daemons_bytes ? `, plus ${mib(c.shared_daemons_bytes)} shared daemons per host` : ''}</div></div>`
-      : na('Memory / idle sandbox');
-    const cp = c.cpu_idle
-      ? `<div><span class="fp-l">Idle CPU / ${c.cpu_idle.window_s} s</span><div class="fp-v">${big(cpuParts(c.cpu_idle.cpu_s))}</div><div class="fp-s">CPU time per idle minute</div></div>`
-      : na(`Idle CPU / ${anyCol.cpu_idle ? anyCol.cpu_idle.window_s : 60} s`);
-    const dn = c.density
-      ? `<div><span class="fp-l">Sandboxes alive at once</span><div class="fp-v">${c.density.max_n}${c.density.all_capped ? '+' : ''}</div><div class="fp-s">${c.density.all_capped ? 'test cap reached' : 'until memory ran out'}</div></div>`
-      : na('Sandboxes alive at once');
-    return `<div class="fp-row"><div class="fp-who"><b>${bdot(c.backend)}${BLABEL[c.backend]}</b><span>${esc(h.id)} · ${esc(h.label)}</span></div>${mem}${cp}${dn}</div>`;
-  }));
-  $('fp').innerHTML = head + rows.join('');
+  $('fp').outerHTML = D.hosts.map((h) => {
+    const cs = h.backends.filter((c) => !c.pending);
+    if (!cs.length) return '';
+    const mmax = Math.max(0, ...cs.filter((c) => c.mem_idle).map((c) => c.mem_idle.bytes));
+    const cmax = Math.max(0, ...cs.filter((c) => c.cpu_idle).map((c) => c.cpu_idle.cpu_s));
+    const bar = (f, c, i) => `<div class="fp-bar" aria-hidden="true"><i class="b" style="--w:${Math.max(0.012, f).toFixed(4)};--d:${(0.15 + i * 0.12).toFixed(2)}s;background:${BCOLOR[c.backend]}"></i></div>`;
+    const rows = cs.map((c, i) => {
+      const mem = c.mem_idle
+        ? `<div><span class="fp-l">Memory / idle sandbox</span><div class="fp-v">${cuEl('mib', c.mem_idle.bytes, big(mibParts(c.mem_idle.bytes)))}</div>${bar(c.mem_idle.bytes / mmax, c, i)}<div class="fp-s">${esc(c.mem_idle.kind)}${c.shared_daemons_bytes ? `, plus ${mib(c.shared_daemons_bytes)} shared daemons per host` : ''}</div></div>`
+        : na('Memory / idle sandbox');
+      const cp = c.cpu_idle
+        ? `<div><span class="fp-l">Idle CPU / ${c.cpu_idle.window_s} s</span><div class="fp-v">${cuEl('cpu', c.cpu_idle.cpu_s * 1, big(cpuParts(c.cpu_idle.cpu_s)))}</div>${bar(c.cpu_idle.cpu_s / cmax, c, i)}<div class="fp-s">CPU time per idle minute</div></div>`
+        : na(`Idle CPU${winS ? ` / ${winS} s` : ''}`);
+      let dn;
+      if (c.density) {
+        const d = c.density, sq = d.cap <= 32;
+        const cells = sq ? `<div class="sq" aria-hidden="true">${Array.from({ length: d.cap }, (_, j) => `<i class="${j < d.max_n ? 'on' : ''}" style="--c:${BCOLOR[c.backend]};--d:${(j * 0.03 + 0.1).toFixed(2)}s"></i>`).join('')}</div>`
+          : bar(d.max_n / d.cap, c, i);
+        dn = `<div><span class="fp-l">Sandboxes alive at once</span><div class="fp-v">${cuEl('int', d.max_n, String(d.max_n) + (d.all_capped ? '+' : ''))}</div>${cells}<div class="fp-s">${d.all_capped ? `test cap (${d.cap}) reached` : `until memory ran out, of ${d.cap}`}</div></div>`;
+      } else dn = na('Sandboxes alive at once');
+      return `<div class="fp-row reveal"><div class="fp-who"><b>${bdot(c.backend)}${BLABEL[c.backend]} ${isoTag(c)}</b></div>${mem}${cp}${dn}</div>`;
+    }).join('');
+    return `<div class="fp-host"><div class="host-h"><span class="hid">${esc(h.id)}</span><span class="hw">${hwLine(h)}</span></div><div class="fp">${head}${rows}</div></div>`;
+  }).join('');
+}
+
+/* reveal on scroll: bars grow, numbers count up, races start */
+{
+  const reveal = (el) => {
+    el.classList.add('in');
+    el.querySelectorAll('.cu').forEach((n, i) => countUp(n, 1100, 150 + i * 60));
+    if (el.classList.contains('cu')) countUp(el, 1100, 150);
+    const r = races.find((x) => x.el === el);
+    if (r) startRace(r);
+  };
+  const els = [...document.querySelectorAll('.reveal')];
+  if (RM) els.forEach((el) => el.classList.add('static'));
+  else {
+    const io = new IntersectionObserver((es) => es.forEach((e) => {
+      if (e.isIntersecting) { io.unobserve(e.target); reveal(e.target); }
+    }), { threshold: 0.3, rootMargin: '0px 0px -6% 0px' });
+    els.forEach((el) => io.observe(el));
+  }
 }
 
 /* 03 · what it means (each claim is re-checked by scripts/bench-tldr-data.py) */
