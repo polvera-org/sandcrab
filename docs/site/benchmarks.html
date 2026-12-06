@@ -329,7 +329,7 @@ function raceHtml(h, shown) {
     <div class="race-top"><span class="cl">spawn() →</span><span class="clock" aria-hidden="true">${ns(maxP50)}</span>${win}<button type="button" class="replay" aria-label="Replay the ${esc(h.id)} race">↻ replay</button></div>
     ${live.map(lane).join('')}${soon.map(soonLane).join('')}
     <div class="axis"><div class="ax" aria-hidden="true">${marks.map((v, i) => `<span style="left:${pos(v)}%">${i === 0 ? '0' : ns(v)}</span>`).join('')}</div></div>
-    <p class="race-note">Bars fill in proportion to real time, replayed ${slow >= 10 ? slow.toFixed(0) : slow.toFixed(1)}× slower than life. Bar end = median (p50), <i></i>tick = p95, n=${n}.</p></div>`;
+    <p class="race-note">Bars fill in proportion to real time, replayed ${slow >= 10 ? slow.toFixed(0) : slow.toFixed(1)}× slower than life. Bar end = median (p50), <i></i>tick = p95, n=${n}.${new Set(live.map((c) => c.file)).size > 1 ? ' Backends here come from separate runs on this host: indicative.' : ''}</p></div>`;
 }
 
 const MINIS = [
@@ -462,7 +462,7 @@ races.forEach((r) => {
   const light = D.claims.light_vs_all ? 'than a microVM at idle' : `at idle than a ${vsNames} microVM`;
   const against = vs.map((c) => `${mib(c.mem_idle.bytes)} and ${cpu(c.cpu_idle.cpu_s)} for a ${BLABEL[c.backend]} microVM`).join(', and ');
   const items = [
-    `<strong>libkrun is the fastest to a ready sandbox.</strong> ${ns(kl.spawn_ready.p50)} on the bare-metal ${kcpu}, ahead of Firecracker (${ns(kf.spawn_ready.p50)}) on the same machine${sepRun}, and ${ns(ml.spawn_ready.p50)} on an ${esc(H['mac-m2'].cpu)}.`,
+    `<strong>libkrun is the fastest microVM to a ready sandbox.</strong> ${ns(kl.spawn_ready.p50)} on the bare-metal ${kcpu}, ahead of Firecracker (${ns(kf.spawn_ready.p50)}) on the same machine${sepRun}, and ${ns(ml.spawn_ready.p50)} on an ${esc(H['mac-m2'].cpu)}.`,
     `<strong>MicroVMs give hardware isolation at sub-second spawn.</strong> On the bare-metal ${kcpu}, Firecracker and libkrun are ready in under a second even at p95 (${ns(kf.spawn_ready.p95)} and ${ns(kl.spawn_ready.p95)}), and a whole agent turn of spawn, 10 tool calls and teardown takes ${ns(Math.min(kl.agent_turn.p50, kf.agent_turn.p50))} to ${ns(Math.max(kl.agent_turn.p50, kf.agent_turn.p50))}.`,
     `<strong>Docker is lighter ${light}.</strong> An idle container uses ${mib(kd.mem_idle.bytes)} ${kd.shared_daemons_bytes ? `(plus ${mib(kd.shared_daemons_bytes)} of shared daemons per host) ` : ''}and ${cpu(kd.cpu_idle.cpu_s)} of CPU a minute, against ${against} on the same host. It shares the host kernel, so it fits trusted, single-tenant work.`,
   ];
