@@ -40,16 +40,11 @@ RUNS = (
     ("20261125T014108Z-kvm-dedicated.json", "primary", True),
     ("20261124T222350Z-mac-m2.json", "primary", True),
     ("20261125T020230Z-mac-m2.json", "density", False),
+    ("20261206T100950Z-mac-m2.json", "primary", True),
 )
 
 # Backends a host has not measured yet: a pending column, never numbers.
-PENDING = (
-    {"host": "mac-m2", "backend": "docker",
-     "status": "pending: scheduled for a reserved idle window",
-     "why": "Docker on macOS only became possible with the Docker backend's tcp transport "
-            "(docs/hosting.md, \"Docker on macOS\"), after this host's libkrun run. Docker Desktop runs "
-            "containers in its own Linux VM, whose overhead is not attributed per container."},
-)
+PENDING = ()
 
 # Bench runs before the Docker backend rename recorded it as "docker-dev"; new
 # runs record "docker". Normalise on read so old and new results line up.
