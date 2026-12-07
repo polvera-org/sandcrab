@@ -76,6 +76,7 @@ const PASSED_ENV: [&str; 11] = [
     "SANDCRAB_DOCKER_TRANSPORT",
 ];
 /// Pause between tries of the removal: a Docker daemon that is busy for a moment.
+#[cfg(feature = "docker")]
 const REAP_PAUSE: Duration = Duration::from_secs(5);
 /// The watcher's whole life after its owner is gone. Not a budget the tries add up to: a
 /// thread ends the process when it is over, also when a call to Docker never returns.
