@@ -928,6 +928,12 @@ with, and `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `OPENCODE
 but a program running as the same user can still read it from `/proc/<pid>/environ` of the
 agent. **Hand this process a proxy token, not a real key.**
 
+Every other variable of the `crabagent` process (MCP tokens, cloud credentials) is inherited
+by `bash` and `process_start` programs. A key saved by `/login` under `<state root>/agent/`
+(mode 0600) is readable by `file_read` as the same user, even though ACP mode does not use
+it. So start `crabagent` in this mode with no saved keys in its state root and only a proxy
+token in its environment.
+
 How it is kept explicit:
 
 - It is a flag of `crabagent acp` only. The interactive `crabagent` does not accept it, and
@@ -948,6 +954,10 @@ a session's directories, the sessions directory and its journals (`session/resum
 exit bounds. Not needed: `--template`, `SANDCRAB_CRABD`, a Docker daemon; there is no sweep
 of earlier sandboxes and no orphan watcher. `SANDCRAB_HOME` is still the state root the
 journals live under.
+
+`CRABAGENT_ALLOWED_ROOTS` still checks only the directories a session names (`cwd` and
+additional directories); it does not confine the tools. `bash`, `file_read` and `download`
+reach everything the agent's user can, `/proc/self/environ` included.
 
 What differs from a sandbox:
 
