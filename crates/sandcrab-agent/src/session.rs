@@ -1396,6 +1396,7 @@ async fn drive(
         one_shot,
         keep_alive_secs: opts.keep_alive_secs,
         cache_dir,
+        host_sandbox: false,
     });
     // The session store: the journal of the session being resumed, or a new one (its file
     // appears with the first finished turn).

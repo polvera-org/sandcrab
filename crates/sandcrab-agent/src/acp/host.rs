@@ -1,6 +1,8 @@
 //! The real [`Host`]: a model at the provider the environment names (the same selection as
 //! the command line, [`crate::llm::provider`]), tools in a Sandcrab sandbox on the backend
-//! the operator chose, the session's directories mounted at their own paths.
+//! the operator chose, the session's directories mounted at their own paths. With
+//! `--host-sandbox` (and only then), tools run in this process instead (`super::local`):
+//! the caller owns isolation.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -13,7 +15,7 @@ use serde_json::json;
 
 use super::rpc::RpcError;
 use super::server::{Host, Opened, SessionDirs};
-use crate::cli::{AcpArgs, Cli, DEFAULT_TEMPLATE};
+use crate::cli::{AcpArgs, Cli, DEFAULT_TEMPLATE, HOST_SANDBOX_NOTICE};
 use crate::engine::SandboxExecutor;
 use crate::engine::exec::fake::FakeExecutor;
 use crate::llm::LlmClient;
@@ -36,6 +38,11 @@ pub const KNOWN_MODELS: [&str; 4] = [
 pub struct SandboxHost {
     cli: Cli,
     fake_executor: bool,
+    /// `--host-sandbox`: no sandbox, tools in this process ([`super::local`]).
+    host_sandbox: bool,
+    /// What `bash` and `process_start` do not inherit in host-sandbox mode: the model keys.
+    #[cfg(feature = "host-sandbox")]
+    env_remove: Vec<String>,
     /// Settled once, when the process starts. A sign-in problem is kept, not fatal: the
     /// client hears it as "authentication required" when it opens a session.
     provider: Result<ResolvedProvider, ResolveError>,
@@ -74,6 +81,7 @@ impl std::fmt::Debug for SandboxHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SandboxHost")
             .field("backend", &self.cli.backend)
+            .field("host_sandbox", &self.host_sandbox)
             // `ResolvedProvider` keeps its key out of `Debug`.
             .field("provider", &self.provider)
             .field("sessions_dir", &self.sessions_dir)
@@ -168,7 +176,17 @@ impl SandboxHost {
     /// name, no base URL, no model) is an error here: no session could ever work. So is
     /// `codex`.
     pub fn new(cli: Cli, args: &AcpArgs) -> anyhow::Result<Self> {
-        if !args.fake_executor && cli.backend.is_none() {
+        if args.host_sandbox {
+            if !cfg!(feature = "host-sandbox") {
+                anyhow::bail!(
+                    "--host-sandbox is not compiled into this build (cargo feature \
+                     `host-sandbox`)"
+                );
+            }
+            crate::cli::check_host_sandbox(&cli, args).map_err(anyhow::Error::msg)?;
+            // On every start, before anything else is said: never a quiet mode.
+            eprintln!("{HOST_SANDBOX_NOTICE}");
+        } else if !args.fake_executor && cli.backend.is_none() {
             anyhow::bail!(
                 "no backend selected: pass --backend <{}> before `acp` (or set \
                  SANDCRAB_BACKEND); crabagent never picks one",
@@ -215,9 +233,14 @@ impl SandboxHost {
             Err(e) => tracing::warn!("no session can start: {}", auth_message(e)),
         }
         let options = cli.client_options(&env);
+        #[cfg(feature = "host-sandbox")]
+        let env_remove = model_key_vars(provider.as_ref().ok());
         Ok(Self {
             cli,
             fake_executor: args.fake_executor,
+            host_sandbox: args.host_sandbox,
+            #[cfg(feature = "host-sandbox")]
+            env_remove,
             provider,
             options,
             state_root,
@@ -246,7 +269,8 @@ impl SandboxHost {
     pub async fn sweep(&self) {
         self.swept
             .get_or_init(|| async {
-                if self.fake_executor {
+                // No sandboxes of this process, and none of a predecessor to look for.
+                if self.fake_executor || self.host_sandbox {
                     return;
                 }
                 if tokio::time::timeout(SWEEP_TIMEOUT, self.sweep_docker())
@@ -302,7 +326,7 @@ impl SandboxHost {
         let docker = self.cli.backend == Some(crate::cli::BackendArg::Docker);
         #[cfg(not(feature = "docker"))]
         let docker = false;
-        docker && self.orphan_watch && !self.fake_executor
+        docker && self.orphan_watch && !self.fake_executor && !self.host_sandbox
     }
 
     #[cfg(feature = "docker")]
@@ -369,8 +393,46 @@ impl SandboxHost {
             backend: "fake".into(),
             network: "disabled".into(),
             tools: sandcrab_sdk::tool_definitions(),
+            host_sandbox: false,
         }
     }
+
+    /// Tools in this process, on the session's directories as they are.
+    #[cfg(feature = "host-sandbox")]
+    fn open_local(&self, session: &str, dirs: &SessionDirs) -> Opened {
+        use super::local::{HOST_BACKEND, HOST_TEMPLATE, LocalExecutor};
+        Opened {
+            exec: Arc::new(LocalExecutor::new(session, dirs, self.env_remove.clone())),
+            template: HOST_TEMPLATE.into(),
+            backend: HOST_BACKEND.into(),
+            network: "whatever the caller's environment allows".into(),
+            tools: sandcrab_sdk::tool_definitions(),
+            host_sandbox: true,
+        }
+    }
+}
+
+/// The variables that hold a model key: the one the provider was settled with, and the
+/// standard ones of every provider. Kept from the commands a host-sandbox session runs.
+/// Hygiene, not a wall: the same user can read this process's environment.
+#[cfg(feature = "host-sandbox")]
+fn model_key_vars(provider: Option<&ResolvedProvider>) -> Vec<String> {
+    let mut out: Vec<String> = [
+        provider::ANTHROPIC_KEY_ENV,
+        provider::OPENAI_KEY_ENV,
+        provider::OPENROUTER_KEY_ENV,
+        provider::OPENCODE_KEY_ENV,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    if let Some(p) = provider
+        && !p.key_env.is_empty()
+        && !out.contains(&p.key_env)
+    {
+        out.push(p.key_env.clone());
+    }
+    out
 }
 
 /// When this process started, as its sandboxes' owner labels record it.
@@ -467,6 +529,10 @@ impl Host for SandboxHost {
         if self.fake_executor {
             return Ok(self.open_fake());
         }
+        #[cfg(feature = "host-sandbox")]
+        if self.host_sandbox {
+            return Ok(self.open_local(session, dirs));
+        }
         self.sweep().await;
         // Before the first sandbox exists: from then on a kill must not leave it.
         self.watch().await;
@@ -545,6 +611,7 @@ impl Host for SandboxHost {
             backend,
             network,
             tools: sandcrab_sdk::tool_definitions(),
+            host_sandbox: false,
         })
     }
 

@@ -158,6 +158,9 @@ pub struct Opened {
     pub network: String,
     /// The tools of `exec`.
     pub tools: Vec<ToolDefinition>,
+    /// `exec` runs tools in this process (`--host-sandbox`), not in a sandbox: the system
+    /// prompt says so.
+    pub host_sandbox: bool,
 }
 
 /// What the agent needs from the machine it runs on.
@@ -649,6 +652,7 @@ impl Shared {
             one_shot: false,
             keep_alive_secs: 0,
             cache_dir: None,
+            host_sandbox: opened.host_sandbox,
         };
         let system = session_system_prompt(&ctx, &mcp.names(), appended.as_deref());
         let spec = SessionSpec {
@@ -1393,6 +1397,7 @@ mod tests {
             one_shot: false,
             keep_alive_secs: 0,
             cache_dir: None,
+            host_sandbox: false,
         };
         let a = session_system_prompt(&ctx, &["mcp__app__send".into()], Some("You are Ada."));
         assert!(a.starts_with(&system_prompt(&ctx)));

@@ -29,18 +29,32 @@ pub struct PromptContext {
     /// Package/browser cache dir inside a Sandcrab-managed workspace, if one was set up
     /// (never inside a host directory).
     pub cache_dir: Option<String>,
+    /// `crabagent acp --host-sandbox`: the tools run in the agent's own process, in an
+    /// environment the caller isolates, not in a Sandcrab sandbox. `template` and the
+    /// sandbox's promises (ephemeral `$HOME`, `noexec` `/tmp`, the template's browser) do
+    /// not apply.
+    pub host_sandbox: bool,
 }
 
 #[must_use]
 pub fn system_prompt(ctx: &PromptContext) -> String {
     let mut s = String::new();
-    let _ = writeln!(
-        s,
-        "You are crabagent, a coding agent working inside an isolated Linux sandbox \
-         (Sandcrab template `{}`). You act only through the tools listed below; every tool \
-         runs inside the sandbox, never on the user's machine.",
-        ctx.template
-    );
+    if ctx.host_sandbox {
+        s.push_str(
+            "You are crabagent, a coding agent. You act only through the tools listed below. \
+             They run directly in the environment of the program that started you, which \
+             isolates and controls it; there is no separate sandbox in between, so what you \
+             change in the directories below is changed for real.\n",
+        );
+    } else {
+        let _ = writeln!(
+            s,
+            "You are crabagent, a coding agent working inside an isolated Linux sandbox \
+             (Sandcrab template `{}`). You act only through the tools listed below; every tool \
+             runs inside the sandbox, never on the user's machine.",
+            ctx.template
+        );
+    }
     s.push_str("\n# Environment\n");
     let _ = writeln!(
         s,
@@ -52,21 +66,27 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
             "- No workspace is mounted: everything you write is discarded when the session ends.\n",
         );
     } else {
-        s.push_str("- Mounts:\n");
+        s.push_str(if ctx.host_sandbox {
+            "- Directories of this session:\n"
+        } else {
+            "- Mounts:\n"
+        });
         for m in &ctx.mounts {
             let _ = writeln!(
                 s,
                 "  - {}  {}  ({})",
                 m.guest_path,
-                if m.read_only {
-                    "READ-ONLY: never write here; copy what you need elsewhere"
-                } else {
-                    "read-write, persists after this session"
+                match (m.read_only, ctx.host_sandbox) {
+                    (true, _) => "READ-ONLY: never write here; copy what you need elsewhere",
+                    (false, false) => "read-write, persists after this session",
+                    (false, true) => "read-write",
                 },
                 m.description
             );
         }
-        s.push_str("- Everything outside the read-write mounts is ephemeral.\n");
+        if !ctx.host_sandbox {
+            s.push_str("- Everything outside the read-write mounts is ephemeral.\n");
+        }
     }
     let net = match ctx.network.as_str() {
         "disabled" => {
@@ -106,11 +126,19 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
             );
         }
     }
-    s.push_str(
-        "- `/tmp` may be mounted noexec: never run binaries or load shared libraries from it. \
-         Unpack tools under $HOME or the workspace instead (e.g. `export TMPDIR=$HOME/.tmp`).\n\
-         - $HOME and everything outside the read-write mounts is reset every session.\n",
-    );
+    if ctx.host_sandbox {
+        s.push_str(
+            "- What is installed (compilers, package managers, browsers) is whatever this \
+             environment provides: check before you rely on a tool.\n",
+        );
+    } else {
+        s.push_str(
+            "- `/tmp` may be mounted noexec: never run binaries or load shared libraries from \
+             it. Unpack tools under $HOME or the workspace instead (e.g. \
+             `export TMPDIR=$HOME/.tmp`).\n\
+             - $HOME and everything outside the read-write mounts is reset every session.\n",
+        );
+    }
     if let Some(dir) = &ctx.cache_dir {
         let _ = writeln!(
             s,
@@ -119,7 +147,9 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
              it out of git (.gitignore) and out of build output."
         );
     }
-    if ctx.template == "render" {
+    if ctx.host_sandbox {
+        // No template, so nothing to say about one.
+    } else if ctx.template == "render" {
         s.push_str(
             "- Headless Chromium + Playwright are preinstalled (`require('playwright')`, \
              `chromium` on PATH). Take screenshots and look at them with file_read.\n",
@@ -191,6 +221,7 @@ mod tests {
             one_shot: true,
             keep_alive_secs: 0,
             cache_dir: Some("/workspace/.cache".into()),
+            host_sandbox: false,
         });
         for needle in [
             "ts-dev",
@@ -231,5 +262,58 @@ mod tests {
         assert!(p.contains("stays up for 60s"), "{p}");
         assert!(p.contains("preinstalled (`require('playwright')`"), "{p}");
         assert!(!p.contains("No headless browser"));
+    }
+
+    #[test]
+    fn host_sandbox_describes_the_callers_environment() {
+        let ctx = PromptContext {
+            template: "host".into(),
+            cwd: "/srv/run/work".into(),
+            mounts: vec![
+                MountInfo {
+                    guest_path: "/srv/run/work".into(),
+                    read_only: false,
+                    description: "host directory, at the same path as on the host".into(),
+                },
+                MountInfo {
+                    guest_path: "/srv/run/docs".into(),
+                    read_only: true,
+                    description: "host directory, at the same path as on the host".into(),
+                },
+            ],
+            network: "whatever the caller's environment allows".into(),
+            tools: vec!["bash".into(), "file_edit".into()],
+            host_sandbox: true,
+            ..PromptContext::default()
+        };
+        let p = system_prompt(&ctx);
+        for needle in [
+            "Working directory: /srv/run/work",
+            "/srv/run/docs  READ-ONLY",
+            "/srv/run/work  read-write",
+            "the program that started you",
+            "isolates",
+            "Network: whatever the caller's environment allows",
+            "check before you rely on",
+            "file_edit",
+            "image itself",
+        ] {
+            assert!(p.contains(needle), "missing {needle}:\n{p}");
+        }
+        // Nothing that only holds in a Sandcrab sandbox.
+        for absent in [
+            "Sandcrab template",
+            "isolated Linux sandbox",
+            "--template render",
+            "`render` template",
+            "No headless browser",
+            "noexec",
+            "reset every session",
+            "ephemeral",
+            "never on the user's machine",
+            "persists after this session",
+        ] {
+            assert!(!p.contains(absent), "{absent} in:\n{p}");
+        }
     }
 }
