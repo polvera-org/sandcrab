@@ -69,6 +69,10 @@ pub struct ToolContext {
     pub processes: ProcessRegistry,
     /// `process.open` programs and their supervisors (owned by `supervise`).
     pub supervisors: ProcessTable,
+    /// Variables of this process's environment that `bash` and `process_start` children do
+    /// not inherit (a call's own `env` can still set them). Empty in `crabd`; `crabagent acp
+    /// --host-sandbox` puts its model keys here.
+    pub env_remove: Vec<String>,
 }
 
 impl ToolContext {
@@ -92,7 +96,20 @@ impl ToolContext {
             limits,
             processes: ProcessRegistry::default(),
             supervisors: ProcessTable::default(),
+            env_remove: Vec::new(),
         }
+    }
+
+    /// The same context, with `names` left out of the environment `bash` and `process_start`
+    /// children inherit (see [`Self::env_remove`]).
+    #[must_use]
+    pub fn with_env_remove<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.env_remove.extend(names.into_iter().map(Into::into));
+        self
     }
 
     /// Resolve a tool-supplied path: relative → joined onto `default_cwd`, absolute → as is;

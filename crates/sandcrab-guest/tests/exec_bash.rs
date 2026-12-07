@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use sandcrab_guest::tools::exec::bash;
+use sandcrab_guest::tools::exec::{bash, bash_cancellable};
 use sandcrab_guest::{Limits, ToolContext};
 use sandcrab_protocol::{BashParams, ProtocolError};
 
@@ -248,4 +248,100 @@ async fn dropped_future_kills_group() {
     for pid in ps {
         assert!(wait_dead(pid).await, "{pid} survived the dropped request");
     }
+}
+
+// ---------------------------------------------------------------- cancellable entry point
+
+#[tokio::test]
+async fn cancel_stops_the_group_and_keeps_the_partial_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ctx_in(dir.path());
+    let t = Instant::now();
+    let run = bash_cancellable(
+        &ctx,
+        params("echo started; sleep 300 & echo $!; wait"),
+        tokio::time::sleep(Duration::from_millis(400)),
+        Duration::from_millis(200),
+    )
+    .await
+    .unwrap();
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(run.cancelled);
+    let r = &run.result;
+    assert!(r.stdout.starts_with("started\n"), "{r:?}");
+    assert_eq!(r.exit_code, None);
+    assert_eq!(r.signal, Some(15));
+    assert!(!r.timed_out);
+    let sleeper = pids(&r.stdout);
+    assert_eq!(sleeper.len(), 1, "{r:?}");
+    assert!(
+        wait_dead(sleeper[0]).await,
+        "the grandchild outlived the cancel"
+    );
+}
+
+#[tokio::test]
+async fn cancel_kills_after_the_grace_when_term_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Instant::now();
+    let run = bash_cancellable(
+        &ctx_in(dir.path()),
+        params("trap '' TERM; echo ready; while :; do sleep 0.05; done"),
+        tokio::time::sleep(Duration::from_millis(300)),
+        Duration::from_millis(100),
+    )
+    .await
+    .unwrap();
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(run.cancelled);
+    assert_eq!(run.result.signal, Some(9));
+    assert_eq!(run.result.stdout, "ready\n");
+}
+
+#[tokio::test]
+async fn an_uncancelled_call_is_plain_bash() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = bash_cancellable(
+        &ctx_in(dir.path()),
+        params("echo out; exit 4"),
+        std::future::pending::<()>(),
+        Duration::from_millis(100),
+    )
+    .await
+    .unwrap();
+    assert!(!run.cancelled);
+    assert_eq!(run.result.exit_code, Some(4));
+    assert_eq!(run.result.stdout, "out\n");
+    // A timeout is still a timeout, not a cancel.
+    let mut p = params("sleep 5");
+    p.timeout_ms = Some(100);
+    let run = bash_cancellable(
+        &ctx_in(dir.path()),
+        p,
+        std::future::pending::<()>(),
+        Duration::from_millis(100),
+    )
+    .await
+    .unwrap();
+    assert!(!run.cancelled && run.result.timed_out);
+}
+
+#[tokio::test]
+async fn removed_variables_are_not_inherited() {
+    // Cargo sets both for every test process.
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+    assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ToolContext::new(dir.path()).with_env_remove(["CARGO_MANIFEST_DIR"]);
+    let r = bash(
+        &ctx,
+        params("echo \"${CARGO_MANIFEST_DIR-unset} ${CARGO_PKG_NAME-unset}\""),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.stdout, "unset sandcrab-guest\n");
+    // A call's own `env` still sets it.
+    let mut p = params("echo \"${CARGO_MANIFEST_DIR-unset}\"");
+    p.env.insert("CARGO_MANIFEST_DIR".into(), "given".into());
+    assert_eq!(bash(&ctx, p).await.unwrap().stdout, "given\n");
 }

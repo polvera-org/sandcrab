@@ -3,8 +3,9 @@
 //!
 //! Contract (see the `Process*Params` / `Process*Result` types in `sandcrab-protocol`):
 //! - `process_start`: spawn `bash -c <command>` in its own process group with cwd =
-//!   `ctx.resolve_path_or_default(p.cwd)` and env + `p.env`; return immediately with a fresh
-//!   `process_id` (opaque string, e.g. `p-<n>`) and the OS pid. `pty = true` attaches a
+//!   `ctx.resolve_path_or_default(p.cwd)` and the daemon env without `ctx.env_remove`, plus
+//!   `p.env`; return immediately with a fresh `process_id` (opaque string, e.g. `p-<n>`)
+//!   and the OS pid. `pty = true` attaches a
 //!   pseudo-terminal (stdout carries the PTY output, stderr stays empty). More than
 //!   `ctx.limits.process_max_count` tracked processes → `ExecutionFailed` (tell the caller
 //!   to kill some).
@@ -246,9 +247,11 @@ pub async fn process_start(
         let mut cmd = pty_process::Command::new("bash")
             .arg("-c")
             .arg(&p.command)
-            .current_dir(&cwd)
-            .envs(&p.env)
-            .kill_on_drop(true);
+            .current_dir(&cwd);
+        for name in &ctx.env_remove {
+            cmd = cmd.env_remove(name);
+        }
+        let mut cmd = cmd.envs(&p.env).kill_on_drop(true);
         if !p.env.contains_key("TERM") {
             cmd = cmd.env("TERM", "xterm-256color");
         }
@@ -257,10 +260,11 @@ pub async fn process_start(
         (child, Some(Box::new(w)), Some(Box::new(r)), None)
     } else {
         let mut cmd = tokio::process::Command::new("bash");
-        cmd.arg("-c")
-            .arg(&p.command)
-            .current_dir(&cwd)
-            .envs(&p.env)
+        cmd.arg("-c").arg(&p.command).current_dir(&cwd);
+        for name in &ctx.env_remove {
+            cmd.env_remove(name);
+        }
+        cmd.envs(&p.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -29,7 +29,16 @@
 //! - Known limitation: a descendant that leaves the process group (`setsid`, `setpgid`)
 //!   escapes the group kill. Its pipe ends are abandoned after [`DRAIN_TIMEOUT`]; the
 //!   container / microVM teardown is the backstop for such processes.
+//! - [`bash_cancellable`] is the same call with a cancel future: when it resolves, the group
+//!   gets the timeout's teardown with the caller's grace, and the call returns what was
+//!   printed so far with `cancelled = true`, `exit_code = None` and the signal that ended
+//!   `bash` (as for a timeout). `crabd` itself never cancels a `bash` call (its host stops a
+//!   command through `process.open`); `crabagent acp --host-sandbox` runs tools in its own
+//!   process and cancels through this.
+//! - `ctx.env_remove` names variables of the daemon's environment that the child does not
+//!   inherit; `p.env` is applied after, so a call can still set them.
 
+use std::future::Future;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -55,8 +64,36 @@ pub(crate) const READ_CHUNK: usize = 16 * 1024;
 pub(crate) const SIGTERM: i32 = 15;
 pub(crate) const SIGKILL: i32 = 9;
 
+/// What [`bash_cancellable`] returns: the `bash` result, and whether a cancel ended it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BashRun {
+    pub result: BashResult,
+    /// The cancel future resolved before the command ended; the group was stopped.
+    pub cancelled: bool,
+}
+
+/// How the wait for `bash` ended.
+enum Ended {
+    Exited(io::Result<ExitStatus>),
+    TimedOut,
+    Cancelled,
+}
+
 /// Run `p.command` with `bash -c`. See the module docs for the contract.
 pub async fn bash(ctx: &ToolContext, p: BashParams) -> Result<BashResult, ProtocolError> {
+    bash_cancellable(ctx, p, std::future::pending(), KILL_GRACE)
+        .await
+        .map(|run| run.result)
+}
+
+/// [`bash`], stopped early when `cancel` resolves: SIGTERM to the group, `grace`, SIGKILL,
+/// and the output so far. See the module docs.
+pub async fn bash_cancellable(
+    ctx: &ToolContext,
+    p: BashParams,
+    cancel: impl Future<Output = ()>,
+    grace: Duration,
+) -> Result<BashRun, ProtocolError> {
     let cwd = ctx.resolve_path_or_default(p.cwd.as_deref());
     check_cwd(&cwd)?;
     let timeout_ms = p
@@ -66,10 +103,11 @@ pub async fn bash(ctx: &ToolContext, p: BashParams) -> Result<BashResult, Protoc
     let max = ctx.limits.bash_max_output_bytes;
 
     let mut cmd = Command::new("bash");
-    cmd.arg("-c")
-        .arg(&p.command)
-        .current_dir(&cwd)
-        .envs(&p.env)
+    cmd.arg("-c").arg(&p.command).current_dir(&cwd);
+    for name in &ctx.env_remove {
+        cmd.env_remove(name);
+    }
+    cmd.envs(&p.env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -91,11 +129,30 @@ pub async fn bash(ctx: &ToolContext, p: BashParams) -> Result<BashResult, Protoc
         pumps.push(AbortOnDrop(tokio::spawn(pump(s, Arc::clone(&err)))));
     }
 
-    let (status, timed_out) =
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await {
-            Ok(status) => (status.map_err(wait_error)?, false),
-            Err(_) => (terminate_group(&mut child, guard.pgid).await?, true),
-        };
+    let ended = {
+        let wait = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait());
+        tokio::select! {
+            biased;
+            r = wait => match r {
+                Ok(status) => Ended::Exited(status),
+                Err(_) => Ended::TimedOut,
+            },
+            () = cancel => Ended::Cancelled,
+        }
+    };
+    let (status, timed_out, cancelled) = match ended {
+        Ended::Exited(status) => (status.map_err(wait_error)?, false, false),
+        Ended::TimedOut => (
+            terminate_group(&mut child, guard.pgid, KILL_GRACE).await?,
+            true,
+            false,
+        ),
+        Ended::Cancelled => (
+            terminate_group(&mut child, guard.pgid, grace).await?,
+            false,
+            true,
+        ),
+    };
     // Reap stragglers left in the group (backgrounded jobs) so the pipes reach EOF.
     guard.kill(Signal::KILL);
     guard.disarm();
@@ -110,12 +167,12 @@ pub async fn bash(ctx: &ToolContext, p: BashParams) -> Result<BashResult, Protoc
 
     let (stdout, t1) = lock(&out).render();
     let (stderr, t2) = lock(&err).render();
-    let (exit_code, signal) = if timed_out {
+    let (exit_code, signal) = if timed_out || cancelled {
         (None, Some(status.signal().unwrap_or(SIGTERM)))
     } else {
         (status.code(), status.signal())
     };
-    Ok(BashResult {
+    let result = BashResult {
         exit_code,
         signal,
         stdout,
@@ -123,16 +180,18 @@ pub async fn bash(ctx: &ToolContext, p: BashParams) -> Result<BashResult, Protoc
         truncated: t1 || t2,
         timed_out,
         duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-    })
+    };
+    Ok(BashRun { result, cancelled })
 }
 
-/// SIGTERM the group, wait [`KILL_GRACE`], SIGKILL it, and reap the leader.
+/// SIGTERM the group, wait `grace`, SIGKILL it, and reap the leader.
 async fn terminate_group(
     child: &mut Child,
     pgid: Option<Pid>,
+    grace: Duration,
 ) -> Result<ExitStatus, ProtocolError> {
     signal_group(pgid, Signal::TERM);
-    if let Ok(status) = tokio::time::timeout(KILL_GRACE, child.wait()).await {
+    if let Ok(status) = tokio::time::timeout(grace, child.wait()).await {
         // Leader gone; make sure nothing in the group outlives it.
         signal_group(pgid, Signal::KILL);
         return status.map_err(wait_error);
