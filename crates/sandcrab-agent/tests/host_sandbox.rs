@@ -357,14 +357,17 @@ impl Drop for Agent {
     }
 }
 
-/// True once `pid` is gone or a zombie.
+/// True once `pid` is gone or a zombie. `ps`, not `/proc`: macOS too. Without `ps` the
+/// process reads as running, so a test that needs this fails instead of passing.
 fn pid_dead(pid: u32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Err(_) => true,
-        Ok(stat) => stat
-            .rsplit_once(')')
-            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
-    }
+    let Ok(o) = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+    else {
+        return false;
+    };
+    let stat = String::from_utf8_lossy(&o.stdout);
+    !o.status.success() || stat.trim().is_empty() || stat.trim().starts_with('Z')
 }
 
 fn wait_dead(pid: u32) -> bool {

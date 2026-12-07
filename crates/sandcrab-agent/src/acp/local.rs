@@ -432,27 +432,32 @@ mod tests {
         assert!(v.get("cancelled").is_none());
     }
 
+    /// True while `pid` runs (exists and is not a zombie). `ps`, not `/proc`: macOS too.
+    fn alive(pid: u64) -> bool {
+        std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .is_ok_and(|o| {
+                let stat = String::from_utf8_lossy(&o.stdout);
+                o.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+            })
+    }
+
     #[tokio::test]
     async fn close_ends_background_processes_and_later_calls() {
         let f = fixture();
         let v = run(&f.exec, "process_start", json!({"command": "sleep 300"})).await;
         let pid = v["pid"].as_u64().unwrap();
-        assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+        assert!(alive(pid));
         assert_eq!(
             f.exec.close().await.unwrap().as_deref(),
             Some("host-sandbox-s1")
         );
-        let gone = |pid: u64| {
-            std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |s| {
-                s.rsplit_once(')')
-                    .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
-            })
-        };
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while !gone(pid) && std::time::Instant::now() < deadline {
+        while alive(pid) && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(gone(pid), "process_start program outlived close");
+        assert!(!alive(pid), "process_start program outlived close");
         let e = f
             .exec
             .dispatch("file_read", json!({"path": "x"}), CancelToken::never())
