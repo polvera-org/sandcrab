@@ -838,8 +838,9 @@ one of these ends the process within 8 seconds, and a process that is killed out
 crabagent --backend docker --template base acp
 ```
 
-The backend is explicit, by `--backend` or `SANDCRAB_BACKEND`: without one the process
-exits with an error before it reads a message. It never picks one, and the command line's
+The backend is explicit, by `--backend` or `SANDCRAB_BACKEND`: without one (and without
+[`--host-sandbox`](#host-sandbox-mode---host-sandbox)) the process exits with an error
+before it reads a message. It never picks one, and the command line's
 saved settings (default backend, provider, model, keys saved by `/login`) are not read in
 ACP mode. Docker and libkrun can
 mount a session's directories; Firecracker cannot (block volumes only), and `session/new`
@@ -905,6 +906,67 @@ What happens when the provider cannot be settled:
 
 The chosen provider, base URL, model and the **name** of the key variable are printed once
 on stderr (not for `anthropic` by its own key). The key is in no log line, error or update.
+
+### Host-sandbox mode (`--host-sandbox`)
+
+```sh
+crabagent acp --host-sandbox
+```
+
+For a host program that **already runs `crabagent` inside isolation of its own** (a
+container, a per-run user, a sandbox), where no backend can start: no `/dev/kvm`, no Docker
+socket, no nesting. The session's tools then run in the `crabagent` process itself, through
+the same native tool code `crabd` runs (`sandcrab-guest`), on the machine and file system
+that process sees. There is no Sandcrab sandbox and no `crabd`. This is the second
+deliberate exception to "every tool goes through `crabd`" ([AGENTS.md](../AGENTS.md) §2).
+
+**Isolation comes entirely from the caller.** Commands run as the user of the `crabagent`
+process, see what it sees and reach what it reaches on the network; nothing here confines
+them. The model key sits in the same process as the tools: it is left out of the
+environment of `bash` and `process_start` programs (the variable the provider was settled
+with, and `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `OPENCODE_API_KEY`),
+but a program running as the same user can still read it from `/proc/<pid>/environ` of the
+agent. **Hand this process a proxy token, not a real key.**
+
+How it is kept explicit:
+
+- It is a flag of `crabagent acp` only. The interactive `crabagent` does not accept it, and
+  `sandcrab-core`, `sandcrab-sdk` and `sandcrab server` have no backend without a sandbox.
+- Never a default and never a fallback: without the flag, ACP mode still needs a backend
+  and fails without one.
+- Every start prints, on stderr: `crabagent: host-sandbox mode (tools run in this process;
+  caller owns isolation)`.
+- It is refused, with exit code 1 before a message is read, together with `--backend` or
+  `SANDCRAB_BACKEND`, `--fake-executor`, and the flags it could not honour: `--template`,
+  `--network` (this process cannot apply a network policy to its tools) and `--env`.
+- A build without the cargo feature `host-sandbox` (on by default) refuses the flag.
+
+What stays the same: the provider and its variables, `CRABAGENT_ALLOWED_ROOTS`, the checks of
+a session's directories, the sessions directory and its journals (`session/resume` and
+`session/load` work; the journal records template `host` and backend `host-sandbox`),
+`AGENTS.md` / `CLAUDE.md`, the modes and permission requests, MCP tools, cancellation, the
+exit bounds. Not needed: `--template`, `SANDCRAB_CRABD`, a Docker daemon; there is no sweep
+of earlier sandboxes and no orphan watcher. `SANDCRAB_HOME` is still the state root the
+journals live under.
+
+What differs from a sandbox:
+
+- Directories are used where they are, not mounted. `_meta.sandcrab.readOnlyDirectories` is
+  enforced for the file tools that change something (`file_write`, `file_edit`,
+  `file_delete`, `file_move`, `upload`): a target inside a read-only directory, by its path
+  or through symlinks, fails with `path_not_allowed`. `bash` and `process_start` programs
+  can still write there: only the caller's isolation (a read-only mount) prevents that.
+- `session/cancel` stops a running `bash` by its process group (`SIGTERM`, 500 ms,
+  `SIGKILL`) and the model gets what it printed with `"cancelled": true`. A descendant that
+  left the group (`setsid`) is not stopped.
+- When a session closes (also at the end of stdin or on a signal) every `process_start`
+  program it started is stopped. A `crabagent` killed with `SIGKILL` stops nothing: the
+  caller's isolation has to end what is left.
+- The system prompt tells the model that its tools run in the caller's environment, with no
+  template, instead of describing a Sandcrab sandbox.
+- A caller whose egress goes through a proxy sets `HTTPS_PROXY` as usual; credentials in its
+  URL (`http://user:pass@proxy:port`) are sent as Basic `Proxy-Authorization` on the tunnel
+  to the model API.
 
 ### Sessions and their directories
 
