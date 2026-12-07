@@ -2,10 +2,12 @@
 #
 # - Tag push `v*`: build every target natively, then publish a DRAFT GitHub release (generated
 #   notes) with one tar.gz per target, its .sha256 and a combined SHA256SUMS. A human reviews
-#   and publishes the draft.
+#   and publishes the draft. The Linux jobs also build a standalone static musl `crabagent`
+#   archive (scripts/package-crabagent-musl.sh) for x86_64 and aarch64.
 # - workflow_dispatch: build + upload workflow artifacts only. Never creates a release.
 #
-# Packaging is scripts/package-release.sh, so the same archive can be built locally.
+# Packaging is scripts/package-release.sh (and scripts/package-crabagent-musl.sh), so the same
+# archives can be built locally.
 # macOS signing is ad hoc (scripts/sign-krun-helper.sh default identity); Developer ID and
 # notarization are review item R10. GitHub-hosted runners only.
 #
@@ -85,6 +87,24 @@ jobs:
           scripts/package-release.sh "${args[@]}"
           ls -l dist
 
+      # Standalone static crabagent (host-sandbox only) for glibc-older container hosts. Native
+      # on each Linux runner: musl-tools and the <arch>-unknown-linux-musl target are already
+      # installed above for crabd.
+      - name: Build and package static musl crabagent (Linux)
+        if: runner.os == 'Linux'
+        env:
+          CRABD_TARGET: ${{ matrix.crabd_target }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          args=("${CRABD_TARGET%%-*}" --out dist)
+          if [ "$REF_TYPE" = tag ]; then
+            args+=(--expect-version "${REF_NAME#v}")
+          fi
+          scripts/package-crabagent-musl.sh "${args[@]}"
+          ls -l dist
+
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -117,6 +137,13 @@ jobs:
           set -euo pipefail
           ls -l
           sha256sum -c ./*.tar.gz.sha256
+          # Both static musl crabagent archives must be there (downstream pins them).
+          for arch in x86_64 aarch64; do
+            if ! compgen -G "crabagent-*-$arch-unknown-linux-musl.tar.gz" >/dev/null; then
+              echo "missing crabagent $arch-unknown-linux-musl archive" >&2
+              exit 1
+            fi
+          done
           sha256sum ./*.tar.gz | sed 's#  \./#  #' > SHA256SUMS
           cat SHA256SUMS
 

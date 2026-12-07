@@ -4,6 +4,11 @@ All notable changes to Sandcrab. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-07
+
+### Release
+- Release archives now include a standalone static musl `crabagent` for x86_64 and aarch64 Linux (`crabagent-<version>-<arch>-unknown-linux-musl.tar.gz` with `.sha256`), built by `scripts/package-crabagent-musl.sh` (#15, #17).
+
 ### crabagent
 - **`crabagent acp --host-sandbox`** (cargo feature `host-sandbox`, on by default): for a host program that already
   isolates `crabagent`, the session's tools run in the agent process through `sandcrab-guest`'s tool code, with no
