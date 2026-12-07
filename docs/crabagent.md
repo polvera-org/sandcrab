@@ -947,6 +947,14 @@ How it is kept explicit:
   `--network` (this process cannot apply a network policy to its tools) and `--env`.
 - A build without the cargo feature `host-sandbox` (on by default) refuses the flag.
 
+**Prebuilt static binary.** Each release also ships
+`crabagent-<version>-<arch>-unknown-linux-musl.tar.gz` for `x86_64` and `aarch64` (with a
+`.sha256`, and in the release's `SHA256SUMS`): one static musl `crabagent` built with
+`--no-default-features --features host-sandbox`, plus `LICENSE`. It needs no shared library,
+so it runs in containers whose glibc is older than the `*-linux-gnu` archives need (2.39),
+such as `debian:bookworm-slim`. It has no backend: only `crabagent acp --host-sandbox` works.
+Build it yourself with `scripts/package-crabagent-musl.sh` ([ci.md](ci.md#releases-releaseyml)).
+
 What stays the same: the provider and its variables, `CRABAGENT_ALLOWED_ROOTS`, the checks of
 a session's directories, the sessions directory and its journals (`session/resume` and
 `session/load` work; the journal records template `host` and backend `host-sandbox`),

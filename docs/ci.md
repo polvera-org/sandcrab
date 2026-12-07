@@ -65,9 +65,19 @@ Each archive is `sandcrab-<version>-<target>.tar.gz` with a `.sha256` next to it
 `crabd.sha256`, `LICENSE`, `README.md`, a generated `INSTALL.md`, `templates/`,
 `scripts/fetch-libkrun.sh` and, on Linux, `scripts/fc-net-setup.sh`.
 
-The `publish` job then checks every `.sha256`, writes a combined `SHA256SUMS` and creates a
-**draft** release with generated notes. The tag must match the workspace version (`v0.2.0` ↔
-`0.2.0`), or the build fails.
+The two Linux jobs also build a standalone static `crabagent` with
+`scripts/package-crabagent-musl.sh` (`--no-default-features --features host-sandbox`, musl,
+`+crt-static`), natively on the same runner (no cross toolchain):
+`crabagent-<version>-<arch>-unknown-linux-musl.tar.gz` for `x86_64` and `aarch64`, holding only
+`crabagent` and `LICENSE`, with a `.sha256` next to it.
+It is for hosts that run `crabagent acp --host-sandbox` and have an older glibc than the
+`*-linux-gnu` archives need (2.39), such as a `debian:bookworm-slim` container (2.36). The
+script refuses a binary that `file -L` does not call static or whose `--version` is wrong, and
+prints the binary's own SHA-256 next to the archive's.
+
+The `publish` job then checks every `.sha256`, requires both `crabagent` musl archives, writes
+a combined `SHA256SUMS` and creates a **draft** release with generated notes. The tag must
+match the workspace version (`v0.2.0` ↔ `0.2.0`), or the build fails.
 
 To cut a release:
 
@@ -97,6 +107,14 @@ scripts/package-release.sh x86_64-unknown-linux-gnu --out dist --expect-version 
 
 It needs the rustup targets `<target>` and `<arch>-unknown-linux-musl`, and `musl-tools` on
 Linux. `CARGO_TARGET_DIR` and `SANDCRAB_SIGN_IDENTITY` are honoured.
+
+The static `crabagent` archive (Linux only, native arch, default: the host's; needs the rustup
+target `<arch>-unknown-linux-musl` and `musl-tools`, whose `musl-gcc` builds `ring`'s C):
+
+```sh
+scripts/package-crabagent-musl.sh --dry-run
+scripts/package-crabagent-musl.sh x86_64 --out dist --expect-version 0.2.0
+```
 
 ## End-to-end tests (`e2e.yml`)
 
