@@ -1596,6 +1596,7 @@ dependencies = [
  "rustix",
  "rustyline",
  "sandcrab-core",
+ "sandcrab-guest",
  "sandcrab-sdk",
  "serde",
  "serde_json",

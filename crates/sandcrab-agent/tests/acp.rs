@@ -2582,6 +2582,53 @@ fn the_openai_provider_speaks_the_responses_api() {
 }
 
 /// A provider that can never work is said at once, on stderr, not session by session.
+/// A host that lets this process reach the model only through its egress proxy names it
+/// with `HTTPS_PROXY`, credentials in the URL: the model client tunnels through the proxy
+/// and sends them as Basic `Proxy-Authorization` (reqwest reads the variable itself; see
+/// `llm::http`).
+#[test]
+fn the_model_is_reached_through_an_https_proxy_with_basic_credentials() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = format!("http://user:pass@{}", listener.local_addr().unwrap());
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let Some((head, _)) = read_request(&mut stream) else {
+                continue;
+            };
+            let _ = tx.send(head);
+            respond(&mut stream, "502 Bad Gateway", "", "");
+        }
+    });
+    let dirs = Dirs::new();
+    let mut a = Agent::spawn_env(
+        &dirs,
+        &[
+            ("ANTHROPIC_API_KEY", "k"),
+            ("ANTHROPIC_BASE_URL", "https://model.example.invalid"),
+            ("HTTPS_PROXY", &proxy),
+        ],
+        &[],
+    );
+    a.initialize();
+    let sid = a.new_session(&dirs);
+    a.request(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]}),
+    );
+    let head = rx.recv_timeout(WAIT).expect("the proxy was never asked");
+    assert!(
+        head.starts_with("connect model.example.invalid:443 http/1.1\r\n"),
+        "{head}"
+    );
+    // base64("user:pass"); the head is lower-cased.
+    assert!(
+        head.contains("\r\nproxy-authorization: basic dxnlcjpwyxnz\r\n"),
+        "{head}"
+    );
+}
+
 #[test]
 fn a_provider_that_cannot_be_settled_ends_the_process_with_the_reason() {
     let dirs = Dirs::new();

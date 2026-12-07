@@ -345,3 +345,21 @@ async fn pty_kill_reaches_group() {
     assert_eq!(r.signal, Some(9));
     assert!(wait_dead(gc).await);
 }
+
+#[tokio::test]
+async fn removed_variables_are_not_inherited_with_or_without_a_pty() {
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ToolContext::new(dir.path()).with_env_remove(["CARGO_MANIFEST_DIR"]);
+    for pty in [false, true] {
+        let mut p = start("echo \"v=${CARGO_MANIFEST_DIR-unset} n=${CARGO_PKG_NAME-unset}\"");
+        p.pty = pty;
+        let id = process_start(&ctx, p).await.unwrap().process_id;
+        let (out, _) = poll_until(&ctx, &id, |acc, r| !r.running && acc.contains("n=")).await;
+        assert!(
+            out.contains("v=unset n=sandcrab-guest"),
+            "pty {pty}: {out:?}"
+        );
+    }
+    ctx.processes.shutdown().await;
+}

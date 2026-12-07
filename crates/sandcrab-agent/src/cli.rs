@@ -462,6 +462,13 @@ pub struct AcpArgs {
     #[arg(long, env = "CRABAGENT_ALLOWED_ROOTS", value_delimiter = ':')]
     pub allowed_roots: Vec<PathBuf>,
 
+    /// Run tools in this process, on this machine, instead of in a Sandcrab sandbox: for a
+    /// host program that already isolates crabagent (a container or sandbox of its own).
+    /// Isolation then comes entirely from that host. Never a default and never a fallback;
+    /// refused together with --backend / SANDCRAB_BACKEND, --template, --network and --env.
+    #[arg(long)]
+    pub host_sandbox: bool,
+
     /// Run tools in a scripted stand-in instead of a sandbox (protocol tests only).
     #[arg(long, hide = true)]
     pub fake_executor: bool,
@@ -822,11 +829,132 @@ impl Cli {
     }
 }
 
+/// What `crabagent acp --host-sandbox` prints to stderr at every start.
+pub const HOST_SANDBOX_NOTICE: &str =
+    "crabagent: host-sandbox mode (tools run in this process; caller owns isolation)";
+
+/// `--host-sandbox` with anything that asks for a sandbox, or for what only a sandbox can
+/// do, is refused rather than half honoured: the mode never mixes with a backend
+/// (invariant 1), and a network policy, template or sandbox variables it cannot apply are
+/// not dropped in silence.
+pub fn check_host_sandbox(cli: &Cli, args: &AcpArgs) -> Result<(), String> {
+    if !args.host_sandbox {
+        return Ok(());
+    }
+    let with = |what: &str, why: &str| {
+        Err(format!(
+            "--host-sandbox cannot be combined with {what}: {why}"
+        ))
+    };
+    if args.fake_executor {
+        return with(
+            "--fake-executor",
+            "one says where tools run, the other runs none",
+        );
+    }
+    if let Some(b) = cli.backend {
+        return with(
+            &format!("--backend {} (or SANDCRAB_BACKEND)", b.name()),
+            "host-sandbox mode runs tools in this process, a backend runs them in a sandbox; \
+             choose one",
+        );
+    }
+    if cli.template.is_some() {
+        return with("--template", "there is no sandbox to start from a template");
+    }
+    if cli.network.is_some() {
+        return with(
+            "--network",
+            "this process cannot apply a network policy to its tools; the caller's isolation \
+             decides what they reach",
+        );
+    }
+    if !cli.env.is_empty() {
+        return with(
+            "--env",
+            "there is no sandbox environment; tools inherit this process's",
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use sandcrab_sdk::WorkspaceRef;
 
     use super::*;
+
+    fn acp_of(argv: &[&str]) -> Result<(Cli, AcpArgs), clap::Error> {
+        let mut cli = Cli::try_parse_from(argv)?;
+        // Not from the environment the tests run in.
+        if !argv.contains(&"--backend") {
+            cli.backend = None;
+        }
+        let Some(Command::Acp(args)) = cli.command.clone() else {
+            panic!("not acp: {argv:?}");
+        };
+        Ok((cli, args))
+    }
+
+    #[test]
+    fn host_sandbox_is_a_flag_of_acp_only() {
+        let e = Cli::try_parse_from(["crabagent", "--host-sandbox"]).unwrap_err();
+        assert_eq!(e.kind(), clap::error::ErrorKind::UnknownArgument, "{e}");
+        let e = Cli::try_parse_from(["crabagent", "--host-sandbox", "acp"]).unwrap_err();
+        assert_eq!(e.kind(), clap::error::ErrorKind::UnknownArgument, "{e}");
+        let (cli, args) = acp_of(&["crabagent", "acp", "--host-sandbox"]).unwrap();
+        assert!(args.host_sandbox);
+        assert_eq!(check_host_sandbox(&cli, &args), Ok(()));
+        // Off unless given: never a default.
+        let (cli, args) = acp_of(&["crabagent", "acp"]).unwrap();
+        assert!(!args.host_sandbox);
+        assert_eq!(check_host_sandbox(&cli, &args), Ok(()));
+    }
+
+    #[test]
+    fn host_sandbox_refuses_what_it_cannot_honour() {
+        let refused = |argv: &[&str], needle: &str| {
+            let (cli, args) = acp_of(argv).unwrap();
+            let e = check_host_sandbox(&cli, &args).unwrap_err();
+            assert!(
+                e.starts_with("--host-sandbox cannot be combined with") && e.contains(needle),
+                "{argv:?}: {e}"
+            );
+        };
+        refused(
+            &["crabagent", "acp", "--host-sandbox", "--fake-executor"],
+            "--fake-executor",
+        );
+        refused(
+            &["crabagent", "--template", "base", "acp", "--host-sandbox"],
+            "--template",
+        );
+        refused(
+            &[
+                "crabagent",
+                "--network",
+                "disabled",
+                "acp",
+                "--host-sandbox",
+            ],
+            "--network",
+        );
+        refused(
+            &["crabagent", "--env", "A=b", "acp", "--host-sandbox"],
+            "--env",
+        );
+        #[cfg(feature = "docker")]
+        refused(
+            &["crabagent", "--backend", "docker", "acp", "--host-sandbox"],
+            "SANDCRAB_BACKEND",
+        );
+        // The same backend without the flag is the ordinary ACP mode.
+        #[cfg(feature = "docker")]
+        {
+            let (cli, args) = acp_of(&["crabagent", "--backend", "docker", "acp"]).unwrap();
+            assert_eq!(check_host_sandbox(&cli, &args), Ok(()));
+        }
+    }
 
     #[test]
     fn mount_host_specs() {

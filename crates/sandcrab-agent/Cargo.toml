@@ -16,7 +16,7 @@ name = "crabagent"
 path = "src/main.rs"
 
 [features]
-default = ["docker", "firecracker", "libkrun"]
+default = ["docker", "firecracker", "libkrun", "host-sandbox"]
 # Docker backend (`--backend docker`).
 docker = ["sandcrab-sdk/docker"]
 # Firecracker microVM backend (`--backend firecracker`). On by default; it only compiles in on
@@ -29,9 +29,15 @@ libkrun = ["sandcrab-sdk/libkrun"]
 # Vercel Sandbox cloud backend: passed through to the SDK, off by default. `crabagent` has no
 # `--backend vercel` yet; the feature only compiles the backend in.
 vercel = ["sandcrab-sdk/vercel"]
+# `crabagent acp --host-sandbox`: tools run in this process, through the same native tool code
+# as `crabd` (`sandcrab-guest`), for a host program that already isolates crabagent. ACP only,
+# explicit only, never a default or a fallback (AGENTS.md §2, the second exception to
+# invariant 2). Builds alone with `--no-default-features --features host-sandbox`.
+host-sandbox = ["dep:sandcrab-guest"]
 
 [dependencies]
 sandcrab-sdk = { workspace = true, default-features = false }
+sandcrab-guest = { path = "../sandcrab-guest", optional = true }
 anyhow.workspace = true
 base64.workspace = true
 async-trait.workspace = true

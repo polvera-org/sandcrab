@@ -12,6 +12,8 @@
 //! - [`server`]: the method handlers, one engine per session, over any reader / writer and
 //!   any [`server::Host`].
 //! - [`host`]: the real host (Anthropic API, a sandbox per session).
+//! - `local`: the tools of `--host-sandbox` mode, run in this process (feature
+//!   `host-sandbox`).
 //! - [`reaper`]: the process that removes a killed agent's Docker sandboxes.
 //!
 //! The wire types are owned here, as `serde_json` values built and read where they are
@@ -23,6 +25,8 @@
 pub mod conn;
 pub mod host;
 pub mod llm;
+#[cfg(feature = "host-sandbox")]
+pub mod local;
 pub mod map;
 pub mod permission;
 pub mod reaper;
