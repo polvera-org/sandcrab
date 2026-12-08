@@ -68,7 +68,7 @@ jobs:
           CRABD_TARGET: ${{ matrix.crabd_target }}
         run: |
           # Toolchain from rust-toolchain.toml (rustup >= 1.28 installs it with no argument).
-          rustup toolchain install || rustup show
+          rustup update --no-self-update stable && rustup toolchain install || rustup show
           rustup target add "$TARGET" "$CRABD_TARGET"
           rustc -vV
 

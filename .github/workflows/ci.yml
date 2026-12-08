@@ -107,8 +107,9 @@ jobs:
           persist-credentials: false
       # rustup ships on GitHub-hosted runners; `rustup toolchain install` with no argument installs
       # what rust-toolchain.toml pins (stable + rustfmt + clippy).
+      # Blacksmith's macOS image ships an older stable that `toolchain install` keeps, so update it first.
       - name: Install Rust toolchain
-        run: rustup toolchain install && rustc --version
+        run: rustup update --no-self-update stable && rustup toolchain install && rustc --version
       # e2fsprogs (mke2fs, debugfs) and fakeroot: the rootfs / Firecracker workspace image tests and
       # the fake-VMM suite skip themselves without them, so install them to actually run those tests.
       - name: Install system tools (Linux)
