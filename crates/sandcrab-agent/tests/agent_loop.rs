@@ -43,6 +43,31 @@ fn setup(dir: &Path) -> (Sandcrab, FakeBackend) {
     (sc, backend)
 }
 
+/// A command-line session can sit idle for hours: its sandbox lives as long as the session
+/// (destroyed when it ends), never removed under it by the 30-minute default TTL (#24).
+#[tokio::test]
+async fn a_cli_sandbox_has_no_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sc, backend) = setup(dir.path());
+    let llm = Arc::new(ScriptedLlm::new(vec![reply(vec![text("ok")], "end_turn")]));
+    let opts = SessionOptions {
+        workspace: Some("idle".into()),
+        template: "base".into(),
+        max_turns: 5,
+        prompt: Some("hi".into()),
+        quiet: true,
+        ..SessionOptions::default()
+    };
+    let report = run_session(&sc, llm, opts, &Interrupt::default())
+        .await
+        .unwrap();
+    assert_eq!(report.exit_code, 0);
+    let spec = backend.last_spec().expect("a sandbox was spawned");
+    assert_eq!(spec.ttl, None, "the CLI sandbox must not expire");
+    // It is still destroyed with the session.
+    assert!(sc.list_sandboxes().is_empty());
+}
+
 fn last_user_blocks(messages: &[Value]) -> Vec<Value> {
     let last = messages.last().unwrap();
     assert_eq!(last["role"], "user");

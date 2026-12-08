@@ -781,7 +781,9 @@ pub async fn run_session(
     }
 
     // 2. Spawn, next to the session.
-    let mut config = SandboxConfig::from_template(&opts.template);
+    // No TTL: the sandbox lives as long as the session, which destroys it when it ends. A
+    // session idle past the default TTL would otherwise lose its sandbox under it (#24).
+    let mut config = SandboxConfig::from_template(&opts.template).ttl(None);
     config.mounts.clone_from(&mounts);
     config.default_cwd = cwd.as_ref().map(PathBuf::from);
     // Caches go into the managed workspace at the cwd, so `npm i`, `uv sync` or a
