@@ -285,6 +285,12 @@ impl RootfsBuilder {
     }
 
     /// Build (or reuse) the rootfs for `req`.
+    ///
+    /// With a pin (`expected_image_id`), the cache is keyed from the pin alone: a hit asks
+    /// Docker nothing, so a pinned template starts with Docker quit. That entry was built from
+    /// an image Docker reported under that very id, and [`open_image`] verifies the image
+    /// itself. Only a miss asks Docker for the image id, refuses one that is not the pin, and
+    /// builds. Without a pin, the key comes from the id Docker reports now.
     pub fn build(&self, req: &RootfsRequest) -> Result<BuiltRootfs> {
         let t0 = Instant::now();
         let crabd_arch = Arch::of_elf(&req.crabd)?;
@@ -294,6 +300,20 @@ impl RootfsBuilder {
                 expected: req.arch,
                 actual: crabd_arch,
             });
+        }
+        let crabd_sha = sha256_file(&req.crabd)?;
+        let hit = |dir: PathBuf, manifest| BuiltRootfs {
+            image_path: dir.join(ROOTFS_FILE),
+            dir,
+            manifest,
+            cache_hit: true,
+            elapsed: t0.elapsed(),
+        };
+        if let Some(pin) = &req.expected_image_id {
+            let key = cache_key(pin, req.arch, &crabd_sha, PIPELINE_VERSION);
+            if let Some((dir, manifest)) = self.lookup(&key)? {
+                return Ok(hit(dir, manifest));
+            }
         }
         let image_id = docker_image_id(&req.image)?;
         if let Some(exp) = &req.expected_image_id {
@@ -306,17 +326,10 @@ impl RootfsBuilder {
                 });
             }
         }
-        let crabd_sha = sha256_file(&req.crabd)?;
         let key = cache_key(&image_id, req.arch, &crabd_sha, PIPELINE_VERSION);
 
         if let Some((dir, manifest)) = self.lookup(&key)? {
-            return Ok(BuiltRootfs {
-                image_path: dir.join(ROOTFS_FILE),
-                dir,
-                manifest,
-                cache_hit: true,
-                elapsed: t0.elapsed(),
-            });
+            return Ok(hit(dir, manifest));
         }
 
         let tmp = mkfs::tempdir_in(&self.root, &format!("tmp-{}", &key[..12]))?;

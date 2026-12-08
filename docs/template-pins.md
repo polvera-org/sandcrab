@@ -91,6 +91,11 @@ in-manifest pin (see below). The backend then checks it:
 - **Firecracker:** the same check runs in the rootfs pipeline. With no pin, the spawn fails,
   as on libkrun.
 
+On libkrun and Firecracker the rootfs cache is keyed from the pin. A rootfs already built for
+the pin is used without asking Docker (libkrun starts with Docker quit); it was built from an
+image whose local ID was the pin, and its own SHA-256 is checked at every spawn. Only a cache
+miss asks Docker for the image's local ID, checks it against the pin and builds.
+
 The errors look like this:
 
 ```text
@@ -136,7 +141,8 @@ The pin means what it means for a built template: the local image is unchanged s
 host adopted it. It says nothing about who built the image or what is in it, so pin only an
 image you trust, ideally pulled by digest. Sandcrab never pulls at spawn and never trusts an
 unpinned image: the spawn fails with `UnpinnedImage` and the two commands above. After a
-`docker pull` moves the tag, spawns fail with a digest mismatch until you pin again.
+`docker pull` moves the tag, spawns that need the image fail with a digest mismatch until you
+pin again (a libkrun or Firecracker rootfs already built for the old pin is still used).
 
 What the image must provide:
 
