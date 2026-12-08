@@ -190,6 +190,7 @@ impl Inner {
             lock_file.lock_shared()
         }
         .map_err(|e| SandboxError::io_at(&lock_path, e))?;
+        let _db_lock = FileLock(lock_file);
         let mut db = self.load()?;
         let out = f(&mut db)?;
         if mutate {
@@ -270,7 +271,7 @@ impl Inner {
     /// `force`, or while a session is dirty. The returned guard holds `rw.lock` for the
     /// duration of the mutation. Must be called under the exclusive registry lock (lease
     /// acquisition takes the shared one), so probing the lease locks cannot race a lease.
-    fn ensure_mutable(&self, ws: &Workspace, opts: HostWriteOptions) -> Result<Option<File>> {
+    fn ensure_mutable(&self, ws: &Workspace, opts: HostWriteOptions) -> Result<Option<FileLock>> {
         if ws.state == WorkspaceState::DirtySession {
             return Err(SandboxError::WorkspaceBusy(format!(
                 "workspace `{}` has a dirty session; recover or clear it first",
@@ -287,13 +288,13 @@ impl Inner {
             )));
         }
         let file = self.lock_file(ws.id, RW_LOCK)?;
-        if !try_flock(&file, true, &self.lock_path(ws.id, RW_LOCK))? {
-            return Err(SandboxError::WorkspaceBusy(format!(
+        match try_flock(file, true, &self.lock_path(ws.id, RW_LOCK))? {
+            Some(held) => Ok(Some(held)),
+            None => Err(SandboxError::WorkspaceBusy(format!(
                 "workspace `{}` is mounted read-write by a sandbox in another process",
                 ws.name
-            )));
+            ))),
         }
-        Ok(Some(file))
     }
 
     fn lock_dir(&self) -> PathBuf {
@@ -327,7 +328,7 @@ impl Inner {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(SandboxError::io_at(&path, e)),
         };
-        Ok(!try_flock(&file, true, &path)?)
+        Ok(try_flock(file, true, &path)?.is_none())
     }
 
     fn release(&self, id: WorkspaceId, mode: MountMode) {
@@ -344,16 +345,34 @@ impl Inner {
     }
 }
 
-/// Non-blocking `flock`: `Ok(false)` when another open file description holds it.
-fn try_flock(file: &File, exclusive: bool, path: &Path) -> Result<bool> {
+/// A held `flock`, unlocked explicitly (`LOCK_UN`) when dropped, before the file closes.
+///
+/// A `flock` belongs to the open file description, not to the descriptor. A process
+/// spawned by any thread gets a copy of every descriptor, and keeps it until its `exec`
+/// closes the `O_CLOEXEC` ones (or for good if it never execs). Closing our own descriptor
+/// alone would leave the lock held through that copy, so another lease would find the
+/// workspace busy "in another process". The unlock releases it whoever holds a copy.
+#[derive(Debug)]
+struct FileLock(File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // Best effort: Drop cannot report errors; closing still releases the lock once
+        // every copy of the descriptor is gone.
+        let _ = self.0.unlock();
+    }
+}
+
+/// Non-blocking `flock`: `Ok(None)` when another open file description holds it.
+fn try_flock(file: File, exclusive: bool, path: &Path) -> Result<Option<FileLock>> {
     let res = if exclusive {
         file.try_lock()
     } else {
         file.try_lock_shared()
     };
     match res {
-        Ok(()) => Ok(true),
-        Err(TryLockError::WouldBlock) => Ok(false),
+        Ok(()) => Ok(Some(FileLock(file))),
+        Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => Err(SandboxError::io_at(path, e)),
     }
 }
@@ -890,10 +909,11 @@ impl WorkspaceRegistry {
                     }
                     for name in [MOUNT_LOCK, RW_LOCK] {
                         let file = self.inner.lock_file(ws.id, name)?;
-                        if !try_flock(&file, true, &self.inner.lock_path(ws.id, name))? {
+                        let path = self.inner.lock_path(ws.id, name);
+                        let Some(held) = try_flock(file, true, &path)? else {
                             return Err(elsewhere("(read-write or read-only)"));
-                        }
-                        locks.push(file);
+                        };
+                        locks.push(held);
                     }
                     entry.rw = Some(by);
                     ws.state = WorkspaceState::LeasedRw { sandbox: by };
@@ -906,10 +926,11 @@ impl WorkspaceRegistry {
                         )));
                     }
                     let file = self.inner.lock_file(ws.id, MOUNT_LOCK)?;
-                    if !try_flock(&file, false, &self.inner.lock_path(ws.id, MOUNT_LOCK))? {
+                    let path = self.inner.lock_path(ws.id, MOUNT_LOCK);
+                    let Some(held) = try_flock(file, false, &path)? else {
                         return Err(elsewhere("read-write"));
-                    }
-                    locks.push(file);
+                    };
+                    locks.push(held);
                     entry.ro += 1;
                     ws.state = WorkspaceState::LeasedRo { holders: entry.ro };
                 }
@@ -1007,7 +1028,7 @@ pub struct WorkspaceLease {
     failed: bool,
     /// Held `flock`s (`mount.lock`, plus `rw.lock` for rw); released after `Drop::drop`
     /// has recorded the release in the registry.
-    _locks: Vec<File>,
+    _locks: Vec<FileLock>,
 }
 
 impl WorkspaceLease {
@@ -1859,6 +1880,52 @@ mod tests {
         ));
         drop(rw);
         other.put_file(&proj(), "x", b"y").unwrap();
+    }
+
+    /// A process spawned while a lease is held gets a copy of the lease's lock
+    /// descriptors (`fork` copies them; `O_CLOEXEC` only closes them at `exec`), and a
+    /// `flock` belongs to the shared open file description. `try_clone` makes the same
+    /// copy deterministically: releasing the lease must still free the workspace.
+    #[test]
+    fn release_unlocks_even_while_a_spawned_child_holds_the_descriptors() {
+        let f = fixture();
+        for mode in [MountMode::ReadWrite, MountMode::ReadOnly] {
+            let lease = f.reg.lease(&proj(), mode, SandboxId::new()).unwrap();
+            let inherited: Vec<File> = lease
+                ._locks
+                .iter()
+                .map(|l| l.0.try_clone().unwrap())
+                .collect();
+            drop(lease);
+            assert!(
+                !f.reg
+                    .inner
+                    .is_leased_anywhere(f.reg.get(&proj()).unwrap().id)
+                    .unwrap()
+            );
+            drop(
+                f.reg
+                    .lease(&proj(), MountMode::ReadWrite, SandboxId::new())
+                    .unwrap_or_else(|e| panic!("after a {mode:?} lease: {e}")),
+            );
+            drop(inherited);
+        }
+        // The host-write guard holds `rw.lock` the same way.
+        let ws = f.reg.get(&proj()).unwrap();
+        let guard = f
+            .reg
+            .inner
+            .ensure_mutable(&ws, HostWriteOptions::default())
+            .unwrap()
+            .unwrap();
+        let inherited = guard.0.try_clone().unwrap();
+        drop(guard);
+        drop(
+            f.reg
+                .lease(&proj(), MountMode::ReadWrite, SandboxId::new())
+                .unwrap(),
+        );
+        drop(inherited);
     }
 
     #[test]
