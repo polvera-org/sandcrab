@@ -514,7 +514,8 @@ BackendCapabilities { hardware_isolated: true, multi_tenant_safe: false,
   `crabd init` ~80 ms (`guest_boot_ms`); `init.configure` + `hello` ~1 ms (the second `hello` by
   the manager costs ~0.3 ms). The first spawn of a process adds ~60 ms (debug build: up to
   ~260 ms) in `rootfs_ready`: a cache hit still runs `docker image inspect` (~150 ms with
-  Docker Desktop) and hashes `crabd`; later spawns hit the in-process cache. A cold rootfs build
+  Docker Desktop) and hashes `crabd`; later spawns hit the in-process cache. (Since #24 a
+  pinned cache hit is keyed from the pin and runs no `docker` at all.) A cold rootfs build
   is 9–22 s (`base`) and ~60 s (`ts-dev`). The CLI pays the first-spawn cost on every `run`.
   Teardown is ~25 ms (`init.shutdown`).
 

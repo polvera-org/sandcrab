@@ -781,7 +781,9 @@ pub async fn run_session(
     }
 
     // 2. Spawn, next to the session.
-    let mut config = SandboxConfig::from_template(&opts.template);
+    // No TTL: the sandbox lives as long as the session, which destroys it when it ends. A
+    // session idle past the default TTL would otherwise lose its sandbox under it (#24).
+    let mut config = SandboxConfig::from_template(&opts.template).ttl(None);
     config.mounts.clone_from(&mounts);
     config.default_cwd = cwd.as_ref().map(PathBuf::from);
     // Caches go into the managed workspace at the cwd, so `npm i`, `uv sync` or a
@@ -1550,18 +1552,36 @@ const HELP: &str = "/exit  quit (destroys the sandbox; the workspace persists)\n
                     /model [text]  pick the model from the provider's list\n\
                     Ctrl-C during a turn interrupts it; Ctrl-D quits.";
 
-/// `--crabd`, else `$SANDCRAB_CRABD`, else `<target dir>/<arch>-unknown-linux-musl/release/crabd`
-/// (target dir: `$CARGO_TARGET_DIR`, else `target/`). Same resolution as the `sandcrab` CLI.
+/// `--crabd`, else `$SANDCRAB_CRABD`, else the `crabd` next to this program (its links
+/// resolved: a release ships the two side by side, and `install.sh` links only `crabagent`
+/// into a bin directory), else `<target dir>/<arch>-unknown-linux-musl/release/crabd`
+/// (target dir: `$CARGO_TARGET_DIR`, else `target/`).
 #[must_use]
 pub fn crabd_path(cli: &Cli) -> PathBuf {
-    cli.crabd.clone().unwrap_or_else(|| {
-        std::env::var_os("SANDCRAB_CRABD")
-            .filter(|v| !v.is_empty())
-            .map_or_else(
-                || sandcrab_sdk::core::crabd_build_path(Path::new("")),
-                PathBuf::from,
-            )
-    })
+    let exe = std::env::current_exe().ok();
+    resolve_crabd(
+        cli.crabd.as_deref(),
+        std::env::var_os("SANDCRAB_CRABD"),
+        exe.as_deref(),
+    )
+}
+
+/// [`crabd_path`] with its inputs given: the flag, the variable, the program's own path.
+fn resolve_crabd(
+    flag: Option<&Path>,
+    var: Option<std::ffi::OsString>,
+    exe: Option<&Path>,
+) -> PathBuf {
+    if let Some(p) = flag {
+        return p.to_owned();
+    }
+    if let Some(v) = var.filter(|v| !v.is_empty()) {
+        return PathBuf::from(v);
+    }
+    exe.and_then(|e| std::fs::canonicalize(e).ok())
+        .and_then(|e| Some(e.parent()?.join("crabd")))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| sandcrab_sdk::core::crabd_build_path(Path::new("")))
 }
 
 /// microVM backends inject `crabd` into the template rootfs: fail fast, with the fix.
@@ -2333,5 +2353,74 @@ mod tests {
         assert!(!dbg.contains("hunter2"), "{dbg}");
         let alt = format!("{d:#?}");
         assert!(!alt.contains("sk-ant") && !alt.contains("hunter2"), "{alt}");
+    }
+
+    /// A release unpacked as `install.sh` does: `<dist>/<name>/{crabagent,crabd}`, and a
+    /// `crabagent` link in a bin directory that points at it (#24).
+    fn installed_release() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let release = root.join("dist/sandcrab-0.3.0");
+        std::fs::create_dir_all(&release).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(release.join("crabagent"), b"").unwrap();
+        std::fs::write(release.join("crabd"), b"").unwrap();
+        std::os::unix::fs::symlink("sandcrab-0.3.0", root.join("dist/current")).unwrap();
+        let link = root.join("bin/crabagent");
+        std::os::unix::fs::symlink(root.join("dist/current/crabagent"), &link).unwrap();
+        (tmp, link, release)
+    }
+
+    #[test]
+    fn crabd_is_found_next_to_the_binary_through_its_links() {
+        let (_tmp, link, release) = installed_release();
+        // The program as started (a link in the bin directory), resolved to the release.
+        assert_eq!(
+            resolve_crabd(None, None, Some(link.as_path())),
+            release.join("crabd")
+        );
+    }
+
+    #[test]
+    fn crabd_flag_and_variable_win_over_the_one_next_to_the_binary() {
+        let (_tmp, link, _) = installed_release();
+        let flag = PathBuf::from("/flag/crabd");
+        let var = std::ffi::OsString::from("/var/crabd");
+        assert_eq!(
+            resolve_crabd(
+                Some(flag.as_path()),
+                Some(var.clone()),
+                Some(link.as_path())
+            ),
+            flag
+        );
+        assert_eq!(
+            resolve_crabd(None, Some(var), Some(link.as_path())),
+            PathBuf::from("/var/crabd")
+        );
+        // An empty variable counts as unset.
+        assert_eq!(
+            resolve_crabd(None, Some("".into()), Some(link.as_path())).file_name(),
+            Some(std::ffi::OsStr::new("crabd"))
+        );
+        assert_ne!(
+            resolve_crabd(None, Some("".into()), Some(link.as_path())),
+            PathBuf::from("")
+        );
+    }
+
+    #[test]
+    fn without_crabd_next_to_the_binary_the_build_path_is_used() {
+        let (_tmp, link, release) = installed_release();
+        std::fs::remove_file(release.join("crabd")).unwrap();
+        let build = sandcrab_sdk::core::crabd_build_path(Path::new(""));
+        assert_eq!(resolve_crabd(None, None, Some(link.as_path())), build);
+        // A directory named crabd is no binary.
+        std::fs::create_dir(release.join("crabd")).unwrap();
+        assert_eq!(resolve_crabd(None, None, Some(link.as_path())), build);
+        // The program's own path is unknown, or does not resolve.
+        assert_eq!(resolve_crabd(None, None, None), build);
+        let gone = link.with_file_name("gone");
+        assert_eq!(resolve_crabd(None, None, Some(gone.as_path())), build);
     }
 }

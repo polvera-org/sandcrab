@@ -438,7 +438,7 @@ crabagent --backend libkrun --rw ~/code/app --rw ~/code/lib --ro ~/code/design-s
 
 | | REPL (no `-p`) | One-shot (`-p <task>` or `-p -` for stdin) |
 | --- | --- | --- |
-| Sandbox | Lives until `/exit` or Ctrl-D | Destroyed when the task ends, unless `--keep-alive` |
+| Sandbox | Lives until `/exit` or Ctrl-D (no TTL: an idle session keeps it) | Destroyed when the task ends, unless `--keep-alive` |
 | Published ports | Reachable for the whole session | Reachable only while the task runs (the banner says so, and the model is told not to present the URL as live) |
 | Exit code | 0 | 0 done, 1 not done (a limit of the prompt, a loop, refusal, API error, full context, lost sandbox), 130 Ctrl-C |
 
@@ -482,7 +482,7 @@ crabagent -w landing --port 5173 --network unrestricted --backend docker \
 | `--allow-insecure` | off | **Deprecated no-op**, hidden from `--help`: prints a warning, no other effect. Same for `SANDCRAB_ALLOW_INSECURE` |
 | `--state-dir <dir>` | `$SANDCRAB_HOME`, else `~/.sandcrab` | State root |
 | `--templates-dir <dir>` | `./templates`, then `<state root>/templates` | Repeatable, first wins |
-| `--crabd <path>` | `$SANDCRAB_CRABD`, else `<target dir>/<arch>-unknown-linux-musl/release/crabd` (target dir: `$CARGO_TARGET_DIR`, else `target/`) | Static `crabd` |
+| `--crabd <path>` | `$SANDCRAB_CRABD`, else the `crabd` next to the `crabagent` binary (links resolved, so an installed release finds its own), else `<target dir>/<arch>-unknown-linux-musl/release/crabd` (target dir: `$CARGO_TARGET_DIR`, else `target/`) | Static `crabd` |
 | `--provider anthropic\|openai-compatible\|opencode\|openrouter\|openai\|codex` | the one of the first, third and fourth whose key is set, else the saved default | See [Model providers](#model-providers). Also `CRABAGENT_PROVIDER` |
 | `--wire-api chat\|responses` | `chat` | `openai-compatible` only: the API the server is spoken to in. Also `CRABAGENT_WIRE_API` |
 | `--allow-codex-token-reuse` | off | Allows `--provider codex`, which [OpenAI's terms do not allow](#the-codex-provider-not-allowed-by-openais-terms). No variable |
