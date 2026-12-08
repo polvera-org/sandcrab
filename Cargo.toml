@@ -68,6 +68,9 @@ tempfile = "3"
 # Encoding (SDK upload/download helpers)
 base64 = "0.22"
 
+# Local token counts for `sandcrab-bench agent` (OpenAI o200k_base; no provider is called)
+tiktoken-rs = "0.12.1"
+
 # Docker backend
 bollard = "0.21"
 rustix = { version = "1", features = ["process"] }

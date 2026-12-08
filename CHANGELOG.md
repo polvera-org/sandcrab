@@ -14,6 +14,12 @@ All notable changes to Sandcrab. The format follows [Keep a Changelog](https://k
 - A pinned template's cached rootfs is keyed from the host-local pin: a cache hit runs no `docker`, so libkrun starts
   with Docker quit. A miss still asks Docker for the image ID, checks it against the pin and builds (#24).
 
+### Benchmarks
+- `sandcrab-bench agent`: `crabagent`'s context and resource baselines with a fake model and a fake MCP server on
+  loopback (fixed prefix with 0, 20 and 100 MCP tools, tokens per scripted task, resident memory, start time, binary
+  size; tokens counted locally with `o200k_base`, no provider call). Linux numbers for v0.3.0 and proposed targets in
+  `docs/bench/agent-baseline.md` (#21).
+
 ## [0.3.0] - 2026-12-07
 
 ### Release

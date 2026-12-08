@@ -1,6 +1,7 @@
 //! `sandcrab-bench`: backend-generic benchmark runner for Sandcrab
 //! (`docs/plans/phase-1-mvp.bench-spec.md`). See `docs/bench/README.md`.
 
+mod agent;
 mod backend;
 mod fixtures;
 mod host;
@@ -68,6 +69,10 @@ enum Command {
     },
     /// Print the results JSON Schema (committed at docs/bench/results/schema.json).
     Schema,
+    /// Measure crabagent's context and resource baselines with a fake model: fixed prefix,
+    /// tokens per scripted task, resident memory, start time, binary size (no backend, no
+    /// provider; docs/bench/agent-baseline.md).
+    Agent(Box<agent::AgentArgs>),
 }
 
 /// Drift-probe knobs shared by `run` and `preflight`.
@@ -529,6 +534,7 @@ async fn main() -> anyhow::Result<()> {
             print!("{}", summarize::render(&r));
         }
         Command::Schema => print!("{}", results::schema_json()),
+        Command::Agent(a) => agent::run(*a)?,
     }
     Ok(())
 }
