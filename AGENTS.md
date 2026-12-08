@@ -126,6 +126,12 @@ build cache. Dev machines can run out of space mid-task, which breaks Docker and
 - Use **Conventional Commits** (`feat:`, `fix:`, `docs:`, `refactor:`, `test:`, `chore:`) with optional crate scope (e.g., `feat(guest): implement file_edit tool with unified diff`).
 - Keep commits **atomic**: one logical change per commit (docs, scaffold, single crate feature, single tool, etc.).
 - Never commit secrets, `.sandcrab/` local state, or build artifacts.
+- **Changelog: one file per pull request, never a line in `CHANGELOG.md`.** A notable change adds
+  `changes/<issue>-<short-slug>.md` (format and allowed sections in [`changes/README.md`](changes/README.md));
+  `CHANGELOG.md` holds released versions only and changes only at release
+  (`node scripts/changelog.mjs release <version>`). Run `node scripts/changelog.mjs check` before pushing: it
+  refuses a bad entry and any line added to `CHANGELOG.md` outside a release. `preview` prints the next release's
+  notes; the script's tests are `node --test scripts/changelog.test.mjs`.
 
 ---
 

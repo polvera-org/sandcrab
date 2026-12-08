@@ -81,8 +81,15 @@ match the workspace version (`v0.2.0` ↔ `0.2.0`), or the build fails.
 
 To cut a release:
 
-1. On a `release/0.2.0` branch: bump the workspace version in `Cargo.toml`, update
-   `CHANGELOG.md`, push the branch, and wait for CI to pass there, macOS included.
+1. On a `release/0.2.0` branch: bump the workspace version in `Cargo.toml`, then write the
+   changelog from the entries in `changes/` (one file per pull request, see
+   [changes/README.md](../changes/README.md)): `node scripts/changelog.mjs preview` shows the
+   notes, and `node scripts/changelog.mjs release 0.2.0 --date <day>` writes
+   `## [0.2.0] - <day>` into `CHANGELOG.md` grouped by section, deletes the entries and prints
+   the notes (paste them into the GitHub release, or use them as its body). An opening paragraph
+   or upgrade notes are still written by hand under the new heading. Commit, push the branch,
+   and wait for CI to pass there, macOS included. A release candidate leaves the entries in
+   place.
 2. Move `main` to it (fast-forward), then tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
 3. Wait for the release workflow, then open the draft on GitHub, check the assets and notes, and
    publish it by hand.
