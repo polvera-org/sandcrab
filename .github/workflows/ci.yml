@@ -98,10 +98,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS runs on PRs, release branches and manual runs, not on pushes to `main`. When GitHub
-        # has no macOS runner free it cancels the job, and one cancelled job marks the commit
-        # failed. Code reaches `main` through a PR or a release branch that already ran it.
-        os: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '["ubuntu-24.04", "ubuntu-24.04-arm"]' || '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-26"]') }}
+        # macOS (Blacksmith, paid per minute) runs on PRs, release branches and manual runs, not on
+        # pushes to `main`: code reaches `main` through a PR or a release branch that already ran it.
+        os: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '["ubuntu-24.04", "ubuntu-24.04-arm"]' || '["ubuntu-24.04", "ubuntu-24.04-arm", "blacksmith-6vcpu-macos-15"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

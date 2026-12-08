@@ -23,9 +23,9 @@ Jobs:
 2. **`fmt`**: `cargo fmt --all -- --check` on `ubuntu-24.04`.
 3. **`check`**: `cargo clippy --workspace --all-targets --locked -- -D warnings` and
    `cargo test --workspace --locked` on `ubuntu-24.04` (x86_64), `ubuntu-24.04-arm` (arm64) and
-   `macos-26` (Apple Silicon). macOS is left out on pushes to `main`: when GitHub has no macOS
-   runner free it cancels the job, and one cancelled job marks the commit failed. Code reaches
-   `main` through a PR or a release branch, where macOS runs. Linux also installs `e2fsprogs` and `fakeroot`, so the rootfs and
+   `blacksmith-6vcpu-macos-15` (Apple Silicon, on Blacksmith). macOS is left out on pushes to
+   `main`: its minutes are paid, and code reaches `main` through a PR or a release branch, where
+   macOS runs. Linux also installs `e2fsprogs` and `fakeroot`, so the rootfs and
    fake-VMM tests run instead of skipping. Only non-ignored tests run here.
 4. **`crabd-musl`**: `scripts/build-crabd.sh` for x86_64 and aarch64; the static `crabd` and its
    `.sha256` are uploaded as workflow artifacts (kept 3 days).
@@ -57,7 +57,7 @@ write it.
 
 | Target | Runner | Contents |
 | --- | --- | --- |
-| `aarch64-apple-darwin` | `macos-26` | `sandcrab`, `crabagent`, `sandcrab-krun` (ad-hoc signed), `crabd` (aarch64 musl) |
+| `aarch64-apple-darwin` | `blacksmith-6vcpu-macos-15` | `sandcrab`, `crabagent`, `sandcrab-krun` (ad-hoc signed), `crabd` (aarch64 musl) |
 | `x86_64-unknown-linux-gnu` | `ubuntu-24.04` | `sandcrab`, `crabagent`, `sandcrab-krun`, `crabd` (x86_64 musl) |
 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | `sandcrab`, `crabagent`, `sandcrab-krun`, `crabd` (aarch64 musl) |
 
@@ -261,8 +261,10 @@ shown**, and a create of 2 s, seen twice in six, would miss it on its own.
 
 ## Runners and cost
 
-Every job runs on GitHub-hosted standard runners, including `ubuntu-24.04-arm` and `macos-26`.
-These are free for public repositories.
+Linux jobs run on GitHub-hosted standard runners (`ubuntu-24.04`, `ubuntu-24.04-arm`), free for
+public repositories. macOS jobs run on Blacksmith (`blacksmith-6vcpu-macos-15`, paid per minute):
+GitHub often had no macOS runner free, which cancelled the job and turned the run red, and the
+macOS release build was slow. The macOS 15 image is used; binaries built on 15 run on 26.
 
 There are no self-hosted runners, on purpose: a pull request from a fork would run its code on
 our machines.
