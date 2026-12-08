@@ -13,6 +13,10 @@ both in `backends[]` and on every matrix cell. It is never replaced by another b
 results: strix-halo (libkrun, Docker; the only run valid for Full), dev-vps (Docker), kvm-dedicated (Docker,
 Firecracker, libkrun) and mac-m2 (libkrun, Docker); see [`results/README.md`](results/README.md).
 
+**The agent:** `sandcrab-bench agent` measures `crabagent` itself (context sent to the model, memory, start
+time, binary size) with a fake model, no backend and no provider. See [`agent-baseline.md`](agent-baseline.md);
+its results go to `agent/`.
+
 ## Prerequisites
 
 - A Linux host with a rootful Docker daemon, and your user in the `docker` group.
