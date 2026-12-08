@@ -336,7 +336,27 @@ pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     b.create(dir)
 }
 
-fn open_append(path: &Path) -> Result<File, StoreError> {
+/// A journal's open file and its `flock`, unlocked explicitly (`LOCK_UN`) when dropped,
+/// before the file closes.
+///
+/// A `flock` belongs to the open file description, not to the descriptor. A process
+/// spawned by any thread (the agent runs commands) gets a copy of every descriptor, and
+/// keeps it until its `exec` closes the `O_CLOEXEC` ones. Closing our own descriptor alone
+/// would leave the journal locked through that copy, so resuming a session just closed
+/// could fail with [`StoreError::Locked`]. The unlock releases it whoever holds a copy.
+#[derive(Debug)]
+struct FileLock(File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // Best effort: Drop cannot report errors; closing still releases the lock once
+        // every copy of the descriptor is gone. Unlocking a file system without locks is a
+        // harmless error.
+        let _ = self.0.unlock();
+    }
+}
+
+fn open_append(path: &Path) -> Result<FileLock, StoreError> {
     if let Some(dir) = path.parent() {
         create_private_dir(dir).map_err(|e| StoreError::io(path, e))?;
     }
@@ -349,12 +369,12 @@ fn open_append(path: &Path) -> Result<File, StoreError> {
     }
     let file = opts.open(path).map_err(|e| StoreError::io(path, e))?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(FileLock(file)),
         Err(fs::TryLockError::WouldBlock) => Err(StoreError::Locked {
             path: path.to_owned(),
         }),
         // A file system without locks: one writer is then the user's business.
-        Err(fs::TryLockError::Error(_)) => Ok(file),
+        Err(fs::TryLockError::Error(_)) => Ok(FileLock(file)),
     }
 }
 
@@ -365,7 +385,7 @@ fn open_append(path: &Path) -> Result<File, StoreError> {
 #[derive(Debug)]
 pub struct SessionWriter {
     path: PathBuf,
-    file: Option<File>,
+    file: Option<FileLock>,
     /// Written before the first record of a new session.
     header: Option<SessionHeader>,
     /// See [`Self::sync_file`].
@@ -480,16 +500,21 @@ impl SessionWriter {
         let mut opts = OpenOptions::new();
         opts.append(true);
         let file = opts.open(path).map_err(|e| StoreError::io(path, e))?;
-        match file.try_lock() {
-            Ok(()) | Err(fs::TryLockError::Error(_)) => {}
+        let file = match file.try_lock() {
+            // Held from here, also when reading or cutting the journal fails below.
+            Ok(()) | Err(fs::TryLockError::Error(_)) => FileLock(file),
             Err(fs::TryLockError::WouldBlock) => {
                 return Err(StoreError::Locked {
                     path: path.to_owned(),
                 });
             }
-        }
+        };
         let loaded = load(path)?;
-        let len = file.metadata().map_err(|e| StoreError::io(path, e))?.len();
+        let len = file
+            .0
+            .metadata()
+            .map_err(|e| StoreError::io(path, e))?
+            .len();
         if len > loaded.valid_len {
             if loaded.unparsed_tail {
                 return Err(StoreError::Corrupt {
@@ -501,7 +526,8 @@ impl SessionWriter {
                         .into(),
                 });
             }
-            file.set_len(loaded.valid_len)
+            file.0
+                .set_len(loaded.valid_len)
                 .map_err(|e| StoreError::io(path, e))?;
         }
         Ok((
@@ -539,11 +565,11 @@ impl SessionWriter {
     }
 
     /// A second handle on the journal's open file, for flushing it from another thread
-    /// ([`BackgroundSync`]). It shares the lock, which is held until this writer and every
-    /// clone of the handle are dropped. `None` when nothing was written yet.
+    /// ([`BackgroundSync`]). The lock is released when this writer drops, even while a
+    /// clone of the handle lives on. `None` when nothing was written yet.
     pub fn sync_file(&mut self) -> Option<Arc<File>> {
         if self.dup.is_none() {
-            self.dup = self.file.as_ref()?.try_clone().ok().map(Arc::new);
+            self.dup = self.file.as_ref()?.0.try_clone().ok().map(Arc::new);
         }
         self.dup.clone()
     }
@@ -563,7 +589,7 @@ impl SessionWriter {
         if self.file.is_none() {
             self.file = Some(open_append(&self.path)?);
         }
-        let file = self.file.as_mut().expect("opened above");
+        let file = &mut self.file.as_mut().expect("opened above").0;
         file.write_all(&buf)
             .and_then(|()| if sync { file.sync_data() } else { Ok(()) })
             .map_err(|e| StoreError::io(&self.path, e))?;
@@ -1126,6 +1152,28 @@ mod tests {
             .unwrap();
         let e = load(&newer).unwrap_err().to_string();
         assert!(e.contains("unsupported format version 3"), "{e}");
+    }
+
+    /// A process spawned while a journal is open (the agent runs commands) gets a copy of
+    /// its descriptor (`fork` copies it; `O_CLOEXEC` only closes it at `exec`), and a `flock`
+    /// belongs to the shared open file description. `try_clone` makes the same copy
+    /// deterministically: dropping the writer must still free the journal, for a new
+    /// session's writer and for a resumed one.
+    #[test]
+    fn dropping_the_writer_unlocks_even_while_a_spawned_child_holds_the_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = journal_path(dir.path(), "s1");
+        let mut w = SessionWriter::create(&path, header("s1"));
+        w.append(&turn(1, 0, vec![user("a")])).unwrap();
+        let inherited = w.file.as_ref().unwrap().0.try_clone().unwrap();
+        drop(w);
+        let (_, w) = SessionWriter::resume_locked(&path)
+            .unwrap_or_else(|e| panic!("journal still locked after its writer dropped: {e}"));
+        let inherited_too = w.file.as_ref().unwrap().0.try_clone().unwrap();
+        drop(w);
+        SessionWriter::resume_locked(&path)
+            .unwrap_or_else(|e| panic!("journal still locked after a resumed writer dropped: {e}"));
+        drop((inherited, inherited_too));
     }
 
     /// Background flushes are kept apart and never outlive `stop`: after it the journal's
