@@ -1,0 +1,14 @@
+{
+  "name": "openai-sdk-items-spike",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "openai": "7.71.0"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2"
+  },
+  "scripts": {
+    "types": "tsc --noEmit --strict --module nodenext --moduleResolution nodenext --skipLibCheck types-check.ts"
+  }
+}
