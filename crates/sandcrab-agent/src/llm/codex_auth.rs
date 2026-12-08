@@ -666,7 +666,11 @@ pub(crate) mod tests {
         let old = jwt(past(), "old");
         let new = jwt(far(), "new");
         let file = write_auth(dir.path(), &old, REFRESH_OLD);
-        let (url, served) = token_endpoint(vec![(200, refreshed(&new))]).await;
+        let answer = refreshed(&new);
+        // The id token the endpoint hands back, taken from its answer: building it again
+        // later would give another `exp` once a second has passed.
+        let id_new = serde_json::from_str::<Value>(&answer).unwrap()["id_token"].clone();
+        let (url, served) = token_endpoint(vec![(200, answer)]).await;
         let src = CodexAuth::new(&file).unwrap().with_token_url(url);
 
         assert_eq!(src.token().await.unwrap().expose(), new);
@@ -686,7 +690,7 @@ pub(crate) mod tests {
         let doc = read_json(&file);
         assert_eq!(doc["tokens"]["access_token"], new.as_str());
         assert_eq!(doc["tokens"]["refresh_token"], REFRESH_NEW);
-        assert_eq!(doc["tokens"]["id_token"], jwt(far(), "id-new").as_str());
+        assert_eq!(doc["tokens"]["id_token"], id_new);
         // Everything else is as Codex wrote it.
         assert_eq!(doc["tokens"]["account_id"], "acct-fixture-1");
         assert_eq!(doc["tokens"]["login_owner_id"], "owner-fixture");
