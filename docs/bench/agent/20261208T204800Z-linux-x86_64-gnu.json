@@ -1,0 +1,300 @@
+{
+  "schema": "sandcrab-bench.agent/1",
+  "started_at": "2026-12-08T20:48:00.037185738+00:00",
+  "host": {
+    "label": "linux-x86_64-gnu",
+    "os": "linux",
+    "arch": "x86_64",
+    "cpus": 2
+  },
+  "crabagent": {
+    "file": "crabagent",
+    "version": "crabagent 0.3.0",
+    "bytes": 18234472,
+    "sha256": "4661f8256171776bf08bbc83385db27eee83a5c76494093e13d92438f8bc5614"
+  },
+  "tokenizer": "o200k_base (OpenAI GPT-4o / GPT-4.1 / o-series / GPT-5), tiktoken-rs 0.12",
+  "model": "claude-sonnet-5-5",
+  "config": {
+    "mcp_tools": [
+      0,
+      20,
+      100
+    ],
+    "long_turns": 50,
+    "start_runs": 20,
+    "settle_ms": 2000
+  },
+  "prefix": [
+    {
+      "mcp_tools": 0,
+      "system_bytes": 2643,
+      "system_tokens": 643,
+      "tools": 16,
+      "tools_bytes": 10519,
+      "tools_tokens": 2340,
+      "bytes": 13162,
+      "tokens": 2983,
+      "first_request_tokens": 2998
+    },
+    {
+      "mcp_tools": 20,
+      "system_bytes": 4189,
+      "system_tokens": 1078,
+      "tools": 36,
+      "tools_bytes": 25751,
+      "tools_tokens": 5754,
+      "bytes": 29940,
+      "tokens": 6832,
+      "first_request_tokens": 6847
+    },
+    {
+      "mcp_tools": 100,
+      "system_bytes": 9259,
+      "system_tokens": 2614,
+      "tools": 116,
+      "tools_bytes": 86319,
+      "tools_tokens": 19290,
+      "bytes": 95578,
+      "tokens": 21904,
+      "first_request_tokens": 21919
+    }
+  ],
+  "builtin_tools": [
+    {
+      "name": "bash",
+      "bytes": 1097,
+      "tokens": 243
+    },
+    {
+      "name": "file_read",
+      "bytes": 649,
+      "tokens": 151
+    },
+    {
+      "name": "file_write",
+      "bytes": 671,
+      "tokens": 144
+    },
+    {
+      "name": "file_edit",
+      "bytes": 929,
+      "tokens": 198
+    },
+    {
+      "name": "file_delete",
+      "bytes": 461,
+      "tokens": 100
+    },
+    {
+      "name": "file_move",
+      "bytes": 532,
+      "tokens": 112
+    },
+    {
+      "name": "list_dir",
+      "bytes": 651,
+      "tokens": 141
+    },
+    {
+      "name": "glob",
+      "bytes": 692,
+      "tokens": 163
+    },
+    {
+      "name": "grep",
+      "bytes": 1147,
+      "tokens": 255
+    },
+    {
+      "name": "process_start",
+      "bytes": 896,
+      "tokens": 195
+    },
+    {
+      "name": "process_poll",
+      "bytes": 343,
+      "tokens": 73
+    },
+    {
+      "name": "process_stdin",
+      "bytes": 451,
+      "tokens": 105
+    },
+    {
+      "name": "process_kill",
+      "bytes": 501,
+      "tokens": 125
+    },
+    {
+      "name": "process_list",
+      "bytes": 231,
+      "tokens": 48
+    },
+    {
+      "name": "upload",
+      "bytes": 762,
+      "tokens": 182
+    },
+    {
+      "name": "download",
+      "bytes": 489,
+      "tokens": 118
+    }
+  ],
+  "mcp_tool_mean": {
+    "name": "mean of 100",
+    "bytes": 757,
+    "tokens": 170
+  },
+  "tasks": [
+    {
+      "name": "typical",
+      "prompts": 1,
+      "tool_calls": 5,
+      "requests": 6,
+      "summary_requests": 0,
+      "tokens_sent": 30087,
+      "tokens_cached_est": 23910,
+      "tokens_out": 356,
+      "peak_request_tokens": 6177,
+      "last_request_tokens": 6177,
+      "largest_result": {
+        "call": "toolu_bench_0_0",
+        "tool": "list_dir",
+        "bytes": 3520,
+        "tokens": 1167
+      },
+      "results": [
+        {
+          "call": "toolu_bench_0_0",
+          "tool": "list_dir",
+          "bytes": 3520,
+          "tokens": 1167
+        },
+        {
+          "call": "toolu_bench_0_1",
+          "tool": "grep",
+          "bytes": 1819,
+          "tokens": 508
+        },
+        {
+          "call": "toolu_bench_0_2",
+          "tool": "file_read",
+          "bytes": 1493,
+          "tokens": 522
+        },
+        {
+          "call": "toolu_bench_0_3",
+          "tool": "file_edit",
+          "bytes": 427,
+          "tokens": 164
+        },
+        {
+          "call": "toolu_bench_0_4",
+          "tool": "bash",
+          "bytes": 448,
+          "tokens": 144
+        }
+      ]
+    },
+    {
+      "name": "large-output",
+      "prompts": 1,
+      "tool_calls": 4,
+      "requests": 5,
+      "summary_requests": 0,
+      "tokens_sent": 244704,
+      "tokens_cached_est": 152625,
+      "tokens_out": 283,
+      "peak_request_tokens": 92079,
+      "last_request_tokens": 92079,
+      "largest_result": {
+        "call": "toolu_bench_0_1",
+        "tool": "file_read",
+        "bytes": 98244,
+        "tokens": 42980
+      },
+      "results": [
+        {
+          "call": "toolu_bench_0_0",
+          "tool": "bash",
+          "bytes": 33205,
+          "tokens": 14257
+        },
+        {
+          "call": "toolu_bench_0_1",
+          "tool": "file_read",
+          "bytes": 98244,
+          "tokens": 42980
+        },
+        {
+          "call": "toolu_bench_0_2",
+          "tool": "grep",
+          "bytes": 19614,
+          "tokens": 6736
+        },
+        {
+          "call": "toolu_bench_0_3",
+          "tool": "bash",
+          "bytes": 38749,
+          "tokens": 16561
+        }
+      ]
+    },
+    {
+      "name": "long-session",
+      "prompts": 50,
+      "tool_calls": 50,
+      "requests": 101,
+      "summary_requests": 1,
+      "tokens_sent": 7992609,
+      "tokens_cached_est": 7720056,
+      "tokens_out": 5891,
+      "peak_request_tokens": 139658,
+      "last_request_tokens": 135371,
+      "largest_result": {
+        "call": "toolu_bench_45_0",
+        "tool": "file_read",
+        "bytes": 20425,
+        "tokens": 6680
+      },
+      "results": []
+    }
+  ],
+  "memory": {
+    "method": "/proc/<pid>/status VmRSS, VmHWM",
+    "idle": {
+      "rss_kib": 10996,
+      "peak_kib": 10996
+    },
+    "after_turns": {
+      "rss_kib": 17588,
+      "peak_kib": 17768
+    },
+    "turns": 50
+  },
+  "start": {
+    "version": {
+      "n": 20,
+      "min_ms": 2.4905470000000003,
+      "p50_ms": 3.03223,
+      "p95_ms": 3.4202154000000005,
+      "max_ms": 4.016956
+    },
+    "initialize": {
+      "n": 20,
+      "min_ms": 3.261488,
+      "p50_ms": 3.8355445,
+      "p95_ms": 4.81217655,
+      "max_ms": 4.86381
+    },
+    "session_ready": {
+      "n": 20,
+      "min_ms": 4.830169,
+      "p50_ms": 5.647268,
+      "p95_ms": 6.65734535,
+      "max_ms": 6.750756
+    }
+  }
+}
