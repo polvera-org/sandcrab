@@ -4,6 +4,16 @@ All notable changes to Sandcrab. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### crabagent
+- A command-line session's sandbox has no TTL: it lives until the session ends, instead of being removed under an
+  idle session after the 30-minute default (`crabagent acp` already set none) (#24).
+- `crabd` is found next to the `crabagent` binary (links resolved, so an installed release finds its own) after
+  `--crabd` and `$SANDCRAB_CRABD`, before the cargo build path (#24).
+
+### Rootfs (libkrun, Firecracker)
+- A pinned template's cached rootfs is keyed from the host-local pin: a cache hit runs no `docker`, so libkrun starts
+  with Docker quit. A miss still asks Docker for the image ID, checks it against the pin and builds (#24).
+
 ## [0.3.0] - 2026-12-07
 
 ### Release
