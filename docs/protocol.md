@@ -187,7 +187,7 @@ structured fields.
 
 Unknown codes are preserved verbatim (`ProtocolError::Other`).
 
-The SDK's LLM bridge (`Sandbox::tool_dispatch`, used by crabagent and by `sandcrab tool`)
+The SDK's LLM bridge (`Sandbox::tool_dispatch`, used by sandcrab-agent and by `sandcrab tool`)
 reports the same errors as `{"error": {"code": "<snake_case>", "message": "..."}}` with
 stable string codes: `parse_error`, `invalid_request`, `unknown_tool`, `invalid_params`,
 `internal_error`, `execution_failed`, `timed_out`, `path_not_allowed`, `not_found`,

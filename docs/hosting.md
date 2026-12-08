@@ -31,7 +31,7 @@ Docker on macOS (Docker Desktop, the `tcp` transport) was not run through the se
 Placeholders: `<user>` is the account that runs Sandcrab, `<host>` the machine, `<state root>`
 is `$SANDCRAB_HOME` or `~/.sandcrab`.
 
-> **Upgrading an existing host?** Stop every running `sandcrab`, `crabagent` and bench process
+> **Upgrading an existing host?** Stop every running `sandcrab`, `sandcrab-agent` and bench process
 > first, then:
 >
 > - **Rebuild `crabd`** (`scripts/build-crabd.sh`). Protocol 0.2 added a connection-level
@@ -115,7 +115,7 @@ sudo apt-get install -y fail2ban    # enable the sshd jail, e.g. maxretry = 5, b
 SSH: keys only (`PasswordAuthentication no`), `PermitRootLogin prohibit-password` or `no`,
 `MaxAuthTries 3`, `X11Forwarding no`, `AllowAgentForwarding no`. Reach sandbox preview
 ports through an SSH tunnel (`ssh -L <port>:127.0.0.1:<port> <user>@<host>`) rather than
-opening them; crabagent prints that command for you ([crabagent.md](crabagent.md#ports-and-ssh-tunnels)).
+opening them; sandcrab-agent prints that command for you ([sandcrab-agent.md](sandcrab-agent.md#ports-and-ssh-tunnels)).
 
 ### Build and check
 
@@ -197,7 +197,7 @@ mke2fs -V                             # must print a version
 
 **2. Build the helper.** One `sandcrab-krun` helper process per sandbox becomes the VMM. It is
 the only binary that needs the `com.apple.security.hypervisor` entitlement; the CLI, SDK,
-crabagent and tests need no signature.
+sandcrab-agent and tests need no signature.
 
 ```sh
 cargo build --release -p sandcrab-backend-libkrun --bin sandcrab-krun
@@ -565,7 +565,7 @@ stops at the last logout and takes the unit with it.
 **The owning process must run inside the user manager's tree.** Moving a pid between cgroups
 needs write access to `cgroup.procs` of the common ancestor of both cgroups. For a process in
 an SSH session (`user-<uid>.slice/session-N.scope`), that ancestor is root-owned. Run the
-sandcrab process (CLI, crabagent, bench, tests) under a user scope:
+sandcrab process (CLI, sandcrab-agent, bench, tests) under a user scope:
 
 ```sh
 systemd-run --user --scope -q -- sandcrab --backend libkrun run -t base -- 'uname -a'
