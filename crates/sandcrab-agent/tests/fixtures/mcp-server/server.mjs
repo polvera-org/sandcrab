@@ -1,5 +1,5 @@
 // A streamable-HTTP MCP server on the official TypeScript SDK, for the interop tests of
-// crabagent's MCP client (tests/mcp_interop.rs). Test fixture only.
+// sandcrab-agent's MCP client (tests/mcp_interop.rs). Test fixture only.
 //
 //   node server.mjs [--stateless] [--json] [--token T] [--port N] [--unknown-session 404|400]
 //

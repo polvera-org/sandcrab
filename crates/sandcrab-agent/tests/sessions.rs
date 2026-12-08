@@ -1,6 +1,6 @@
 //! The session store and resume. First the engine on a scripted fake model and a fake tool
 //! executor (what is written, what a crash leaves, what a resumed session sends), then the
-//! `crabagent` session on core's fake backend (mounts stored with the session, project
+//! `sandcrab-agent` session on core's fake backend (mounts stored with the session, project
 //! instruction files). No network, no API key, no sandbox.
 
 use std::path::{Path, PathBuf};
@@ -586,7 +586,7 @@ async fn rewrites_of_earlier_messages_rollbacks_and_resets_replay() {
     assert!(llm.systems().iter().all(|s| s == "sys"));
 }
 
-// --- the `crabagent` session on core's fake backend --------------------------------------
+// --- the `sandcrab-agent` session on core's fake backend --------------------------------------
 
 struct Host {
     _dir: tempfile::TempDir,

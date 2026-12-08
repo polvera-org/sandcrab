@@ -1,9 +1,9 @@
-//! Saved settings of the `crabagent` command line: the default backend, provider and model
+//! Saved settings of the `sandcrab-agent` command line: the default backend, provider and model
 //! (`<state root>/agent/settings.json`) and the keys `/login` saved
 //! (`<state root>/agent/credentials.json`, mode 0600).
 //!
 //! Both files are used after the flags and the variables, never before them, and only by
-//! the command line: `crabagent acp` takes everything from its host's environment. Each
+//! the command line: `sandcrab-agent acp` takes everything from its host's environment. Each
 //! file is replaced whole (written next to it, then renamed), so a reader never sees half
 //! of one.
 //!

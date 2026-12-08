@@ -1,13 +1,13 @@
 //! Cancellation and exit paths against a real Docker sandbox (real `crabd`): a cancelled turn
 //! stops the command's whole process tree in the guest within the engine's bound, `bash`
-//! through the process API answers like the `bash` tool, and no exit path of `crabagent`
+//! through the process API answers like the `bash` tool, and no exit path of `sandcrab-agent`
 //! leaves a container behind. Needs Docker, the template image and a musl crabd:
 //!
 //! ```sh
 //! cargo test -p sandcrab-agent --test cancel_e2e -- --ignored --nocapture --test-threads 1
 //! ```
 //!
-//! Env: `SANDCRAB_CRABD` (as in `docker_e2e`), `CRABAGENT_CANCEL_RUNS` (cancels measured
+//! Env: `SANDCRAB_CRABD` (as in `docker_e2e`), `SANDCRAB_AGENT_CANCEL_RUNS` (cancels measured
 //! per series, default 10). The tests compare the set of Docker containers before and
 //! after, so nothing else should create Sandcrab containers on the host meanwhile (run
 //! them one at a time, and under the e2e lock on a shared host).
@@ -210,7 +210,7 @@ fn summary(label: &str, mut times: Vec<Duration>) {
 #[tokio::test]
 #[ignore = "needs Docker, template images and a musl crabd"]
 async fn a_cancelled_turn_stops_the_whole_bash_tree_in_the_sandbox() {
-    let runs: usize = std::env::var("CRABAGENT_CANCEL_RUNS")
+    let runs: usize = std::env::var("SANDCRAB_AGENT_CANCEL_RUNS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(10);
@@ -438,7 +438,7 @@ async fn fake_model(command: &str) -> (String, tokio::task::JoinHandle<()>) {
     (url, server)
 }
 
-/// A running `crabagent` and what is needed to check on it.
+/// A running `sandcrab-agent` and what is needed to check on it.
 struct Agent {
     child: tokio::process::Child,
     state: tempfile::TempDir,
@@ -446,11 +446,11 @@ struct Agent {
 }
 
 impl Agent {
-    /// Start `crabagent` (the REPL without `prompt`) and wait until its sandbox is up.
+    /// Start `sandcrab-agent` (the REPL without `prompt`) and wait until its sandbox is up.
     async fn start(model_url: Option<&str>, prompt: Option<&str>) -> Self {
         let before = containers();
         let state = tempfile::tempdir().unwrap();
-        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_crabagent"));
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_sandcrab-agent"));
         cmd.arg("--state-dir")
             .arg(state.path())
             .arg("--templates-dir")
@@ -476,7 +476,7 @@ impl Agent {
         if let Some(p) = prompt {
             cmd.args(["--prompt", p]);
         }
-        let child = cmd.spawn().expect("start crabagent");
+        let child = cmd.spawn().expect("start sandcrab-agent");
         let me = Self {
             child,
             state,
@@ -506,7 +506,7 @@ impl Agent {
         let asked = Instant::now();
         let status = tokio::time::timeout(DEADLINE, self.child.wait())
             .await
-            .unwrap_or_else(|_| panic!("{what}: crabagent did not exit"))
+            .unwrap_or_else(|_| panic!("{what}: sandcrab-agent did not exit"))
             .unwrap();
         let took = asked.elapsed();
         eprintln!("EXIT-PATH {what}: exited ({status}) after {took:?}");
@@ -538,7 +538,7 @@ const CLOSE_BOUND: Duration = DEFAULT_CLOSE_WAIT;
 
 #[tokio::test]
 #[ignore = "needs Docker, template images and a musl crabd"]
-async fn no_exit_path_of_crabagent_leaves_a_container() {
+async fn no_exit_path_of_the_agent_leaves_a_container() {
     // End of input in the REPL (stdin is a pipe: no terminal).
     let mut agent = Agent::start(None, None).await;
     drop(agent.child.stdin.take());

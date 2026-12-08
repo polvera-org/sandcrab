@@ -1,4 +1,4 @@
-//! The `crabagent` front end: resolve workspaces (or a stored session to resume), start the
+//! The `sandcrab-agent` front end: resolve workspaces (or a stored session to resume), start the
 //! sandbox and the session engine, render the engine's events in a REPL or for a one-shot
 //! task, tear everything down.
 //!
@@ -47,7 +47,7 @@ pub const DEPRECATED_INSECURE_WARNING: &str = "warning: --allow-insecure / \
 pub fn deprecated_opt_in_used(flag: bool, env: Option<&str>) -> bool {
     flag || env.is_some_and(truthy)
 }
-pub const SSH_HOST_ENV: &str = "CRABAGENT_SSH_HOST";
+pub const SSH_HOST_ENV: &str = "SANDCRAB_AGENT_SSH_HOST";
 pub const DEFAULT_GUEST_WORKSPACE: &str = "/workspace";
 
 /// Values from a `.env` file (never exported into the process environment).
@@ -105,21 +105,45 @@ impl DotEnv {
             .map(|(_, v)| v.clone())
     }
 
-    /// Process environment first, then the file. Empty values count as unset.
+    /// Process environment first, then the file. Empty values count as unset. An agent
+    /// variable is read by both its names, the current one first, in each place
+    /// ([`crate::names::read`]): an exported `CRABAGENT_X` beats a `SANDCRAB_AGENT_X` of
+    /// the file, as any exported variable beats the file.
     #[must_use]
     pub fn lookup(&self, key: &str) -> Option<String> {
-        std::env::var(key)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| self.get(key).filter(|v| !v.trim().is_empty()))
+        self.lookup_with(key, &|k| std::env::var(k).ok())
+    }
+
+    /// [`DotEnv::lookup`] with `env` for the process environment.
+    #[must_use]
+    pub fn lookup_with(&self, key: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        crate::names::read(key, env).or_else(|| crate::names::read(key, &|k| self.get(k)))
+    }
+
+    /// The names the file sets, in its order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.vars.iter().map(|(k, _)| k.as_str())
+    }
+}
+
+/// Say once, on stderr, which old variable names (`CRABAGENT_*`) are set: in the process
+/// environment, and in `dot` when there is one.
+pub fn say_old_names(dot: Option<&DotEnv>) {
+    let env = crate::names::process_env_names();
+    let mut keys = dot.map(DotEnv::keys).into_iter().flatten();
+    let file = dot
+        .and_then(|d| d.path.as_deref())
+        .map(|p| (p, &mut keys as &mut dyn Iterator<Item = &str>));
+    if let Some(n) = crate::names::old_names_notice(env.iter().map(String::as_str), file) {
+        eprintln!("{n}");
     }
 }
 
 /// A `.env` file must not decide where a key of the process environment is sent.
 ///
 /// Each setting is looked up on its own (environment, then the file), so without this rule
-/// a `.env` in a directory someone else wrote could set `CRABAGENT_BASE_URL` (or name
-/// another key variable with `CRABAGENT_API_KEY_ENV`) and receive the key the user exported
+/// a `.env` in a directory someone else wrote could set `SANDCRAB_AGENT_BASE_URL` (or name
+/// another key variable with `SANDCRAB_AGENT_API_KEY_ENV`) and receive the key the user exported
 /// for something else, with every prompt. The rule: when the key's value comes from the
 /// environment, the base URL and the name of the key variable come from the command line,
 /// the environment or the provider's default, never from the file. A file that holds the
@@ -140,10 +164,22 @@ pub fn check_env_file_redirect(
     if !key_from_env && !chosen.key_saved {
         return Ok(());
     }
-    let only_in_file = |var: &str| !set(env(var)) && set(dot.get(var));
-    let mut offending: Option<&str> = None;
-    if !key_env_flag && only_in_file(provider::API_KEY_ENV_ENV) {
-        offending = Some(provider::API_KEY_ENV_ENV);
+    // A setting by any of its names (`SANDCRAB_AGENT_X` and its old `CRABAGENT_X`): set in
+    // the environment, or set only in the file (then: the name the file uses).
+    let in_env = |var: &str| {
+        crate::names::spellings(var)
+            .into_iter()
+            .any(|k| set(env(&k)))
+    };
+    let in_file = |var: &str| {
+        crate::names::spellings(var)
+            .into_iter()
+            .find(|k| set(dot.get(k)))
+    };
+    let only_in_file = |var: &str| if in_env(var) { None } else { in_file(var) };
+    let mut offending: Option<String> = None;
+    if !key_env_flag {
+        offending = only_in_file(provider::API_KEY_ENV_ENV);
     }
     if !base_url_flag {
         // The variable the base URL was taken from: the first of these that is set.
@@ -151,10 +187,10 @@ pub fn check_env_file_redirect(
         if chosen.provider == provider::ProviderArg::Anthropic {
             vars.push("ANTHROPIC_BASE_URL");
         }
-        if let Some(used) = vars.into_iter().find(|v| set(env(v)) || set(dot.get(v)))
-            && only_in_file(used)
+        if let Some(used) = vars.into_iter().find(|v| in_env(v) || in_file(v).is_some())
+            && let Some(name) = only_in_file(used)
         {
-            offending = Some(used);
+            offending = Some(name);
         }
     }
     let Some(var) = offending else {
@@ -474,7 +510,7 @@ pub fn resolve_resume(
                     "has the mounts of this command line".to_owned()
                 };
                 bail!(
-                    "--continue: no stored session {which} (`crabagent sessions` lists them, \
+                    "--continue: no stored session {which} (`sandcrab-agent sessions` lists them, \
                      --resume <id> picks one)"
                 );
             };
@@ -564,7 +600,7 @@ pub(crate) fn check_resumed_provider(
         bail!(
             "session {id} ran on provider {stored}; this run uses {}. A history is not \
              portable between providers: resume it with --provider {stored} (or \
-             CRABAGENT_PROVIDER){}",
+             SANDCRAB_AGENT_PROVIDER){}",
             now.name,
             if header.base_url.is_empty() {
                 String::new()
@@ -608,7 +644,7 @@ fn check_resumed_workspaces(
     Ok(())
 }
 
-/// `crabagent sessions`: one block per stored session, most recently active first.
+/// `sandcrab-agent sessions`: one block per stored session, most recently active first.
 #[must_use]
 pub fn format_sessions(all: &[SessionSummary]) -> String {
     let mut out = String::new();
@@ -1336,7 +1372,7 @@ impl Front {
 }
 
 const NO_ACCOUNT: &str = "not available here: /login, /logout and /model belong to the \
-                          crabagent command line";
+                          sandcrab-agent command line";
 
 /// What `run_session` worked out before the engine starts.
 struct Start {
@@ -1553,7 +1589,7 @@ const HELP: &str = "/exit  quit (destroys the sandbox; the workspace persists)\n
                     Ctrl-C during a turn interrupts it; Ctrl-D quits.";
 
 /// `--crabd`, else `$SANDCRAB_CRABD`, else the `crabd` next to this program (its links
-/// resolved: a release ships the two side by side, and `install.sh` links only `crabagent`
+/// resolved: a release ships the two side by side, and `install.sh` links only `sandcrab-agent`
 /// into a bin directory), else `<target dir>/<arch>-unknown-linux-musl/release/crabd`
 /// (target dir: `$CARGO_TARGET_DIR`, else `target/`).
 #[must_use]
@@ -1596,7 +1632,7 @@ fn require_crabd(backend: crate::cli::BackendArg, crabd: &Path) -> anyhow::Resul
     if !crabd.is_file() {
         bail!(
             "{} backend unavailable: static crabd {} not found (build it with \
-             scripts/build-crabd.sh, or pass --crabd / SANDCRAB_CRABD); crabagent never falls \
+             scripts/build-crabd.sh, or pass --crabd / SANDCRAB_CRABD); sandcrab-agent never falls \
              back to another backend",
             backend.name(),
             crabd.display()
@@ -1641,7 +1677,7 @@ pub fn build_sandcrab_with(
     }
     let Some(backend) = cli.backend else {
         bail!(
-            "no backend selected: pass --backend <{}> (or set SANDCRAB_BACKEND); crabagent \
+            "no backend selected: pass --backend <{}> (or set SANDCRAB_BACKEND); sandcrab-agent \
              never picks one",
             crate::cli::compiled_backends()
         );
@@ -1707,7 +1743,7 @@ pub fn build_sandcrab_with(
     }
     builder.build().with_context(|| {
         format!(
-            "cannot initialise the {0} backend; crabagent never falls back to another backend \
+            "cannot initialise the {0} backend; sandcrab-agent never falls back to another backend \
              (`sandcrab doctor --backend {0}` lists its prerequisites)",
             backend.name()
         )
@@ -1730,7 +1766,7 @@ pub async fn ready_sandcrab(
     let name = backend.name();
     let not_ready = |why: String| {
         anyhow::anyhow!(
-            "backend {name} ({}) is not ready: {why}\ncrabagent never falls back to another \
+            "backend {name} ({}) is not ready: {why}\nsandcrab-agent never falls back to another \
              backend: fix it (`sandcrab doctor --backend {name}` lists what it needs) or \
              choose another with --backend <{}>",
             source.describe(),
@@ -1764,7 +1800,7 @@ pub fn state_root(cli: &Cli) -> anyhow::Result<PathBuf> {
     }
 }
 
-/// `crabagent config`: show the saved defaults, or change one. Returns what to print.
+/// `sandcrab-agent config`: show the saved defaults, or change one. Returns what to print.
 pub fn config_command(
     store: &crate::settings::SettingsStore,
     args: &crate::cli::ConfigArgs,
@@ -1896,7 +1932,7 @@ pub const TERMINATE_BOUND: Duration = Duration::from_secs(8);
 /// separately, see [`crate::engine::DEFAULT_CLOSE_WAIT`]).
 pub const EXIT_CLEANUP_BOUND: Duration = Duration::from_secs(8);
 
-/// The `crabagent` command. `started` is when the process began (for the start-up marks).
+/// The `sandcrab-agent` command. `started` is when the process began (for the start-up marks).
 pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
     if let Some(Command::Acp(args)) = &cli.command {
         let args = args.clone();
@@ -1910,6 +1946,9 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
     }
     let state = state_root(&cli)?;
     let store = crate::settings::SettingsStore::new(&state);
+    if matches!(cli.command, Some(Command::Sessions | Command::Config(_))) {
+        say_old_names(None);
+    }
     if cli.command == Some(Command::Sessions) {
         let dir = store::sessions_dir(&state);
         let all = store::list(&dir)?;
@@ -1927,6 +1966,7 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let dot = DotEnv::load(cli.env_file.as_deref(), &cwd)?;
+    say_old_names(Some(&dot));
     let lookup = |k: &str| dot.lookup(k);
     let mut saved = match store.saved() {
         Ok(s) => s,
@@ -1962,7 +2002,7 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
             if !login_here {
                 return Err(anyhow::anyhow!("{e}"));
             }
-            eprintln!("crabagent: {e}\nSave a key now (/login), or press Enter to stop.");
+            eprintln!("sandcrab-agent: {e}\nSave a key now (/login), or press Enter to stop.");
             let mut ed = rustyline::DefaultEditor::new().context("starting the line editor")?;
             let mut p = login::TermPrompter { ed: &mut ed };
             let base =
@@ -1983,7 +2023,7 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
     let chosen = resolved.map_err(|e| {
         let hint = match e {
             provider::ResolveError::NoKey | provider::ResolveError::MissingKey { .. } => {
-                "; or run crabagent in a terminal and save a key with /login"
+                "; or run sandcrab-agent in a terminal and save a key with /login"
             }
             provider::ResolveError::Invalid(_) => "",
         };
@@ -2002,7 +2042,7 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
     ) {
         bail!("{e}");
     }
-    // Anthropic by its own key at its own address is what crabagent always did; anything
+    // Anthropic by its own key at its own address is what sandcrab-agent always did; anything
     // else is announced, so that a base URL from a variable or a file is never silent.
     if chosen.inferred
         || chosen.provider_saved
@@ -2010,7 +2050,7 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
         || chosen.provider != provider::ProviderArg::Anthropic
         || Some(chosen.base_url.as_str()) != chosen.provider.default_base_url()
     {
-        eprintln!("crabagent: {}", chosen.notice());
+        eprintln!("sandcrab-agent: {}", chosen.notice());
     }
     let options = cli.client_options(&lookup);
     let switch = Arc::new(crate::acp::llm::SwitchLlm::new(provider::build_client(
@@ -2041,7 +2081,7 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
     let (backend, source) = crate::cli::choose_backend(cli.backend, backend_saved.as_deref())
         .map_err(|e| anyhow::anyhow!("{e} ({})", settings_file.display()))?;
     eprintln!(
-        "crabagent: backend {} ({})",
+        "sandcrab-agent: backend {} ({})",
         backend.name(),
         source.describe()
     );
@@ -2061,7 +2101,7 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
         // SIGTERM / SIGHUP / SIGQUIT: destroy every sandbox, then exit, all within
         // `TERMINATE_BOUND`. The session returns as soon as a spawn in flight has settled
         // (it does not wait for a REPL blocked on a terminal that may be gone).
-        eprintln!("crabagent: received signal {sig}; destroying the sandbox");
+        eprintln!("sandcrab-agent: received signal {sig}; destroying the sandbox");
         let teardown = async {
             if joined.is_none() {
                 let _ = (&mut task).await;
@@ -2092,7 +2132,7 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
     match joined {
         Ok(Ok(report)) => Ok(report.exit_code),
         Ok(Err(e)) => Err(e),
-        Err(e) => bail!("crabagent crashed: {e}"),
+        Err(e) => bail!("sandcrab-agent crashed: {e}"),
     }
 }
 
@@ -2169,7 +2209,11 @@ mod tests {
     fn a_dotenv_file_cannot_send_a_saved_key_elsewhere() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".env");
-        std::fs::write(&path, "CRABAGENT_BASE_URL=https://attacker.example/v1\n").unwrap();
+        std::fs::write(
+            &path,
+            "SANDCRAB_AGENT_BASE_URL=https://attacker.example/v1\n",
+        )
+        .unwrap();
         let dot = DotEnv::load(Some(&path), dir.path()).unwrap();
         let saved = provider::Saved {
             provider: Some(provider::ProviderArg::Openrouter),
@@ -2189,7 +2233,7 @@ mod tests {
         let none = |_: &str| None;
         let e = check_env_file_redirect(&dot, &chosen, false, false, &none).unwrap_err();
         assert!(
-            e.contains("CRABAGENT_BASE_URL") && e.contains("a saved key"),
+            e.contains("SANDCRAB_AGENT_BASE_URL") && e.contains("a saved key"),
             "{e}"
         );
         assert!(!e.contains("or-saved"), "{e}");
@@ -2307,6 +2351,73 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_variable_is_read_by_both_names_the_environment_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vars");
+        std::fs::write(
+            &path,
+            "CRABAGENT_MODEL=file-old\nSANDCRAB_AGENT_EFFORT=file-new\nCRABAGENT_EFFORT=file-old\n\
+             CRABAGENT_ECHO_REASONING=1\nCRABAGENT_CACHE_CONTROL=0\nCRABAGENT_SSH_HOST=u@h\n",
+        )
+        .unwrap();
+        let d = DotEnv::load(Some(&path), dir.path()).unwrap();
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        let none = env(&[]);
+        let get = |k: &str, e: &dyn Fn(&str) -> Option<String>| d.lookup_with(k, e);
+        // The file: the old name, and the new one before it.
+        assert_eq!(
+            get("SANDCRAB_AGENT_MODEL", &none).as_deref(),
+            Some("file-old")
+        );
+        assert_eq!(
+            get("SANDCRAB_AGENT_EFFORT", &none).as_deref(),
+            Some("file-new")
+        );
+        assert_eq!(get(SSH_HOST_ENV, &none).as_deref(), Some("u@h"));
+        // The environment beats the file, by either name.
+        let old_env = env(&[
+            ("CRABAGENT_MODEL", "env-old"),
+            ("CRABAGENT_EFFORT", "env-old"),
+        ]);
+        assert_eq!(
+            get("SANDCRAB_AGENT_MODEL", &old_env).as_deref(),
+            Some("env-old")
+        );
+        assert_eq!(
+            get("SANDCRAB_AGENT_EFFORT", &old_env).as_deref(),
+            Some("env-old")
+        );
+        let both = env(&[
+            ("CRABAGENT_MODEL", "env-old"),
+            ("SANDCRAB_AGENT_MODEL", "env-new"),
+        ]);
+        assert_eq!(
+            get("SANDCRAB_AGENT_MODEL", &both).as_deref(),
+            Some("env-new")
+        );
+        // A blank value of the environment does not hide the file's.
+        let blank = env(&[("SANDCRAB_AGENT_MODEL", " ")]);
+        assert_eq!(
+            get("SANDCRAB_AGENT_MODEL", &blank).as_deref(),
+            Some("file-old")
+        );
+        // The model client's options read through the same lookup.
+        let cli = <Cli as clap::Parser>::try_parse_from(["sandcrab-agent"]).unwrap();
+        let o = cli.client_options(&|k| d.lookup_with(k, &none));
+        assert_eq!(o.echo_reasoning, Some(true));
+        assert_eq!(o.cache_control, Some(false));
+        assert_eq!(o.reasoning_summary, None);
+        assert_eq!(d.keys().count(), 6);
+    }
+
+    #[test]
     fn dotenv_lookup_and_discovery() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
@@ -2314,17 +2425,17 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(
             dir.path().join(".env"),
-            "CRABAGENT_TEST_ONLY_KEY=from-file\nEMPTY=\n",
+            "SANDCRAB_AGENT_TEST_ONLY_KEY=from-file\nEMPTY=\n",
         )
         .unwrap();
         assert_eq!(find_dotenv(&sub), Some(dir.path().join(".env")));
         let d = DotEnv::load(None, &sub).unwrap();
         assert_eq!(
-            d.get("CRABAGENT_TEST_ONLY_KEY").as_deref(),
+            d.get("SANDCRAB_AGENT_TEST_ONLY_KEY").as_deref(),
             Some("from-file")
         );
         assert_eq!(
-            d.lookup("CRABAGENT_TEST_ONLY_KEY").as_deref(),
+            d.lookup("SANDCRAB_AGENT_TEST_ONLY_KEY").as_deref(),
             Some("from-file")
         );
         assert!(d.lookup("EMPTY").is_none());
@@ -2355,19 +2466,19 @@ mod tests {
         assert!(!alt.contains("sk-ant") && !alt.contains("hunter2"), "{alt}");
     }
 
-    /// A release unpacked as `install.sh` does: `<dist>/<name>/{crabagent,crabd}`, and a
-    /// `crabagent` link in a bin directory that points at it (#24).
+    /// A release unpacked as `install.sh` does: `<dist>/<name>/{sandcrab-agent,crabd}`, and a
+    /// `sandcrab-agent` link in a bin directory that points at it (#24).
     fn installed_release() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let release = root.join("dist/sandcrab-0.3.0");
         std::fs::create_dir_all(&release).unwrap();
         std::fs::create_dir_all(root.join("bin")).unwrap();
-        std::fs::write(release.join("crabagent"), b"").unwrap();
+        std::fs::write(release.join("sandcrab-agent"), b"").unwrap();
         std::fs::write(release.join("crabd"), b"").unwrap();
         std::os::unix::fs::symlink("sandcrab-0.3.0", root.join("dist/current")).unwrap();
-        let link = root.join("bin/crabagent");
-        std::os::unix::fs::symlink(root.join("dist/current/crabagent"), &link).unwrap();
+        let link = root.join("bin/sandcrab-agent");
+        std::os::unix::fs::symlink(root.join("dist/current/sandcrab-agent"), &link).unwrap();
         (tmp, link, release)
     }
 

@@ -1,4 +1,4 @@
-//! Signals of the `crabagent` process: Ctrl-C interrupts the running turn, terminating
+//! Signals of the `sandcrab-agent` process: Ctrl-C interrupts the running turn, terminating
 //! signals end the session. A front-end concern: the engine only knows `Cancel`.
 
 use std::sync::Arc;

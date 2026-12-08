@@ -307,10 +307,10 @@ pub enum StoreError {
         line: usize,
         message: String,
     },
-    #[error("session journal {} is in use by another crabagent", path.display())]
+    #[error("session journal {} is in use by another sandcrab-agent", path.display())]
     Locked { path: PathBuf },
     #[error(
-        "session journal {} was written by another crabagent while it was being resumed; try again",
+        "session journal {} was written by another sandcrab-agent while it was being resumed; try again",
         path.display()
     )]
     Changed { path: PathBuf },
@@ -472,7 +472,7 @@ impl SessionWriter {
     }
 
     /// Lock the journal, then read it: what is returned is what the file holds while no
-    /// other `crabagent` can write it. Only an incomplete last line (a write cut by a crash)
+    /// other `sandcrab-agent` can write it. Only an incomplete last line (a write cut by a crash)
     /// is removed. A complete last line that does not parse is not a torn write (a record is
     /// one write that ends with its newline): it is a record of a newer version, or damage,
     /// and the session is refused rather than cut.
@@ -496,7 +496,7 @@ impl SessionWriter {
                     path: path.to_owned(),
                     line: loaded.records + 1,
                     message: "the last record is complete but not understood (written by a \
-                              newer crabagent, or damaged); the session is not continued, so \
+                              newer sandcrab-agent, or damaged); the session is not continued, so \
                               that nothing is cut off"
                         .into(),
                 });

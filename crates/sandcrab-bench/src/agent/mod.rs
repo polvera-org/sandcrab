@@ -1,6 +1,7 @@
-//! `sandcrab-bench agent`: context and resource baselines of `crabagent` (issue #21).
+//! `sandcrab-bench agent`: context and resource baselines of `sandcrab-agent` (issue #21;
+//! named `crabagent` before 0.4.0).
 //!
-//! The agent under test is the real binary, run as `crabagent acp --host-sandbox` (tools in
+//! The agent under test is the real binary, run as `sandcrab-agent acp --host-sandbox` (tools in
 //! its own process: no backend, the same on Linux and macOS), against a fake Anthropic model
 //! and a fake MCP server on loopback. Tokens are counted locally ([`tokens::TOKENIZER`]); no
 //! provider is called and nothing is spent. See `docs/bench/agent-baseline.md`.
@@ -38,10 +39,10 @@ pub const SCHEMA: &str = "sandcrab-bench.agent/1";
 
 #[derive(Debug, Args)]
 pub struct AgentArgs {
-    /// The crabagent binary to measure (default: <target dir>/release/crabagent, target dir
-    /// $CARGO_TARGET_DIR or target/).
-    #[arg(long, env = "SANDCRAB_BENCH_CRABAGENT")]
-    crabagent: Option<PathBuf>,
+    /// The agent binary to measure (default: <target dir>/release/sandcrab-agent, target dir
+    /// $CARGO_TARGET_DIR or target/). Any release's works, a 0.3.x `crabagent` too.
+    #[arg(long, alias = "crabagent", env = "SANDCRAB_BENCH_AGENT")]
+    agent: Option<PathBuf>,
     /// Fake MCP tool counts to measure the fixed prefix with.
     #[arg(long, value_delimiter = ',', default_value = "0,20,100")]
     mcp_tools: Vec<usize>,
@@ -75,7 +76,9 @@ pub struct AgentResults {
     #[serde(skip)]
     pub started_at_compact: String,
     pub host: Host,
-    pub crabagent: Binary,
+    /// The key of schema `/1`, kept: results stay comparable across the rename (#23).
+    #[serde(rename = "crabagent")]
+    pub agent: Binary,
     pub tokenizer: &'static str,
     /// The model named in the agent's requests (its default; the fake model answers any).
     pub model: String,
@@ -188,29 +191,25 @@ pub struct Timing {
 
 #[derive(Debug, Serialize)]
 pub struct Start {
-    /// `crabagent --version`, start to exit.
+    /// `<agent> --version`, start to exit.
     pub version: Timing,
-    /// `crabagent acp --host-sandbox`, start to the `initialize` answer.
+    /// `<agent> acp --host-sandbox`, start to the `initialize` answer.
     pub initialize: Timing,
     /// Start to the `session/new` answer (no MCP server).
     pub session_ready: Timing,
 }
 
-/// `<target dir>/release/crabagent`.
+/// `<target dir>/release/sandcrab-agent`.
 fn default_bin() -> PathBuf {
     let target =
         std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| PathBuf::from("target"), PathBuf::from);
-    target.join("release").join("crabagent")
+    target.join("release").join("sandcrab-agent")
 }
 
 pub fn run(a: AgentArgs) -> anyhow::Result<()> {
-    let bin = a.crabagent.clone().unwrap_or_else(default_bin);
-    let bin = std::fs::canonicalize(&bin).with_context(|| {
-        format!(
-            "crabagent binary {} (build it, or pass --crabagent)",
-            bin.display()
-        )
-    })?;
+    let bin = a.agent.clone().unwrap_or_else(default_bin);
+    let bin = std::fs::canonicalize(&bin)
+        .with_context(|| format!("agent binary {} (build it, or pass --agent)", bin.display()))?;
     // A fixed name, not a random one: the session directory's path is in the system prompt
     // and in tool output, so a random name would move the token counts between runs.
     let root = a
@@ -248,7 +247,7 @@ fn measure(a: &AgentArgs, bin: &Path, root: &Path) -> anyhow::Result<AgentResult
     let settle = Duration::from_millis(a.settle_ms);
 
     eprintln!("agent bench: {}", bin.display());
-    let crabagent = binary(bin)?;
+    let agent_bin = binary(bin)?;
     let mut prefix = Vec::new();
     let (mut builtin_tools, mut mcp_tool_mean, mut model_name) = (Vec::new(), None, String::new());
     {
@@ -335,7 +334,7 @@ fn measure(a: &AgentArgs, bin: &Path, root: &Path) -> anyhow::Result<AgentResult
             arch: std::env::consts::ARCH,
             cpus: std::thread::available_parallelism().map_or(0, usize::from),
         },
-        crabagent,
+        agent: agent_bin,
         tokenizer: tokens::TOKENIZER,
         model: model_name,
         config: Config {
@@ -501,7 +500,7 @@ fn measure_start(bin: &Path, root: &Path, runs: usize) -> anyhow::Result<Start> 
         let out = Command::new(bin).arg("--version").output()?;
         let v = t.elapsed();
         if !out.status.success() {
-            bail!("crabagent --version failed");
+            bail!("{} --version failed", bin.display());
         }
         let t = Instant::now();
         let mut agent = Agent::spawn(acp::command(bin, &place, &model.url))?;
@@ -537,10 +536,10 @@ pub fn render(r: &AgentResults) -> String {
     let mut s = String::new();
     let _ = writeln!(
         s,
-        "crabagent {} ({}, {}), host {} ({} {}, {} CPUs), model `{}`\ntokens: {}\n",
-        r.crabagent.version,
-        kib(r.crabagent.bytes),
-        &r.crabagent.sha256[..12],
+        "{} ({}, {}), host {} ({} {}, {} CPUs), model `{}`\ntokens: {}\n",
+        r.agent.version,
+        kib(r.agent.bytes),
+        &r.agent.sha256[..12],
         r.host.label,
         r.host.os,
         r.host.arch,
@@ -622,8 +621,8 @@ pub fn render(r: &AgentResults) -> String {
         t(&r.start.version),
         t(&r.start.initialize),
         t(&r.start.session_ready),
-        r.crabagent.bytes,
-        mib_k(r.crabagent.bytes / 1024)
+        r.agent.bytes,
+        mib_k(r.agent.bytes / 1024)
     );
     s
 }
@@ -632,15 +631,15 @@ pub fn render(r: &AgentResults) -> String {
 mod tests {
     use super::*;
 
-    /// The whole bench against a real binary: `SANDCRAB_BENCH_CRABAGENT=<crabagent> cargo
-    /// test -p sandcrab-bench -- --ignored measures_a_real_crabagent`.
+    /// The whole bench against a real binary: `SANDCRAB_BENCH_AGENT=<binary> cargo test
+    /// -p sandcrab-bench -- --ignored measures_a_real_agent`.
     #[test]
-    #[ignore = "needs a crabagent binary in SANDCRAB_BENCH_CRABAGENT"]
-    fn measures_a_real_crabagent() {
-        let bin = PathBuf::from(std::env::var_os("SANDCRAB_BENCH_CRABAGENT").unwrap());
+    #[ignore = "needs an agent binary in SANDCRAB_BENCH_AGENT"]
+    fn measures_a_real_agent() {
+        let bin = PathBuf::from(std::env::var_os("SANDCRAB_BENCH_AGENT").unwrap());
         let tmp = tempfile::tempdir().unwrap();
         let a = AgentArgs {
-            crabagent: Some(bin.clone()),
+            agent: Some(bin.clone()),
             mcp_tools: vec![0, 20],
             long_turns: 50,
             start_runs: 2,

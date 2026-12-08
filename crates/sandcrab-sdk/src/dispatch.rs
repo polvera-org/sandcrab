@@ -1,6 +1,6 @@
 //! LLM tool-use bridge: `(tool name, JSON input)` → protocol call → JSON.
 //!
-//! Used by the `crabagent` harness and future adapters (pi-coding-agent, MCP). Tool names
+//! Used by the `sandcrab-agent` harness and future adapters (pi-coding-agent, MCP). Tool names
 //! are exactly the names in [`sandcrab_protocol::tool_definitions`].
 
 use sandcrab_core::SandboxError;

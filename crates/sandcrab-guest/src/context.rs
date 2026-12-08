@@ -70,7 +70,7 @@ pub struct ToolContext {
     /// `process.open` programs and their supervisors (owned by `supervise`).
     pub supervisors: ProcessTable,
     /// Variables of this process's environment that `bash` and `process_start` children do
-    /// not inherit (a call's own `env` can still set them). Empty in `crabd`; `crabagent acp
+    /// not inherit (a call's own `env` can still set them). Empty in `crabd`; `sandcrab-agent acp
     /// --host-sandbox` puts its model keys here.
     pub env_remove: Vec<String>,
 }

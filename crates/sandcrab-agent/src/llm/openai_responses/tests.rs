@@ -493,7 +493,7 @@ async fn http_errors_map_to_actionable_errors() {
     assert!(e.is_request_rejection());
     assert!(
         e.to_string().contains(
-            "rejected the request field `reasoning.summary`: set CRABAGENT_REASONING_SUMMARY=0"
+            "rejected the request field `reasoning.summary`: set SANDCRAB_AGENT_REASONING_SUMMARY=0"
         ),
         "{e}"
     );
@@ -560,7 +560,7 @@ fn codex_client(base_url: &str, auth: CodexAuth) -> OpenAiResponsesClient {
     cfg.provider = "codex".into();
     cfg.token = Some(Arc::new(auth));
     cfg.instructions = Instructions::DeveloperMessage;
-    cfg.extra_headers = vec![("originator".into(), "crabagent".into())];
+    cfg.extra_headers = vec![("originator".into(), "sandcrab-agent".into())];
     OpenAiResponsesClient::new(cfg).unwrap()
 }
 
@@ -605,7 +605,7 @@ async fn an_expired_sign_in_is_refreshed_before_the_request() {
         head.contains(&format!("{ACCOUNT_HEADER}: acct-fixture-1")),
         "{head}"
     );
-    assert!(head.contains("originator: crabagent"), "{head}");
+    assert!(head.contains("originator: sandcrab-agent"), "{head}");
     // The system prompt travels as a developer message on this endpoint.
     assert!(body.get("instructions").is_none());
     assert_eq!(body["input"][0]["role"], "developer");

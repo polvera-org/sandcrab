@@ -29,7 +29,7 @@ pub struct PromptContext {
     /// Package/browser cache dir inside a Sandcrab-managed workspace, if one was set up
     /// (never inside a host directory).
     pub cache_dir: Option<String>,
-    /// `crabagent acp --host-sandbox`: the tools run in the agent's own process, in an
+    /// `sandcrab-agent acp --host-sandbox`: the tools run in the agent's own process, in an
     /// environment the caller isolates, not in a Sandcrab sandbox. `template` and the
     /// sandbox's promises (ephemeral `$HOME`, `noexec` `/tmp`, the template's browser) do
     /// not apply.
@@ -41,7 +41,7 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
     let mut s = String::new();
     if ctx.host_sandbox {
         s.push_str(
-            "You are crabagent, a coding agent. You act only through the tools listed below. \
+            "You are sandcrab-agent, a coding agent. You act only through the tools listed below. \
              They run directly in the environment of the program that started you, which \
              isolates and controls it; there is no separate sandbox in between, so what you \
              change in the directories below is changed for real.\n",
@@ -49,7 +49,7 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
     } else {
         let _ = writeln!(
             s,
-            "You are crabagent, a coding agent working inside an isolated Linux sandbox \
+            "You are sandcrab-agent, a coding agent working inside an isolated Linux sandbox \
              (Sandcrab template `{}`). You act only through the tools listed below; every tool \
              runs inside the sandbox, never on the user's machine.",
             ctx.template
