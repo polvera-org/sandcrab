@@ -498,11 +498,23 @@ mod tests {
     fn fresh_files_are_settled_before_stamping() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("img");
-        write(&p, b"x");
-        let t0 = std::time::Instant::now();
+        // Every time is measured from the file's own ctime, never from a timer started after
+        // the write: scheduler latency must not decide the result. The test only proves the
+        // wait when the file is still fresh as record starts (its ctime less than RACY_MARGIN
+        // old); a runner that stalls past the margin gets a fresh write.
+        let fresh = (0..10).any(|_| {
+            write(&p, b"x");
+            let ctime = FileStamp::of(&std::fs::metadata(&p).unwrap())
+                .ctime()
+                .unwrap();
+            ctime + RACY_MARGIN > SystemTime::now()
+        });
+        assert!(
+            fresh,
+            "every write was RACY_MARGIN old before it could be recorded"
+        );
         let (_, stamp) = record(&p).unwrap();
-        // The file was written just now: record waited until its ctime was RACY_MARGIN old.
-        assert!(t0.elapsed() + Duration::from_millis(15) >= RACY_MARGIN);
+        // record returns only once the stamp's ctime is RACY_MARGIN in the past.
         assert!(stamp.ctime().unwrap() + RACY_MARGIN <= SystemTime::now());
     }
 
