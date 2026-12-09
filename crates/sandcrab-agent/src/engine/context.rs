@@ -18,7 +18,9 @@ pub const DEFAULT_WINDOW: u64 = 128_000;
 /// Tokens of the window left free for the model's answer.
 pub const DEFAULT_RESERVE_OUTPUT: u64 = 20_000;
 /// Compact when the conversation takes this share of the window (after the reserve).
-pub const DEFAULT_COMPACT_AT_PCT: u8 = 80;
+/// Lower than the room tool results are sized to ([`ContextConfig::result_cap`]), so a
+/// conversation reaches it with results still well above the floor.
+pub const DEFAULT_COMPACT_AT_PCT: u8 = 70;
 /// How much of the compaction threshold the messages kept verbatim may take.
 pub const DEFAULT_KEEP_RECENT_PCT: u8 = 25;
 /// The most bytes one tool result may put into the conversation.
@@ -123,16 +125,16 @@ impl ContextConfig {
     }
 
     /// The most bytes each of `calls` tool results of one response may take when the
-    /// conversation already takes `used` tokens: together a tenth of the room left before
-    /// compaction (before the usable window when that is off), shared evenly, never more
-    /// than the configured cap and never less than [`MIN_RESULT_BYTES`]. So a late call
-    /// cannot dump a large result right before the conversation is compacted.
+    /// conversation already takes `used` tokens: together a twelfth of the room left in
+    /// the usable window, shared evenly, never more than the configured cap and never less
+    /// than [`MIN_RESULT_BYTES`]. So a late call cannot fill the window.
+    ///
+    /// The room is measured to the usable window, not to the compaction threshold: sized to
+    /// the threshold, results shrink towards the floor as the conversation nears it, it
+    /// creeps up without reaching it, and every later request resends that long history.
     #[must_use]
     pub fn result_cap(&self, window: u64, used: u64, calls: usize) -> usize {
-        let ceiling = self
-            .compact_at(window)
-            .unwrap_or_else(|| self.usable(window));
-        let remaining = ceiling.saturating_sub(used);
+        let remaining = self.usable(window).saturating_sub(used);
         let round = usize::try_from(
             (remaining / RESULT_REMAINING_DIVISOR).saturating_mul(RESULT_BYTES_PER_TOKEN),
         )
@@ -150,7 +152,7 @@ pub const MIN_RESULT_BYTES: usize = 2 * 1024;
 /// `docs/bench/agent-baseline.md`). [`BYTES_PER_TOKEN`] stays the meter's figure.
 const RESULT_BYTES_PER_TOKEN: u64 = 2;
 /// One round of tool results may take this fraction (1/n) of the room left.
-const RESULT_REMAINING_DIVISOR: u64 = 10;
+const RESULT_REMAINING_DIVISOR: u64 = 12;
 
 /// How full the context window is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -439,13 +441,13 @@ mod tests {
             ..ContextConfig::default()
         };
         assert_eq!(c.window_for("claude-sonnet-5-5"), 32_000);
-        // 80% of the window less the reserve (which takes at most half of a small
+        // 70% of the window less the reserve (which takes at most half of a small
         // window); a quarter of that is kept verbatim.
-        assert_eq!(c.compact_at(32_000), Some(12_800));
-        assert_eq!(c.keep_tokens(32_000), 3_200);
+        assert_eq!(c.compact_at(32_000), Some(11_200));
+        assert_eq!(c.keep_tokens(32_000), 2_800);
         let d = ContextConfig::default();
-        assert_eq!(d.compact_at(200_000), Some(144_000));
-        assert_eq!(d.keep_tokens(200_000), 36_000);
+        assert_eq!(d.compact_at(200_000), Some(126_000));
+        assert_eq!(d.keep_tokens(200_000), 31_500);
         let off = ContextConfig {
             compact_at_pct: 0,
             ..ContextConfig::default()
@@ -454,14 +456,14 @@ mod tests {
     }
 
     #[test]
-    fn a_result_may_take_a_tenth_of_the_room_left_before_compaction() {
-        // 200k window: compaction at 144k tokens. A round may take a tenth of what is
-        // left, at 2 bytes a token.
+    fn a_result_may_take_a_twelfth_of_the_room_left_in_the_window() {
+        // 200k window: 180k usable after the reserve. A round may take a twelfth of what
+        // is left, at 2 bytes a token.
         let d = ContextConfig::default();
-        assert_eq!(d.result_cap(200_000, 3_000, 1), 28_200);
-        assert_eq!(d.result_cap(200_000, 20_000, 1), 24_800);
-        assert_eq!(d.result_cap(200_000, 100_000, 1), 8_800);
-        // Past the threshold nothing is left: the floor.
+        assert_eq!(d.result_cap(200_000, 3_000, 1), 29_500);
+        assert_eq!(d.result_cap(200_000, 20_000, 1), 26_666);
+        assert_eq!(d.result_cap(200_000, 100_000, 1), 13_332);
+        // Past the usable window nothing is left: the floor.
         assert_eq!(d.result_cap(200_000, 180_000, 1), MIN_RESULT_BYTES);
         assert_eq!(d.result_cap(200_000, 500_000, 1), MIN_RESULT_BYTES);
         // Strictly tighter as the window fills.
@@ -471,18 +473,21 @@ mod tests {
             .collect();
         assert!(caps.windows(2).all(|w| w[0] > w[1]), "{caps:?}");
 
-        // Without automatic compaction the room ends at the usable window (180k).
+        // The room does not depend on automatic compaction being on.
         let off = ContextConfig {
             compact_at_pct: 0,
             ..ContextConfig::default()
         };
-        assert_eq!(off.result_cap(200_000, 20_000, 1), 32_000);
-        assert_eq!(off.result_cap(200_000, 100_000, 1), 16_000);
-        assert_eq!(off.result_cap(200_000, 180_000, 1), MIN_RESULT_BYTES);
+        for used in [20_000, 100_000, 180_000] {
+            assert_eq!(
+                off.result_cap(200_000, used, 1),
+                d.result_cap(200_000, used, 1)
+            );
+        }
 
         // Parallel calls share the round, never below the floor.
-        assert_eq!(d.result_cap(200_000, 20_000, 4), 6_200);
-        assert_eq!(d.result_cap(200_000, 20_000, 0), 24_800);
+        assert_eq!(d.result_cap(200_000, 20_000, 4), 6_666);
+        assert_eq!(d.result_cap(200_000, 20_000, 0), 26_666);
         assert_eq!(d.result_cap(200_000, 20_000, 100), MIN_RESULT_BYTES);
 
         // The configured cap stays the ceiling, also for a huge window.
@@ -497,7 +502,21 @@ mod tests {
         };
         assert_eq!(small.result_cap(200_000, 3_000, 1), 8_000);
         assert_eq!(small.result_cap(200_000, 100_000, 1), 8_000);
-        assert_eq!(small.result_cap(200_000, 120_000, 1), 4_800);
+        assert_eq!(small.result_cap(200_000, 140_000, 1), 6_666);
+    }
+
+    /// Caps sized to the room before the threshold shrink towards the floor as the
+    /// conversation nears it, so it creeps up and is never compacted: on the agent bench's
+    /// 50-prompt session that sent 16% more tokens than no such caps. Measured to the usable
+    /// window, a result at the threshold is still a real share, and the threshold is reached.
+    #[test]
+    fn a_result_at_the_compaction_threshold_is_not_cut_to_the_floor() {
+        let d = ContextConfig::default();
+        for window in [128_000, 200_000, 272_000] {
+            let at = d.compact_at(window).unwrap();
+            let cap = d.result_cap(window, at, 1);
+            assert!(cap >= 4 * 1024, "{window}: {cap}");
+        }
     }
 
     #[test]

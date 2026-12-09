@@ -162,6 +162,7 @@ async fn a_conversation_near_the_window_is_compacted_and_resumes_compacted() {
     // A window of 10k tokens, 2k of it for the answer: compaction at 80% of 8k = 6.4k.
     cfg.context.window = Some(10_000);
     cfg.context.reserve_output = 2_000;
+    cfg.context.compact_at_pct = 80;
     assert_eq!(cfg.context.compact_at(10_000), Some(6_400));
     // Results are cut to 2 KiB in a window this small: with 5% of the threshold (320
     // tokens) kept verbatim, not even the last result is, and all of it is summarised.
@@ -440,10 +441,10 @@ async fn a_huge_tool_result_is_cut_with_a_marker() {
     }));
     let mut cfg = EngineConfig::new(llm.clone(), exec, "sys", Vec::new());
     cfg.context.window = Some(200_000);
-    // The provider counted 120 tokens for the request and its answer: a tenth of the
-    // room left before compaction (144k), at 2 bytes a token.
+    // The provider counted 120 tokens for the request and its answer: a twelfth of the
+    // room left in the usable window (180k), at 2 bytes a token.
     let cap = cfg.context.result_cap(200_000, 120, 1);
-    assert_eq!(cap, 28_776);
+    assert_eq!(cap, 29_980);
     let mut r = Rig::start(cfg);
     assert_eq!(r.turn("search").await, TurnOutcome::Done);
     let result = llm.requests()[1][2]["content"][0]["content"]
@@ -475,7 +476,7 @@ async fn a_huge_tool_result_is_cut_with_a_marker() {
 }
 
 /// The same large output takes less of a fuller conversation: the cap is a share of the
-/// room left before compaction, not of the whole window. The marker names the tool's own
+/// room left in the window, not of the whole window. The marker names the tool's own
 /// way to ask for less.
 #[tokio::test]
 async fn a_tool_result_is_cut_tighter_the_fuller_the_context() {
@@ -509,11 +510,15 @@ async fn a_tool_result_is_cut_tighter_the_fuller_the_context() {
     let early = read_after(20_000).await;
     let late = read_after(100_000).await;
     assert!(
-        early.len() <= 24_800 && early.len() > 23_000,
+        early.len() <= 26_700 && early.len() > 25_000,
         "{}",
         early.len()
     );
-    assert!(late.len() <= 8_800 && late.len() > 7_500, "{}", late.len());
+    assert!(
+        late.len() <= 13_400 && late.len() > 12_000,
+        "{}",
+        late.len()
+    );
     for result in [&early, &late] {
         let body: Value = serde_json::from_str(result).unwrap();
         let text = body["content"].as_str().unwrap();
@@ -698,6 +703,8 @@ async fn a_mid_turn_compaction_tells_the_model_to_go_on_and_a_turn_boundary_one_
     let mut cfg = EngineConfig::new(llm.clone(), exec.clone(), "sys", Vec::new());
     cfg.context.window = Some(10_000);
     cfg.context.reserve_output = 2_000;
+    // Compaction at 80% of 8k = 6.4k, which the provider's counts below are set around.
+    cfg.context.compact_at_pct = 80;
     // Results are cut to 2 KiB in a window this small: 15% of the threshold (960 tokens)
     // keeps one round verbatim, not two.
     cfg.context.keep_recent_pct = 15;
