@@ -210,8 +210,9 @@ impl Session {
         let Some(store) = &mut self.store else {
             return;
         };
-        if let Err(e) = store.append(record) {
-            self.store_failed(&e);
+        match store.append(record) {
+            Ok(()) => self.out.journal_started(),
+            Err(e) => self.store_failed(&e),
         }
     }
 
@@ -258,6 +259,7 @@ impl Session {
                 }
                 self.store = Some(store);
                 self.history.mark_stored();
+                self.out.journal_started();
             }
             Err(e) => self.store_failed(&e),
         }
@@ -305,6 +307,7 @@ impl Session {
             Ok(()) => {
                 self.store = Some(store);
                 self.history.mark_stored();
+                self.out.journal_started();
             }
             Err(e) => self.store_failed(&e),
         }

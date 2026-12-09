@@ -37,9 +37,9 @@
 //! The session's events ([`crate::engine::Event`]) are kept beside the journal, in
 //! `<id>.events` (`0600`): one JSON line per event, in `seq` order, a resumed session's
 //! continuing the numbers. Apart from the journal, so that resuming and listing never read
-//! the stream of text deltas. The file appears with the first turn, is written by the
-//! engine ([`EventWriter`]) while it holds the journal's lock, and is read with
-//! [`read_events`]. Each event is one `write`; `fdatasync` follows `turn_finished` and
+//! the stream of text deltas. The file appears with the journal (so a session that never
+//! got an answer leaves neither), is written by the engine ([`EventWriter`]) while it holds
+//! the journal's lock, and is read with [`read_events`]. Each event is one `write`; `fdatasync` follows `turn_finished` and
 //! `closed`. As in the journal, a crash can only leave an incomplete last line.
 //!
 //! This module names no backend and no terminal: the engine writes through
@@ -622,30 +622,56 @@ impl SessionWriter {
 /// The one writer of a session's events file. The engine owns it, and writes only while it
 /// holds the session's journal (whose lock covers this file).
 ///
-/// A new session's file is created with its first turn: the events before it (the engine
-/// starting, the sandbox coming up) are held until then and written first, so an empty
-/// session leaves no file, and the file always starts at the session's first event.
+/// A new session's file is created once its journal is ([`Self::begin`]): the events before
+/// it (the engine starting, the sandbox coming up, the first turn until the model answers)
+/// are held until then and written first. So a session that never got an answer leaves no
+/// file, no file exists without the journal lock, and the file always starts at the
+/// session's first event.
 #[derive(Debug)]
 pub struct EventWriter {
     path: PathBuf,
     file: Option<File>,
-    /// Lines of the events before the first turn, not written yet.
+    /// The journal has not started: events are held in `held`, not written.
+    holding: bool,
+    /// Lines of the events before the journal started, not written yet.
     held: Vec<u8>,
+    /// `seq` of the last of them.
+    held_last: u64,
     /// `seq` of the last event in the file (0: none).
     written: u64,
 }
 
 impl EventWriter {
-    /// The writer of a new session's events: nothing is written yet. A file already at
-    /// `path` (left by a session of the same id that has no journal) is replaced.
+    /// The writer of a new session's events: nothing is written until [`Self::begin`]. A
+    /// file already at `path` (left by a session of the same id that has no journal) is
+    /// replaced then.
     #[must_use]
     pub fn create(path: &Path) -> Self {
         Self {
             path: path.to_owned(),
             file: None,
+            holding: true,
             held: Vec::new(),
+            held_last: 0,
             written: 0,
         }
+    }
+
+    /// The session's journal exists now (and this process holds its lock): write the
+    /// events held so far, and every later one as it comes. Does nothing the second time.
+    pub fn begin(&mut self) -> Result<(), StoreError> {
+        if !self.holding {
+            return Ok(());
+        }
+        self.holding = false;
+        if self.held.is_empty() {
+            return Ok(());
+        }
+        let held = std::mem::take(&mut self.held);
+        let last = self.held_last;
+        self.write_line(&held, false)?;
+        self.written = last;
+        Ok(())
     }
 
     /// Continue the events of a resumed session: the `seq` of the last stored event (0
@@ -657,7 +683,12 @@ impl EventWriter {
     pub fn resume(path: &Path) -> (u64, Result<Self, StoreError>) {
         let bytes = match fs::read(path) {
             Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return (0, Ok(Self::create(path))),
+            // A session stored before its events were: its journal is there already.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut w = Self::create(path);
+                w.holding = false;
+                return (0, Ok(w));
+            }
             Err(e) => return (0, Err(StoreError::io(path, e))),
         };
         let (lines, torn) = complete_lines(&bytes);
@@ -696,7 +727,9 @@ impl EventWriter {
             Ok(Self {
                 path: path.to_owned(),
                 file: Some(file),
+                holding: false,
                 held: Vec::new(),
+                held_last: 0,
                 written: last,
             })
         })();
@@ -714,7 +747,7 @@ impl EventWriter {
         self.written
     }
 
-    /// Append one event, as one `write` of its line (held instead before the first turn).
+    /// Append one event, as one `write` of its line (held instead until [`Self::begin`]).
     /// `fdatasync` follows a [`EventKind::TurnFinished`] and [`EventKind::Closed`]. Returns
     /// the length of the line.
     pub fn write(&mut self, ev: &Event) -> Result<usize, StoreError> {
@@ -722,25 +755,29 @@ impl EventWriter {
             serde_json::to_vec(ev).map_err(|e| StoreError::io(&self.path, io::Error::from(e)))?;
         line.push(b'\n');
         let len = line.len();
-        if self.file.is_none() {
-            if !matches!(ev.kind, EventKind::TurnStarted { .. }) {
-                self.held.extend_from_slice(&line);
-                return Ok(len);
-            }
-            self.file = Some(self.open()?);
-            let mut held = std::mem::take(&mut self.held);
-            held.extend_from_slice(&line);
-            line = held;
+        if self.holding {
+            self.held.extend_from_slice(&line);
+            self.held_last = ev.seq;
+            return Ok(len);
         }
-        let file = self.file.as_mut().expect("opened above");
-        file.write_all(&line)
-            .and_then(|()| match ev.kind {
-                EventKind::TurnFinished { .. } | EventKind::Closed { .. } => file.sync_data(),
-                _ => Ok(()),
-            })
-            .map_err(|e| StoreError::io(&self.path, e))?;
+        let sync = matches!(
+            ev.kind,
+            EventKind::TurnFinished { .. } | EventKind::Closed { .. }
+        );
+        self.write_line(&line, sync)?;
         self.written = ev.seq;
         Ok(len)
+    }
+
+    /// One `write` of whole lines, opening the file first if it is not yet.
+    fn write_line(&mut self, lines: &[u8], sync: bool) -> Result<(), StoreError> {
+        if self.file.is_none() {
+            self.file = Some(self.open()?);
+        }
+        let file = self.file.as_mut().expect("opened above");
+        file.write_all(lines)
+            .and_then(|()| if sync { file.sync_data() } else { Ok(()) })
+            .map_err(|e| StoreError::io(&self.path, e))
     }
 
     fn open(&self) -> Result<File, StoreError> {
@@ -771,42 +808,67 @@ struct SeqOnly {
 /// last line (a crash) is not read, nor is a complete last line that does not parse;
 /// anything else that does not parse is an error.
 pub fn read_events(path: &Path, after_seq: u64) -> Result<Vec<Event>, StoreError> {
-    read_events_between(path, after_seq, u64::MAX, usize::MAX)
+    read_events_between(path, EventsPos::default(), after_seq, u64::MAX, usize::MAX)
+        .map(|(evs, _)| evs)
 }
 
 /// [`read_events`] of a session by id. A session stored before its events were (a journal
-/// without an events file) has none.
+/// without an events file) has none; an events file without a journal is no session.
 pub fn read_events_id(dir: &Path, id: &str, after_seq: u64) -> Result<Vec<Event>, StoreError> {
     if !valid_session_id(id) {
         return Err(StoreError::BadId(id.to_owned()));
     }
+    if !journal_path(dir, id).is_file() {
+        return Err(StoreError::NotFound(id.to_owned()));
+    }
     let path = events_path(dir, id);
     if !path.is_file() {
-        return if journal_path(dir, id).is_file() {
-            Ok(Vec::new())
-        } else {
-            Err(StoreError::NotFound(id.to_owned()))
-        };
+        return Ok(Vec::new());
     }
     read_events(&path, after_seq)
 }
 
-/// At most `limit` stored events with `after < seq < before`, in order. Reads line by line:
-/// memory holds what is returned, not the file.
+/// Where a reader of an events file stands: the byte offset of the next line it has not
+/// taken, and how many lines come before it. Taking up a read there skips what it already
+/// read, so following a file batch by batch reads each line once.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EventsPos {
+    offset: u64,
+    line: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lines [`read_events_between`] read on this thread: tests see what a replay costs.
+    pub(crate) static EVENT_LINES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// At most `limit` stored events with `after < seq < before`, in order, read from `from` on,
+/// and where the next read takes up. `from` must not be past the line of `after + 1`: a
+/// position this returned for an `after` no greater is. Reads line by line: memory holds
+/// what is returned, not the file.
 pub(crate) fn read_events_between(
     path: &Path,
+    from: EventsPos,
     after: u64,
     before: u64,
     limit: usize,
-) -> Result<Vec<Event>, StoreError> {
-    use std::io::BufRead as _;
-    let file = File::open(path).map_err(|e| StoreError::io(path, e))?;
+) -> Result<(Vec<Event>, EventsPos), StoreError> {
+    use std::io::{BufRead as _, Seek as _};
+    let mut file = File::open(path).map_err(|e| StoreError::io(path, e))?;
+    if from.offset > 0 {
+        file.seek(io::SeekFrom::Start(from.offset))
+            .map_err(|e| StoreError::io(path, e))?;
+    }
     let mut reader = io::BufReader::new(file);
     let mut out = Vec::new();
     let mut line = Vec::new();
     // A line that did not parse: an error only if a complete line follows it.
     let mut bad: Option<(usize, String)> = None;
-    let mut n = 0;
+    // Past the last line taken (returned or skipped): not past a line that did not parse,
+    // nor one at `before` or later.
+    let mut pos = from;
+    let mut n = from.line;
     while out.len() < limit {
         line.clear();
         let read = reader
@@ -815,6 +877,8 @@ pub(crate) fn read_events_between(
         if read == 0 || line.last() != Some(&b'\n') {
             break;
         }
+        #[cfg(test)]
+        EVENT_LINES_READ.with(|c| c.set(c.get() + 1));
         n += 1;
         if let Some((line, message)) = bad.take() {
             return Err(StoreError::Corrupt {
@@ -830,18 +894,24 @@ pub(crate) fn read_events_between(
                 continue;
             }
         };
-        if seq <= after {
-            continue;
-        }
         if seq >= before {
             break;
         }
-        match serde_json::from_slice::<Event>(&line) {
-            Ok(ev) => out.push(ev),
-            Err(e) => bad = Some((n, e.to_string())),
+        if seq > after {
+            match serde_json::from_slice::<Event>(&line) {
+                Ok(ev) => out.push(ev),
+                Err(e) => {
+                    bad = Some((n, e.to_string()));
+                    continue;
+                }
+            }
         }
+        pos = EventsPos {
+            offset: pos.offset + read as u64,
+            line: n,
+        };
     }
-    Ok(out)
+    Ok((out, pos))
 }
 
 /// A journal replayed into the state a resumed session starts from.

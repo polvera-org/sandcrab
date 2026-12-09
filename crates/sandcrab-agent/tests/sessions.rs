@@ -966,7 +966,7 @@ async fn events_are_stored_beside_the_journal_and_replay_from_any_seq() {
 
     let (mut r, _llm) = new_session(&path, "s1", two_turns());
     r.until(|k| matches!(k, EventKind::Ready { .. })).await;
-    assert!(!events.exists(), "no events file before the first turn");
+    assert!(!events.exists(), "no events file before the journal");
     r.turn("what is in shot.png?").await;
     // On disk by the time `TurnFinished` is delivered, from `seq` 1 (the events before the
     // turn were held until it began).
@@ -1106,6 +1106,63 @@ async fn a_resumed_session_continues_the_event_numbers_and_replays_every_run() {
     assert_eq!(wire(&store::read_events(&events, 0).unwrap()), third);
 }
 
+/// The events file comes with the journal, under its lock: while the first turn waits for
+/// the model there is neither (a process killed there leaves no events file that nothing
+/// lists or resumes). A failed first turn is journaled, and its events are saved with it.
+#[tokio::test]
+async fn the_events_file_never_exists_without_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let new = |id: &str, llm: ScriptedLlm| {
+        let mut cfg = EngineConfig::new(Arc::new(llm), executor(), "sys", Vec::new());
+        cfg.session_id = id.to_owned();
+        cfg.store = Some(SessionWriter::create(
+            &store::journal_path(dir.path(), id),
+            header(id),
+        ));
+        Rig::start(cfg)
+    };
+
+    let llm = ScriptedLlm::new(vec![reply(vec![text("One.")], "end_turn")])
+        .with_delay(Duration::from_secs(1));
+    let mut r = new("s1", llm);
+    r.engine.prompt("one").unwrap();
+    r.until(|k| matches!(k, EventKind::TurnStarted { .. }))
+        .await;
+    assert!(!store::journal_path(dir.path(), "s1").exists());
+    assert!(
+        !store::events_path(dir.path(), "s1").exists(),
+        "events file before the journal"
+    );
+    r.until(|k| matches!(k, EventKind::TurnFinished { .. }))
+        .await;
+    let all = wire(&r.close().await);
+    assert_eq!(
+        wire(&store::read_events_id(dir.path(), "s1", 0).unwrap()),
+        all,
+        "from `seq` 1, the events held until the journal started included"
+    );
+
+    let mut r = new(
+        "s2",
+        ScriptedLlm::with_results(vec![Err(bad_request("invalid x-api-key"))]),
+    );
+    let (_, outcome) = r.turn("one").await;
+    assert!(matches!(outcome, TurnOutcome::Failed(_)), "{outcome:?}");
+    let all = wire(&r.close().await);
+    assert!(store::journal_path(dir.path(), "s2").exists());
+    assert_eq!(
+        wire(&store::read_events_id(dir.path(), "s2", 0).unwrap()),
+        all
+    );
+
+    // An events file with no journal is no session.
+    std::fs::write(store::events_path(dir.path(), "s3"), b"").unwrap();
+    assert!(matches!(
+        store::read_events_id(dir.path(), "s3", 0),
+        Err(store::StoreError::NotFound(_))
+    ));
+}
+
 /// A model that streams `deltas` one-character text deltas, then answers with their text.
 struct Chatty(usize);
 
@@ -1216,9 +1273,11 @@ async fn events_that_cannot_be_saved_are_reported_and_kept_in_memory() {
     assert_eq!(errors.len(), 1, "said once: {errors:?}");
     let message = errors[0]["message"].as_str().unwrap();
     assert!(message.contains("events are no longer saved"), "{message}");
-    // Right after the event that could not be written: the first of the turn.
+    // Inside the first turn, when its journal started (the file is opened then).
     let at = seen.iter().position(|e| e["type"] == "error").unwrap();
-    assert_eq!(seen[at - 1]["type"], "turn_started");
+    let started = seen.iter().position(|e| e["type"] == "turn_started").unwrap();
+    let finished = seen.iter().position(|e| e["type"] == "turn_finished").unwrap();
+    assert!(started < at && at < finished, "{at} not in {started}..{finished}");
     std::fs::remove_dir(&events).unwrap();
 
     // A stored file whose last line is complete but not understood (a newer version).

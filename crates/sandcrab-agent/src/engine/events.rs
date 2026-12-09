@@ -6,20 +6,25 @@
 //! however slowly it reads. Nothing is dropped for a slow reader.
 //!
 //! A session with a store also writes every event to `<id>.events` next to its journal
-//! ([`crate::store::EventWriter`]). The log then keeps only a bounded tail in memory
-//! ([`TAIL_EVENTS`], [`TAIL_BYTES`]): a reader behind it reads the older events back from
-//! that file, outside the log's lock. A session without a store keeps every event in
-//! memory.
+//! ([`crate::store::EventWriter`]), from when its journal starts. The log then keeps only a
+//! bounded tail in memory ([`TAIL_EVENTS`], [`TAIL_BYTES`]): a reader behind it reads the
+//! older events back from that file, outside the log's lock, taking up each read where the
+//! last one stopped. A session without a store keeps every event in memory.
+//!
+//! Reading back retries an I/O error ([`DISK_ATTEMPTS`]) before it gives up on a range.
+//! Events it cannot read (damage in the file, or an error that persists) are passed over
+//! with a warning: the reader sees the jump in `seq`.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use tokio::sync::Notify;
 pub use tokio::sync::mpsc::error::TryRecvError;
 
 use super::{Event, EventKind};
-use crate::store::{EventWriter, StoreError};
+use crate::store::{EventWriter, EventsPos, StoreError};
 
 /// Events held in memory at most, once they are on disk.
 pub const TAIL_EVENTS: usize = 1024;
@@ -30,6 +35,13 @@ pub const TAIL_BYTES: usize = 4 << 20;
 
 /// Events a reader takes at once.
 const BATCH: usize = 256;
+
+/// Reads of the same events from disk that fail with an I/O error before they are passed
+/// over. [`Events::recv`] waits [`RETRY_WAIT`], doubled each time, between them.
+pub const DISK_ATTEMPTS: u32 = 5;
+
+/// The first wait before reading the disk again after an I/O error.
+const RETRY_WAIT: Duration = Duration::from_millis(20);
 
 /// `Duration` as whole microseconds (`u64`), the unit of [`super::timing`].
 pub(crate) mod micros {
@@ -202,22 +214,30 @@ impl EventLog {
             let ev = make(st.last);
             let (session, at) = (ev.session.clone(), ev.at);
             if let Some(e) = st.append(ev) {
-                // The events stay in memory from here on. Said once, in the stream itself
-                // unless it just ended.
-                tracing::warn!("{e}");
-                st.writer = None;
-                if !st.ended {
-                    st.last += 1;
-                    let seq = st.last;
-                    st.append(Event {
-                        session,
-                        seq,
-                        at,
-                        kind: EventKind::Error {
-                            message: format!("the session's events are no longer saved: {e}"),
-                        },
-                    });
-                }
+                st.unsaved(&e, session, at);
+            }
+            st.evict();
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// The session's journal started: write the events held until now, and the next ones
+    /// as they come. A failure is said like that of a write, as an event of `session` at
+    /// `at`.
+    pub(crate) fn begin_saving(&self, session: &Arc<str>, at: Duration) {
+        {
+            let mut guard = self.lock();
+            let st = &mut *guard;
+            let Some(w) = &mut st.writer else {
+                return;
+            };
+            let res = w.begin();
+            st.on_disk = w.written();
+            if st.on_disk > 0 && st.file.is_none() {
+                st.file = Some(w.path().to_owned());
+            }
+            if let Err(e) = res {
+                st.unsaved(&e, session.clone(), at);
             }
             st.evict();
         }
@@ -261,6 +281,25 @@ impl EventLog {
 }
 
 impl LogState {
+    /// Writing failed: the events stay in memory from here on. Said once, in the stream
+    /// itself unless it just ended.
+    fn unsaved(&mut self, e: &StoreError, session: Arc<str>, at: Duration) {
+        tracing::warn!("{e}");
+        self.writer = None;
+        if !self.ended {
+            self.last += 1;
+            let seq = self.last;
+            self.append(Event {
+                session,
+                seq,
+                at,
+                kind: EventKind::Error {
+                    message: format!("the session's events are no longer saved: {e}"),
+                },
+            });
+        }
+    }
+
     /// Store one event; a write that failed is returned (the event is stored anyway).
     fn append(&mut self, ev: Event) -> Option<StoreError> {
         let mut size = std::mem::size_of::<Event>();
@@ -310,6 +349,19 @@ pub struct Events {
     next: u64,
     /// Fetched, not delivered yet.
     buf: VecDeque<Event>,
+    /// Where the next read of the events file takes up: past the lines this reader took
+    /// from it, so catching up reads each line once.
+    pos: EventsPos,
+    /// Reads from disk that failed with an I/O error in a row.
+    failures: u32,
+}
+
+/// What became of a read from disk.
+enum Disk {
+    /// Taken, or passed over: go on.
+    Done,
+    /// An I/O error: read again after a wait.
+    Retry,
 }
 
 impl Events {
@@ -318,6 +370,8 @@ impl Events {
             log,
             next: after_seq.saturating_add(1),
             buf: VecDeque::new(),
+            pos: EventsPos::default(),
+            failures: 0,
         }
     }
 
@@ -336,9 +390,9 @@ impl Events {
             match log.fetch(self.next) {
                 Fetch::Ready(batch) => self.take(batch),
                 Fetch::Disk(path, before) => {
-                    let after = self.next - 1;
+                    let (from, after) = (self.pos, self.next - 1);
                     let read = tokio::task::spawn_blocking(move || {
-                        crate::store::read_events_between(&path, after, before, BATCH)
+                        crate::store::read_events_between(&path, from, after, before, BATCH)
                     })
                     .await
                     .unwrap_or_else(|e| {
@@ -347,7 +401,9 @@ impl Events {
                             source: std::io::Error::other(e),
                         })
                     });
-                    self.take_disk(read, before);
+                    if let Disk::Retry = self.take_disk(read, before) {
+                        tokio::time::sleep(RETRY_WAIT * (1 << (self.failures - 1))).await;
+                    }
                 }
                 Fetch::Wait => changed.await,
                 Fetch::End => return None,
@@ -356,6 +412,8 @@ impl Events {
     }
 
     /// The next event if there is one now. Reads from disk without waiting for a thread.
+    /// A read from disk that failed with an I/O error is [`TryRecvError::Empty`]: the next
+    /// call reads again (up to [`DISK_ATTEMPTS`] times before those events are passed over).
     pub fn try_recv(&mut self) -> Result<Event, TryRecvError> {
         loop {
             if let Some(ev) = self.buf.pop_front() {
@@ -364,9 +422,16 @@ impl Events {
             match self.log.fetch(self.next) {
                 Fetch::Ready(batch) => self.take(batch),
                 Fetch::Disk(path, before) => {
-                    let read =
-                        crate::store::read_events_between(&path, self.next - 1, before, BATCH);
-                    self.take_disk(read, before);
+                    let read = crate::store::read_events_between(
+                        &path,
+                        self.pos,
+                        self.next - 1,
+                        before,
+                        BATCH,
+                    );
+                    if let Disk::Retry = self.take_disk(read, before) {
+                        return Err(TryRecvError::Empty);
+                    }
                 }
                 Fetch::Wait => return Err(TryRecvError::Empty),
                 Fetch::End => return Err(TryRecvError::Disconnected),
@@ -383,22 +448,149 @@ impl Events {
         }
     }
 
-    /// Events read back from disk. A file that cannot be read (or lacks them) is passed
-    /// over: the reader goes on with what memory holds, rather than stop or spin.
-    fn take_disk(&mut self, read: Result<Vec<Event>, StoreError>, before: u64) {
+    /// Events read back from disk, before `before`. An I/O error is read again, up to
+    /// [`DISK_ATTEMPTS`] times. Events the file lacks, or holds damaged, and those an I/O
+    /// error keeps from being read, are passed over: the reader goes on with what memory
+    /// holds, rather than stop or spin.
+    fn take_disk(
+        &mut self,
+        read: Result<(Vec<Event>, EventsPos), StoreError>,
+        before: u64,
+    ) -> Disk {
         match read {
-            Ok(evs) if !evs.is_empty() => self.take(evs.into()),
-            Ok(_) => {
-                tracing::warn!(
-                    "session events {}..{before} are missing from disk; skipped",
-                    self.next
+            Ok((evs, pos)) => {
+                self.failures = 0;
+                self.pos = pos;
+                if evs.is_empty() {
+                    tracing::warn!(
+                        "session events {}..{before} are missing from disk; skipped",
+                        self.next
+                    );
+                    self.next = before;
+                } else {
+                    self.take(evs.into());
+                }
+            }
+            Err(e @ StoreError::Io { .. }) if self.failures + 1 < DISK_ATTEMPTS => {
+                self.failures += 1;
+                tracing::debug!(
+                    "session events from {} (attempt {}): {e}; reading again",
+                    self.next,
+                    self.failures
                 );
-                self.next = before;
+                return Disk::Retry;
             }
             Err(e) => {
-                tracing::warn!("session events from {}: {e}; skipped", self.next);
+                self.failures = 0;
+                tracing::warn!("session events {}..{before}: {e}; skipped", self.next);
                 self.next = before;
             }
         }
+        Disk::Done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::EVENT_LINES_READ;
+
+    /// A saved log of `n` text deltas (its journal started), of which memory holds a tail.
+    fn saved_log(dir: &std::path::Path, n: u64) -> (Arc<EventLog>, PathBuf) {
+        let path = dir.join("s.events");
+        let log = Arc::new(EventLog::new(0, Some(EventWriter::create(&path))));
+        let session: Arc<str> = Arc::from("s");
+        log.begin_saving(&session, Duration::ZERO);
+        for i in 0..n {
+            log.push(|seq| Event {
+                session: session.clone(),
+                seq,
+                at: Duration::ZERO,
+                kind: EventKind::TextDelta {
+                    text: format!("delta {i}"),
+                },
+            });
+        }
+        log.end();
+        (log, path)
+    }
+
+    fn lines_read() -> u64 {
+        EVENT_LINES_READ.with(std::cell::Cell::get)
+    }
+
+    /// Catching up on `n` events from disk reads each line of the file once, not the file
+    /// from its start for every batch.
+    #[test]
+    fn catching_up_from_disk_reads_each_line_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = 20 * BATCH as u64;
+        let (log, path) = saved_log(dir.path(), n);
+        assert_eq!(crate::store::read_events(&path, 0).unwrap().len() as u64, n);
+
+        let before = lines_read();
+        let mut r = Events::new(log, 0);
+        let mut seqs = Vec::new();
+        while let Ok(ev) = r.try_recv() {
+            seqs.push(ev.seq);
+        }
+        assert_eq!(seqs, (1..=n).collect::<Vec<_>>(), "every event, in order");
+        let read = lines_read() - before;
+        let on_disk_only = n - TAIL_EVENTS as u64;
+        // Each line before the tail once, and at most the first line of the tail once per
+        // batch (where a read stops). Rescanning from the start would be ~n²/(2·BATCH).
+        assert!(
+            read <= on_disk_only + on_disk_only.div_ceil(BATCH as u64),
+            "{read} lines read to catch up on {on_disk_only} events"
+        );
+    }
+
+    /// An I/O error is read again rather than skipped: the events are delivered once the
+    /// file can be read. One that persists is passed over after [`DISK_ATTEMPTS`] reads.
+    #[test]
+    fn io_errors_are_retried_before_events_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = 2 * TAIL_EVENTS as u64;
+        let (log, path) = saved_log(dir.path(), n);
+        let away = dir.path().join("away");
+
+        // Gone for a moment (as with no file handle left): nothing yet, then everything.
+        std::fs::rename(&path, &away).unwrap();
+        let mut r = Events::new(log.clone(), 0);
+        for _ in 0..DISK_ATTEMPTS - 1 {
+            assert!(matches!(r.try_recv(), Err(TryRecvError::Empty)));
+        }
+        std::fs::rename(&away, &path).unwrap();
+        let mut seqs = Vec::new();
+        while let Ok(ev) = r.try_recv() {
+            seqs.push(ev.seq);
+        }
+        assert_eq!(seqs, (1..=n).collect::<Vec<_>>(), "nothing skipped");
+
+        // Gone for good: the events only on disk are passed over, the tail is delivered.
+        std::fs::rename(&path, &away).unwrap();
+        let mut r = Events::new(log, 0);
+        for _ in 0..DISK_ATTEMPTS - 1 {
+            assert!(matches!(r.try_recv(), Err(TryRecvError::Empty)));
+        }
+        let first = r.try_recv().unwrap();
+        assert_eq!(first.seq, n - TAIL_EVENTS as u64 + 1, "skipped to the tail");
+    }
+
+    /// `recv` waits between attempts instead of skipping at once.
+    #[tokio::test]
+    async fn recv_retries_an_io_error_after_a_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = 2 * TAIL_EVENTS as u64;
+        let (log, path) = saved_log(dir.path(), n);
+        let away = dir.path().join("away");
+        std::fs::rename(&path, &away).unwrap();
+        let mut r = Events::new(log, 0);
+        let back = tokio::spawn(async move {
+            tokio::time::sleep(RETRY_WAIT).await;
+            std::fs::rename(&away, &path).unwrap();
+        });
+        assert_eq!(r.recv().await.unwrap().seq, 1, "nothing skipped");
+        back.await.unwrap();
     }
 }

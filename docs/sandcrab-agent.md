@@ -718,13 +718,19 @@ event's fields. Durations are microseconds, in fields named `*_us`. A tool resul
 attached image is not in the file (its `output` still says what the image is); the bytes
 are in the journal.
 
-The file appears with the first turn (the events before it are written then, so it always
-starts at `seq` 1), and a resume continues the numbering after the last stored event: a
+The file appears with the journal, when the model first answers (the events before it are
+written then, so it always starts at `seq` 1; a session that never got an answer leaves
+neither file), and a resume continues the numbering after the last stored event: a
 session that ran several times is one stream, with a `closed` event at the end of each run.
 Each event is one `write`; `fdatasync` follows every `turn_finished` and `closed`. A line
 cut short by a crash is not read, and is removed on the next resume. Sessions saved before
 this file existed have none; their next run starts one at `seq` 1. `sandcrab-agent sessions`
 lists journals only.
+
+A reader that is behind the events a running session holds in memory reads the older ones
+back from this file, each line once. A read that fails with an I/O error is tried again a
+few times; events it still cannot read, or that are damaged in the file, are skipped with a
+warning in the log, and the reader sees the jump in `seq`.
 
 Journals contain everything the model saw and wrote, image bytes and file contents included:
 treat them as sensitive and scan before sharing. The older `--transcript` log is gone: the
