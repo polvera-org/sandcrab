@@ -19,6 +19,13 @@
 //! [`SANDBOX_CEILINGS`]: its system prompt has sandbox-only text (the sandbox's opening line,
 //! the `/tmp` and `$HOME` notes, the template's browser) that a host-sandbox prefix leaves out.
 
+/// MCP tool counts whose host-sandbox prefix is always measured, with or without a
+/// [`CEILINGS`] entry: removing an entry once a count is at the target keeps it measured.
+pub const MEASURED: [usize; 3] = [0, 20, 100];
+
+/// The same for a sandboxed session's prefix ([`SANDBOX_CEILINGS`]): no MCP tools.
+pub const SANDBOX_MEASURED: [usize; 1] = [0];
+
 /// Accepted target for the fixed prefix, in `o200k_base` tokens, at every MCP tool count
 /// (owner, 2026-12-08, on #21).
 pub const TARGET: u64 = 2_500;
@@ -143,7 +150,7 @@ mod tests {
     #[tokio::test]
     async fn the_fixed_prefix_keeps_its_budget() {
         let mut failures = Vec::new();
-        for (n, _) in CEILINGS {
+        for n in MEASURED {
             let p = prefix(n).await;
             let c = counted(&p);
             let tokens = c.prefix_tokens();
@@ -162,7 +169,7 @@ mod tests {
     #[test]
     fn a_sandboxed_prefix_keeps_its_budget() {
         let mut failures = Vec::new();
-        for (n, _) in SANDBOX_CEILINGS {
+        for n in SANDBOX_MEASURED {
             assert_eq!(n, 0, "the sandboxed budget is measured without MCP tools");
             let p = sandbox_prefix("base", "disabled", &dirs(0), &[]);
             let c = counted(&p);
@@ -255,6 +262,20 @@ mod tests {
             assert!(
                 *c > TARGET,
                 "a ceiling at or under the target is the target: remove it"
+            );
+        }
+    }
+
+    #[test]
+    fn every_ceiling_is_for_a_measured_count() {
+        // A ceiling for a count the tests never build would check nothing.
+        for (n, _) in CEILINGS {
+            assert!(MEASURED.contains(&n), "CEILINGS has {n}, MEASURED does not");
+        }
+        for (n, _) in SANDBOX_CEILINGS {
+            assert!(
+                SANDBOX_MEASURED.contains(&n),
+                "SANDBOX_CEILINGS has {n}, SANDBOX_MEASURED does not"
             );
         }
     }

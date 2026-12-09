@@ -763,8 +763,13 @@ pub struct Cli {
     /// Print the fixed prefix of an `acp --host-sandbox` session in the current directory
     /// (the system prompt and the tool definitions every model request starts with), part
     /// by part with its size, then exit. Starts no sandbox and calls no model. Takes no task,
-    /// session or subcommand.
-    #[arg(long, conflicts_with_all = ["prompt", "resume", "continue_last"])]
+    /// session or subcommand, and none of the flags that would shape a session's prefix
+    /// (directories, mounts, workspace, template, network): the report is for the current
+    /// directory only.
+    #[arg(long, conflicts_with_all = [
+        "prompt", "resume", "continue_last", "dir", "workspace", "template", "mounts",
+        "mount_hosts", "rw", "ro", "cwd", "network",
+    ])]
     pub context_report: bool,
 
     /// Debug logs to stderr (-vv for more).
@@ -1047,6 +1052,15 @@ mod tests {
             &["-p", "fix the build"][..],
             &["--resume", "abc"],
             &["--continue"],
+            &["../lib"],
+            &["--rw", "../lib"],
+            &["--ro", "../lib"],
+            &["--cwd", "/work/lib"],
+            &["--workspace", "w"],
+            &["--template", "base"],
+            &["--mount", "w:/w"],
+            &["--mount-host", "../lib:/lib"],
+            &["--network", "disabled"],
         ] {
             let argv = [&["sandcrab-agent", "--context-report"][..], extra].concat();
             let e = Cli::try_parse_from(argv).unwrap_err();
