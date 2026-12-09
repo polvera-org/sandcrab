@@ -718,9 +718,9 @@ event's fields. Durations are microseconds, in fields named `*_us`. A tool resul
 attached image is not in the file (its `output` still says what the image is); the bytes
 are in the journal.
 
-The file appears with the journal, when the model first answers (the events before it are
-written then, so it always starts at `seq` 1; a session that never got an answer leaves
-neither file), and a resume continues the numbering after the last stored event: a
+The file appears with the journal, when the model first answers or the first turn ends (the
+events before it are written then, so it always starts at `seq` 1; there is never one
+without the other), and a resume continues the numbering after the last stored event: a
 session that ran several times is one stream, with a `closed` event at the end of each run.
 Each event is one `write`; `fdatasync` follows every `turn_finished` and `closed`. A line
 cut short by a crash is not read, and is removed on the next resume. Sessions saved before

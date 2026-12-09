@@ -37,8 +37,8 @@
 //! The session's events ([`crate::engine::Event`]) are kept beside the journal, in
 //! `<id>.events` (`0600`): one JSON line per event, in `seq` order, a resumed session's
 //! continuing the numbers. Apart from the journal, so that resuming and listing never read
-//! the stream of text deltas. The file appears with the journal (so a session that never
-//! got an answer leaves neither), is written by the engine ([`EventWriter`]) while it holds
+//! the stream of text deltas. The file appears with the journal (never without it: a session
+//! that never finished a turn leaves neither), is written by the engine ([`EventWriter`]) while it holds
 //! the journal's lock, and is read with [`read_events`]. Each event is one `write`; `fdatasync` follows `turn_finished` and
 //! `closed`. As in the journal, a crash can only leave an incomplete last line.
 //!
@@ -623,9 +623,9 @@ impl SessionWriter {
 /// holds the session's journal (whose lock covers this file).
 ///
 /// A new session's file is created once its journal is ([`Self::begin`]): the events before
-/// it (the engine starting, the sandbox coming up, the first turn until the model answers)
-/// are held until then and written first. So a session that never got an answer leaves no
-/// file, no file exists without the journal lock, and the file always starts at the
+/// it (the engine starting, the sandbox coming up, the first turn until the model answers
+/// or the turn ends) are held until then and written first. So no file exists without the
+/// journal and its lock, and the file always starts at the
 /// session's first event.
 #[derive(Debug)]
 pub struct EventWriter {
