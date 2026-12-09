@@ -64,7 +64,7 @@ The `[vercel]` table. For the CLI it lives in a file of its own (`--vercel-confi
 `SANDCRAB_VERCEL_CONFIG`, else `<state root>/vercel.toml`); for a server it sits in the server
 config. Unknown keys are refused.
 
-Image mode, the default (the image line is what `templates/push-vercel.sh` prints):
+Image mode, the default (the image entry is what `templates/push-vercel.sh` prints):
 
 ```toml
 [vercel]
@@ -74,11 +74,24 @@ token_file = "/home/dev/.sandcrab/vercel-token"   # 0600; or leave out and set S
 region = "iad1"
 max_session_secs = 2700                           # your plan's session limit; 2700 is Hobby
 
-[vercel.images]
-# Template name to an image at the provider, by digest. A tag is refused. A bare repository
-# name is looked up in the project above.
-base = "sandcrab-base@sha256:<64 hex digits>"
+# One entry per template: the image at the provider, by digest (a tag is refused; a bare
+# repository name is looked up in the project above), and the image's ENV.
+[vercel.images.base]
+image = "sandcrab-base@sha256:<64 hex digits>"
+env = [
+  "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+  "HOME=/home/sandcrab",
+  "XDG_CACHE_HOME=/home/sandcrab/.cache",
+  # ... the rest of the image's ENV
+]
 ```
+
+`crabd prepare` starts `crabd serve` with a cleared environment, so the image's `ENV` reaches
+commands only through `env`: commands get it with the caller's env on top, as on Docker. The
+provider's registry holds the image, not this host, so the `ENV` is recorded when the image is
+pushed. An entry can also be the reference alone (`base = "sandcrab-base@sha256:…"`, the older
+form): commands then run without the image's `ENV`, with `HOME` in the working directory,
+which is a synced mount, and `doctor` warns.
 
 Upload mode, for development (no push needed), replaces the image table with:
 
@@ -100,7 +113,7 @@ base = "vercel/sandbox/universal@sha256:<64 hex digits>"   # the managed image
 | `default_vcpu` | `2` | **Has no effect yet.** It is read and checked (1 or an even number), but a spawn takes its vCPUs from the caller, else from the template. Leave it out |
 | `crabd` | `"image"` | How `crabd` gets in: `"upload"` or `"image"` ([below](#how-crabd-gets-in)) |
 | `crabd_path`, `crabd_sha256` | none | Upload mode: the static `crabd` on this host and its SHA-256. A file that does not match is never uploaded |
-| `[vercel.images]` | none | One entry per template you spawn. A template without an entry is `TEMPLATE_ERROR` |
+| `[vercel.images]` | none | One entry per template you spawn: `image` (by digest) and the image's `env`, or the reference alone. A template without an entry is `TEMPLATE_ERROR` |
 | `sandbox_user` | `1001:1001` | Who `crabd serve` and every tool run as in the sandbox. Not root |
 | `command_user_uid` | `0` in image mode, `1000` in upload mode | The uid the provider runs commands as: the image's `USER`, root when it sets none (Sandcrab's template images). When it is not root, `crabd prepare` and `crabd seal` go through the image's `sudo`, which that user must have. Refused as a sandbox user. Set it only for an image of your own with a `USER` |
 | `allow_command_user` | `false` | Allow that uid as a sandbox user anyway. Tools are then root in the sandbox |
@@ -111,8 +124,8 @@ provider on loopback; do not set them.
 
 **The image entry in image mode** is a template image with `crabd` in it, pushed by
 [`templates/push-vercel.sh`](#push-a-template-image). The provider boots it with its
-`WORKDIR` and `ENV`, runs commands as root (the template sets no `USER`), and Sandcrab's tools
-run as `sandbox_user`. The image has no `sudo` and needs none.
+`WORKDIR`, runs commands as root (the template sets no `USER`), and Sandcrab's tools run as
+`sandbox_user` with the entry's `env`. The image has no `sudo` and needs none.
 
 **The image entry in upload mode.** `crabd` is uploaded, so the image only has to be one the
 provider boots and that has `sudo` for its command user. That is the provider's managed image.
@@ -121,7 +134,9 @@ Pin it by the digest the provider reports; the reference the live tests use is t
 [`crates/sandcrab-backend-vercel/tests/vercel_e2e.rs`](../crates/sandcrab-backend-vercel/tests/vercel_e2e.rs).
 The shipped templates (`base`, `ts-dev`, ...) are **names** here: the sandbox gets the image
 you map the name to, not the template's Docker image, so on the managed image a `ts-dev`
-sandbox has whatever that image has.
+sandbox has whatever that image has. Its `ENV` is not read from anywhere: give the entry an
+`env` list yourself (the table form above) if commands need a `HOME` other than the working
+directory.
 
 ### How `crabd` gets in
 
@@ -153,8 +168,8 @@ templates/push-vercel.sh --repo vcr.vercel.com/<team-slug>/<project>/sandcrab-ba
 
 The registry path is `vcr.vercel.com/<team-slug>/<project>/<name>`: the team **slug** and the
 project name, not their ids (ids are refused). The script prints the reference with its
-registry digest and the `[vercel.images]` line with the bare repository name, which the
-provider looks up in the config's project; `<team-slug>/<project>/<name>@sha256:…` also works
+registry digest and the `[vercel.images.<template>]` entry: the bare repository name, which the
+provider looks up in the config's project, and the image's `ENV` (`Config.Env`); `<team-slug>/<project>/<name>@sha256:…` also works
 and names the project itself. The local image is removed after the push (`--keep-local`
 keeps it). Measured on `mac-m2`: build and push of the 75 MB `base` image in 8 s.
 
@@ -194,7 +209,7 @@ sandcrab --backend vercel --vercel-config vercel.toml \
 | `vercel:config` | The file does not parse, has an unknown key, or an image without a digest |
 | `vercel:crabd` | Upload mode: `crabd_path` is missing or its SHA-256 is not `crabd_sha256`. Image mode: never; it says what the images must carry |
 | `vercel:token`, `vercel:project` | No token, a token file with open permissions, or the provider refuses the list call (a bad token is `403` there, not `401`) |
-| `vercel:image:<template>` | Never; it **warns** for each template on this host without an entry (spawns from it are refused). Whether the provider has an image is first seen at a spawn |
+| `vercel:image:<template>` | Never; it **warns** for each template on this host without an entry (spawns from it are refused), and in image mode for an entry without `env` (push it again and use the entry printed). Whether the provider has an image is first seen at a spawn |
 | `vercel:session` | Never: it prints the longest TTL your `max_session_secs` allows |
 
 **Resources.** `--vcpu` and `--memory-mb` are not optional in practice. The shipped

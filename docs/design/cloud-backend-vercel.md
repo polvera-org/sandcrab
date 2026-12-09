@@ -359,6 +359,11 @@ The provider boots any OCI image from its own registry, `linux/amd64` only, and 
 - The server config maps template name to that reference: `[vercel.images] base = "<repo>@sha256:…"`. A
   reference without a digest is a start error. A template without an entry is `TEMPLATE_ERROR`. This is a
   registry content digest, so unlike a host image ID it may be committed to an operator's own config.
+- The entry also carries the image's `ENV` (`Config.Env`), which the script reads from the pushed image and
+  prints: `[vercel.images.base]` with `image = "<repo>@sha256:…"` and `env = [...]`. `crabd prepare` clears its
+  environment before it starts `crabd serve`, so the backend sends that `ENV` in the prepare config's `env`,
+  with the caller's env on top, as the microVM backends do (#87). The reference alone is still accepted and
+  sends no `ENV`.
 - After create, the backend compares the image the provider reports with the configured digest, and
   `hello.crabd_version` with its own version. A mismatch destroys the sandbox.
 - `crabd = "upload"` (development only, explicit): the backend uploads a local `crabd` whose SHA-256 it checks
