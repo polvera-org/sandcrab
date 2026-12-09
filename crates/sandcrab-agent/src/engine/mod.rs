@@ -20,6 +20,7 @@
 
 mod bash;
 pub mod budget;
+mod caller;
 pub mod compact;
 pub mod context;
 pub mod events;
@@ -28,7 +29,7 @@ pub mod history;
 pub mod timing;
 mod turn;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 pub use self::budget::Budget;
+use self::caller::{CallerAnswer, PendingCallerCalls};
 pub use self::context::{ContextConfig, ContextUsage};
 use self::events::EventLog;
 pub use self::events::{Events, TryRecvError};
@@ -78,6 +80,16 @@ pub enum Op {
     /// made (the conversation is then unchanged). Rejected while a turn is running;
     /// [`Op::Cancel`] stops it.
     Compact,
+    /// The answer to a call of one of the caller's own tools
+    /// ([`EngineConfig::caller_tools`]) that waits for it ([`EventKind::ToolCallWaiting`]).
+    /// `output` is the tool's result (a string is sent to the model as it is); `is_error`
+    /// marks it as a failed call. An answer no call waits for (an unknown id, one answered
+    /// already, timed out, or of a turn that ended) is answered with an [`EventKind::Error`].
+    ToolResult {
+        id: String,
+        output: Value,
+        is_error: bool,
+    },
 }
 
 impl Op {
@@ -90,6 +102,7 @@ impl Op {
             Self::Close => "close",
             Self::Steer { .. } => "steer",
             Self::Compact => "compact",
+            Self::ToolResult { .. } => "tool_result",
         }
     }
 }
@@ -268,6 +281,15 @@ pub enum EventKind {
         name: String,
         input: Value,
     },
+    /// A call of one of the caller's own tools ([`EngineConfig::caller_tools`]): the engine
+    /// does not run it, it waits for the answer ([`Op::ToolResult`]) for
+    /// [`EngineConfig::caller_tool_timeout`]. A [`EventKind::ToolCallFinished`] follows,
+    /// with the answer or the reason there is none.
+    ToolCallWaiting {
+        id: String,
+        name: String,
+        input: Value,
+    },
     /// The result of a tool call, with how long it took (`outcome.elapsed`) and where in
     /// the turn it ran (`timing`; `None` when the call was not dispatched).
     ToolCallFinished {
@@ -388,6 +410,13 @@ pub struct EngineConfig {
     pub context: ContextConfig,
     /// What one prompt may spend besides `max_turns` model calls.
     pub budget: Budget,
+    /// Names of tools the caller runs: their calls are announced with
+    /// [`EventKind::ToolCallWaiting`] and answered with [`Op::ToolResult`], never sent to
+    /// `exec`. Their definitions are in `tools` with the others.
+    pub caller_tools: HashSet<String>,
+    /// How long a call of a caller tool waits for its answer. Past that it is answered as
+    /// an error (`caller_tool_timeout`) and the turn goes on.
+    pub caller_tool_timeout: Duration,
 }
 
 /// The limits a front end is configured with and hands to every session it starts.
@@ -399,6 +428,9 @@ pub struct Limits {
 
 /// Default for [`EngineConfig::cancel_wait`].
 pub const DEFAULT_CANCEL_WAIT: Duration = Duration::from_secs(2);
+
+/// Default for [`EngineConfig::caller_tool_timeout`].
+pub const DEFAULT_CALLER_TOOL_TIMEOUT: Duration = Duration::from_secs(300);
 
 impl EngineConfig {
     #[must_use]
@@ -425,6 +457,8 @@ impl EngineConfig {
             cancel_wait: DEFAULT_CANCEL_WAIT,
             context: ContextConfig::default(),
             budget: Budget::default(),
+            caller_tools: HashSet::new(),
+            caller_tool_timeout: DEFAULT_CALLER_TOOL_TIMEOUT,
         }
     }
 }
@@ -481,6 +515,20 @@ impl EngineHandle {
 
     pub fn close(&self) -> Result<(), EngineStopped> {
         self.send(Op::Close)
+    }
+
+    /// Answer the caller tool call `id` ([`Op::ToolResult`]).
+    pub fn submit_tool_result(
+        &self,
+        id: impl Into<String>,
+        output: Value,
+        is_error: bool,
+    ) -> Result<(), EngineStopped> {
+        self.send(Op::ToolResult {
+            id: id.into(),
+            output,
+            is_error,
+        })
     }
 
     /// The conversation, once no turn is running.
@@ -542,6 +590,7 @@ async fn run(
     let startup = cfg.process_start.map(|t| t.elapsed());
     let exec = cfg.exec.clone();
     let mut s = Session::new(cfg, out.clone());
+    let pending = s.caller_calls();
     out.emit(EventKind::Ready { startup });
     if let Some(e) = unsaved {
         out.emit(EventKind::Error {
@@ -607,6 +656,9 @@ async fn run(
                                 open = false;
                             }
                             Some(op @ Op::History(_)) => deferred.push_back(op),
+                            Some(Op::ToolResult { id, output, is_error }) => {
+                                tool_result(&out, &pending, id, output, is_error);
+                            }
                             Some(op @ Op::Steer { .. }) => unsupported(&out, &op),
                             Some(op @ (Op::Prompt { .. } | Op::Reset | Op::Compact)) => {
                                 out.emit(EventKind::Error {
@@ -629,6 +681,11 @@ async fn run(
                 let _ = reply.send(s.messages().to_vec());
             }
             op @ Op::Steer { .. } => unsupported(&out, &op),
+            Op::ToolResult {
+                id,
+                output,
+                is_error,
+            } => tool_result(&out, &pending, id, output, is_error),
             Op::Close => closing = true,
         }
     }
@@ -648,6 +705,25 @@ async fn run(
         sandbox,
         destroy_error,
     });
+}
+
+fn tool_result(
+    out: &Emitter,
+    pending: &PendingCallerCalls,
+    id: String,
+    output: Value,
+    is_error: bool,
+) {
+    if pending
+        .answer(&id, CallerAnswer { output, is_error })
+        .is_err()
+    {
+        out.emit(EventKind::Error {
+            message: format!(
+                "`tool_result` rejected: no tool call `{id}` waits for an answer (unknown id, answered already, timed out, or its turn ended)"
+            ),
+        });
+    }
 }
 
 fn unsupported(out: &Emitter, op: &Op) {
@@ -672,6 +748,7 @@ mod tests {
             include_str!("compact.rs"),
             include_str!("budget.rs"),
             include_str!("events.rs"),
+            include_str!("caller.rs"),
         ];
         for needle in [
             "crate::ui",

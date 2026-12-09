@@ -131,6 +131,7 @@ fn name(k: &EventKind) -> String {
         EventKind::Retry { attempt, .. } => format!("retry:{attempt}"),
         EventKind::Usage { step, .. } => format!("usage:{step}"),
         EventKind::ToolCallStarted { id, .. } => format!("tool_started:{id}"),
+        EventKind::ToolCallWaiting { id, .. } => format!("tool_waiting:{id}"),
         EventKind::ToolCallFinished { outcome, .. } => format!("tool_finished:{}", outcome.id),
         EventKind::Notice(n) => format!("notice:{n:?}"),
         EventKind::Error { .. } => "error".into(),
@@ -1263,6 +1264,11 @@ fn every_kind() -> Vec<EventKind> {
             sandbox: Some("sb-1".into()),
             destroy_error: None,
         },
+        EventKind::ToolCallWaiting {
+            id: "c1".into(),
+            name: "lookup".into(),
+            input: json!({"q": "x"}),
+        },
     ];
     for k in &kinds {
         match k {
@@ -1278,6 +1284,7 @@ fn every_kind() -> Vec<EventKind> {
             | EventKind::Usage { .. }
             | EventKind::Compacted { .. }
             | EventKind::ToolCallStarted { .. }
+            | EventKind::ToolCallWaiting { .. }
             | EventKind::ToolCallFinished { .. }
             | EventKind::Notice(_)
             | EventKind::Error { .. }
@@ -1350,6 +1357,10 @@ fn every_event_round_trips_through_json_in_a_flat_stable_shape() {
         json!({"session": "s1", "seq": 1, "at_us": 0, "type": "notice", "notice": "refused", "category": "cyber"})
     );
     assert_eq!(wire(kinds[22].clone())["failure"], "rate_limited");
+    assert_eq!(
+        wire(kinds[25].clone()),
+        json!({"session": "s1", "seq": 1, "at_us": 0, "type": "tool_call_waiting", "id": "c1", "name": "lookup", "input": {"q": "x"}})
+    );
 }
 
 /// A model that streams `deltas` text deltas, then waits for a permit of `gate`, then
@@ -1479,4 +1490,380 @@ async fn try_recv_reads_what_is_there_and_reports_the_end() {
     }
     assert_eq!(got, (1..=seen.len() as u64).collect::<Vec<_>>());
     assert!(matches!(late.try_recv(), Err(TryRecvError::Disconnected)));
+}
+
+/// A session whose caller runs `lookup` and `fetch` itself.
+fn caller_rig(
+    llm: Arc<ScriptedLlm>,
+    exec: Arc<FakeExecutor>,
+    tune: impl FnOnce(&mut EngineConfig),
+) -> Rig {
+    let mut cfg = EngineConfig::new(llm, exec, "sys", Vec::new());
+    cfg.caller_tools = ["lookup", "fetch"].map(str::to_owned).into();
+    tune(&mut cfg);
+    rig_with(cfg)
+}
+
+fn waiting_id(ev: &Event) -> String {
+    match &ev.kind {
+        EventKind::ToolCallWaiting { id, .. } => id.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn finished_outcome(ev: Event) -> Arc<sandcrab_agent::tools::ToolOutcome> {
+    match ev.kind {
+        EventKind::ToolCallFinished { outcome, .. } => outcome,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The tool results the model got in its last request, as `(id, content, is_error)`.
+fn last_results(llm: &ScriptedLlm) -> Vec<(String, Value, bool)> {
+    let reqs = llm.requests();
+    let msgs = reqs.last().unwrap();
+    msgs.last().unwrap()["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            (
+                b["tool_use_id"].as_str().unwrap().to_owned(),
+                b["content"].clone(),
+                b["is_error"] == true,
+            )
+        })
+        .collect()
+}
+
+/// A caller-only round never asks for the sandbox: the call is announced, waits, and the
+/// turn goes on in place with the answer.
+#[tokio::test]
+async fn a_caller_tool_call_waits_for_its_answer_without_the_sandbox() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(
+            vec![tool_use("c1", "lookup", json!({"q": "x"}))],
+            "tool_use",
+        ),
+        reply(vec![text("ok")], "end_turn"),
+    ]));
+    // The sandbox never comes up: a round that waited for it would never end.
+    let exec = Arc::new(FakeExecutor::not_ready());
+    let mut r = caller_rig(llm.clone(), exec.clone(), |_| {});
+    r.engine.prompt("go").unwrap();
+    let ev = r
+        .until(|k| matches!(k, EventKind::ToolCallWaiting { .. }))
+        .await;
+    match &ev.kind {
+        EventKind::ToolCallWaiting { id, name, input } => {
+            assert_eq!(
+                (id.as_str(), name.as_str(), input),
+                ("c1", "lookup", &json!({"q": "x"}))
+            );
+        }
+        _ => unreachable!(),
+    }
+    r.engine
+        .submit_tool_result("c1", json!("the answer is \"42\""), false)
+        .unwrap();
+    let o = finished_outcome(
+        r.until(|k| matches!(k, EventKind::ToolCallFinished { .. }))
+            .await,
+    );
+    assert_eq!((o.id.as_str(), o.is_error, o.fatal), ("c1", false, false));
+    assert_eq!(o.output, json!("the answer is \"42\""));
+    let done = r.finish().await;
+    assert_eq!(done.outcome, TurnOutcome::Done);
+    // A plain string reaches the model as it is.
+    assert_eq!(
+        last_results(&llm),
+        [("c1".to_owned(), json!("the answer is \"42\""), false)]
+    );
+    assert!(exec.calls().is_empty());
+    let names = r.names();
+    assert!(
+        !names
+            .iter()
+            .any(|n| n == "tool_started:c1" || n == "sandbox_ready"),
+        "{names:?}"
+    );
+    assert_eq!(done.timings.tools().count(), 1);
+    assert_eq!(done.timings.steps[0].sandbox_wait_us / 1000, 0);
+    r.close().await;
+}
+
+/// A caller's answer is held to the same room as any tool result.
+#[tokio::test]
+async fn a_large_caller_answer_is_cut_like_any_tool_result() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(vec![tool_use("c1", "fetch", json!({}))], "tool_use"),
+        reply(vec![text("ok")], "end_turn"),
+    ]));
+    let mut r = caller_rig(llm.clone(), Arc::new(FakeExecutor::new()), |c| {
+        c.context.max_result_bytes = 8 * 1024;
+    });
+    r.engine.prompt("go").unwrap();
+    r.until(|k| matches!(k, EventKind::ToolCallWaiting { .. }))
+        .await;
+    let big = "line of output\n".repeat(10_000);
+    r.engine
+        .submit_tool_result("c1", json!(big), false)
+        .unwrap();
+    let o = finished_outcome(
+        r.until(|k| matches!(k, EventKind::ToolCallFinished { .. }))
+            .await,
+    );
+    let cut = o.output.as_str().unwrap();
+    assert!(cut.len() < 8 * 1024, "{}", cut.len());
+    assert!(cut.contains("[truncated: "), "{cut}");
+    assert_eq!(r.finish().await.outcome, TurnOutcome::Done);
+    assert_eq!(last_results(&llm)[0].1, json!(cut));
+    r.close().await;
+}
+
+/// Several caller calls wait together and take their answers in any order; a mixed round
+/// runs the sandbox calls meanwhile. Results go back in call order.
+#[tokio::test]
+async fn caller_calls_are_answered_in_any_order_beside_sandbox_calls() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(
+            vec![
+                tool_use("c1", "lookup", json!({"q": 1})),
+                tool_use("t1", "bash", json!({"command": "ls"})),
+                tool_use("c2", "fetch", json!({"u": 2})),
+                tool_use("c3", "lookup", json!({"q": 3})),
+            ],
+            "tool_use",
+        ),
+        reply(vec![text("ok")], "end_turn"),
+    ]));
+    let exec = Arc::new(FakeExecutor::new());
+    let mut r = caller_rig(llm.clone(), exec.clone(), |_| {});
+    r.engine.prompt("go").unwrap();
+    let mut waiting = Vec::new();
+    let mut bash_done = false;
+    while waiting.len() < 3 || !bash_done {
+        let ev = r.next().await;
+        match &ev.kind {
+            EventKind::ToolCallWaiting { .. } => waiting.push(waiting_id(&ev)),
+            // The sandbox call finished while every caller call is still unanswered.
+            EventKind::ToolCallFinished { outcome, .. } => {
+                assert_eq!(outcome.id, "t1");
+                bash_done = true;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(waiting, ["c1", "c2", "c3"]);
+    r.engine
+        .submit_tool_result("c3", json!("three"), false)
+        .unwrap();
+    r.engine
+        .submit_tool_result("c1", json!({"rows": [1]}), false)
+        .unwrap();
+    r.engine
+        .submit_tool_result("c2", json!("gone"), true)
+        .unwrap();
+    assert_eq!(r.finish().await.outcome, TurnOutcome::Done);
+    let finished: Vec<String> = r
+        .names()
+        .into_iter()
+        .filter(|n| n.starts_with("tool_finished"))
+        .collect();
+    assert_eq!(
+        finished,
+        [
+            "tool_finished:t1",
+            "tool_finished:c3",
+            "tool_finished:c1",
+            "tool_finished:c2"
+        ]
+    );
+    let results = last_results(&llm);
+    let ids: Vec<&str> = results.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(ids, ["c1", "t1", "c2", "c3"]);
+    assert_eq!(results[0].1, json!(r#"{"rows":[1]}"#));
+    assert_eq!(results[2], ("c2".to_owned(), json!("gone"), true));
+    assert_eq!(results[3].1, json!("three"));
+    assert_eq!(
+        exec.calls(),
+        [("bash".to_owned(), json!({"command": "ls"}))]
+    );
+    r.close().await;
+}
+
+/// No answer within the timeout: the call is a recoverable error the model sees, and the
+/// turn goes on. An answer after that is refused.
+#[tokio::test]
+async fn an_unanswered_caller_call_times_out_and_the_turn_goes_on() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(vec![tool_use("c1", "lookup", json!({}))], "tool_use"),
+        reply(vec![text("I will do without it")], "end_turn"),
+    ]));
+    let mut r = caller_rig(llm.clone(), Arc::new(FakeExecutor::not_ready()), |c| {
+        c.caller_tool_timeout = Duration::from_millis(50);
+    });
+    let done = r.turn("go").await;
+    assert_eq!(done.outcome, TurnOutcome::Done);
+    let results = last_results(&llm);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].2, "an error");
+    let err: Value = serde_json::from_str(results[0].1.as_str().unwrap()).unwrap();
+    assert_eq!(err["error"]["code"], "caller_tool_timeout");
+    let o = r
+        .seen
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ToolCallFinished { outcome, .. } => Some(outcome.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(o.is_error && !o.fatal);
+    assert!(o.elapsed >= Duration::from_millis(50), "{:?}", o.elapsed);
+
+    r.engine
+        .submit_tool_result("c1", json!("late"), false)
+        .unwrap();
+    let e = r.until(|k| matches!(k, EventKind::Error { .. })).await;
+    assert!(
+        matches!(&e.kind, EventKind::Error { message } if message.contains("no tool call `c1` waits")),
+        "{e:?}"
+    );
+    // The session is fine.
+    assert_eq!(r.history().await.len(), 4);
+    r.close().await;
+}
+
+/// A cancel stops the wait at once, whatever `cancel_wait` is; a close does too.
+#[tokio::test]
+async fn cancel_or_close_ends_the_wait_for_a_caller_answer_at_once() {
+    let script = || {
+        Arc::new(ScriptedLlm::new(vec![
+            reply(vec![tool_use("c1", "lookup", json!({}))], "tool_use"),
+            reply(vec![text("ok")], "end_turn"),
+        ]))
+    };
+    // Waits far longer than the test's deadline: only the cancel ends them.
+    let slow = |c: &mut EngineConfig| {
+        c.cancel_wait = Duration::from_secs(3600);
+        c.caller_tool_timeout = Duration::from_secs(3600);
+    };
+    let mut r = caller_rig(script(), Arc::new(FakeExecutor::not_ready()), slow);
+    r.engine.prompt("go").unwrap();
+    r.until(|k| matches!(k, EventKind::ToolCallWaiting { .. }))
+        .await;
+    r.engine.cancel().unwrap();
+    let done = r.finish().await;
+    assert_eq!(done.outcome, TurnOutcome::Interrupted);
+    assert_eq!(
+        done.in_flight,
+        Some(InFlight::Tools {
+            step: 1,
+            running: vec![("c1".into(), "lookup".into())],
+            unconfirmed: Vec::new(),
+        })
+    );
+    let h = r.history().await;
+    let res = result_json(&h.last().unwrap()["content"][0]);
+    assert_eq!(res["error"]["code"], "interrupted");
+    // The call no longer waits.
+    r.engine
+        .submit_tool_result("c1", json!("late"), false)
+        .unwrap();
+    r.until(|k| matches!(k, EventKind::Error { .. })).await;
+    r.close().await;
+
+    let mut r = caller_rig(script(), Arc::new(FakeExecutor::not_ready()), slow);
+    r.engine.prompt("go").unwrap();
+    r.until(|k| matches!(k, EventKind::ToolCallWaiting { .. }))
+        .await;
+    let all = r.close().await;
+    let names: Vec<String> = all.iter().map(|e| name(&e.kind)).collect();
+    assert_eq!(names[names.len() - 2..], ["turn_finished:1", "closed"]);
+}
+
+/// Answers no call waits for are refused and change nothing: between turns, an unknown
+/// id during a turn, and a second answer to one call.
+#[tokio::test]
+async fn answers_no_call_waits_for_are_refused() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(vec![tool_use("c1", "lookup", json!({}))], "tool_use"),
+        reply(vec![text("ok")], "end_turn"),
+    ]));
+    let mut r = caller_rig(llm.clone(), Arc::new(FakeExecutor::new()), |_| {});
+    let error = |ev: Event| match ev.kind {
+        EventKind::Error { message } => message,
+        other => panic!("{other:?}"),
+    };
+    r.until(|k| matches!(k, EventKind::Ready { .. })).await;
+    r.engine
+        .submit_tool_result("c1", json!("early"), false)
+        .unwrap();
+    let e = error(r.until(|k| matches!(k, EventKind::Error { .. })).await);
+    assert!(
+        e.starts_with("`tool_result` rejected: no tool call `c1` waits"),
+        "{e}"
+    );
+
+    r.engine.prompt("go").unwrap();
+    r.until(|k| matches!(k, EventKind::ToolCallWaiting { .. }))
+        .await;
+    r.engine
+        .submit_tool_result("nope", json!("x"), false)
+        .unwrap();
+    let e = error(r.until(|k| matches!(k, EventKind::Error { .. })).await);
+    assert!(e.contains("no tool call `nope` waits"), "{e}");
+    r.engine
+        .submit_tool_result("c1", json!("first"), false)
+        .unwrap();
+    r.engine
+        .submit_tool_result("c1", json!("second"), false)
+        .unwrap();
+    assert_eq!(r.finish().await.outcome, TurnOutcome::Done);
+    assert_eq!(
+        last_results(&llm),
+        [("c1".to_owned(), json!("first"), false)]
+    );
+    let errors = r
+        .seen
+        .iter()
+        .filter(|e| matches!(&e.kind, EventKind::Error { message } if message.contains("no tool call `c1` waits")))
+        .count();
+    // The early one and the second answer.
+    assert_eq!(errors, 2);
+    r.close().await;
+}
+
+/// Two calls of one response with one id: only the first waits, the other is answered as
+/// not run, so an answer cannot go to the wrong one.
+#[tokio::test]
+async fn a_repeated_caller_call_id_is_not_run() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(
+            vec![
+                tool_use("c1", "lookup", json!({"q": 1})),
+                tool_use("c1", "lookup", json!({"q": 2})),
+            ],
+            "tool_use",
+        ),
+        reply(vec![text("ok")], "end_turn"),
+    ]));
+    let mut r = caller_rig(llm.clone(), Arc::new(FakeExecutor::new()), |_| {});
+    r.engine.prompt("go").unwrap();
+    r.until(|k| matches!(k, EventKind::ToolCallWaiting { .. }))
+        .await;
+    r.engine
+        .submit_tool_result("c1", json!("one"), false)
+        .unwrap();
+    assert_eq!(r.finish().await.outcome, TurnOutcome::Done);
+    let results = last_results(&llm);
+    assert_eq!(results[0], ("c1".to_owned(), json!("one"), false));
+    assert!(results[1].2);
+    let err: Value = serde_json::from_str(results[1].1.as_str().unwrap()).unwrap();
+    assert_eq!(err["error"]["code"], "duplicate_call_id");
+    assert_eq!(
+        r.names().iter().filter(|n| *n == "tool_waiting:c1").count(),
+        1
+    );
+    r.close().await;
 }

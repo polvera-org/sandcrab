@@ -19,7 +19,7 @@
 //! [`strip_thinking_from`]): models with preserved thinking reject a thinking block whose
 //! preceding history changed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinSet;
 
 use super::budget::{Budget, TurnGuard};
+use super::caller::{PendingCallerCalls, answer_of};
 use super::compact::{MAX_TOKENS_CONTINUE, cut_index, rebuild, summary_request, summary_text};
 use super::context::{ContextConfig, ContextUsage, Meter, cap_result};
 use super::exec::{CancelToken, ToolCallRef, ToolExecutor};
@@ -117,6 +118,11 @@ pub(crate) struct Session {
     compact_us: u64,
     /// The note that a cost cap cannot be enforced was given.
     cost_warned: bool,
+    /// Tools the caller runs ([`EngineConfig::caller_tools`]).
+    caller_tools: HashSet<String>,
+    caller_tool_timeout: Duration,
+    /// Their calls that wait for an answer.
+    pending: Arc<PendingCallerCalls>,
 }
 
 /// What ended a model request.
@@ -188,7 +194,15 @@ impl Session {
             cancel_wait: cfg.cancel_wait,
             failure: None,
             sync: None,
+            caller_tools: cfg.caller_tools,
+            caller_tool_timeout: cfg.caller_tool_timeout,
+            pending: Arc::default(),
         }
+    }
+
+    /// Where answers to caller tool calls go ([`super::Op::ToolResult`]).
+    pub(crate) fn caller_calls(&self) -> Arc<PendingCallerCalls> {
+        self.pending.clone()
     }
 
     pub(crate) fn messages(&self) -> &[Value] {
@@ -1068,6 +1082,10 @@ impl Session {
     /// On cancel every running call sees its token fire. A call that returns within the
     /// wait is recorded with what it returned (a stopped `bash` returns its partial
     /// output); one that does not is dropped and answered with a note.
+    ///
+    /// Calls of caller tools ([`EngineConfig::caller_tools`]) wait for their answer in the
+    /// same set; they stop at once on a cancel. A round of only those does not wait for
+    /// the sandbox.
     #[allow(clippy::type_complexity)]
     async fn run_tools(
         &mut self,
@@ -1088,21 +1106,21 @@ impl Session {
 
         // The first tool call of a session is what waits for the sandbox, not the model
         // request before it. Once the sandbox is up this returns at once.
+        let sandbox = calls
+            .iter()
+            .any(|(id, name, _)| !invalid.contains_key(id) && !self.caller_tools.contains(name));
         let waited = Instant::now();
         let ready = tokio::select! {
             biased;
             () = stop.cancel.cancelled() => None,
-            r = self.exec.ready() => Some(r),
+            r = self.exec.ready(), if sandbox => Some(r.err()),
+            () = std::future::ready(()), if !sandbox => Some(None),
         };
         t.sandbox_wait_us = super::timing::us(waited.elapsed());
-        let lost = match ready {
-            None => {
-                interrupted = true;
-                None
-            }
-            Some(Ok(_)) => None,
-            Some(Err(m)) => Some(m),
-        };
+        let lost = ready.unwrap_or_else(|| {
+            interrupted = true;
+            None
+        });
 
         // What one result of this round may take of the room the conversation has left.
         let window = self.meter.window(&self.ctx, self.llm.model());
@@ -1123,6 +1141,10 @@ impl Session {
                     ));
                     self.finish_tool(&o, None);
                     slots[i] = Some(o);
+                    continue;
+                }
+                if self.caller_tools.contains(name) {
+                    slots[i] = self.wait_for_caller(&mut set, i, (id, name, input), stop, cap);
                     continue;
                 }
                 self.emit(EventKind::ToolCallStarted {
@@ -1231,6 +1253,46 @@ impl Session {
             })
             .collect();
         (results, interrupted.then_some((running, unconfirmed)), lost)
+    }
+
+    /// Announce call `i` of a caller tool and wait in `set` for its answer
+    /// ([`super::caller`]). The call is waiting before it is announced, so an answer to the
+    /// announcement finds it. `Some`: the call's result at once, it does not wait.
+    fn wait_for_caller(
+        &mut self,
+        set: &mut JoinSet<(usize, ToolOutcome, Instant, Instant)>,
+        i: usize,
+        (id, name, input): (&String, &String, &Value),
+        stop: &TurnStop,
+        cap: usize,
+    ) -> Option<Arc<ToolOutcome>> {
+        let Some(waiting) = self.pending.wait(id) else {
+            // Two calls of the round with one id: an answer could not tell them apart.
+            let o = Arc::new(ToolOutcome::harness_error(
+                id,
+                name,
+                input.clone(),
+                "duplicate_call_id",
+                "another call of this response has the same id, so this one was not run",
+            ));
+            self.finish_tool(&o, None);
+            return Some(o);
+        };
+        self.emit(EventKind::ToolCallWaiting {
+            id: id.clone(),
+            name: name.clone(),
+            input: input.clone(),
+        });
+        let (token, timeout) = (stop.cancel.clone(), self.caller_tool_timeout);
+        let (id, name, input) = (id.clone(), name.clone(), input.clone());
+        set.spawn(async move {
+            let start = Instant::now();
+            let mut o = answer_of(waiting, token, timeout, (&id, &name, input)).await;
+            // The caller's answer cannot fill the window either.
+            cap_result(&name, &mut o.output, cap);
+            (i, o, start, Instant::now())
+        });
+        None
     }
 
     fn finish_tool(&mut self, o: &Arc<ToolOutcome>, timing: Option<ToolTiming>) {
