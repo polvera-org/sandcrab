@@ -21,9 +21,9 @@
 # The pin (docs/template-pins.md) is what makes the base trustworthy here: an image that has no
 # host-local pin, or whose local ID is not the pin, is refused; nothing is pulled.
 #
-# Prints the pushed reference with its registry digest and the `[vercel.images]` line for the
-# config. The registry digest is content-addressed, so unlike a host image ID it may be
-# committed to an operator's own config.
+# Prints the pushed reference and the config's `[vercel.images.<template>]` entry: the image by
+# registry digest and its ENV. The digest is content-addressed, so unlike a host image ID it may
+# be committed to an operator's own config.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -143,6 +143,14 @@ new_layers="$(docker image inspect --format '{{len .RootFS.Layers}}' "$local_ref
   || die "expected one layer on the template image, got $((new_layers - base_layers))"
 [[ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$local_ref")" == "$platform" ]] \
   || die "the built image is not $platform"
+# The image's ENV, one JSON string per entry: the provider starts commands without it (crabd
+# prepare clears the environment), so the config carries it next to the digest. A JSON
+# string is a valid TOML basic string.
+image_env="$(docker image inspect --format '{{range .Config.Env}}{{json .}}{{"\n"}}{{end}}' "$local_ref")" \
+  || die "could not read the ENV of $local_ref"
+while IFS= read -r entry; do
+  [[ -z "$entry" || "$entry" =~ ^\"[^=\"]+=.*\"$ ]] || die "unexpected ENV entry in $local_ref: $entry"
+done <<< "$image_env"
 
 # --- push ------------------------------------------------------------------------------------------
 echo ">>> pushing $local_ref" >&2
@@ -165,8 +173,18 @@ crabd:      $crabd_dest (sha256 $crabd_pin)
 base:       $base_image ($pin_id)
 
 The image is usable once the registry reports it Ready (vercel vcr image ls $name); a create
-before that is refused with image_not_ready. For the server config (crabd = "image"):
+before that is refused with image_not_ready. For the server config (crabd = "image"), with
+the image's ENV, which commands get under the caller's env:
 
-[vercel.images]
-$template = "$name@$digest"
+[vercel.images.$template]
+image = "$name@$digest"
 EOF
+if [[ -z "$image_env" ]]; then
+  echo 'env = []'
+else
+  echo 'env = ['
+  while IFS= read -r entry; do
+    [[ -z "$entry" ]] || echo "  $entry,"
+  done <<< "$image_env"
+  echo ']'
+fi
