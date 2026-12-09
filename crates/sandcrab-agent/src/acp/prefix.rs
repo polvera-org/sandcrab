@@ -81,13 +81,37 @@ pub fn session_prefix(
     }
 }
 
+/// What the prefix of an `acp --host-sandbox` session is built from, besides its
+/// directories, MCP tools and appended text. `SandboxHost::open` opens a host-sandbox
+/// session with these values and [`host_sandbox_prefix`] builds from the same ones, so the
+/// context budget counts what the binary sends.
+#[derive(Debug, Clone)]
+pub struct HostPlace {
+    pub template: &'static str,
+    pub network: &'static str,
+    pub tools: Vec<ToolDefinition>,
+    pub host_sandbox: bool,
+}
+
+/// The one [`HostPlace`] of a host-sandbox session.
+#[must_use]
+pub fn host_place() -> HostPlace {
+    HostPlace {
+        template: HOST_TEMPLATE,
+        network: HOST_NETWORK,
+        tools: sandcrab_sdk::tool_definitions(),
+        host_sandbox: true,
+    }
+}
+
 /// The prefix of an `acp --host-sandbox` session in `dirs`, with these MCP tools and no
 /// appended text: what the context budget is measured on.
 #[must_use]
 pub fn host_sandbox_prefix(dirs: &SessionDirs, mcp: &[Value]) -> Prefix {
+    let place = host_place();
     session_prefix(
-        prompt_context(HOST_TEMPLATE, HOST_NETWORK, true, dirs),
-        &sandcrab_sdk::tool_definitions(),
+        prompt_context(place.template, place.network, place.host_sandbox, dirs),
+        &place.tools,
         mcp,
         None,
     )
