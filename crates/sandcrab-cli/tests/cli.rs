@@ -280,8 +280,9 @@ fn vercel_needs_its_config_and_doctor_names_a_missing_token() {
     let config = cli.state.path().join("my-vercel.toml");
     std::fs::write(
         &config,
-        "[vercel]\nteam_id = \"team_x\"\nproject_id = \"prj_x\"\n\n[vercel.images]\n\
-         base = \"team/base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n",
+        "[vercel]\nteam_id = \"team_x\"\nproject_id = \"prj_x\"\n\n[vercel.images.base]\n\
+         image = \"team/base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n\
+         env = [\"HOME=/home/sandcrab\"]\n",
     )
     .unwrap();
     let config = config.to_str().unwrap();
