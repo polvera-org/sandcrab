@@ -230,12 +230,13 @@ and `sandcrab-agent config unset backend|provider` change them. `sandcrab-agent 
   | `Reset` | Forget the conversation, keep the sandbox. |
   | `History` | A copy of the conversation, between turns. |
   | `Close` | End the session and destroy the sandbox, without waiting for a running turn. Bounded: at most 4 s for a sandbox that is still starting and 4 s for the destroy; past that the error is reported and the teardown goes on in the background. |
+  | `ToolResult { id, output, is_error }` | The answer to a call of one of the caller's own tools (`EngineConfig::caller_tools`), which the engine announced with `ToolCallWaiting` and does not run. A string `output` goes to the model as it is. A call waits `caller_tool_timeout` (default 300 s), then is answered as a `caller_tool_timeout` error the model sees and the turn goes on; `Cancel` and `Close` end the wait at once. A round of only such calls does not wait for the sandbox. An answer no call waits for is answered with an error. |
   | `Steer`, `Compact` | Reserved; answered with an error. |
 
   Events, each with the session id and a gapless sequence number: `Ready`, `SandboxReady` /
   `SandboxFailed`, `TurnStarted`, `BlockStarted`, `TextDelta`, `ThinkingDelta`,
-  `BlockFinished`, `Retry`, `Usage`, `ToolCallStarted`, `ToolCallFinished` (result and
-  timing), `Notice`, `Error`, `TurnFinished` (outcome, usage, timing marks, and what was in
+  `BlockFinished`, `Retry`, `Usage`, `ToolCallStarted`, `ToolCallWaiting` (a caller tool
+  call), `ToolCallFinished` (result and timing), `Notice`, `Error`, `TurnFinished` (outcome, usage, timing marks, and what was in
   flight if the turn was cancelled), `HistoryReset`, `Closed`.
 - **Model layer.** `LlmClient::send` returns a stream of events: each content block as soon
   as it is finished, then the complete message. It is the only boundary between the loop

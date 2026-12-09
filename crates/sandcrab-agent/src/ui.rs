@@ -235,6 +235,8 @@ impl Ui {
             | EventKind::TurnStarted { .. }
             | EventKind::Usage { .. }
             | EventKind::ToolCallStarted { .. }
+            // A caller tool call gets its line when its answer comes.
+            | EventKind::ToolCallWaiting { .. }
             | EventKind::Closed { .. } => {}
         }
     }
