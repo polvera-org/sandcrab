@@ -219,13 +219,16 @@ impl Session {
     }
 
     /// Stop the lazy executor's sandbox between turns ([`EngineConfig::sandbox_idle_timeout`]).
-    /// Whatever the outcome, the next prompt says the sandbox may be new, and the next call
-    /// that needs one reports the one it gets.
+    /// Unless what it stopped was never reported (and so never used), the next prompt says
+    /// the sandbox may be new; the next call that needs one reports the one it gets.
     pub(crate) async fn stop_idle_sandbox(&mut self) {
         let stopped = self.exec.stop_idle().await;
-        self.sandbox = LazySandbox::default();
+        let reported = std::mem::take(&mut self.sandbox).reported;
         match stopped {
             Ok(None) => return,
+            // Started for a turn that was cancelled before it got it: no call ran in it and
+            // no event named it, so there is nothing to tell.
+            Ok(Some(id)) if reported.as_deref() != Some(id.as_str()) => return,
             Ok(Some(id)) => self.emit(EventKind::SandboxStopped {
                 id,
                 reason: SandboxStopReason::Idle,

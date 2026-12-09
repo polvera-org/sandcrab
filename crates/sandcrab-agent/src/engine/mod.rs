@@ -253,8 +253,9 @@ pub enum EventKind {
     SandboxFailed {
         message: String,
     },
-    /// The sandbox `id` was destroyed and the session goes on: the next call that needs a
-    /// sandbox starts a new one (a new [`EventKind::SandboxReady`]).
+    /// The sandbox `id`, reported in [`EventKind::SandboxReady`], was destroyed and the
+    /// session goes on: the next call that needs a sandbox starts a new one (a new
+    /// [`EventKind::SandboxReady`]).
     SandboxStopped {
         id: String,
         reason: SandboxStopReason,

@@ -2181,3 +2181,34 @@ async fn an_eager_sandbox_is_never_stopped_idle() {
     assert_eq!(ready_ids(&r), ["fake-sandbox"]);
     r.close().await;
 }
+
+/// A turn cancelled while its sandbox starts: the sandbox comes up anyway, unused and never
+/// reported. The idle stop removes it without an event, and the next prompt has no note.
+#[tokio::test(start_paused = true)]
+async fn an_unreported_sandbox_is_stopped_quietly() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(
+            vec![tool_use("t1", "bash", json!({"command": "ls"}))],
+            "tool_use",
+        ),
+        reply(vec![text("ok")], "end_turn"),
+    ]));
+    let exec = Arc::new(FakeExecutor::lazy().slow_start(IDLE * 2));
+    let mut r = lazy_rig(llm.clone(), exec.clone(), Some(IDLE));
+    r.engine.prompt("go").unwrap();
+    while exec.starts() == 0 {
+        tokio::task::yield_now().await;
+    }
+    r.engine.cancel().unwrap();
+    assert_eq!(r.finish().await.outcome, TurnOutcome::Interrupted);
+    tokio::time::sleep(IDLE * 10).await;
+    assert_eq!(exec.stops(), 1, "the unused sandbox is stopped");
+    assert!(matches!(
+        r.events.try_recv(),
+        Err(engine::TryRecvError::Empty)
+    ));
+    assert_eq!(r.turn("again").await.outcome, TurnOutcome::Done);
+    assert_eq!(last_prompt_texts(&llm), ["again"]);
+    assert!(ready_ids(&r).is_empty(), "{:?}", r.names());
+    r.close().await;
+}

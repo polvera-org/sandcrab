@@ -645,6 +645,8 @@ pub mod fake {
         /// Starts its "sandbox" at the first call, and can stop it ([`Self::lazy`]).
         lazy: bool,
         life: Mutex<FakeLife>,
+        /// How long a lazy start takes once it has begun.
+        start_delay: Duration,
     }
 
     /// A lazy fake's sandbox: the id of the one up, and how many were started and stopped.
@@ -698,6 +700,7 @@ pub mod fake {
                 host: HashSet::new(),
                 lazy: false,
                 life: Mutex::default(),
+                start_delay: Duration::ZERO,
             }
         }
 
@@ -717,6 +720,14 @@ pub mod fake {
         #[must_use]
         pub fn host_tool(mut self, tool: &str) -> Self {
             self.host.insert(tool.to_owned());
+            self
+        }
+
+        /// A lazy start counts (and its sandbox is up) at once, but [`ToolExecutor::ready`]
+        /// answers only `delay` later.
+        #[must_use]
+        pub fn slow_start(mut self, delay: Duration) -> Self {
+            self.start_delay = delay;
             self
         }
 
@@ -797,16 +808,21 @@ pub mod fake {
             if self.is_closed() {
                 return Err("the session is closed".into());
             }
-            let mut life = self.life.lock().expect("lock");
-            let id = match &life.running {
-                Some(id) => id.clone(),
-                None => {
-                    life.starts += 1;
-                    let id = format!("fake-sandbox-{}", life.starts);
-                    life.running = Some(id.clone());
-                    id
+            let (id, started) = {
+                let mut life = self.life.lock().expect("lock");
+                match &life.running {
+                    Some(id) => (id.clone(), false),
+                    None => {
+                        life.starts += 1;
+                        let id = format!("fake-sandbox-{}", life.starts);
+                        life.running = Some(id.clone());
+                        (id, true)
+                    }
                 }
             };
+            if started && !self.start_delay.is_zero() {
+                tokio::time::sleep(self.start_delay).await;
+            }
             Ok(ExecutorInfo {
                 id,
                 ..self.info.clone()
