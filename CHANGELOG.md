@@ -2,39 +2,6 @@
 
 All notable changes to Sandcrab. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
-
-### sandcrab-agent (formerly crabagent)
-- **Renamed `crabagent` to `sandcrab-agent`**: the binary, the variables (`SANDCRAB_AGENT_*`), the scripts and the
-  docs (`docs/sandcrab-agent.md`). During 0.4.x the old names keep working: `crabagent` is a second binary of the same
-  program (its `--version` says `crabagent <version>`; the release archive holds a `crabagent` link, `install.sh` links
-  both), every `CRABAGENT_*` variable is read from the environment and from `.env` when its `SANDCRAB_AGENT_*` name is
-  not set, with one notice on stderr, and the static musl archive ships as both `sandcrab-agent-<version>-<arch>-unknown-linux-musl.tar.gz`
-  and `crabagent-<version>-<arch>-unknown-linux-musl.tar.gz` (`scripts/package-sandcrab-agent-musl.sh`; the old
-  script name runs it). The `.env` guard and the host-sandbox key scrubbing cover both spellings. On the wire, ACP
-  `agentInfo.name`, the `User-Agent`, the MCP `clientInfo.name` and the `codex` provider's `originator` header now say
-  `sandcrab-agent` (#23).
-- **Context budget enforced in CI**: a `cargo test` (`sandcrab-bench`, `src/agent/budget.rs`) builds the fixed prefix
-  of an `acp --host-sandbox` session with the agent's own code (0, 20 and 100 MCP tools), counts it in `o200k_base`
-  tokens and fails when it grows past its ceiling. The accepted target is 2,500 tokens; until it is met the ceiling is
-  today's count (2,925 / 6,774 / 21,846), a ratchet that must be lowered when the prefix shrinks.
-  `sandcrab-agent --context-report` prints the prefix part by part (#25).
-- `sandcrab-bench agent --agent` (was `--crabagent`, still accepted; variable `SANDCRAB_BENCH_AGENT`) (#23).
-- A command-line session's sandbox has no TTL: it lives until the session ends, instead of being removed under an
-  idle session after the 30-minute default (`crabagent acp` already set none) (#24).
-- `crabd` is found next to the `crabagent` binary (links resolved, so an installed release finds its own) after
-  `--crabd` and `$SANDCRAB_CRABD`, before the cargo build path (#24).
-
-### Rootfs (libkrun, Firecracker)
-- A pinned template's cached rootfs is keyed from the host-local pin: a cache hit runs no `docker`, so libkrun starts
-  with Docker quit. A miss still asks Docker for the image ID, checks it against the pin and builds (#24).
-
-### Benchmarks
-- `sandcrab-bench agent`: `crabagent`'s context and resource baselines with a fake model and a fake MCP server on
-  loopback (fixed prefix with 0, 20 and 100 MCP tools, tokens per scripted task, resident memory, start time, binary
-  size; tokens counted locally with `o200k_base`, no provider call). Linux numbers for v0.3.0 and proposed targets in
-  `docs/bench/agent-baseline.md` (#21).
-
 ## [0.3.0] - 2026-12-07
 
 ### Release
