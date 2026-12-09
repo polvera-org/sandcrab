@@ -22,13 +22,14 @@ mod bash;
 pub mod budget;
 pub mod compact;
 pub mod context;
+pub mod events;
 pub mod exec;
 pub mod history;
 pub mod timing;
 mod turn;
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,7 @@ use tokio::sync::{mpsc, oneshot};
 
 pub use self::budget::Budget;
 pub use self::context::{ContextConfig, ContextUsage};
+pub use self::events::{Events, TryRecvError};
 pub use self::exec::{
     CancelSource, CancelToken, DEFAULT_CANCEL_GRACE, DEFAULT_CLOSE_WAIT, ExecutorInfo,
     SandboxExecutor, SandboxSlot, ToolCallRef, ToolExecutor,
@@ -45,7 +47,8 @@ pub use self::timing::{StepTimings, ToolTiming, TurnTimings};
 use self::turn::{Session, TurnStop};
 use crate::cost::UsageTotals;
 use crate::llm::{ErrorClass, LlmClient, Usage};
-use crate::store::SessionWriter;
+use self::events::EventLog;
+use crate::store::{EventWriter, SessionWriter};
 use crate::tools::ToolOutcome;
 
 /// An operation a front end sends to the engine.
@@ -117,8 +120,9 @@ pub enum TurnOutcome {
     LoopDetected(String),
 }
 
-/// Why a conversation was compacted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why a conversation was compacted. Serialised as `"auto"`, `"manual"`, `"overflow"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CompactReason {
     /// It reached the threshold ([`ContextConfig::compact_at_pct`]).
     Auto,
@@ -160,8 +164,10 @@ pub enum InFlight {
     },
 }
 
-/// Something the engine did on its own that a person would want to know.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Something the engine did on its own that a person would want to know. Serialised as
+/// `{"notice": "max_tokens_continue"}`, `{"notice": "refused", "category": ..}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "notice", rename_all = "snake_case")]
 pub enum Notice {
     /// `max_tokens` cut a response; the model is asked to continue.
     MaxTokensContinue,
@@ -179,21 +185,32 @@ pub enum Notice {
     MaxTurns { max: u32 },
 }
 
-/// One event. `seq` starts at 1 and has no gaps: events arrive in `seq` order.
-#[derive(Debug, Clone)]
+/// One event. `seq` starts at 1 and has no gaps: events arrive in `seq` order. A resumed
+/// session goes on from the `seq` its stored events end at.
+///
+/// Serialised as one flat JSON object: `session`, `seq`, `at_us` (microseconds since the
+/// engine started), then the kind's `type` and fields (`{"session": "..", "seq": 3,
+/// "at_us": 1200, "type": "text_delta", "text": "hi"}`). Durations are microseconds, in
+/// fields named `*_us`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
+    #[serde(with = "events::arc_str")]
     pub session: Arc<str>,
     pub seq: u64,
     /// Time since the engine started.
+    #[serde(rename = "at_us", with = "events::micros")]
     pub at: Duration,
+    #[serde(flatten)]
     pub kind: EventKind,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
     /// The engine accepts operations. `startup` is the time since the process started, when
     /// the front end said when that was.
     Ready {
+        #[serde(rename = "startup_us", with = "events::opt_micros")]
         startup: Option<Duration>,
     },
     /// Tool calls can run. May arrive at any point, a running turn included.
@@ -224,6 +241,7 @@ pub enum EventKind {
     /// attempt (deltas already delivered) is void.
     Retry {
         attempt: u32,
+        #[serde(rename = "wait_us", with = "events::micros")]
         wait: Duration,
         reason: String,
     },
@@ -232,6 +250,7 @@ pub enum EventKind {
         step: u32,
         model: String,
         usage: Usage,
+        #[serde(with = "events::context_usage")]
         context: ContextUsage,
     },
     /// The older part of the conversation was replaced by a summary. `tokens_*` is what
@@ -252,6 +271,7 @@ pub enum EventKind {
     /// The result of a tool call, with how long it took (`outcome.elapsed`) and where in
     /// the turn it ran (`timing`; `None` when the call was not dispatched).
     ToolCallFinished {
+        #[serde(with = "events::arc")]
         outcome: Arc<ToolOutcome>,
         timing: Option<ToolTiming>,
     },
@@ -285,26 +305,35 @@ pub enum EventKind {
     },
 }
 
-/// Ordered event output, shared by the engine task and its sandbox watcher.
+/// Ordered event output, shared by the engine task and its sandbox watcher. When the last
+/// one drops, the event stream ends.
 #[derive(Debug)]
 pub(crate) struct Emitter {
     session: Arc<str>,
     started: Instant,
-    out: Mutex<(u64, mpsc::UnboundedSender<Event>)>,
+    log: Arc<EventLog>,
 }
 
 impl Emitter {
     pub(crate) fn emit(&self, kind: EventKind) {
-        // Numbered and sent under one lock, so `seq` order is channel order.
-        let mut out = self.out.lock().expect("emitter lock");
-        out.0 += 1;
-        // A front end that stopped listening does not stop the session.
-        let _ = out.1.send(Event {
+        // Readers that stopped listening do not stop the session.
+        self.log.push(|seq| Event {
             session: self.session.clone(),
-            seq: out.0,
+            seq,
             at: self.started.elapsed(),
             kind,
         });
+    }
+
+    /// The session's journal is no longer written: its events are not either.
+    pub(crate) fn stop_saving(&self) {
+        self.log.stop_saving();
+    }
+}
+
+impl Drop for Emitter {
+    fn drop(&mut self) {
+        self.log.end();
     }
 }
 
@@ -394,12 +423,22 @@ pub struct EngineStopped;
 pub struct EngineHandle {
     session: Arc<str>,
     ops: mpsc::UnboundedSender<Op>,
+    log: Arc<EventLog>,
 }
 
 impl EngineHandle {
     #[must_use]
     pub fn session(&self) -> &str {
         &self.session
+    }
+
+    /// A new reader of the session's events: those with a `seq` above `after_seq`, in
+    /// order, through [`EventKind::Closed`]. `0` replays from the first event (of the
+    /// first run, for a resumed session with stored events); a reader may attach at any
+    /// time, after the session closed too. Readers do not slow each other down.
+    #[must_use]
+    pub fn subscribe(&self, after_seq: u64) -> Events {
+        Events::new(self.log.clone(), after_seq)
     }
 
     pub fn send(&self, op: Op) -> Result<(), EngineStopped> {
@@ -436,34 +475,63 @@ impl EngineHandle {
     }
 }
 
-/// The events of one session, in order. Ends after [`EventKind::Closed`].
-pub type Events = mpsc::UnboundedReceiver<Event>;
-
-/// Start a session: spawns its task on the current Tokio runtime.
+/// Start a session: spawns its task on the current Tokio runtime. The events returned are
+/// this run's, from its [`EventKind::Ready`] ([`EngineHandle::subscribe`] reads others).
+///
+/// With a store, the events are also written to `<id>.events` beside the journal
+/// ([`crate::store::events_path_for_journal`]); a resumed session's go on from the last
+/// `seq` stored there.
 pub fn start(cfg: EngineConfig) -> (EngineHandle, Events) {
     let (ops_tx, ops_rx) = mpsc::unbounded_channel();
-    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let session: Arc<str> = Arc::from(cfg.session_id.as_str());
+    let (last, writer, unsaved) = match &cfg.store {
+        None => (0, None, None),
+        Some(store) => {
+            let path = crate::store::events_path_for_journal(store.path());
+            if store.started() {
+                // A resumed journal: its lock is held, so the events file is ours too.
+                match EventWriter::resume(&path) {
+                    (last, Ok(w)) => (last, Some(w), None),
+                    (last, Err(e)) => (last, None, Some(e.to_string())),
+                }
+            } else {
+                (0, Some(EventWriter::create(&path)), None)
+            }
+        }
+    };
+    let log = Arc::new(EventLog::new(last, writer));
     let out = Arc::new(Emitter {
         session: session.clone(),
         started: Instant::now(),
-        out: Mutex::new((0, ev_tx)),
+        log: log.clone(),
     });
-    tokio::spawn(run(cfg, ops_rx, out));
+    let events = Events::new(log.clone(), last);
+    tokio::spawn(run(cfg, ops_rx, out, unsaved));
     (
         EngineHandle {
             session,
             ops: ops_tx,
+            log,
         },
-        ev_rx,
+        events,
     )
 }
 
-async fn run(cfg: EngineConfig, mut ops: mpsc::UnboundedReceiver<Op>, out: Arc<Emitter>) {
+async fn run(
+    cfg: EngineConfig,
+    mut ops: mpsc::UnboundedReceiver<Op>,
+    out: Arc<Emitter>,
+    unsaved: Option<String>,
+) {
     let startup = cfg.process_start.map(|t| t.elapsed());
     let exec = cfg.exec.clone();
     let mut s = Session::new(cfg, out.clone());
     out.emit(EventKind::Ready { startup });
+    if let Some(e) = unsaved {
+        out.emit(EventKind::Error {
+            message: format!("the session's events are not saved: {e}"),
+        });
+    }
 
     // Report the sandbox as soon as it is up (or failed), whatever the session is doing.
     let watcher = {
@@ -587,6 +655,7 @@ mod tests {
             include_str!("context.rs"),
             include_str!("compact.rs"),
             include_str!("budget.rs"),
+            include_str!("events.rs"),
         ];
         for needle in [
             "crate::ui",

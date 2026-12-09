@@ -81,7 +81,7 @@ impl CancelToken {
 }
 
 /// What the engine knows about the place tools run in, once it is up.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExecutorInfo {
     /// Sandbox id.
     pub id: String,
@@ -92,6 +92,7 @@ pub struct ExecutorInfo {
     /// Published ports: `(guest port, host address)`.
     pub ports: Vec<(u16, String)>,
     /// Wall time from the spawn request to a sandbox that answers.
+    #[serde(rename = "spawn_us", with = "super::events::micros")]
     pub spawn: Duration,
 }
 

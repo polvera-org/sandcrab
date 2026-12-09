@@ -198,6 +198,8 @@ impl Session {
     /// The journal could not be written: say so once and stop saving. The session goes on.
     fn store_failed(&mut self, e: &crate::store::StoreError) {
         self.store = None;
+        // Its lock covered the events file too.
+        self.out.stop_saving();
         self.emit(EventKind::Error {
             message: format!("this session is no longer saved: {e}"),
         });
