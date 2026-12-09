@@ -116,7 +116,29 @@ To cut a release:
    or upgrade notes are still written by hand under the new heading. Commit, push the branch,
    and wait for CI to pass there, macOS included. A release candidate leaves the entries in
    place.
-2. Move `main` to it (fast-forward), then tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
+2. Move `main` to that exact commit (fast-forward only), then tag it:
+
+   ```bash
+   git fetch origin
+   sha=$(git rev-parse origin/release/0.2.0)
+   # Must print exactly "success": every push run of CI on this commit passed.
+   gh run list --workflow ci.yml --commit "$sha" --event push \
+     --json conclusion --jq '[.[].conclusion] | unique | join(",")'
+   git push origin "$sha:refs/heads/main"   # never --force
+   git tag v0.2.0 "$sha" && git push origin v0.2.0
+   ```
+
+   `main` is merge-queued, so this push uses the admin bypass of its rulesets (organization and
+   repository admins only). That is on purpose: the tag lands on the exact commit the release
+   branch tested on all three systems, and a queued PR would add a merge commit and run the full
+   matrix, macOS included, a second time. There is no CI run on `main` for this push, so the two
+   guards above are the check: every `push` run of CI on that SHA green, and a plain push, which
+   git refuses when it is not a fast-forward. The check reads `push` runs only, because a pull
+   request from the release branch would add a Linux-only run on the same commit, and a green one
+   must not hide a red full run. Anything other than exactly `success` (empty, `failure`, a run
+   still going) means stop. The bypass also lifts the ruleset's force-push block, so never add
+   `--force`. If the push is refused because `main` moved, merge `main` into the release branch,
+   push it, wait for CI there again, and start this step over.
 3. Wait for the release workflow, then open the draft on GitHub, check the assets and notes, and
    publish it by hand.
 
