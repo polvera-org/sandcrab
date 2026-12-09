@@ -706,7 +706,7 @@ pub struct Cli {
 
     /// Compact the conversation when it takes this percentage of the context window
     /// (after the reserve for the answer). 0: never automatically.
-    #[arg(long, env = "SANDCRAB_AGENT_COMPACT_AT", default_value_t = 80)]
+    #[arg(long, env = "SANDCRAB_AGENT_COMPACT_AT", default_value_t = 70)]
     pub compact_at: u8,
 
     /// Tokens of the context window kept free for the model's answer.
@@ -1624,7 +1624,7 @@ mod tests {
             "--context-window",
             "32000",
             "--compact-at",
-            "70",
+            "60",
             "--max-retries",
             "3",
             "--max-wall-secs",
@@ -1640,9 +1640,9 @@ mod tests {
         let l = limited.limits();
         assert_eq!(
             (l.context.window, l.context.compact_at_pct),
-            (Some(32_000), 70)
+            (Some(32_000), 60)
         );
-        assert_eq!(l.context.compact_at(32_000), Some(11_200));
+        assert_eq!(l.context.compact_at(32_000), Some(9_600));
         assert_eq!((l.budget.max_retries, l.budget.loop_limit), (3, 0));
         assert_eq!(l.budget.max_wall, Some(std::time::Duration::from_secs(60)));
         assert_eq!(l.budget.max_tokens, Some(500_000));

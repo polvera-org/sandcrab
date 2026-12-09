@@ -18,7 +18,9 @@ pub const DEFAULT_WINDOW: u64 = 128_000;
 /// Tokens of the window left free for the model's answer.
 pub const DEFAULT_RESERVE_OUTPUT: u64 = 20_000;
 /// Compact when the conversation takes this share of the window (after the reserve).
-pub const DEFAULT_COMPACT_AT_PCT: u8 = 80;
+/// Lower than the room tool results are sized to ([`ContextConfig::result_cap`]), so a
+/// conversation reaches it with results still well above the floor.
+pub const DEFAULT_COMPACT_AT_PCT: u8 = 70;
 /// How much of the compaction threshold the messages kept verbatim may take.
 pub const DEFAULT_KEEP_RECENT_PCT: u8 = 25;
 /// The most bytes one tool result may put into the conversation.
@@ -122,12 +124,21 @@ impl ContextConfig {
         at * u64::from(self.keep_recent_pct.min(90)) / 100
     }
 
-    /// The most bytes each of `calls` tool results of one response may take: the
-    /// configured cap, and together no more than a quarter of the window, so that neither
-    /// one huge result nor many parallel ones can fill it.
+    /// The most bytes each of `calls` tool results of one response may take when the
+    /// conversation already takes `used` tokens: together a twelfth of the room left in
+    /// the usable window, shared evenly, never more than the configured cap and never less
+    /// than [`MIN_RESULT_BYTES`]. So a late call cannot fill the window.
+    ///
+    /// The room is measured to the usable window, not to the compaction threshold: sized to
+    /// the threshold, results shrink towards the floor as the conversation nears it, it
+    /// creeps up without reaching it, and every later request resends that long history.
     #[must_use]
-    pub fn result_cap(&self, window: u64, calls: usize) -> usize {
-        let round = usize::try_from(window / 4 * BYTES_PER_TOKEN).unwrap_or(usize::MAX);
+    pub fn result_cap(&self, window: u64, used: u64, calls: usize) -> usize {
+        let remaining = self.usable(window).saturating_sub(used);
+        let round = usize::try_from(
+            (remaining / RESULT_REMAINING_DIVISOR).saturating_mul(RESULT_BYTES_PER_TOKEN),
+        )
+        .unwrap_or(usize::MAX);
         self.max_result_bytes
             .min(round / calls.max(1))
             .max(MIN_RESULT_BYTES)
@@ -136,6 +147,12 @@ impl ContextConfig {
 
 /// A tool result is never cut below this.
 pub const MIN_RESULT_BYTES: usize = 2 * 1024;
+/// Bytes per token of tool output when sizing a result: dense on purpose. Logs and numbers
+/// take about 2.3 bytes a token, about 2.1 once JSON-escaped in a `tool_result` (see
+/// `docs/bench/agent-baseline.md`). [`BYTES_PER_TOKEN`] stays the meter's figure.
+const RESULT_BYTES_PER_TOKEN: u64 = 2;
+/// One round of tool results may take this fraction (1/n) of the room left.
+const RESULT_REMAINING_DIVISOR: u64 = 12;
 
 /// How full the context window is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -293,6 +310,10 @@ fn ceil_boundary(s: &str, mut i: usize) -> usize {
 /// how much is gone and what to do about it.
 #[must_use]
 pub fn cut_middle(s: &str, keep: usize) -> String {
+    cut_middle_with(s, keep, ASK_FOR_LESS)
+}
+
+fn cut_middle_with(s: &str, keep: usize, hint: &str) -> String {
     if s.len() <= keep {
         return s.to_owned();
     }
@@ -300,12 +321,34 @@ pub fn cut_middle(s: &str, keep: usize) -> String {
     let tail = ceil_boundary(s, s.len() - keep / 3);
     let omitted = tail - head;
     format!(
-        "{}\n[truncated: {omitted} bytes omitted here by sandcrab-agent to protect the context \
-         window. If you need them, ask for a smaller piece: a line range, a narrower path or \
-         pattern, or the head or tail of the output.]\n{}",
+        "{}{MARKER}{omitted} bytes omitted here by sandcrab-agent to protect the context \
+         window. {hint}]\n{}",
         &s[..head],
         &s[tail..]
     )
+}
+
+/// What a cut result of a tool not named in [`narrower`] says to do.
+const ASK_FOR_LESS: &str = "If you need them, ask for a smaller piece: a line range, a \
+                            narrower path or pattern, or the head or tail of the output.";
+
+/// How to ask `tool` for less, in the words of its parameters
+/// (`sandcrab_protocol::params`).
+fn narrower(tool: &str) -> &'static str {
+    match tool {
+        "file_read" => {
+            "To see them, call file_read again with `offset` and `limit` for a smaller line \
+             range, or grep for the lines you need."
+        }
+        "bash" | "process_poll" => {
+            "To see them, filter in the command (head, tail, grep), or redirect the output to \
+             a file and read a slice of it with file_read."
+        }
+        "grep" => "To see them, search again with a narrower `pattern`, `root` or `glob`.",
+        "glob" => "To see them, ask again with a narrower `pattern` or `root`.",
+        "list_dir" => "To see them, list a narrower `path` or a smaller `depth`.",
+        _ => ASK_FOR_LESS,
+    }
 }
 
 /// Room the marker of [`cut_middle`] takes.
@@ -319,11 +362,13 @@ fn str_json_len(s: &str) -> usize {
     n.0
 }
 
-/// Bound a tool result to `max` bytes of JSON: the largest strings in it are cut in the
-/// middle ([`cut_middle`]) until it fits; a result that is large without large strings
+/// Bound a result of `tool` to `max` bytes of JSON: the largest strings in it are cut in
+/// the middle ([`cut_middle`], with a marker that says how to ask `tool` for less) until it
+/// fits; a result that is large without large strings
 /// (thousands of paths) is replaced by a note and its first bytes. Returns the bytes that
 /// were omitted, `None` when the result was small enough.
-pub fn cap_result(output: &mut Value, max: usize) -> Option<usize> {
+pub fn cap_result(tool: &str, output: &mut Value, max: usize) -> Option<usize> {
+    let hint = narrower(tool);
     let size = json_len(output);
     if size <= max {
         return None;
@@ -343,14 +388,14 @@ pub fn cap_result(output: &mut Value, max: usize) -> Option<usize> {
         // stays; never so little that nothing of it is left.
         let budget = max.saturating_sub(now - str_json_len(s)).max(768);
         let mut keep = budget.saturating_sub(MARKER_ROOM).min(s.len() - 1);
-        let mut cut = cut_middle(s, keep);
+        let mut cut = cut_middle_with(s, keep, hint);
         for _ in 0..8 {
             let len = str_json_len(&cut);
             if len <= budget || keep <= 256 {
                 break;
             }
             keep = keep.saturating_sub(len - budget + 32).max(256);
-            cut = cut_middle(s, keep);
+            cut = cut_middle_with(s, keep, hint);
         }
         *s = cut;
     }
@@ -365,8 +410,7 @@ pub fn cap_result(output: &mut Value, max: usize) -> Option<usize> {
                 "note": format!(
                     "truncated: this tool result was {size} bytes and {omitted} bytes of it \
                      were omitted by sandcrab-agent to protect the context window. What follows \
-                     in `head` is the start of its JSON, cut off. Ask for less: a narrower \
-                     path or pattern, a line range, fewer matches."
+                     in `head` is the start of its JSON, cut off. {hint}"
                 ),
                 "head": head,
             });
@@ -397,22 +441,149 @@ mod tests {
             ..ContextConfig::default()
         };
         assert_eq!(c.window_for("claude-sonnet-5-5"), 32_000);
-        // 80% of the window less the reserve (which takes at most half of a small
+        // 70% of the window less the reserve (which takes at most half of a small
         // window); a quarter of that is kept verbatim.
-        assert_eq!(c.compact_at(32_000), Some(12_800));
-        assert_eq!(c.keep_tokens(32_000), 3_200);
+        assert_eq!(c.compact_at(32_000), Some(11_200));
+        assert_eq!(c.keep_tokens(32_000), 2_800);
         let d = ContextConfig::default();
-        assert_eq!(d.compact_at(200_000), Some(144_000));
-        assert_eq!(d.keep_tokens(200_000), 36_000);
+        assert_eq!(d.compact_at(200_000), Some(126_000));
+        assert_eq!(d.keep_tokens(200_000), 31_500);
         let off = ContextConfig {
             compact_at_pct: 0,
             ..ContextConfig::default()
         };
         assert_eq!(off.compact_at(200_000), None);
-        // One call may take the configured cap; many share a quarter of the window.
-        assert_eq!(d.result_cap(200_000, 1), DEFAULT_MAX_RESULT_BYTES);
-        assert_eq!(d.result_cap(200_000, 10), 15_000);
-        assert_eq!(d.result_cap(8_000, 100), MIN_RESULT_BYTES);
+    }
+
+    #[test]
+    fn a_result_may_take_a_twelfth_of_the_room_left_in_the_window() {
+        // 200k window: 180k usable after the reserve. A round may take a twelfth of what
+        // is left, at 2 bytes a token.
+        let d = ContextConfig::default();
+        assert_eq!(d.result_cap(200_000, 3_000, 1), 29_500);
+        assert_eq!(d.result_cap(200_000, 20_000, 1), 26_666);
+        assert_eq!(d.result_cap(200_000, 100_000, 1), 13_332);
+        // Past the usable window nothing is left: the floor.
+        assert_eq!(d.result_cap(200_000, 180_000, 1), MIN_RESULT_BYTES);
+        assert_eq!(d.result_cap(200_000, 500_000, 1), MIN_RESULT_BYTES);
+        // Strictly tighter as the window fills.
+        let caps: Vec<usize> = [0, 20_000, 100_000, 180_000]
+            .iter()
+            .map(|&u| d.result_cap(200_000, u, 1))
+            .collect();
+        assert!(caps.windows(2).all(|w| w[0] > w[1]), "{caps:?}");
+
+        // The room does not depend on automatic compaction being on.
+        let off = ContextConfig {
+            compact_at_pct: 0,
+            ..ContextConfig::default()
+        };
+        for used in [20_000, 100_000, 180_000] {
+            assert_eq!(
+                off.result_cap(200_000, used, 1),
+                d.result_cap(200_000, used, 1)
+            );
+        }
+
+        // Parallel calls share the round, never below the floor.
+        assert_eq!(d.result_cap(200_000, 20_000, 4), 6_666);
+        assert_eq!(d.result_cap(200_000, 20_000, 0), 26_666);
+        assert_eq!(d.result_cap(200_000, 20_000, 100), MIN_RESULT_BYTES);
+
+        // The configured cap stays the ceiling, also for a huge window.
+        assert_eq!(
+            d.result_cap(10_000_000, 0, 1),
+            DEFAULT_MAX_RESULT_BYTES,
+            "the default ceiling"
+        );
+        let small = ContextConfig {
+            max_result_bytes: 8_000,
+            ..ContextConfig::default()
+        };
+        assert_eq!(small.result_cap(200_000, 3_000, 1), 8_000);
+        assert_eq!(small.result_cap(200_000, 100_000, 1), 8_000);
+        assert_eq!(small.result_cap(200_000, 140_000, 1), 6_666);
+    }
+
+    /// Caps sized to the room before the threshold shrink towards the floor as the
+    /// conversation nears it, so it creeps up and is never compacted: on the agent bench's
+    /// 50-prompt session that sent 16% more tokens than no such caps. Measured to the usable
+    /// window, a result at the threshold is still a real share, and the threshold is reached.
+    #[test]
+    fn a_result_at_the_compaction_threshold_is_not_cut_to_the_floor() {
+        let d = ContextConfig::default();
+        for window in [128_000, 200_000, 272_000] {
+            let at = d.compact_at(window).unwrap();
+            let cap = d.result_cap(window, at, 1);
+            assert!(cap >= 4 * 1024, "{window}: {cap}");
+        }
+    }
+
+    #[test]
+    fn a_cut_result_says_how_to_ask_the_tool_for_less() {
+        let big = || json!({"content": "z".repeat(50_000), "stdout": "", "stderr": ""});
+        let marker = |tool: &str| {
+            let mut out = big();
+            cap_result(tool, &mut out, 8_192).unwrap();
+            assert!(json_len(&out) <= 8_192, "{tool}: {}", json_len(&out));
+            let text = out["content"].as_str().unwrap();
+            let at = text.find(MARKER).unwrap();
+            let end = text[at..].find("]\n").unwrap();
+            text[at..at + end].to_owned()
+        };
+        let file_read = marker("file_read");
+        assert!(
+            file_read.contains("`offset`") && file_read.contains("`limit`"),
+            "{file_read}"
+        );
+        assert!(file_read.contains("grep"), "{file_read}");
+        for tool in ["bash", "process_poll"] {
+            let m = marker(tool);
+            assert!(
+                m.contains("head") && m.contains("tail") && m.contains("grep"),
+                "{m}"
+            );
+            assert!(m.contains("file_read"), "{m}");
+        }
+        let grep = marker("grep");
+        assert!(
+            grep.contains("`pattern`") && grep.contains("`root`") && grep.contains("`glob`"),
+            "{grep}"
+        );
+        let glob = marker("glob");
+        assert!(
+            glob.contains("`pattern`") && glob.contains("`root`"),
+            "{glob}"
+        );
+        let list_dir = marker("list_dir");
+        assert!(
+            list_dir.contains("`path`") && list_dir.contains("`depth`"),
+            "{list_dir}"
+        );
+        let mcp = marker("mcp__docs__search");
+        assert!(mcp.contains("smaller piece") && !mcp.contains('`'), "{mcp}");
+        // Every marker fits the room set aside for it, with the largest byte count.
+        for tool in [
+            "file_read",
+            "bash",
+            "process_poll",
+            "grep",
+            "glob",
+            "list_dir",
+            "mcp__x",
+        ] {
+            // 10 MB omitted: 8 digits of the 20 the largest count has.
+            let m = cut_middle_with(&"x".repeat(10_000_000), 0, narrower(tool));
+            assert!(m.len() + 12 <= MARKER_ROOM, "{tool}: {}", m.len());
+        }
+
+        // A result without a large string names the tool's narrower request in its note.
+        let paths: Vec<String> = (0..5_000).map(|i| format!("/work/f{i}.rs")).collect();
+        let mut out = json!({"paths": paths});
+        cap_result("glob", &mut out, 4_096).unwrap();
+        assert!(json_len(&out) <= 4_096);
+        let note = out["note"].as_str().unwrap();
+        assert!(note.contains("narrower `pattern` or `root`"), "{note}");
     }
 
     #[test]
@@ -463,13 +634,13 @@ mod tests {
     fn a_large_result_is_cut_with_a_marker_and_stays_json() {
         // Small: untouched.
         let mut small = json!({"exit_code": 0, "stdout": "ok"});
-        assert_eq!(cap_result(&mut small, 4_096), None);
+        assert_eq!(cap_result("bash", &mut small, 4_096), None);
         assert_eq!(small["stdout"], "ok");
 
         // One large string: head and tail kept, the marker says how much is gone.
         let body: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
         let mut out = json!({"path": "/work/big.log", "content": body, "lines": 20_000});
-        let omitted = cap_result(&mut out, 8_192).unwrap();
+        let omitted = cap_result("file_read", &mut out, 8_192).unwrap();
         assert!(json_len(&out) <= 8_192, "{}", json_len(&out));
         assert!(omitted > 200_000, "{omitted}");
         let text = out["content"].as_str().unwrap();
@@ -483,7 +654,7 @@ mod tests {
 
         // Multi-byte text is cut on character boundaries.
         let mut out = json!({"stdout": "é".repeat(40_000), "stderr": "ü".repeat(40_000)});
-        cap_result(&mut out, 6_000).unwrap();
+        cap_result("bash", &mut out, 6_000).unwrap();
         assert!(json_len(&out) <= 6_000);
         assert!(out["stdout"].as_str().unwrap().starts_with('é'));
 
@@ -492,7 +663,7 @@ mod tests {
             .map(|i| format!("/work/src/file{i}.rs"))
             .collect();
         let mut out = json!({"paths": paths});
-        cap_result(&mut out, 4_096).unwrap();
+        cap_result("glob", &mut out, 4_096).unwrap();
         assert!(json_len(&out) <= 4_096, "{}", json_len(&out));
         assert_eq!(out["truncated"], true);
         assert!(

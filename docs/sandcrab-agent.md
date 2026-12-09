@@ -520,7 +520,7 @@ sandcrab-agent -w landing --port 5173 --network unrestricted --backend docker \
 | `--max-turn-cost <usd>` | no cap | US dollars one user turn may cost, where the cost is known. Also `SANDCRAB_AGENT_MAX_TURN_COST` |
 | `--loop-limit <n>` | `8` | Stop a turn when the same tool calls returned the same results this many rounds in a row; `0`: never. Also `SANDCRAB_AGENT_LOOP_LIMIT` |
 | `--context-window <tokens>` | per model family, else `128000` | The model's context window. Also `SANDCRAB_AGENT_CONTEXT_WINDOW` |
-| `--compact-at <percent>` | `80` | Compact when the conversation takes this share of the window after the reserve; `0`: never automatically. Also `SANDCRAB_AGENT_COMPACT_AT` |
+| `--compact-at <percent>` | `70` | Compact when the conversation takes this share of the window after the reserve; `0`: never automatically. Also `SANDCRAB_AGENT_COMPACT_AT` |
 | `--context-reserve <tokens>` | `20000` | Part of the window kept free for the answer. Also `SANDCRAB_AGENT_CONTEXT_RESERVE` |
 | `--max-result-bytes <n>` | `98304` | The most bytes one tool result may put into the conversation. Also `SANDCRAB_AGENT_MAX_RESULT_BYTES` |
 | `--no-fallback` | off | Do not send the server-side refusal fallback (`anthropic` only) |
@@ -761,20 +761,31 @@ cached ones included, plus the answer) is the size of the conversation; what is 
 afterwards (tool results, the next prompt) is estimated at 3 bytes per token until the next
 count. `/cost` prints it; ACP reports it in `usage_update`.
 
-**Result caps.** One tool result may put at most 96 KiB (`--max-result-bytes`) into the
-conversation, and the results of one round together at most a quarter of the window. This
-is applied to every tool, MCP tools included (`crabd` already bounds `bash` at 32 KiB per
-stream, `file_read` at 2000 lines and `grep` at 100 matches per file; an MCP result was
-bounded only at 64 KiB of text per call, and a `file_read` of very long lines not at all).
-A larger result keeps its start and its end around a line that says how many bytes were
-left out and to ask for a smaller piece.
+**Result caps.** The results of one round together may take a twelfth of the room the
+conversation has left in the window minus the reserve for the answer, counted at 2 bytes
+per token because logs and numbers are dense, shared evenly by the round's calls. One
+result never takes more than 96 KiB (`--max-result-bytes`) and is never cut below 2 KiB.
+On a 200k window that is about 29 KiB at the start of a session, 13 KiB when it is half
+full, 8.8 KiB at the compaction threshold and 2 KiB once the window is full, so a late call
+cannot fill the window. The room is measured to the window, not to the threshold: caps
+that shrink to the floor as the conversation nears the threshold slow it down so much that
+it is never compacted, and every later request resends the long history (the agent bench's
+50-prompt session sent 9.28M tokens that way, 7.99M with the earlier fixed caps and 7.64M
+as it is now). This is applied to every tool, MCP tools included (`crabd` already bounds
+`bash` at 32 KiB per stream, `file_read` at 2000 lines and `grep` at 100 matches per file;
+an MCP result was bounded only at 64 KiB of text per call, and a `file_read` of very long
+lines not at all). A larger result keeps its start and its end around a line that says
+how many bytes were left out and how to ask that tool for less: `offset` and `limit` for
+`file_read`, filtering or a file for `bash` and `process_poll`, a narrower `pattern`,
+`root` or `glob` for `grep` and `glob`, a narrower `path` or smaller `depth` for
+`list_dir`, a smaller piece for any other tool.
 
-**Automatic compaction.** Before a model request, when the conversation takes 80%
+**Automatic compaction.** Before a model request, when the conversation takes 70%
 (`--compact-at`) of the window minus the reserve for the answer (`--context-reserve`, 20k
 tokens), the older part is replaced by a summary. With the defaults and a 200k window that
-is at 144k tokens. `--compact-at 0` turns it off. The reserve is a fixed number of tokens
-(at most half the window), so on a small window it dominates: a 40k window compacts at 16k
-(80% of 40k − 20k), a 32k one at 12.8k. For a model with a small window, lower
+is at 126k tokens. `--compact-at 0` turns it off. The reserve is a fixed number of tokens
+(at most half the window), so on a small window it dominates: a 40k window compacts at 14k
+(70% of 40k − 20k), a 32k one at 11.2k. For a model with a small window, lower
 `--context-reserve` to what its answers need.
 
 - The model writes the summary, in one extra request: the conversation up to the cut, then
@@ -782,7 +793,7 @@ is at 144k tokens. `--compact-at 0` turns it off. The reserve is a fixed number 
   and their outcomes, the open todos and the instructions in force. It is sent with the
   same system prompt and tools, so it is read from the prompt cache. Its text is not shown
   as an answer; its tokens are counted.
-- **Kept as they are**: the most recent messages, up to a quarter of the threshold (36k
+- **Kept as they are**: the most recent messages, up to a quarter of the threshold (31.5k
   tokens with the defaults). The cut never separates a tool call from its result. A single
   recent round larger than that is summarised with the rest.
 - **Kept word for word by the harness, not by the model**: everything the user wrote, in
