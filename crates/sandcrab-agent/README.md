@@ -193,6 +193,7 @@ and `sandcrab-agent config unset backend|provider` change them. `sandcrab-agent 
 | `--ro dir[:/path]` | `/work/<dir name>` | Mount a host directory read-only. Repeatable. |
 | `--cwd <path>` | `/workspace` with `-w`, else the first read-write mount, else the first mount | Working directory in the sandbox. |
 | `--timings` | off | Print timing marks: start-up, sandbox spawn, time to first token, each tool round trip, harness overhead per step. |
+| `--context-report` | off | Print the fixed prefix of an `acp --host-sandbox` session in the current directory (system prompt and tool definitions, part by part, with bytes and the agent's token estimate), then exit. No sandbox, no model call. |
 | `--network disabled\|unrestricted` | template's | Network policy. |
 | `--port <n>` | none | Publish a guest port on host loopback. Repeatable. |
 | `-e KEY=VALUE` | none | Sandbox environment variable. |

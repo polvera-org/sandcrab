@@ -14,6 +14,11 @@ All notable changes to Sandcrab. The format follows [Keep a Changelog](https://k
   script name runs it). The `.env` guard and the host-sandbox key scrubbing cover both spellings. On the wire, ACP
   `agentInfo.name`, the `User-Agent`, the MCP `clientInfo.name` and the `codex` provider's `originator` header now say
   `sandcrab-agent` (#23).
+- **Context budget enforced in CI**: a `cargo test` (`sandcrab-bench`, `src/agent/budget.rs`) builds the fixed prefix
+  of an `acp --host-sandbox` session with the agent's own code (0, 20 and 100 MCP tools), counts it in `o200k_base`
+  tokens and fails when it grows past its ceiling. The accepted target is 2,500 tokens; until it is met the ceiling is
+  today's count (2,925 / 6,774 / 21,846), a ratchet that must be lowered when the prefix shrinks.
+  `sandcrab-agent --context-report` prints the prefix part by part (#25).
 - `sandcrab-bench agent --agent` (was `--crabagent`, still accepted; variable `SANDCRAB_BENCH_AGENT`) (#23).
 - A command-line session's sandbox has no TTL: it lives until the session ends, instead of being removed under an
   idle session after the 30-minute default (`crabagent acp` already set none) (#24).
