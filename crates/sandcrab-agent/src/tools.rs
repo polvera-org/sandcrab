@@ -77,6 +77,29 @@ impl ToolOutcome {
         }
     }
 
+    /// What the caller answered for one of its own tools
+    /// ([`EngineConfig::caller_tools`](crate::engine::EngineConfig::caller_tools)).
+    #[must_use]
+    pub fn from_caller(
+        id: &str,
+        name: &str,
+        input: Value,
+        output: Value,
+        is_error: bool,
+        elapsed: Duration,
+    ) -> Self {
+        Self {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            input,
+            output,
+            is_error,
+            fatal: false,
+            elapsed,
+            image: None,
+        }
+    }
+
     /// An error result produced by the harness (tool not run).
     #[must_use]
     pub fn harness_error(id: &str, name: &str, input: Value, code: &str, message: &str) -> Self {
@@ -110,14 +133,18 @@ impl ToolOutcome {
         self.image = img;
     }
 
-    /// The `tool_result` content block: JSON string content, or `[text, image]` blocks when
-    /// an image is attached.
+    /// The `tool_result` content block: the output as text (a string output as it is, any
+    /// other as JSON), or `[text, image]` blocks when an image is attached.
     #[must_use]
     pub fn result_block(&self) -> Value {
+        let text = match &self.output {
+            Value::String(s) => s.clone(),
+            v => v.to_string(),
+        };
         let content = match &self.image {
-            None => Value::String(self.output.to_string()),
+            None => Value::String(text),
             Some(img) => json!([
-                {"type": "text", "text": self.output.to_string()},
+                {"type": "text", "text": text},
                 img.block(),
             ]),
         };
@@ -363,6 +390,31 @@ mod tests {
 
         let h = ToolOutcome::harness_error("t5", "bash", json!({}), "INVALID_JSON", "bad");
         assert_eq!(h.result_block()["is_error"], true);
+    }
+
+    #[test]
+    fn a_caller_answer_is_sent_as_text_without_extra_quotes() {
+        let caller = |output: Value, is_error: bool| {
+            ToolOutcome::from_caller(
+                "c1",
+                "lookup",
+                json!({"q": "x"}),
+                output,
+                is_error,
+                Duration::from_millis(3),
+            )
+        };
+        let plain = caller(json!("it is \"42\""), false);
+        assert!(!plain.fatal && plain.image.is_none());
+        assert_eq!(plain.elapsed, Duration::from_millis(3));
+        let b = plain.result_block();
+        assert_eq!(b["content"], "it is \"42\"");
+        assert!(b.get("is_error").is_none());
+
+        let b = caller(json!({"rows": [1, 2]}), false).result_block();
+        assert_eq!(b["content"], r#"{"rows":[1,2]}"#);
+        let b = caller(json!(7), true).result_block();
+        assert_eq!((&b["content"], &b["is_error"]), (&json!("7"), &json!(true)));
     }
 
     #[test]
