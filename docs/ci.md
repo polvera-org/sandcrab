@@ -102,6 +102,10 @@ To cut a release:
 1. On a `release/0.2.0` branch: bump the workspace version in `Cargo.toml`, update
    `CHANGELOG.md`, push the branch, and wait for CI to pass there, macOS included.
 2. Move `main` to it (fast-forward), then tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
+   `main` is merge-queued, so this push uses the maintainer bypass of its rulesets (admins and
+   maintainers only). That is on purpose: the tag lands on the exact commit the release branch
+   tested on all three systems, and a queued PR would add a merge commit and run the full matrix,
+   macOS included, a second time. There is no CI run on `main` for this push.
 3. Wait for the release workflow, then open the draft on GitHub, check the assets and notes, and
    publish it by hand.
 

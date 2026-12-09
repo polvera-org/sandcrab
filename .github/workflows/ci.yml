@@ -26,7 +26,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Cancel superseded PR runs; let every push to main finish.
+  # Cancel superseded PR runs; let merge-group, release/**, nightly and manual runs finish.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -211,9 +211,10 @@ jobs:
         with:
           shared-key: sdk-typescript
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The pnpm version is `packageManager` in the SDK's package.json, the one source for it.
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 10.30.3
+          package_json_file: sdk/typescript/package.json
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
