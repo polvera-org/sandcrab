@@ -193,6 +193,113 @@ impl fmt::Display for ImageRef {
     }
 }
 
+/// An entry of `[vercel.images]`: the image, and the `ENV` it was built with.
+///
+/// ```toml
+/// [vercel.images]
+/// base = "<repo>@sha256:<digest>"            # no ENV recorded
+///
+/// [vercel.images.python]                     # as templates/push-vercel.sh prints it
+/// image = "<repo>@sha256:<digest>"
+/// env = ["PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/home/sandcrab"]
+/// ```
+///
+/// `crabd prepare` starts `crabd serve` with a cleared environment, so the image's `ENV`
+/// reaches commands only through the prepare config ([`Self::sandbox_env`]). The registry
+/// holds the image, not this host, so the `ENV` cannot be read at spawn: it is recorded when
+/// the image is pushed, next to its digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateImage {
+    pub image: ImageRef,
+    /// The image's `Config.Env` (`KEY=value` entries, as `docker image inspect` gives them).
+    /// `None`: not recorded, and commands run without it (`HOME` is then the working
+    /// directory). `Some(empty)`: the image sets no `ENV`.
+    pub env: Option<Vec<String>>,
+}
+
+impl TemplateImage {
+    /// The image's `ENV` with `caller` on top: a caller value wins, as `docker run --env`
+    /// does over the image's `ENV`, and a later image entry wins over an earlier one. The
+    /// same rule as the microVM backends (`sandcrab_rootfs::sandbox_env`).
+    #[must_use]
+    pub fn sandbox_env(&self, caller: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mut env: BTreeMap<String, String> = self
+            .env
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.split_once('='))
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect();
+        env.extend(caller.iter().map(|(k, v)| (k.clone(), v.clone())));
+        env
+    }
+
+    fn check_env(env: &[String]) -> std::result::Result<(), String> {
+        for entry in env {
+            match entry.split_once('=') {
+                Some((name, value))
+                    if !name.is_empty() && !name.contains('\0') && !value.contains('\0') => {}
+                _ => {
+                    return Err(format!(
+                        "env entry `{}`: expected `NAME=value` with a name and no NUL byte",
+                        entry.escape_debug()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl From<ImageRef> for TemplateImage {
+    fn from(image: ImageRef) -> Self {
+        Self { image, env: None }
+    }
+}
+
+impl<'de> Deserialize<'de> for TemplateImage {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Table {
+            image: ImageRef,
+            env: Option<Vec<String>>,
+        }
+
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = TemplateImage;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an image reference, or a table with `image` and `env`")
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                s: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                ImageRef::parse(s).map(Into::into).map_err(E::custom)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let Table { image, env } =
+                    Table::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                if let Some(env) = &env {
+                    TemplateImage::check_env(env).map_err(|why| {
+                        serde::de::Error::custom(format!("image `{image}`: {why}"))
+                    })?;
+                }
+                Ok(TemplateImage { image, env })
+            }
+        }
+
+        d.deserialize_any(Visitor)
+    }
+}
+
 /// How `crabd` gets into a sandbox. Never chosen automatically, and never a fallback for
 /// the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -263,9 +370,9 @@ pub struct VercelConfig {
     /// Only with `crabd = "upload"`.
     #[serde(default)]
     pub crabd_sha256: Option<String>,
-    /// Template name to image reference.
+    /// Template name to image, with the `ENV` recorded at push.
     #[serde(default)]
-    pub images: BTreeMap<String, ImageRef>,
+    pub images: BTreeMap<String, TemplateImage>,
     /// Another API endpoint: `https://…`, or `http://` on loopback (the fake provider).
     #[serde(default)]
     pub api_base: Option<String>,
@@ -505,7 +612,7 @@ impl VercelConfig {
     }
 
     /// The image for a template, or the refusal the design asks for (`TEMPLATE_ERROR`).
-    pub fn image(&self, template: &str) -> Result<&ImageRef> {
+    pub fn image(&self, template: &str) -> Result<&TemplateImage> {
         self.images.get(template).ok_or_else(|| {
             VercelError::Config(format!(
                 "no image for template `{template}` in [vercel.images]"
@@ -693,8 +800,8 @@ mod tests {
         assert_eq!(cfg.crabd, CrabdDelivery::Image);
         assert_eq!(cfg.crabd_source().unwrap(), CrabdSource::Image);
         let image = cfg.image("base").unwrap();
-        assert_eq!(image.repository(), "team/sandcrab-base");
-        assert_eq!(image.digest(), DIGEST);
+        assert_eq!(image.image.repository(), "team/sandcrab-base");
+        assert_eq!(image.image.digest(), DIGEST);
         assert_eq!(cfg.api_base().unwrap(), DEFAULT_API_BASE);
         assert!(matches!(cfg.image("python"), Err(VercelError::Config(_))));
 
@@ -702,6 +809,116 @@ mod tests {
         let small: VercelConfig = toml::from_str("team_id = \"t\"\nproject_id = \"p\"").unwrap();
         assert_eq!(small, VercelConfig::new("t", "p"));
         small.validate().unwrap();
+    }
+
+    fn map(kv: &[(&str, &str)]) -> BTreeMap<String, String> {
+        kv.iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    /// #87: the image's `ENV` is recorded next to its digest, as push-vercel.sh prints it.
+    #[test]
+    fn an_image_entry_records_the_image_env() {
+        let cfg: VercelConfig = toml::from_str(&format!(
+            r#"
+            team_id = "t"
+            project_id = "p"
+
+            [images]
+            base = "team/sandcrab-base@{DIGEST}"
+
+            [images.python]
+            image = "team/sandcrab-python@{DIGEST}"
+            env = [
+              "PATH=/usr/local/bin:/usr/bin:/bin",
+              "HOME=/home/sandcrab",
+              "OPTS=a=b",
+            ]
+
+            [images.bare]
+            image = "team/sandcrab-bare@{DIGEST}"
+            env = []
+            "#
+        ))
+        .unwrap();
+        cfg.validate().unwrap();
+
+        let base = cfg.image("base").unwrap();
+        assert_eq!(base.image.as_str(), format!("team/sandcrab-base@{DIGEST}"));
+        assert_eq!(base.env, None, "the string form records no ENV");
+
+        let python = cfg.image("python").unwrap();
+        assert_eq!(python.image.repository(), "team/sandcrab-python");
+        assert_eq!(
+            python.env.as_deref().unwrap(),
+            [
+                "PATH=/usr/local/bin:/usr/bin:/bin",
+                "HOME=/home/sandcrab",
+                "OPTS=a=b"
+            ]
+        );
+        assert_eq!(cfg.image("bare").unwrap().env, Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_bad_image_entry_is_refused_by_what_is_wrong() {
+        let parse = |entry: &str| {
+            toml::from_str::<VercelConfig>(&format!(
+                "team_id = \"t\"\nproject_id = \"p\"\n[images.base]\n{entry}"
+            ))
+            .unwrap_err()
+            .to_string()
+        };
+        // A tag is no more a pin in the table form.
+        let err = parse("image = \"team/base:latest\"\nenv = []");
+        assert!(err.contains("no digest"), "{err}");
+        let err = parse("env = [\"HOME=/root\"]");
+        assert!(err.contains("missing field `image`"), "{err}");
+        let err = parse(&format!("image = \"team/base@{DIGEST}\"\nenvs = []"));
+        assert!(err.contains("unknown field `envs`"), "{err}");
+        for bad in ["HOME", "=x", "A\\u0000B=1", "A=1\\u0000"] {
+            let err = parse(&format!(
+                "image = \"team/base@{DIGEST}\"\nenv = [\"A=1\", \"{bad}\"]"
+            ));
+            assert!(err.contains("NAME=value"), "{bad}: {err}");
+        }
+        let err = parse(&format!(
+            "image = \"team/base@{DIGEST}\"\nenv = \"HOME=/x\""
+        ));
+        assert!(err.contains("invalid type"), "{err}");
+    }
+
+    #[test]
+    fn the_image_env_goes_under_the_caller_env() {
+        let image = ImageRef::parse(&format!("team/base@{DIGEST}")).unwrap();
+        let entry = TemplateImage {
+            image: image.clone(),
+            env: Some(
+                [
+                    "HOME=/home/sandcrab",
+                    "XDG_CACHE_HOME=/home/sandcrab/.cache",
+                    "LANG=C",
+                    "LANG=C.UTF-8",
+                    "OPTS=a=b",
+                ]
+                .map(String::from)
+                .to_vec(),
+            ),
+        };
+        let caller = map(&[("HOME", "/root"), ("TOKEN", "x")]);
+        assert_eq!(
+            entry.sandbox_env(&caller),
+            map(&[
+                ("HOME", "/root"),
+                ("LANG", "C.UTF-8"),
+                ("OPTS", "a=b"),
+                ("TOKEN", "x"),
+                ("XDG_CACHE_HOME", "/home/sandcrab/.cache"),
+            ])
+        );
+        // Nothing recorded: the caller's env alone, as before.
+        assert_eq!(TemplateImage::from(image).sandbox_env(&caller), caller);
     }
 
     #[test]

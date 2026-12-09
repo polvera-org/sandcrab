@@ -36,7 +36,9 @@ mod tests;
 
 pub use api::VercelClient;
 pub use backend::{CAPABILITIES, Plan, TIMEOUT_MARGIN, VercelBackend};
-pub use config::{ClientConfig, CrabdDelivery, CrabdSource, ImageRef, Token, VercelConfig};
+pub use config::{
+    ClientConfig, CrabdDelivery, CrabdSource, ImageRef, TemplateImage, Token, VercelConfig,
+};
 pub use error::{ApiError, ErrorKind, VercelError};
 pub use reap::{InstanceId, ReapReport, ReapedSandbox};
 pub use ws::{WsConnector, WsTiming};

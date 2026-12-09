@@ -436,11 +436,11 @@ impl VercelBackend {
             sync_roots.push(sync_root(mount)?);
         }
 
-        let image = self
+        let template_image = self
             .config
             .image(spec.template.name())
-            .map_err(|e| SandboxError::Template(e.to_string()))?
-            .clone();
+            .map_err(|e| SandboxError::Template(e.to_string()))?;
+        let image = template_image.image.clone();
 
         let user = spec.user.unwrap_or(self.config.sandbox_user);
         self.config
@@ -475,7 +475,9 @@ impl VercelBackend {
                 auth_token_file: format!("{BOOT_DIR}/{TOKEN_FILE}").into(),
                 default_cwd: spec.default_cwd.clone(),
                 sync_roots,
-                env: spec.env.clone(),
+                // `crabd prepare` clears its environment: the image's `ENV` (`HOME`, `XDG_*`,
+                // `PATH`) gets to commands only from here, under the caller's.
+                env: template_image.sandbox_env(&spec.env),
                 log_file: None,
             },
             timeout,
