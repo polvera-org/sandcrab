@@ -82,7 +82,10 @@ nix = { version = "0.31", default-features = false, features = ["net"] }
 
 # Agent harness (crabagent): HTTP + SSE to the Anthropic API (rustls/ring, no OpenSSL), REPL, .env
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
-rustyline = "17"
+# `signal-hook`: the editor registers its handlers next to the agent's SIGINT handler
+# (sandcrab-agent `interrupt.rs`). Without it, creating the editor replaces that handler and
+# Ctrl-C no longer interrupts a turn (#82).
+rustyline = { version = "17", features = ["signal-hook"] }
 dotenvy = "0.15"
 
 # CLI
