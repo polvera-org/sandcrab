@@ -2127,6 +2127,17 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
             None => anyhow::anyhow!("{e}{hint}"),
         }
     })?;
+    // Before anything is sent with the key, the model list included.
+    let process_env = |k: &str| std::env::var(k).ok();
+    if let Err(e) = check_env_file_redirect(
+        &dot,
+        &chosen,
+        cli.base_url.is_some(),
+        cli.api_key_env.is_some(),
+        &process_env,
+    ) {
+        bail!("{e}");
+    }
     if chosen.model.is_empty() {
         // No default model, and none chosen anywhere. On a terminal the person picks one,
         // as with /model; the pick is saved. Otherwise the same error as ever.
@@ -2140,16 +2151,6 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
             Some(model) => chosen.model = model,
             None => return Err(no_model()),
         }
-    }
-    let process_env = |k: &str| std::env::var(k).ok();
-    if let Err(e) = check_env_file_redirect(
-        &dot,
-        &chosen,
-        cli.base_url.is_some(),
-        cli.api_key_env.is_some(),
-        &process_env,
-    ) {
-        bail!("{e}");
     }
     // Anthropic by its own key at its own address is what sandcrab-agent always did; anything
     // else is announced, so that a base URL from a variable or a file is never silent.

@@ -449,9 +449,10 @@ pub async fn choose_start_model(
     r: &ResolvedProvider,
 ) -> anyhow::Result<Option<String>> {
     p.say(&format!(
-        "{} has no default model: pick one from its list (the same as /model in a session). \
-         An empty answer stops.",
-        r.provider.name()
+        "{} has no default model: pick one from its list at {} (the same as /model in a \
+         session). An empty answer stops.",
+        r.provider.name(),
+        r.base_url
     ));
     let mut filter = p
         .ask("filter the list (text, or Enter for all)› ")
