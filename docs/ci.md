@@ -71,7 +71,7 @@ write it.
 **Changelog entries.** A PR's changelog line is a file in [`changes/`](../changes/README.md),
 never a line in `CHANGELOG.md`. `node scripts/changelog.mjs check` checks every entry and
 refuses a PR that adds lines to `CHANGELOG.md` outside a release (a new `## [<version>] - <date>`
-heading). CI runs it in the `changelog` job (below); run it before you push too.
+heading). CI runs it in the `changelog` job (job 6 above); run it before you push too.
 
 ## Releases (`release.yml`)
 
