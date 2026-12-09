@@ -1201,6 +1201,7 @@ impl Front {
             ));
         }
         let mut live = true;
+        let mut idle_interrupt = false;
         loop {
             while let Ok(ev) = events.try_recv() {
                 self.on_event(ev);
@@ -1245,10 +1246,19 @@ impl Front {
             }
             let line = match line {
                 Ok(l) => l,
-                Err(ReadlineError::Interrupted) => continue,
+                Err(ReadlineError::Interrupted) => {
+                    // At the prompt, Ctrl-C clears the line; twice in a row quits.
+                    if idle_interrupt {
+                        break;
+                    }
+                    idle_interrupt = true;
+                    self.ui.info("(press Ctrl-C again, or Ctrl-D, to quit)");
+                    continue;
+                }
                 Err(ReadlineError::Eof) => break,
                 Err(e) => return Err(e.into()),
             };
+            idle_interrupt = false;
             let line = line.trim();
             if line.is_empty() {
                 continue;
@@ -1651,7 +1661,7 @@ const HELP: &str = "/exit  quit (destroys the sandbox; the workspace persists)\n
                     /login [provider]  save an API key (checked first; mode 0600)\n\
                     /logout [provider]  remove a saved key\n\
                     /model [text]  pick the model from the provider's list\n\
-                    Ctrl-C during a turn interrupts it; Ctrl-D quits.";
+                    Ctrl-C during a turn interrupts it; at the prompt, twice quits (Ctrl-D too).";
 
 /// `--crabd`, else `$SANDCRAB_CRABD`, else the `crabd` next to this program (its links
 /// resolved: a release ships the two side by side, and `install.sh` links only `sandcrab-agent`

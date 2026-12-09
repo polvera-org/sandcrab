@@ -70,6 +70,25 @@ fn ctrl_c_while_editing_a_line_drops_the_line_and_the_next_turn_runs() {
     run_and_interrupt(&mut repl, How::CtrlC);
 }
 
+/// At an idle prompt the first Ctrl-C says how to leave, the second one leaves (a session
+/// that only Ctrl-Z could stop was reported on the Mac, 2026-12-09).
+#[test]
+fn ctrl_c_twice_at_an_idle_prompt_quits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut repl = Repl::start(dir.path());
+    let at = repl.ready();
+    repl.write(&[0x03]);
+    let at = repl.wait_for("press Ctrl-C again", at);
+    repl.wait_for(PROMPT, at);
+    repl.write(&[0x03]);
+    let status = repl.exit();
+    assert!(
+        status.success(),
+        "the REPL exited with {status}:\n{}",
+        repl.output()
+    );
+}
+
 fn interrupt_a_turn(how: How) {
     let dir = tempfile::tempdir().unwrap();
     let mut repl = Repl::start(dir.path());
@@ -288,10 +307,13 @@ async fn child_session(root: &Path) {
     let report = run_session(&sc, llm.clone(), opts, &intr).await.unwrap();
     sc.shutdown().await.unwrap();
     assert_eq!(report.exit_code, 0);
-    // One request, with the task as typed and nothing of a line dropped with Ctrl-C.
+    // No request when only Ctrl-C was typed at the prompt; otherwise one, with the task as
+    // typed and nothing of a line dropped with Ctrl-C.
     let sent = serde_json::to_string(&llm.requests()).unwrap();
-    assert_eq!(llm.requests().len(), 1, "{sent}");
-    assert!(sent.contains(TASK), "{sent}");
+    assert!(llm.requests().len() <= 1, "{sent}");
+    if !llm.requests().is_empty() {
+        assert!(sent.contains(TASK), "{sent}");
+    }
     assert!(!sent.contains(DROPPED), "{sent}");
 }
 
