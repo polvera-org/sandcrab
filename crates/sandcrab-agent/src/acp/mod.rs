@@ -1,4 +1,4 @@
-//! `crabagent acp`: the agent as an [Agent Client Protocol](https://agentclientprotocol.com)
+//! `sandcrab-agent acp`: the agent as an [Agent Client Protocol](https://agentclientprotocol.com)
 //! (version 1) agent. A host program starts the process and speaks newline-delimited
 //! JSON-RPC 2.0 on its stdin / stdout; stdout carries protocol messages only, logs go to
 //! stderr.
@@ -75,7 +75,7 @@ async fn terminated(got: Arc<AtomicI32>) {
     }
 }
 
-/// The `crabagent acp` command: serve one client on stdin / stdout until it closes its side
+/// The `sandcrab-agent acp` command: serve one client on stdin / stdout until it closes its side
 /// or a signal arrives; every sandbox is destroyed before the process ends.
 ///
 /// **Every way out is bounded.** From the moment stdin ends or a termination signal
@@ -87,7 +87,7 @@ async fn terminated(got: Arc<AtomicI32>) {
 ///
 /// A process that is killed outright (SIGKILL) destroys nothing. On Docker its sandboxes
 /// are removed by the orphan watcher it started ([`reaper`]); what even that leaves is
-/// removed by the next `crabagent acp` on the same state root, as it starts
+/// removed by the next `sandcrab-agent acp` on the same state root, as it starts
 /// ([`SandboxHost::sweep`]).
 pub async fn main(cli: Cli, args: AcpArgs, started: Instant) -> anyhow::Result<u8> {
     let ending = Arc::new(tokio::sync::Notify::new());

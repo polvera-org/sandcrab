@@ -10,7 +10,7 @@
 //! The helper, artifacts and template pins come from `$SANDCRAB_HOME` (default `~/.sandcrab`);
 //! the workspace registry is a temporary directory, so nothing is registered in yours.
 //! Env: `SANDCRAB_CRABD` (default `<target dir>/<arch>-unknown-linux-musl/release/crabd`),
-//! `CRABAGENT_E2E_TEMPLATE` (default `base`).
+//! `SANDCRAB_AGENT_E2E_TEMPLATE` (default `base`).
 #![cfg(all(
     feature = "libkrun",
     any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
@@ -55,7 +55,7 @@ fn sandcrab(state: &std::path::Path) -> Sandcrab {
 #[tokio::test]
 #[ignore = "needs the libkrun helper + artifacts, a pinned template image and a musl crabd"]
 async fn fake_llm_edits_a_host_dir_live_inside_a_libkrun_microvm() {
-    let template = std::env::var("CRABAGENT_E2E_TEMPLATE").unwrap_or_else(|_| "base".into());
+    let template = std::env::var("SANDCRAB_AGENT_E2E_TEMPLATE").unwrap_or_else(|_| "base".into());
     let dir = tempfile::tempdir().unwrap();
     let host = dir.path().join("repo");
     std::fs::create_dir_all(&host).unwrap();

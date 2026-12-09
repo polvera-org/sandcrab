@@ -35,7 +35,7 @@ const BYTES_PER_TOKEN: u64 = 3;
 /// A vendor prefix (`anthropic/claude-...`) is ignored. `None`: not known.
 ///
 /// Claude models are listed with their standard 200k window. The others are conservative
-/// figures for the family, not a catalogue: where one is wrong, `CRABAGENT_CONTEXT_WINDOW`
+/// figures for the family, not a catalogue: where one is wrong, `SANDCRAB_AGENT_CONTEXT_WINDOW`
 /// (or [`ContextConfig::window`]) says what it is.
 #[must_use]
 pub fn known_window(model: &str) -> Option<u64> {
@@ -61,7 +61,7 @@ pub fn known_window(model: &str) -> Option<u64> {
 /// How the session treats the context window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextConfig {
-    /// The window in tokens, when the operator says what it is (`CRABAGENT_CONTEXT_WINDOW`);
+    /// The window in tokens, when the operator says what it is (`SANDCRAB_AGENT_CONTEXT_WINDOW`);
     /// else [`known_window`], else [`DEFAULT_WINDOW`].
     pub window: Option<u64>,
     /// Tokens of the window kept free for the answer.
@@ -300,7 +300,7 @@ pub fn cut_middle(s: &str, keep: usize) -> String {
     let tail = ceil_boundary(s, s.len() - keep / 3);
     let omitted = tail - head;
     format!(
-        "{}\n[truncated: {omitted} bytes omitted here by crabagent to protect the context \
+        "{}\n[truncated: {omitted} bytes omitted here by sandcrab-agent to protect the context \
          window. If you need them, ask for a smaller piece: a line range, a narrower path or \
          pattern, or the head or tail of the output.]\n{}",
         &s[..head],
@@ -364,7 +364,7 @@ pub fn cap_result(output: &mut Value, max: usize) -> Option<usize> {
                 "truncated": true,
                 "note": format!(
                     "truncated: this tool result was {size} bytes and {omitted} bytes of it \
-                     were omitted by crabagent to protect the context window. What follows \
+                     were omitted by sandcrab-agent to protect the context window. What follows \
                      in `head` is the start of its JSON, cut off. Ask for less: a narrower \
                      path or pattern, a line range, fewer matches."
                 ),

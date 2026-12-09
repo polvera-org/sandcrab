@@ -6,7 +6,7 @@
 //! ```
 //!
 //! Env: `SANDCRAB_CRABD` (default `<target dir>/<arch>-unknown-linux-musl/release/crabd`,
-//! target dir = `$CARGO_TARGET_DIR`, else `<repo>/target`), `CRABAGENT_E2E_TEMPLATE`
+//! target dir = `$CARGO_TARGET_DIR`, else `<repo>/target`), `SANDCRAB_AGENT_E2E_TEMPLATE`
 //! (default `base`).
 #![cfg(feature = "docker")]
 
@@ -64,7 +64,7 @@ fn results(messages: &[Value]) -> Vec<(Value, bool)> {
 #[tokio::test]
 #[ignore = "needs Docker, template images and a musl crabd"]
 async fn fake_llm_builds_a_page_in_a_real_sandbox_and_it_persists() {
-    let template = std::env::var("CRABAGENT_E2E_TEMPLATE").unwrap_or_else(|_| "base".into());
+    let template = std::env::var("SANDCRAB_AGENT_E2E_TEMPLATE").unwrap_or_else(|_| "base".into());
     let dir = tempfile::tempdir().unwrap();
     let sc = sandcrab(&dir.path().join("state"));
     let page = "<!doctype html>\n<h1>Sandcrab</h1>\n";
@@ -158,7 +158,7 @@ async fn fake_llm_builds_a_page_in_a_real_sandbox_and_it_persists() {
 #[tokio::test]
 #[ignore = "needs Docker, template images and a musl crabd"]
 async fn images_reach_the_model_as_image_blocks() {
-    let template = std::env::var("CRABAGENT_E2E_TEMPLATE").unwrap_or_else(|_| "base".into());
+    let template = std::env::var("SANDCRAB_AGENT_E2E_TEMPLATE").unwrap_or_else(|_| "base".into());
     let dir = tempfile::tempdir().unwrap();
     let sc = sandcrab(&dir.path().join("state"));
     let png_bytes = sandcrab_agent::media::fixtures::png(1, 1);

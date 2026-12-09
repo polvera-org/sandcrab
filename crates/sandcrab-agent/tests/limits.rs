@@ -447,7 +447,7 @@ async fn a_huge_tool_result_is_cut_with_a_marker() {
     let text = body["text"].as_str().unwrap();
     assert!(text.starts_with("HEAD") && text.ends_with("TAIL"));
     assert!(
-        text.contains("\n[truncated: ") && text.contains("bytes omitted here by crabagent"),
+        text.contains("\n[truncated: ") && text.contains("bytes omitted here by sandcrab-agent"),
         "no marker"
     );
     // The front end sees what the model sees.

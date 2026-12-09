@@ -1,7 +1,7 @@
-# crabagent providers: the OpenAI Responses API and the ChatGPT sign-in
+# sandcrab-agent providers: the OpenAI Responses API and the ChatGPT sign-in
 
-Research behind the `openai` and `codex` providers of `crabagent` (issue #7), and the design
-that follows from it. User-facing reference: [`docs/crabagent.md`](../crabagent.md#model-providers).
+Research behind the `openai` and `codex` providers of `sandcrab-agent` (issue #7), and the design
+that follows from it. User-facing reference: [`docs/sandcrab-agent.md`](../sandcrab-agent.md#model-providers).
 
 **Status of every statement about the live service: not verified live.** Everything here was
 read from public documentation and public source on 2026-12-03. No request was sent to
@@ -90,7 +90,7 @@ response is.
 
 ### How it maps to the engine
 
-The table is in [`docs/crabagent.md`](../crabagent.md#what-the-responses-path-translates).
+The table is in [`docs/sandcrab-agent.md`](../sandcrab-agent.md#what-the-responses-path-translates).
 Design decisions:
 
 - **Stateless** (`store: false`), like the other clients: the journal is the only memory,
@@ -158,7 +158,7 @@ safely (a hard link, a read-only file) is not written: the new tokens then live 
 for the process and a warning says so. Tokens are held in the redacting `Secret` type and
 are absent from `Debug` output, errors, events and the session journal; tests assert this.
 
-It identifies itself as `crabagent` (`originator`, `User-Agent`), not as Codex.
+It identifies itself as `sandcrab-agent` (`originator`, `User-Agent`), not as Codex.
 
 ## C. What OpenAI's terms say about reusing that sign-in
 
@@ -257,7 +257,7 @@ that holds tokens in memory.
 ### Recommended follow-up
 
 Implement Sign in with ChatGPT for open-source applications as its own token source:
-dynamic registration under the name `crabagent`, a loopback callback with PKCE, tokens in a
+dynamic registration under the name `sandcrab-agent`, a loopback callback with PKCE, tokens in a
 file of our own under the state directory, refresh against
 `https://auth.openai.com/api/accounts/oauth/token`, inference on
 `https://api.openai.com/v1/responses`. The documentation lists request fields that route
@@ -284,13 +284,13 @@ With an API key (`--provider openai`):
 5. Error bodies: wrong key, unknown model, rate limit, exhausted quota, `response.failed`
    and `response.incomplete` in the stream.
 6. Image input, in a user message and in a `function_call_output`.
-7. One real `crabagent` run end to end, and a resume.
+7. One real `sandcrab-agent` run end to end, and a resume.
 
 With a ChatGPT sign-in (`--provider codex`, only by an account holder who accepts the risk
 above):
 
 8. That the endpoint accepts the request at all from a client that is not Codex, with
-   `originator: crabagent`, and which headers and body fields it requires or rejects.
+   `originator: sandcrab-agent`, and which headers and body fields it requires or rejects.
 9. Refresh on expiry and after a 401 against the real token endpoint, and that the Codex
    CLI still works afterwards with the file this client wrote.
 10. The 401 body of an expired token and the body of a plan-limit answer.

@@ -1,6 +1,9 @@
-# crabagent
+# sandcrab-agent
 
-`crabagent` is a small coding-agent CLI in the style of pi-coding-agent. A model (Claude
+Named `crabagent` before 0.4.0: that binary name and the `CRABAGENT_*` variables keep working
+during 0.4.x ([Names before 0.4.0](../../docs/sandcrab-agent.md#names-before-040)).
+
+`sandcrab-agent` is a small coding-agent CLI in the style of pi-coding-agent. A model (Claude
 through the Anthropic Messages API, or any model behind an OpenAI-compatible Chat
 Completions server) works inside a Sandcrab sandbox. Its only tools are Sandcrab's 16
 sandbox tools (`bash`, `file_read`, `file_write`, `file_edit`, `glob`, `grep`,
@@ -24,14 +27,14 @@ cargo build -p sandcrab-agent --release
 
 # Zero config: work on the current directory (mounted read-write at /work/<name>), on the
 # platform's backend (libkrun on Apple Silicon macOS, Docker elsewhere). With no key set,
-# crabagent offers /login: pick a provider, paste a key, it is checked and saved (mode 0600).
-cd ~/code/app && crabagent
+# sandcrab-agent offers /login: pick a provider, paste a key, it is checked and saved (mode 0600).
+cd ~/code/app && sandcrab-agent
 
 # Or the API key from an environment variable or .env (searched from the current directory
 # up to the repo root); flags and variables always come before saved settings
 echo 'ANTHROPIC_API_KEY=sk-ant-...' >> .env
 # Optional: the ssh target printed in port-forward hints
-echo 'CRABAGENT_SSH_HOST=user@your-dev-host' >> .env
+echo 'SANDCRAB_AGENT_SSH_HOST=user@your-dev-host' >> .env
 ```
 
 ### Model providers
@@ -39,28 +42,28 @@ echo 'CRABAGENT_SSH_HOST=user@your-dev-host' >> .env
 ```sh
 # One OpenRouter key instead of an Anthropic key (both models checked live with the gateway probe)
 echo 'OPENROUTER_API_KEY=...' >> .env
-crabagent --provider openrouter --model openai/gpt-5.4-nano -w demo --backend docker
-crabagent --provider openrouter --model anthropic/claude-haiku-5.5 -w demo --backend docker
+sandcrab-agent --provider openrouter --model openai/gpt-5.4-nano -w demo --backend docker
+sandcrab-agent --provider openrouter --model anthropic/claude-haiku-5.5 -w demo --backend docker
 
 # The OpenAI API over Responses (not verified live)
-OPENAI_API_KEY=... crabagent --provider openai --model gpt-5.4-mini -w demo --backend docker
+OPENAI_API_KEY=... sandcrab-agent --provider openai --model gpt-5.4-mini -w demo --backend docker
 
 # Any OpenAI-compatible Chat Completions server
-crabagent --provider openai-compatible --base-url http://127.0.0.1:11434/v1 --model <id> -w demo --backend docker
+sandcrab-agent --provider openai-compatible --base-url http://127.0.0.1:11434/v1 --model <id> -w demo --backend docker
 ```
 
 | Variable | |
 | --- | --- |
-| `CRABAGENT_PROVIDER` | `anthropic`, `openai-compatible`, `opencode` (built from docs, not verified), `openrouter`, `openai`, `codex` (flag: `--provider`) |
-| `CRABAGENT_WIRE_API` | `chat` or `responses`, for `openai-compatible` (flag: `--wire-api`) |
-| `CRABAGENT_REASONING_SUMMARY` | `0`: do not ask for reasoning summaries on the Responses API |
-| `CRABAGENT_BASE_URL` | API base URL (flag: `--base-url`); needs a provider |
-| `CRABAGENT_API_KEY_ENV` | Name of the variable that holds the key (flag: `--api-key-env`) |
-| `CRABAGENT_MODEL` | Model id (flag: `--model`); required for every provider but `anthropic` |
+| `SANDCRAB_AGENT_PROVIDER` | `anthropic`, `openai-compatible`, `opencode` (built from docs, not verified), `openrouter`, `openai`, `codex` (flag: `--provider`) |
+| `SANDCRAB_AGENT_WIRE_API` | `chat` or `responses`, for `openai-compatible` (flag: `--wire-api`) |
+| `SANDCRAB_AGENT_REASONING_SUMMARY` | `0`: do not ask for reasoning summaries on the Responses API |
+| `SANDCRAB_AGENT_BASE_URL` | API base URL (flag: `--base-url`); needs a provider |
+| `SANDCRAB_AGENT_API_KEY_ENV` | Name of the variable that holds the key (flag: `--api-key-env`) |
+| `SANDCRAB_AGENT_MODEL` | Model id (flag: `--model`); required for every provider but `anthropic` |
 | `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY` | The default key variable of `anthropic`, `opencode`, `openrouter`, and of `openai` and `openai-compatible` |
-| `CRABAGENT_ECHO_REASONING`, `CRABAGENT_CACHE_CONTROL` | `1` / `0` for `--echo-reasoning` / `--cache-control` |
+| `SANDCRAB_AGENT_ECHO_REASONING`, `SANDCRAB_AGENT_CACHE_CONTROL` | `1` / `0` for `--echo-reasoning` / `--cache-control` |
 
-Precedence, for each setting on its own: the flag, then its `CRABAGENT_*` variable, then the
+Precedence, for each setting on its own: the flag, then its `SANDCRAB_AGENT_*` variable, then the
 provider's default. Without a named provider, the one of `ANTHROPIC_API_KEY`,
 `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` that is set decides; more than one set is an error
 that asks for `--provider`. A provider other than plain Anthropic is announced on stderr at
@@ -74,7 +77,7 @@ off elsewhere. A session records its provider, and a resume on another provider 
 Checked live against OpenRouter on 2026-12-03 (streamed and parallel tool calls, usage with
 cache reads, cache writes and cost, reasoning fields, the unknown-model error); the recorded
 responses are replayed by the tests. OpenCode Console is built from its documentation and
-not verified; neither is a real `crabagent` run end to end on this path.
+not verified; neither is a real `sandcrab-agent` run end to end on this path.
 `scripts/gateway-probe.sh` checks a server and records sanitized fixtures.
 
 `--provider openai` speaks the OpenAI Responses API with `OPENAI_API_KEY` (also
@@ -86,12 +89,12 @@ official `codex login`; OpenAI's published terms do not allow that, so it is ref
 without `--allow-codex-token-reuse` (see
 [docs/design/agent-providers.md](../../docs/design/agent-providers.md)). Translation
 table, what degrades, error mapping and the full verification table:
-[docs/crabagent.md](../../docs/crabagent.md#model-providers).
+[docs/sandcrab-agent.md](../../docs/sandcrab-agent.md#model-providers).
 
 ## Landing-page run
 
 ```sh
-crabagent --workspace landing --template ts-dev \
+sandcrab-agent --workspace landing --template ts-dev \
   --mount-host docs/site:/kit:ro --network unrestricted --port 5173 \
   --backend docker
 ```
@@ -115,18 +118,18 @@ previous session's files.
 
 ```sh
 sandcrab libkrun install    # once: signed helper, pinned libkrun, userspace netstack
-crabagent --template base --mount-host ~/code/myrepo:/workspace:rw --network disabled \
+sandcrab-agent --template base --mount-host ~/code/myrepo:/workspace:rw --network disabled \
   --backend libkrun
 ```
 
 The host directory is shared live over virtio-fs. The session prints the backend's capabilities
 (hardware isolated or not, live host-dir mounts or copy-in) before it spawns.
-`--backend firecracker` works the same on a Linux KVM host. See [docs/crabagent.md](../../docs/crabagent.md).
+`--backend firecracker` works the same on a Linux KVM host. See [docs/sandcrab-agent.md](../../docs/sandcrab-agent.md).
 
 ### Host directories: `--rw` and `--ro`
 
 ```sh
-crabagent --backend libkrun --rw ~/code/app --rw ~/code/lib --ro ~/code/design-system
+sandcrab-agent --backend libkrun --rw ~/code/app --rw ~/code/lib --ro ~/code/design-system
 ```
 
 Each directory is mounted at `/work/<directory name>` (here `/work/app`, `/work/lib`,
@@ -139,9 +142,9 @@ which stays.
 ### Sessions: `--continue`, `--resume`
 
 ```sh
-crabagent sessions                                   # stored sessions, newest first
-crabagent --backend libkrun --continue               # the last session started from this directory
-crabagent --backend libkrun --resume 20261202-101500-ab12cd
+sandcrab-agent sessions                                   # stored sessions, newest first
+sandcrab-agent --backend libkrun --continue               # the last session started from this directory
+sandcrab-agent --backend libkrun --resume 20261202-101500-ab12cd
 ```
 
 A resume replays the stored conversation into a new sandbox with the mounts the session was
@@ -149,13 +152,13 @@ started with (the model is told the sandbox is new). Mounts given on the command
 differ from the stored ones are refused unless `--override-mounts` is passed; a stored host
 directory that no longer exists is an error. Journals live in
 `<state root>/agent/sessions/<id>.jsonl`, owner-only. Format, crash behaviour and the rules
-for instruction files: [docs/crabagent.md](../../docs/crabagent.md#sessions-and-resume).
+for instruction files: [docs/sandcrab-agent.md](../../docs/sandcrab-agent.md#sessions-and-resume).
 
 ### One-shot
 
 ```sh
-crabagent -w landing --backend docker -p "add a footer with a GitHub link"
-echo "run the tests and fix failures" | crabagent -w proj --backend docker -p -
+sandcrab-agent -w landing --backend docker -p "add a footer with a GitHub link"
+echo "run the tests and fix failures" | sandcrab-agent -w proj --backend docker -p -
 ```
 
 The exit code is `0` when the model finished, `1` when it did not (turn limit, refusal, API
@@ -176,12 +179,12 @@ error or lost sandbox) and `130` on Ctrl-C.
 
 ## Options
 
-`crabagent config` shows the saved defaults; `crabagent config set backend|provider <value>`
-and `crabagent config unset backend|provider` change them. `crabagent acp` reads none of them.
+`sandcrab-agent config` shows the saved defaults; `sandcrab-agent config set backend|provider <value>`
+and `sandcrab-agent config unset backend|provider` change them. `sandcrab-agent acp` reads none of them.
 
 | Flag | Default | |
 | --- | --- | --- |
-| `[DIR]` | the current directory, when nothing else is mounted | Host directory mounted read-write as the working directory (`crabagent .`). |
+| `[DIR]` | the current directory, when nothing else is mounted | Host directory mounted read-write as the working directory (`sandcrab-agent .`). |
 | `-w, --workspace <name>` | none | Persistent workspace, created if missing, mounted read-write at `--cwd`. |
 | `-t, --template <name>` | `ts-dev`; on a resume, the session's | Sandbox template. |
 | `-m, --mount ws:/path[:rw\|ro]` | none | Mount an existing workspace. Repeatable. |
@@ -194,13 +197,13 @@ and `crabagent config unset backend|provider` change them. `crabagent acp` reads
 | `--port <n>` | none | Publish a guest port on host loopback. Repeatable. |
 | `-e KEY=VALUE` | none | Sandbox environment variable. |
 | `--backend docker\|libkrun\|firecracker` | the saved default, else libkrun on Apple Silicon macOS, Docker elsewhere | Backend; printed at start, and one that is not ready ends the run (never a fallback). `libkrun`: macOS Apple Silicon and Linux; `firecracker`: Linux. Also `SANDCRAB_BACKEND`. The old `--allow-insecure` / `SANDCRAB_ALLOW_INSECURE` opt-in is a deprecated no-op. |
-| `--provider anthropic\|openai-compatible\|opencode\|openrouter\|openai\|codex` | the one whose key is set (never `openai` or `codex`), else the saved default | Model provider. Also `CRABAGENT_PROVIDER`. |
-| `--wire-api chat\|responses` | `chat` | `openai-compatible` only. Also `CRABAGENT_WIRE_API`. |
+| `--provider anthropic\|openai-compatible\|opencode\|openrouter\|openai\|codex` | the one whose key is set (never `openai` or `codex`), else the saved default | Model provider. Also `SANDCRAB_AGENT_PROVIDER`. |
+| `--wire-api chat\|responses` | `chat` | `openai-compatible` only. Also `SANDCRAB_AGENT_WIRE_API`. |
 | `--allow-codex-token-reuse` | off | Allows `--provider codex` (the Codex CLI's stored ChatGPT sign-in). Not allowed by OpenAI's published terms: see the docs. |
-| `--base-url <url>` | provider's | API base URL; needs a provider. Also `CRABAGENT_BASE_URL`. |
-| `--api-key-env <VAR>` | provider's | Variable that holds the key. Also `CRABAGENT_API_KEY_ENV`. |
-| `--model` | the one saved by `/model`, else `claude-sonnet-5-5` on `anthropic`; required otherwise | Also `CRABAGENT_MODEL`. |
-| `--effort low\|medium\|high\|xhigh\|max` | model's | `output_config.effort`, or `reasoning_effort`. Also `CRABAGENT_EFFORT`. |
+| `--base-url <url>` | provider's | API base URL; needs a provider. Also `SANDCRAB_AGENT_BASE_URL`. |
+| `--api-key-env <VAR>` | provider's | Variable that holds the key. Also `SANDCRAB_AGENT_API_KEY_ENV`. |
+| `--model` | the one saved by `/model`, else `claude-sonnet-5-5` on `anthropic`; required otherwise | Also `SANDCRAB_AGENT_MODEL`. |
+| `--effort low\|medium\|high\|xhigh\|max` | model's | `output_config.effort`, or `reasoning_effort`. Also `SANDCRAB_AGENT_EFFORT`. |
 | `--echo-reasoning[=true\|false]`, `--cache-control[=true\|false]` | on for `openrouter` (cache control: with an `anthropic/` model), off otherwise | OpenAI-compatible providers only. |
 | `--max-turns <n>` | `100` | Model calls per user turn. |
 | `--max-tokens <n>` | `64000` on `anthropic`; not sent otherwise | Per response. |
@@ -210,12 +213,12 @@ and `crabagent config unset backend|provider` change them. `crabagent acp` reads
 | `--no-fallback` | off | Disable the server-side refusal fallback (`anthropic` only). |
 | `-p, --prompt <task>` | REPL | Run a single task (`-` reads it from stdin). |
 | `--keep-alive <secs>` | `0` | With `-p`: keep the sandbox and its ports up this long after the task (Ctrl-C ends it early). |
-| `--env-file <path>` | first `.env` up to the repo root | Where the API key and the `CRABAGENT_*` variables are read from. |
+| `--env-file <path>` | first `.env` up to the repo root | Where the API key and the `SANDCRAB_AGENT_*` variables are read from. |
 
 ## How it works
 
 - **Engine.** The crate is a session engine (`sandcrab_agent::engine`, a library with no
-  terminal code) and the `crabagent` front end on top of it. One task per session owns the
+  terminal code) and the `sandcrab-agent` front end on top of it. One task per session owns the
   history and the sandbox. A front end sends operations and reads an ordered stream of
   events; the REPL is one consumer, the tests are another.
 
@@ -285,8 +288,8 @@ cargo test -p sandcrab-agent --test docker_e2e -- --ignored   # fake LLM against
 cargo test -p sandcrab-agent --test libkrun_e2e -- --ignored  # fake LLM in a libkrun microVM, host dir over virtio-fs
 ```
 
-`crabagent acp` serves the Agent Client Protocol on stdio for a host program (sessions,
+`sandcrab-agent acp` serves the Agent Client Protocol on stdio for a host program (sessions,
 modes, permission requests, MCP servers over HTTP):
-[docs/crabagent.md](../../docs/crabagent.md#acp-mode).
+[docs/sandcrab-agent.md](../../docs/sandcrab-agent.md#acp-mode).
 
-Full guide (mounts, ports, caches, images, live-check findings): [docs/crabagent.md](../../docs/crabagent.md).
+Full guide (mounts, ports, caches, images, live-check findings): [docs/sandcrab-agent.md](../../docs/sandcrab-agent.md).

@@ -1,4 +1,4 @@
-//! `crabagent acp --host-sandbox` as a host program sees it: the built binary on pipes, a
+//! `sandcrab-agent acp --host-sandbox` as a host program sees it: the built binary on pipes, a
 //! loopback model, and tools that run in the agent's own process on real files and real
 //! processes. No sandbox, no Docker, no `/dev/kvm`, no `crabd`.
 #![cfg(all(unix, feature = "host-sandbox"))]
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(20);
 const NOTICE: &str =
-    "crabagent: host-sandbox mode (tools run in this process; caller owns isolation)";
+    "sandcrab-agent: host-sandbox mode (tools run in this process; caller owns isolation)";
 
 // ---------------------------------------------------------------- loopback model
 
@@ -184,10 +184,10 @@ struct Agent {
 }
 
 impl Agent {
-    /// `crabagent <args>` with exactly `env` (plus the state root), nothing inherited but
+    /// `sandcrab-agent <args>` with exactly `env` (plus the state root), nothing inherited but
     /// `PATH`: no `SANDCRAB_CRABD`, no Docker socket, no backend.
     fn spawn(dirs: &Dirs, env: &[(&str, &str)], args: &[&str]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_crabagent"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sandcrab-agent"));
         cmd.env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("SANDCRAB_HOME", dirs.root.join("state"))
@@ -234,7 +234,7 @@ impl Agent {
         }
     }
 
-    /// `crabagent acp --host-sandbox` on the loopback model, key `k`.
+    /// `sandcrab-agent acp --host-sandbox` on the loopback model, key `k`.
     fn host(dirs: &Dirs, model: &Model, extra_env: &[(&str, &str)], args: &[&str]) -> Self {
         let mut env = vec![
             ("ANTHROPIC_BASE_URL", model.url.as_str()),
@@ -700,7 +700,7 @@ fn read_only_directories_and_allowed_roots_are_enforced() {
     let mut a = Agent::host(
         &dirs,
         &model,
-        &[("CRABAGENT_ALLOWED_ROOTS", extra.as_str())],
+        &[("SANDCRAB_AGENT_ALLOWED_ROOTS", extra.as_str())],
         &[],
     );
     a.initialize();
@@ -825,6 +825,19 @@ fn a_session_is_resumed_by_a_new_process() {
 
 #[test]
 fn model_keys_are_not_in_the_tools_environment() {
+    keys_are_kept_from_tools("SANDCRAB_AGENT_PROVIDER", "SANDCRAB_AGENT_API_KEY_ENV");
+}
+
+/// The key variable named by the old spelling (`CRABAGENT_API_KEY_ENV`, kept during 0.4.x)
+/// is kept from the tools just the same (#23).
+#[test]
+fn a_key_variable_named_by_the_old_spelling_is_not_in_the_tools_environment() {
+    keys_are_kept_from_tools("CRABAGENT_PROVIDER", "CRABAGENT_API_KEY_ENV");
+}
+
+/// A host-sandbox session whose model key is `GATEWAY_TOKEN`, named with `key_env_var`:
+/// neither it nor a standard key variable reaches `bash` or `process_start`.
+fn keys_are_kept_from_tools(provider_var: &str, key_env_var: &str) {
     let dirs = Dirs::new();
     let model = Model::start(vec![
         (
@@ -858,8 +871,8 @@ fn model_keys_are_not_in_the_tools_environment() {
     ];
     let mut env: Vec<(&str, &str)> = vec![
         ("ANTHROPIC_BASE_URL", model.url.as_str()),
-        ("CRABAGENT_PROVIDER", "anthropic"),
-        ("CRABAGENT_API_KEY_ENV", "GATEWAY_TOKEN"),
+        (provider_var, "anthropic"),
+        (key_env_var, "GATEWAY_TOKEN"),
         ("CANARY", "inherited-1"),
     ];
     env.extend_from_slice(&secrets);

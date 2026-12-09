@@ -69,7 +69,7 @@ enum Command {
     },
     /// Print the results JSON Schema (committed at docs/bench/results/schema.json).
     Schema,
-    /// Measure crabagent's context and resource baselines with a fake model: fixed prefix,
+    /// Measure sandcrab-agent's context and resource baselines with a fake model: fixed prefix,
     /// tokens per scripted task, resident memory, start time, binary size (no backend, no
     /// provider; docs/bench/agent-baseline.md).
     Agent(Box<agent::AgentArgs>),

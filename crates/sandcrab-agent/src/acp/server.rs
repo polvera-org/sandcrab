@@ -940,7 +940,7 @@ impl Server {
                 "sessionCapabilities": session_caps,
             },
             "agentInfo": {
-                "name": "crabagent",
+                "name": "sandcrab-agent",
                 "title": "Sandcrab coding agent",
                 "version": env!("CARGO_PKG_VERSION"),
             },

@@ -57,7 +57,7 @@ mod tests {
 
     #[test]
     fn parses_proc_status() {
-        let s = "Name:\tcrabagent\nVmHWM:\t   12345 kB\nVmRSS:\t    9876 kB\n";
+        let s = "Name:\tsandcrab-agent\nVmHWM:\t   12345 kB\nVmRSS:\t    9876 kB\n";
         assert_eq!(
             parse_status(s),
             Some(Rss {

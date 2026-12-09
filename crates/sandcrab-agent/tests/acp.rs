@@ -1,4 +1,4 @@
-//! `crabagent acp` as a host program sees it: the built binary on pipes, a loopback model
+//! `sandcrab-agent acp` as a host program sees it: the built binary on pipes, a loopback model
 //! (the real Anthropic and Chat Completions clients talk to it) and the scripted tool
 //! executor (`--fake-executor`). No network, no API key, no sandbox.
 #![cfg(unix)]
@@ -230,7 +230,7 @@ impl Agent {
 
     /// The agent with exactly `env`, as a host gives it: nothing inherited.
     fn spawn_env(dirs: &Dirs, env: &[(&str, &str)], args: &[&str]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_crabagent"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sandcrab-agent"));
         cmd.env_clear()
             .env("SANDCRAB_HOME", dirs.root.join("state"))
             // Everything the process can log, so the tests see what would leak.
@@ -931,14 +931,14 @@ fn sign_in_problems_are_authentication_required() {
     // one the host named.
     for (env, var) in [
         (
-            vec![("CRABAGENT_PROVIDER", "openrouter")],
+            vec![("SANDCRAB_AGENT_PROVIDER", "openrouter")],
             "OPENROUTER_API_KEY",
         ),
         (
             vec![
-                ("CRABAGENT_PROVIDER", "openai-compatible"),
-                ("CRABAGENT_BASE_URL", "http://127.0.0.1:9/v1"),
-                ("CRABAGENT_API_KEY_ENV", "HOST_LLM_KEY"),
+                ("SANDCRAB_AGENT_PROVIDER", "openai-compatible"),
+                ("SANDCRAB_AGENT_BASE_URL", "http://127.0.0.1:9/v1"),
+                ("SANDCRAB_AGENT_API_KEY_ENV", "HOST_LLM_KEY"),
                 // Not the one that was named.
                 ("OPENAI_API_KEY", "unused"),
             ],
@@ -946,7 +946,7 @@ fn sign_in_problems_are_authentication_required() {
         ),
     ] {
         let mut env = env;
-        env.push(("CRABAGENT_MODEL", "vendor/model"));
+        env.push(("SANDCRAB_AGENT_MODEL", "vendor/model"));
         let mut a = Agent::spawn_env(&dirs, &env, &[]);
         a.initialize();
         let r = a.call(
@@ -985,7 +985,7 @@ fn sign_in_problems_are_authentication_required() {
 }
 
 /// ACP takes everything from its host's environment: the command line's saved defaults
-/// and keys (`/login`, `crabagent config`) are not read.
+/// and keys (`/login`, `sandcrab-agent config`) are not read.
 #[test]
 fn saved_settings_are_ignored_in_acp_mode() {
     let dirs = Dirs::new();
@@ -1023,7 +1023,7 @@ fn saved_settings_are_ignored_in_acp_mode() {
     assert!(!stderr.contains("ant-saved-secret"), "{stderr}");
 
     // The saved backend is not used either: none given, none picked.
-    let out = Command::new(env!("CARGO_BIN_EXE_crabagent"))
+    let out = Command::new(env!("CARGO_BIN_EXE_sandcrab-agent"))
         .env_clear()
         .env("SANDCRAB_HOME", dirs.root.join("state"))
         .env("ANTHROPIC_API_KEY", "k")
@@ -1767,12 +1767,12 @@ fn eof_in_the_middle_of_a_turn_ends_the_process() {
 /// cargo test -p sandcrab-agent --test acp -- --ignored
 /// ```
 ///
-/// Env: `SANDCRAB_CRABD` (default: the build path), `CRABAGENT_E2E_TEMPLATE` (default `base`).
+/// Env: `SANDCRAB_CRABD` (default: the build path), `SANDCRAB_AGENT_E2E_TEMPLATE` (default `base`).
 #[cfg(feature = "docker")]
 mod docker {
     use super::*;
 
-    /// `crabagent acp` on the Docker backend, in `dirs`' work directory.
+    /// `sandcrab-agent acp` on the Docker backend, in `dirs`' work directory.
     ///
     /// With `state`, that is the state root, and only the template pins come from the
     /// default one. Orphans are looked for per state root, so a
@@ -1795,12 +1795,16 @@ mod docker {
             .filter(|v| !v.is_empty())
             .map_or_else(|| sandcrab_core::crabd_build_path(&repo), PathBuf::from);
         assert!(crabd.is_file(), "crabd not found at {}", crabd.display());
-        let template = std::env::var("CRABAGENT_E2E_TEMPLATE").unwrap_or_else(|_| "base".into());
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_crabagent"));
+        let template =
+            std::env::var("SANDCRAB_AGENT_E2E_TEMPLATE").unwrap_or_else(|_| "base".into());
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sandcrab-agent"));
         cmd.env_clear()
             .env("ANTHROPIC_API_KEY", "k")
             .env("ANTHROPIC_BASE_URL", model_url)
-            .env("CRABAGENT_SESSIONS_DIR", dirs.root.join("state/sessions"))
+            .env(
+                "SANDCRAB_AGENT_SESSIONS_DIR",
+                dirs.root.join("state/sessions"),
+            )
             .env("SANDCRAB_BACKEND", "docker")
             .env("RUST_LOG", "info")
             .current_dir(dirs.root.join("work"))
@@ -2110,7 +2114,7 @@ fn sigterm_then_sigkill_soon_after_still_removes_the_container() {
 }
 
 /// M1 of the review. SIGKILL of the whole process group, as a host does it: the process can
-/// destroy nothing, and no other `crabagent` is started. Its sandbox, which mounts the
+/// destroy nothing, and no other `sandcrab-agent` is started. Its sandbox, which mounts the
 /// session's directory read-write, is removed all the same, by the orphan watcher the
 /// process started; the sandbox of a process that is alive on the same state root stays.
 #[cfg(feature = "docker")]
@@ -2265,7 +2269,7 @@ fn a_termination_sweep_after_the_kill_does_not_stop_the_watcher() {
 }
 
 /// SIGKILL: the process can destroy nothing, and its container stays. The next
-/// `crabagent acp` on the same state root removes it as it starts, before any session, and
+/// `sandcrab-agent acp` on the same state root removes it as it starts, before any session, and
 /// leaves the sandboxes of processes that are alive.
 #[cfg(feature = "docker")]
 #[test]
@@ -2400,10 +2404,10 @@ fn an_openai_compatible_provider_is_selected_by_the_environment() {
     ]);
     let base = format!("{}/v1", model.url);
     let env = [
-        ("CRABAGENT_PROVIDER", "openai-compatible"),
-        ("CRABAGENT_BASE_URL", base.as_str()),
-        ("CRABAGENT_MODEL", FIRST),
-        ("CRABAGENT_API_KEY_ENV", "HOST_LLM_KEY"),
+        ("SANDCRAB_AGENT_PROVIDER", "openai-compatible"),
+        ("SANDCRAB_AGENT_BASE_URL", base.as_str()),
+        ("SANDCRAB_AGENT_MODEL", FIRST),
+        ("SANDCRAB_AGENT_API_KEY_ENV", "HOST_LLM_KEY"),
         ("HOST_LLM_KEY", KEY),
     ];
     let mut a = Agent::spawn_env(&dirs, &env, &["--mode", "auto"]);
@@ -2531,9 +2535,9 @@ fn the_openai_provider_speaks_the_responses_api() {
     )]);
     let base = format!("{}/v1", model.url);
     let env = [
-        ("CRABAGENT_PROVIDER", "openai"),
-        ("CRABAGENT_BASE_URL", base.as_str()),
-        ("CRABAGENT_MODEL", "gpt-fixture"),
+        ("SANDCRAB_AGENT_PROVIDER", "openai"),
+        ("SANDCRAB_AGENT_BASE_URL", base.as_str()),
+        ("SANDCRAB_AGENT_MODEL", "gpt-fixture"),
         ("OPENAI_API_KEY", KEY),
     ];
     let mut a = Agent::spawn_env(&dirs, &env, &["--mode", "auto"]);
@@ -2634,28 +2638,34 @@ fn a_provider_that_cannot_be_settled_ends_the_process_with_the_reason() {
     let dirs = Dirs::new();
     for (env, reason) in [
         (
-            vec![("CRABAGENT_PROVIDER", "openai-compatible")],
+            vec![("SANDCRAB_AGENT_PROVIDER", "openai-compatible")],
             "needs a base URL",
         ),
         (
             vec![
-                ("CRABAGENT_PROVIDER", "openrouter"),
+                ("SANDCRAB_AGENT_PROVIDER", "openrouter"),
                 ("OPENROUTER_API_KEY", "k"),
             ],
             "has no default model",
         ),
-        (vec![("CRABAGENT_PROVIDER", "bedrock")], "unknown provider"),
+        (
+            vec![("SANDCRAB_AGENT_PROVIDER", "bedrock")],
+            "unknown provider",
+        ),
         // Its opt-in is a flag for a person at a command line; a host cannot give it.
         (
-            vec![("CRABAGENT_PROVIDER", "codex"), ("HOME", "/nonexistent")],
+            vec![
+                ("SANDCRAB_AGENT_PROVIDER", "codex"),
+                ("HOME", "/nonexistent"),
+            ],
             "provider codex is not available in ACP mode",
         ),
         (
             vec![
-                ("CRABAGENT_PROVIDER", "openai"),
+                ("SANDCRAB_AGENT_PROVIDER", "openai"),
                 ("OPENAI_API_KEY", "k"),
-                ("CRABAGENT_MODEL", "m"),
-                ("CRABAGENT_WIRE_API", "chat"),
+                ("SANDCRAB_AGENT_MODEL", "m"),
+                ("SANDCRAB_AGENT_WIRE_API", "chat"),
             ],
             "speaks the responses API only",
         ),

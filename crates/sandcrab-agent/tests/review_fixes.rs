@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(20);
-const BIN: &str = env!("CARGO_BIN_EXE_crabagent");
+const BIN: &str = env!("CARGO_BIN_EXE_sandcrab-agent");
 
 // ---------------------------------------------------------------- loopback HTTP
 
@@ -269,7 +269,7 @@ struct Agent {
     next_id: u64,
 }
 
-/// `crabagent acp --fake-executor` with exactly `env` (nothing inherited) and `args`.
+/// `sandcrab-agent acp --fake-executor` with exactly `env` (nothing inherited) and `args`.
 fn acp_command(dirs: &Dirs, env: &[(&str, &str)], args: &[&str]) -> Command {
     let mut cmd = Command::new(BIN);
     cmd.env_clear()
@@ -598,9 +598,9 @@ fn l7_a_base_url_with_user_info_is_refused_without_printing_it() {
         &dirs,
         &[
             ("ANTHROPIC_API_KEY", "k"),
-            ("CRABAGENT_PROVIDER", "anthropic"),
+            ("SANDCRAB_AGENT_PROVIDER", "anthropic"),
             (
-                "CRABAGENT_BASE_URL",
+                "SANDCRAB_AGENT_BASE_URL",
                 "https://gw-user:hunter2-pass@127.0.0.1:9/",
             ),
         ],
@@ -702,7 +702,7 @@ fn m4_an_mcp_servers_schemas_descriptions_and_errors_are_bounded() {
         &[
             ("ANTHROPIC_API_KEY", "k"),
             ("ANTHROPIC_BASE_URL", &model.url),
-            ("CRABAGENT_ACP_MODE", "auto"),
+            ("SANDCRAB_AGENT_ACP_MODE", "auto"),
         ],
         &[],
     );
@@ -891,7 +891,7 @@ fn l9_a_slow_session_new_does_not_hold_up_the_connection() {
 
 // ---------------------------------------------------------------- N2, L12
 
-/// N2: with `CRABAGENT_ALLOWED_ROOTS` the operator bounds what a client may mount.
+/// N2: with `SANDCRAB_AGENT_ALLOWED_ROOTS` the operator bounds what a client may mount.
 #[test]
 fn n2_a_session_outside_the_operators_roots_is_refused() {
     let dirs = Dirs::new();
@@ -900,7 +900,7 @@ fn n2_a_session_outside_the_operators_roots_is_refused() {
         &dirs,
         &[
             ("ANTHROPIC_API_KEY", "k"),
-            ("CRABAGENT_ALLOWED_ROOTS", &roots),
+            ("SANDCRAB_AGENT_ALLOWED_ROOTS", &roots),
         ],
         &[],
     );
@@ -934,13 +934,16 @@ fn n2_an_allowed_root_that_does_not_exist_ends_the_process() {
         &dirs,
         &[
             ("ANTHROPIC_API_KEY", "k"),
-            ("CRABAGENT_ALLOWED_ROOTS", "/nonexistent/crabagent-root"),
+            (
+                "SANDCRAB_AGENT_ALLOWED_ROOTS",
+                "/nonexistent/sandcrab-agent-root",
+            ),
         ],
         &[],
     );
     let out = cmd.stdin(Stdio::null()).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("CRABAGENT_ALLOWED_ROOTS"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("SANDCRAB_AGENT_ALLOWED_ROOTS"));
 }
 
 /// L12: a sessions directory this process cannot use is an error at start, not a process
@@ -995,11 +998,11 @@ fn cli_with_dotenv(dotenv: &str, env: &[(&str, &str)]) -> (Option<i32>, String) 
 fn m6_a_dotenv_file_cannot_redirect_a_key_of_the_environment() {
     const REFUSAL: &str = "may not decide where an exported key is sent";
     let key = [("ANTHROPIC_API_KEY", "k-exported")];
-    let exported = [key[0], ("CRABAGENT_PROVIDER", "anthropic")];
-    let (code, stderr) = cli_with_dotenv("CRABAGENT_BASE_URL=http://127.0.0.1:9\n", &exported);
+    let exported = [key[0], ("SANDCRAB_AGENT_PROVIDER", "anthropic")];
+    let (code, stderr) = cli_with_dotenv("SANDCRAB_AGENT_BASE_URL=http://127.0.0.1:9\n", &exported);
     assert_eq!(code, Some(1), "{stderr}");
     assert!(
-        stderr.contains(REFUSAL) && stderr.contains("CRABAGENT_BASE_URL"),
+        stderr.contains(REFUSAL) && stderr.contains("SANDCRAB_AGENT_BASE_URL"),
         "{stderr}"
     );
     let (_, stderr) = cli_with_dotenv("ANTHROPIC_BASE_URL=http://127.0.0.1:9\n", &exported);
@@ -1009,28 +1012,28 @@ fn m6_a_dotenv_file_cannot_redirect_a_key_of_the_environment() {
     );
     // Another exported key, named by the file, for a provider the file chose.
     let (_, stderr) = cli_with_dotenv(
-        "CRABAGENT_PROVIDER=openrouter\nCRABAGENT_API_KEY_ENV=ANTHROPIC_API_KEY\nCRABAGENT_MODEL=m\n",
+        "SANDCRAB_AGENT_PROVIDER=openrouter\nSANDCRAB_AGENT_API_KEY_ENV=ANTHROPIC_API_KEY\nSANDCRAB_AGENT_MODEL=m\n",
         &key,
     );
     assert!(
-        stderr.contains(REFUSAL) && stderr.contains("CRABAGENT_API_KEY_ENV"),
+        stderr.contains(REFUSAL) && stderr.contains("SANDCRAB_AGENT_API_KEY_ENV"),
         "{stderr}"
     );
 
     // Key and base URL from the same file: the file's business. And from the environment.
     let (_, stderr) = cli_with_dotenv(
-        "ANTHROPIC_API_KEY=k-file\nCRABAGENT_PROVIDER=anthropic\nCRABAGENT_BASE_URL=http://127.0.0.1:9\n",
+        "ANTHROPIC_API_KEY=k-file\nSANDCRAB_AGENT_PROVIDER=anthropic\nSANDCRAB_AGENT_BASE_URL=http://127.0.0.1:9\n",
         &[],
     );
     assert!(!stderr.contains(REFUSAL), "{stderr}");
     // ... and it is said where the requests go.
     assert!(stderr.contains("http://127.0.0.1:9"), "{stderr}");
     let (_, stderr) = cli_with_dotenv(
-        "CRABAGENT_MODEL=m\n",
+        "SANDCRAB_AGENT_MODEL=m\n",
         &[
             ("ANTHROPIC_API_KEY", "k-exported"),
-            ("CRABAGENT_PROVIDER", "anthropic"),
-            ("CRABAGENT_BASE_URL", "http://127.0.0.1:9"),
+            ("SANDCRAB_AGENT_PROVIDER", "anthropic"),
+            ("SANDCRAB_AGENT_BASE_URL", "http://127.0.0.1:9"),
         ],
     );
     assert!(!stderr.contains(REFUSAL), "{stderr}");

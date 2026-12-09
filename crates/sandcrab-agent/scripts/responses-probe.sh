@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Probe a Responses API server with the requests crabagent sends, and record what comes back
+# Probe a Responses API server with the requests sandcrab-agent sends, and record what comes back
 # as sanitized fixtures. Costs a few cents on a cheap model. Nothing on this path has been
 # verified live yet: this script is how to do it (docs/design/agent-providers.md lists what
 # to look at).
@@ -41,7 +41,7 @@ case "$target" in
     base="https://chatgpt.com/backend-api/codex"; key="${PROBE_ACCESS_TOKEN:-}"
     fake_key="eyJhbGciOiJub25lIn0.eyJleHAiOjB9.probe"
     [ -n "${PROBE_ACCOUNT_ID:-}" ] || { echo "PROBE_ACCOUNT_ID is not set" >&2; exit 2; }
-    extra=(-H "chatgpt-account-id: $PROBE_ACCOUNT_ID" -H "originator: crabagent"
+    extra=(-H "chatgpt-account-id: $PROBE_ACCOUNT_ID" -H "originator: sandcrab-agent"
            -H "session-id: probe-$$")
     developer=1 ;;
   http://*|https://*)
@@ -157,7 +157,7 @@ json.dump(items, open(sys.argv[1] + ".items", "w"))
 }
 
 # Build a request body: $1 output file, $2 JSON array of input items, $3 "tools" or "".
-# The system prompt goes where crabagent puts it for this target.
+# The system prompt goes where sandcrab-agent puts it for this target.
 SYSTEM="You are a coding agent. Use the tools."
 build() {
   python3 -I -c '
@@ -212,7 +212,7 @@ trap 'rm -rf "$req" "$scratch"' EXIT
 
 echo "# $base  model $model"
 
-# 1. A streamed function call, then the follow-up as crabagent builds it: the reasoning
+# 1. A streamed function call, then the follow-up as sandcrab-agent builds it: the reasoning
 #    items without id and status, the calls, an output for each call.
 ask="$(user 'Run `ls /work` with the bash tool.')"
 build "$req" "[$ask]" tools

@@ -19,7 +19,7 @@
 # also lacks the shared libraries Chromium needs.
 #
 # $HOME is reset every session. To keep caches across sessions, point them into the
-# persistent workspace: crabagent does this automatically when a read-write workspace is
+# persistent workspace: sandcrab-agent does this automatically when a read-write workspace is
 # mounted at the cwd (XDG_CACHE_HOME=<cwd>/.cache, npm_config_cache=<cwd>/.cache/npm;
 # Playwright and pip/uv follow XDG_CACHE_HOME). SDK/CLI users can pass the same env.
 # (sandcrab.toml has no [env] table, so the manifest cannot set this conditionally.)

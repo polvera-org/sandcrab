@@ -34,7 +34,7 @@ pub const OPTIONAL_FIELDS: [(&str, &str); 7] = [
     ("reasoning.effort", "run without --effort"),
     (
         "reasoning.summary",
-        "set CRABAGENT_REASONING_SUMMARY=0 (this model has no reasoning summaries)",
+        "set SANDCRAB_AGENT_REASONING_SUMMARY=0 (this model has no reasoning summaries)",
     ),
     ("encrypted_content", "run with --echo-reasoning=false"),
     ("max_output_tokens", "run without --max-tokens"),
@@ -46,7 +46,7 @@ pub const OPTIONAL_FIELDS: [(&str, &str); 7] = [
     (
         "reasoning",
         "this model takes no reasoning options: run without --effort and set \
-         CRABAGENT_REASONING_SUMMARY=0",
+         SANDCRAB_AGENT_REASONING_SUMMARY=0",
     ),
 ];
 

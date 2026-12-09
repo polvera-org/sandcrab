@@ -1,13 +1,13 @@
-//! The orphan watcher: what destroys the Docker sandboxes of a `crabagent acp` that was
+//! The orphan watcher: what destroys the Docker sandboxes of a `sandcrab-agent acp` that was
 //! killed.
 //!
 //! A process that gets SIGKILL (from its host, from the kernel's OOM killer) destroys
 //! nothing, and a Docker container does not end with the process that started it: it would
 //! stay, with the session's directories mounted read-write and with whatever the model had
-//! started in it, until another `crabagent acp` happened to start on the same state root.
+//! started in it, until another `sandcrab-agent acp` happened to start on the same state root.
 //!
-//! So `crabagent acp` on the Docker backend starts one small process of its own, once,
-//! before its first sandbox: the same binary, as `crabagent reap-on-exit`. The two share a
+//! So `sandcrab-agent acp` on the Docker backend starts one small process of its own, once,
+//! before its first sandbox: the same binary, as `sandcrab-agent reap-on-exit`. The two share a
 //! pipe. The agent holds the write end and never writes; the watcher blocks in a read of
 //! the other end. When the agent is gone, however it went, the kernel closes its end, the
 //! read returns, and the watcher removes the containers that carry the agent's pid and
@@ -141,7 +141,7 @@ pub async fn arm(state_root: &Path, crabd: &Path, owner_start: u64) -> Result<Li
     }
 }
 
-/// `crabagent reap-on-exit`: wait for the owner to be gone, then remove its sandboxes.
+/// `sandcrab-agent reap-on-exit`: wait for the owner to be gone, then remove its sandboxes.
 /// Runs before any async runtime exists; it builds a small one, which idles until there is
 /// work.
 #[must_use]
@@ -182,7 +182,7 @@ pub fn run(cli: &Cli, args: &ReaperArgs) -> u8 {
         .name("deadline".into())
         .spawn(|| {
             std::thread::sleep(REAP_DEADLINE);
-            eprintln!("crabagent reap-on-exit: gave up after {REAP_DEADLINE:?}");
+            eprintln!("sandcrab-agent reap-on-exit: gave up after {REAP_DEADLINE:?}");
             std::process::exit(1);
         });
     reap(&rt, cli, args)
@@ -225,7 +225,7 @@ fn reap(rt: &tokio::runtime::Runtime, cli: &Cli, args: &ReaperArgs) -> u8 {
                 // Stderr is nobody's when the agent started this; it is a terminal when a
                 // person runs it by hand to see why it removes nothing.
                 Err(e) => {
-                    eprintln!("crabagent reap-on-exit: try {attempt}: {e}");
+                    eprintln!("sandcrab-agent reap-on-exit: try {attempt}: {e}");
                     tokio::time::sleep(REAP_PAUSE).await;
                 }
             }
