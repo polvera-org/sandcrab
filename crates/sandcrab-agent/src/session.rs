@@ -1932,8 +1932,29 @@ pub const TERMINATE_BOUND: Duration = Duration::from_secs(8);
 /// separately, see [`crate::engine::DEFAULT_CLOSE_WAIT`]).
 pub const EXIT_CLEANUP_BOUND: Duration = Duration::from_secs(8);
 
+/// `--context-report`: the fixed prefix of an `acp --host-sandbox` session in the current
+/// directory.
+fn context_report() -> anyhow::Result<String> {
+    let cwd = std::env::current_dir().context("the current directory")?;
+    let dirs = crate::acp::server::plan_dirs(&cwd.to_string_lossy(), &[], &[])
+        .map_err(|e| anyhow::anyhow!("the current directory: {}", e.message))?;
+    let prefix = crate::acp::prefix::host_sandbox_prefix(&dirs, &[]);
+    Ok(crate::acp::prefix::report(
+        &prefix,
+        &dirs.cwd.display().to_string(),
+    ))
+}
+
 /// The `sandcrab-agent` command. `started` is when the process began (for the start-up marks).
 pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
+    if cli.context_report {
+        anyhow::ensure!(
+            cli.command.is_none(),
+            "--context-report takes no subcommand: it prints the report and exits"
+        );
+        print!("{}", context_report()?);
+        return Ok(0);
+    }
     if let Some(Command::Acp(args)) = &cli.command {
         let args = args.clone();
         return crate::acp::main(cli, args, started).await;

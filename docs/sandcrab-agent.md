@@ -531,6 +531,7 @@ sandcrab-agent -w landing --port 5173 --network unrestricted --backend docker \
 | `--keep-alive <secs>` | `0` | Requires `-p`; see above |
 | `--env-file <path>` | first `.env` from cwd up to the repo root | Where the API key and the `SANDCRAB_AGENT_*` variables are read |
 | `--timings` | off | Print timing marks: start-up, sandbox spawn, and per turn the time to first token, each tool round trip and the harness overhead of every step |
+| `--context-report` | off | Print the fixed prefix of an `acp --host-sandbox` session in the current directory: the system prompt cut at its headings and each tool definition, with bytes and the agent's own token estimate, then exit. Starts no sandbox and calls no model. Refuses `-p`, `--resume`, `--continue`, a subcommand, and the flags that shape a session's prefix (a `DIR`, `--rw`, `--ro`, `--cwd`, `--workspace`, `--mount`, `--mount-host`, `--template`, `--network`): the report is for the current directory only. The budget enforced in CI is counted in `o200k_base` tokens: see `docs/bench/agent-baseline.md` |
 | `-v` / `-vv` | off | Debug logs to stderr |
 
 `sandcrab-agent sessions` lists the stored sessions (it takes `--state-dir`). `sandcrab-agent config`

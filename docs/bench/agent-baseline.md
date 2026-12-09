@@ -2,8 +2,9 @@
 
 Issue #21, for the v0.4.0 context-economy work (#25 to #28): what `crabagent` sends to the
 model and what it costs the machine, measured before anything is changed, with one proposed
-target per metric. **The targets below are proposals.** The maintainers accept or change them,
-and record the accepted values in the last column. Then #21 closes.
+target per metric. The maintainers accepted the proposed targets on #21 (2026-12-08); they are in
+the last column. The fixed-prefix target is checked by a `cargo test` on every CI run (#25, see
+[Enforced in CI](#enforced-in-ci)).
 
 ## How it is measured
 
@@ -74,17 +75,59 @@ below.
 
 | Metric | Linux x86_64 (v0.3.0) | Apple Silicon (v0.3.0) | Proposed target | Accepted |
 |---|---|---|---|---|
-| Fixed prefix, 0 MCP tools | **2,983 tok** / 12.9 KiB (system 643, tools 2,340) | _same, ± path_ | **≤ 2,500 tok** | |
-| Fixed prefix, 20 MCP tools | **6,832 tok** / 29.2 KiB | _same, ± path_ | **≤ 2,500 tok** (no growth per MCP tool) | |
-| Fixed prefix, 100 MCP tools | **21,904 tok** / 93.3 KiB | _same, ± path_ | **≤ 2,500 tok** (no growth per MCP tool) | |
-| Typical task, tokens sent | **30,087 tok** (6 requests; 23,910 cacheable) | _same, ± path_ | **≤ 27,000 tok** | |
-| Large-output task, tokens sent | **244,704 tok** (5 requests; peak request 92,079) | _same, ± path_ | **≤ 150,000 tok** | |
-| Long session (50 prompts), tokens sent | **7,992,609 tok** (101 requests, 1 compaction; 7,720,056 cacheable) | _same, ± path_ | **≤ 5,000,000 tok** | |
-| Resident memory, idle | musl **6.9 MiB**, glibc **10.7 MiB** | _fill in_ | **≤ 16 MiB** | |
-| Resident memory, after 50 turns | musl **9.9 MiB** (peak 10.8), glibc **17.2 MiB** (peak 17.4) | _fill in_ | **≤ 32 MiB** | |
-| Start to `session/new`, p50 | musl **6.2 ms** (p95 14.8), glibc **5.6 ms** (p95 6.7) | _fill in_ | **≤ 25 ms** | |
-| Start, `--version` p50 | musl 2.1 ms, glibc 3.0 ms | _fill in_ | (reported, no target) | |
-| Binary size | musl **11.5 MiB** (12,017,680 B), glibc **17.4 MiB** (18,234,472 B) | **14.2 MiB** (14,842,944 B, from the release archive) | **≤ 20 MiB** for every release build | |
+| Fixed prefix, 0 MCP tools | **2,983 tok** / 12.9 KiB (system 643, tools 2,340) | _same, ± path_ | **≤ 2,500 tok** | **≤ 2,500 tok**, enforced in CI (#25) |
+| Fixed prefix, 20 MCP tools | **6,832 tok** / 29.2 KiB | _same, ± path_ | **≤ 2,500 tok** (no growth per MCP tool) | **≤ 2,500 tok**, enforced in CI (#25) |
+| Fixed prefix, 100 MCP tools | **21,904 tok** / 93.3 KiB | _same, ± path_ | **≤ 2,500 tok** (no growth per MCP tool) | **≤ 2,500 tok**, enforced in CI (#25) |
+| Typical task, tokens sent | **30,087 tok** (6 requests; 23,910 cacheable) | _same, ± path_ | **≤ 27,000 tok** | **≤ 27,000 tok** |
+| Large-output task, tokens sent | **244,704 tok** (5 requests; peak request 92,079) | _same, ± path_ | **≤ 150,000 tok** | **≤ 150,000 tok** |
+| Long session (50 prompts), tokens sent | **7,992,609 tok** (101 requests, 1 compaction; 7,720,056 cacheable) | _same, ± path_ | **≤ 5,000,000 tok** | **≤ 5,000,000 tok** |
+| Resident memory, idle | musl **6.9 MiB**, glibc **10.7 MiB** | _fill in_ | **≤ 16 MiB** | **≤ 16 MiB** |
+| Resident memory, after 50 turns | musl **9.9 MiB** (peak 10.8), glibc **17.2 MiB** (peak 17.4) | _fill in_ | **≤ 32 MiB** | **≤ 32 MiB** |
+| Start to `session/new`, p50 | musl **6.2 ms** (p95 14.8), glibc **5.6 ms** (p95 6.7) | _fill in_ | **≤ 25 ms** | **≤ 25 ms** |
+| Start, `--version` p50 | musl 2.1 ms, glibc 3.0 ms | _fill in_ | (reported, no target) | (no target) |
+| Binary size | musl **11.5 MiB** (12,017,680 B), glibc **17.4 MiB** (18,234,472 B) | **14.2 MiB** (14,842,944 B, from the release archive) | **≤ 20 MiB** for every release build | **≤ 20 MiB** for every release build |
+
+### Enforced in CI
+
+`cargo test -p sandcrab-bench` (part of CI's `cargo test --workspace`) runs
+`agent::budget::tests::the_fixed_prefix_keeps_its_budget`
+([`crates/sandcrab-bench/src/agent/budget.rs`](../../crates/sandcrab-bench/src/agent/budget.rs)).
+It builds the fixed prefix of an `acp --host-sandbox` session with the agent's own code (the
+function `session/new` uses), with 0, 20 and 100 of this bench's MCP tools read through the
+agent's own MCP client, in the same session directory as above, and counts it with the same
+`o200k_base` tokenizer. No binary, provider or network outside loopback is needed.
+
+The prefix is above the 2,500-token target today, so each count has a **ceiling**: the count
+measured on `main` when the test was added (after the rename to `sandcrab-agent`, #23):
+
+| MCP tools | Measured on `main`, 2026-12-09 | Ceiling | Target | Gap to target |
+|---:|---:|---:|---:|---:|
+| 0 | 2,925 tok (system 585, tools 2,340) | 2,925 | 2,500 | 425 |
+| 20 | 6,774 tok (system 1,020, tools 5,754) | 6,774 | 2,500 | 4,274 |
+| 100 | 21,846 tok (system 2,556, tools 19,290) | 21,846 | 2,500 | 19,346 |
+
+A **sandboxed** session's prefix is measured too (`sandbox_prefix`: an `acp` session on a
+Sandcrab sandbox, template `base`, network `disabled`, no MCP tools). Its system prompt carries
+the text a host-sandbox prefix leaves out: the sandbox's opening line, the `/tmp` and `$HOME`
+notes and the template's browser. The tools are the same. Lines only a command-line session
+writes (published ports, one-shot, cache directory) are not in it.
+
+| Session | Measured, 2026-12-09 | Ceiling (`SANDBOX_CEILINGS`) | Target | Gap to target |
+|---|---:|---:|---:|---:|
+| sandboxed, `base`, 0 MCP tools | 3,038 tok (system 698, tools 2,340) | 3,038 | 2,500 | 538 |
+
+The test fails when a count goes over its ceiling, and names the parts of the prefix with their
+token counts. It also fails when a count falls more than 50 tokens under its ceiling, and says
+what to lower the ceiling to: the ceiling only moves down. Once a count is at or under 2,500, the
+target is its ceiling. Cutting the prefix is the work of #26 (`tool_search` / `tool_call`) and #27.
+The tool definitions are unchanged since v0.3.0; the 58 tokens of difference with the table above
+are all in the system prompt.
+
+`sandcrab-agent --context-report` prints the same prefix for a session in the current
+directory, part by part, with bytes and the agent's own token estimate (about 3 bytes per token,
+what its context accounting uses before a provider reports usage). It cannot print `o200k_base`
+counts: the tokenizer's 3.6 MB vocabulary would push the release binaries toward the 20 MiB
+size target, so it stays in the test.
 
 ### Why these targets
 

@@ -1759,6 +1759,7 @@ dependencies = [
  "bollard",
  "chrono",
  "clap",
+ "sandcrab-agent",
  "sandcrab-sdk",
  "schemars",
  "serde",

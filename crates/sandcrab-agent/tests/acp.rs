@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -189,6 +190,9 @@ struct Agent {
     stdin: Option<ChildStdin>,
     rx: Receiver<Value>,
     stderr: Arc<Mutex<String>>,
+    /// The thread copying stderr into `stderr`. Joined once the process has exited, so a check
+    /// on stderr never races the last bytes still in the pipe.
+    stderr_reader: Option<JoinHandle<()>>,
     /// Every message received, in order.
     seen: Vec<Value>,
     next_id: u64,
@@ -261,7 +265,7 @@ impl Agent {
         });
         let stderr: Arc<Mutex<String>> = Arc::default();
         let (sink, mut err) = (stderr.clone(), child.stderr.take().unwrap());
-        std::thread::spawn(move || {
+        let stderr_reader = std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             while let Ok(n) = err.read(&mut buf) {
                 if n == 0 {
@@ -277,6 +281,7 @@ impl Agent {
             child,
             rx,
             stderr,
+            stderr_reader: Some(stderr_reader),
             seen: Vec::new(),
             wait: WAIT,
             next_id: 0,
@@ -392,10 +397,29 @@ impl Agent {
         let deadline = Instant::now() + WAIT;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
+                self.drain_stderr();
                 return status.code().unwrap_or(-1);
             }
             assert!(Instant::now() < deadline, "the agent did not exit");
             std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Agent {
+    /// After the process exited: wait (bounded) for the reader to reach the end of stderr. The
+    /// pipe closes when the last holder exits; a child the agent left running could hold it open,
+    /// so this gives up after a short while instead of hanging.
+    fn drain_stderr(&mut self) {
+        let Some(reader) = self.stderr_reader.take() else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !reader.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if reader.is_finished() {
+            let _ = reader.join();
         }
     }
 }

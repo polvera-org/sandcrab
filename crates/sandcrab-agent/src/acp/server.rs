@@ -22,18 +22,17 @@ use super::conn::Conn;
 use super::llm::SwitchLlm;
 use super::map::{self, Mapper, McpNames, Mode};
 use super::permission::{Gate, ModeCell, PermissionExecutor};
+use super::prefix::{Prefix, prompt_context, session_prefix};
 use super::rpc::{self, Incoming, RpcError};
 use crate::cost::UsageTotals;
 use crate::engine::{self, EngineConfig, EngineHandle, EventKind, Events, ToolExecutor};
 use crate::instructions;
 use crate::llm::LlmClient;
 use crate::mcp::{self, HttpServer, McpTools, RoutedExecutor};
-use crate::prompt::{MountInfo, PromptContext, system_prompt};
 use crate::session::{RESUME_NOTE, check_resumed_provider};
 use crate::store::{
     self, MountSource, MountSpec, Record, SessionHeader, SessionSpec, SessionWriter, StoreError,
 };
-use crate::tools::anthropic_tools;
 
 /// The ACP protocol version this agent speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -445,39 +444,6 @@ fn appended_system_prompt(v: &Value) -> Result<Option<String>, RpcError> {
     Ok((!text.trim().is_empty()).then_some(text))
 }
 
-/// The session's system prompt: the agent's own, what it must know about this front end,
-/// then the client's text. The same inputs give the same bytes (it is the cached prefix).
-fn session_system_prompt(
-    ctx: &PromptContext,
-    mcp_tools: &[String],
-    appended: Option<&str>,
-) -> String {
-    let mut s = system_prompt(ctx);
-    s.push_str(
-        "\n# Approvals\nThe user may be asked to approve a tool call before it runs. A call \
-         that was not approved returns the error `permission_denied`: do not repeat it \
-         unchanged; take another approach or say what you need.\n",
-    );
-    if !mcp_tools.is_empty() {
-        s.push_str(
-            "\n# Tools of the host application\nTools whose names start with `mcp__` belong to \
-             the application that started this session. They run on its side, not in the \
-             sandbox, and see none of the sandbox's files unless you pass their content:\n",
-        );
-        for t in mcp_tools {
-            s.push_str(&format!("- {t}\n"));
-        }
-    }
-    if let Some(text) = appended {
-        s.push('\n');
-        s.push_str(text);
-        if !text.ends_with('\n') {
-            s.push('\n');
-        }
-    }
-    s
-}
-
 /// The open sessions of the connection.
 #[derive(Default)]
 struct Sessions {
@@ -630,31 +596,17 @@ impl Shared {
         let mcp_names = McpNames::new(mcp.origins());
 
         let cwd = dirs.cwd.display().to_string();
-        let mut tools = anthropic_tools(&opened.tools);
-        tools.extend(mcp.definitions().iter().cloned());
-        let mut names: Vec<String> = opened.tools.iter().map(|d| d.name.to_owned()).collect();
-        names.extend(mcp.names());
-        let ctx = PromptContext {
-            template: opened.template.clone(),
-            cwd: cwd.clone(),
-            mounts: dirs
-                .all
-                .iter()
-                .map(|d| MountInfo {
-                    guest_path: d.path.display().to_string(),
-                    read_only: d.read_only,
-                    description: "host directory, at the same path as on the host".into(),
-                })
-                .collect(),
-            network: opened.network.clone(),
-            ports: Vec::new(),
-            tools: names,
-            one_shot: false,
-            keep_alive_secs: 0,
-            cache_dir: None,
-            host_sandbox: opened.host_sandbox,
-        };
-        let system = session_system_prompt(&ctx, &mcp.names(), appended.as_deref());
+        let Prefix { system, tools } = session_prefix(
+            prompt_context(
+                &opened.template,
+                &opened.network,
+                opened.host_sandbox,
+                &dirs,
+            ),
+            &opened.tools,
+            mcp.definitions(),
+            appended.as_deref(),
+        );
         let spec = SessionSpec {
             dir: dirs.cwd.clone(),
             template: opened.template.clone(),
@@ -1368,7 +1320,7 @@ mod tests {
     }
 
     #[test]
-    fn the_system_prompt_takes_the_clients_text_in_append_mode_only() {
+    fn the_clients_text_is_taken_in_append_mode_only() {
         let v = json!({"mode": "append", "content": [
             {"type": "text", "text": "You are Ada."},
             {"type": "text", "text": "Be brief."},
@@ -1386,28 +1338,6 @@ mod tests {
         assert!(
             appended_system_prompt(&json!({"content": [{"type": "image", "data": ""}]})).is_err()
         );
-
-        let ctx = PromptContext {
-            template: "base".into(),
-            cwd: "/w".into(),
-            mounts: Vec::new(),
-            network: "disabled".into(),
-            ports: Vec::new(),
-            tools: vec!["bash".into()],
-            one_shot: false,
-            keep_alive_secs: 0,
-            cache_dir: None,
-            host_sandbox: false,
-        };
-        let a = session_system_prompt(&ctx, &["mcp__app__send".into()], Some("You are Ada."));
-        assert!(a.starts_with(&system_prompt(&ctx)));
-        assert!(a.contains("permission_denied") && a.contains("- mcp__app__send\n"));
-        assert!(a.ends_with("\nYou are Ada.\n"));
-        assert_eq!(
-            a,
-            session_system_prompt(&ctx, &["mcp__app__send".into()], Some("You are Ada."))
-        );
-        assert!(!session_system_prompt(&ctx, &[], None).contains("mcp__"));
     }
 
     #[tokio::test]

@@ -404,14 +404,16 @@ impl SandboxHost {
     /// Tools in this process, on the session's directories as they are.
     #[cfg(feature = "host-sandbox")]
     fn open_local(&self, session: &str, dirs: &SessionDirs) -> Opened {
-        use super::local::{HOST_BACKEND, HOST_TEMPLATE, LocalExecutor};
+        use super::local::{HOST_BACKEND, LocalExecutor};
+        // The values the context budget measures (`prefix::host_sandbox_prefix`).
+        let place = super::prefix::host_place();
         Opened {
             exec: Arc::new(LocalExecutor::new(session, dirs, self.env_remove.clone())),
-            template: HOST_TEMPLATE.into(),
+            template: place.template.into(),
             backend: HOST_BACKEND.into(),
-            network: "whatever the caller's environment allows".into(),
-            tools: sandcrab_sdk::tool_definitions(),
-            host_sandbox: true,
+            network: place.network.into(),
+            tools: place.tools,
+            host_sandbox: place.host_sandbox,
         }
     }
 }
