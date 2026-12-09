@@ -1145,3 +1145,338 @@ async fn image_rejection_strips_the_images_and_retries_once() {
     assert_eq!(count_images(&h), 0);
     r.close().await;
 }
+
+// ---- Stored, replayable events: the wire shape and many readers (#70) ----
+
+/// Every event kind, once. The `match` has no wildcard: a new kind does not compile here
+/// until it is added to the list.
+fn every_kind() -> Vec<EventKind> {
+    use sandcrab_agent::engine::{CompactReason, ContextUsage, ExecutorInfo};
+    use sandcrab_agent::llm::{ErrorClass, Usage};
+    use sandcrab_agent::media::ImageAttachment;
+    use sandcrab_agent::tools::ToolOutcome;
+    let kinds = vec![
+        EventKind::Ready {
+            startup: Some(Duration::from_micros(1500)),
+        },
+        EventKind::Ready { startup: None },
+        EventKind::SandboxReady {
+            info: ExecutorInfo {
+                id: "sb-1".into(),
+                template: "base".into(),
+                backend: "fake".into(),
+                cwd: "/work".into(),
+                ports: vec![(8080, "127.0.0.1:41000".into())],
+                spawn: Duration::from_micros(250_000),
+            },
+        },
+        EventKind::SandboxFailed {
+            message: "no".into(),
+        },
+        EventKind::TurnStarted { turn: 1 },
+        EventKind::BlockStarted {
+            kind: "text".into(),
+        },
+        EventKind::TextDelta { text: "hi".into() },
+        EventKind::ThinkingDelta { text: "hm".into() },
+        EventKind::BlockFinished {
+            kind: "text".into(),
+        },
+        EventKind::Retry {
+            attempt: 2,
+            wait: Duration::from_millis(1500),
+            reason: "overloaded".into(),
+        },
+        EventKind::Usage {
+            step: 1,
+            model: "fake-model".into(),
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 3,
+                ..Usage::default()
+            },
+            context: ContextUsage {
+                used: 13,
+                window: 200_000,
+            },
+        },
+        EventKind::Compacted {
+            reason: CompactReason::Overflow,
+            messages_before: 9,
+            messages_after: 3,
+            tokens_before: 900,
+            tokens_after: 300,
+            window: 1000,
+        },
+        EventKind::ToolCallStarted {
+            id: "t1".into(),
+            name: "download".into(),
+            input: json!({"path": "a.png"}),
+        },
+        EventKind::ToolCallFinished {
+            outcome: Arc::new(ToolOutcome {
+                id: "t1".into(),
+                name: "download".into(),
+                input: json!({"path": "a.png"}),
+                output: json!({"path": "a.png", "image": {"mime": "image/png", "width": 1, "height": 1}}),
+                is_error: false,
+                fatal: false,
+                elapsed: Duration::from_micros(4200),
+                image: Some(ImageAttachment {
+                    media_type: "image/png",
+                    data: "iVBORw0KGgoAAAANSUhEUg==".into(),
+                    bytes: 16,
+                    width: 1,
+                    height: 1,
+                }),
+            }),
+            timing: Some(ToolTiming {
+                id: "t1".into(),
+                name: "download".into(),
+                block_stop_us: Some(10),
+                start_us: 12,
+                end_us: 4212,
+            }),
+        },
+        EventKind::Notice(Notice::MaxTokensContinue),
+        EventKind::Notice(Notice::MaxTokensToolTruncated),
+        EventKind::Notice(Notice::ImageRejected),
+        EventKind::Notice(Notice::RolledBack),
+        EventKind::Notice(Notice::ImagesElided),
+        EventKind::Notice(Notice::Refused {
+            category: "cyber".into(),
+        }),
+        EventKind::Notice(Notice::MaxTurns { max: 5 }),
+        EventKind::Error {
+            message: "boom".into(),
+        },
+        EventKind::TurnFinished {
+            turn: 1,
+            outcome: TurnOutcome::Failed("x".into()),
+            usage: Usage::default(),
+            timings: TurnTimings::default(),
+            in_flight: Some(InFlight::Model { step: 1, blocks: 2 }),
+            failure: Some(ErrorClass::RateLimited),
+        },
+        EventKind::HistoryReset,
+        EventKind::Closed {
+            sandbox: Some("sb-1".into()),
+            destroy_error: None,
+        },
+    ];
+    for k in &kinds {
+        match k {
+            EventKind::Ready { .. }
+            | EventKind::SandboxReady { .. }
+            | EventKind::SandboxFailed { .. }
+            | EventKind::TurnStarted { .. }
+            | EventKind::BlockStarted { .. }
+            | EventKind::TextDelta { .. }
+            | EventKind::ThinkingDelta { .. }
+            | EventKind::BlockFinished { .. }
+            | EventKind::Retry { .. }
+            | EventKind::Usage { .. }
+            | EventKind::Compacted { .. }
+            | EventKind::ToolCallStarted { .. }
+            | EventKind::ToolCallFinished { .. }
+            | EventKind::Notice(_)
+            | EventKind::Error { .. }
+            | EventKind::TurnFinished { .. }
+            | EventKind::HistoryReset
+            | EventKind::Closed { .. } => {}
+        }
+    }
+    kinds
+}
+
+#[test]
+fn every_event_round_trips_through_json_in_a_flat_stable_shape() {
+    for (i, kind) in every_kind().into_iter().enumerate() {
+        let ev = Event {
+            session: Arc::from("s1"),
+            seq: i as u64 + 1,
+            at: Duration::from_micros(77),
+            kind,
+        };
+        let wire = serde_json::to_value(&ev).unwrap();
+        let back: Event =
+            serde_json::from_value(wire.clone()).unwrap_or_else(|e| panic!("{wire}: {e}"));
+        assert_eq!(serde_json::to_value(&back).unwrap(), wire);
+        assert_eq!((back.seq, back.at), (ev.seq, ev.at));
+        assert_eq!(&*back.session, "s1");
+        assert_eq!(name(&back.kind), name(&ev.kind));
+        assert_eq!(
+            (&wire["session"], &wire["seq"]),
+            (&json!("s1"), &json!(i + 1))
+        );
+        assert_eq!(wire["at_us"], 77);
+        assert!(wire["type"].is_string(), "{wire}");
+    }
+    let wire = |k: EventKind| {
+        serde_json::to_value(Event {
+            session: Arc::from("s1"),
+            seq: 1,
+            at: Duration::ZERO,
+            kind: k,
+        })
+        .unwrap()
+    };
+    let kinds = every_kind();
+    assert_eq!(
+        wire(kinds[0].clone()),
+        json!({"session": "s1", "seq": 1, "at_us": 0, "type": "ready", "startup_us": 1500})
+    );
+    assert_eq!(wire(kinds[2].clone())["info"]["spawn_us"], 250_000);
+    assert_eq!(wire(kinds[9].clone())["wait_us"], 1_500_000);
+    assert_eq!(
+        wire(kinds[10].clone())["context"],
+        json!({"used": 13, "window": 200_000})
+    );
+    assert_eq!(wire(kinds[11].clone())["reason"], "overflow");
+    // An attached image: its bytes stay out of the event, `output` still says what it is.
+    let finished = wire(kinds[13].clone());
+    assert_eq!(finished["type"], "tool_call_finished");
+    assert_eq!(finished["outcome"]["elapsed_us"], 4200);
+    assert_eq!(finished["outcome"]["output"]["image"]["mime"], "image/png");
+    assert!(finished["outcome"].get("image").is_none(), "{finished}");
+    assert!(!finished.to_string().contains("iVBORw0KGgo"), "{finished}");
+    let back: Event = serde_json::from_value(finished).unwrap();
+    let EventKind::ToolCallFinished { outcome, .. } = back.kind else {
+        panic!("{:?}", back.kind)
+    };
+    assert!(outcome.image.is_none());
+    assert_eq!(
+        wire(kinds[19].clone()),
+        json!({"session": "s1", "seq": 1, "at_us": 0, "type": "notice", "notice": "refused", "category": "cyber"})
+    );
+    assert_eq!(wire(kinds[22].clone())["failure"], "rate_limited");
+}
+
+/// A model that streams `deltas` text deltas, then waits for a permit of `gate`, then
+/// answers with their text.
+struct Chatty {
+    deltas: usize,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+impl LlmClient for Chatty {
+    fn model(&self) -> &str {
+        "chatty"
+    }
+    fn send(&self, _req: &Request<'_>) -> LlmStream {
+        let (deltas, gate) = (self.deltas, self.gate.clone());
+        LlmStream::spawn(move |mut tx| async move {
+            tx.on_event(LlmEvent::RequestSent);
+            tx.on_event(LlmEvent::FirstByte);
+            tx.on_event(LlmEvent::BlockStart {
+                index: 0,
+                kind: "text".into(),
+            });
+            for _ in 0..deltas {
+                tx.on_event(LlmEvent::TextDelta("x".into()));
+            }
+            gate.acquire().await.expect("gate open").forget();
+            let block = text(&"x".repeat(deltas));
+            tx.on_event(LlmEvent::BlockStop {
+                index: 0,
+                block: block.clone(),
+                invalid_input: None,
+            });
+            Ok(reply(vec![block], "end_turn"))
+        })
+    }
+}
+
+/// Everything a reader gets, through its end.
+fn drain(mut events: Events) -> tokio::task::JoinHandle<Vec<Value>> {
+    tokio::spawn(async move {
+        let mut out = Vec::new();
+        while let Some(ev) = tokio::time::timeout(DEADLINE, events.recv())
+            .await
+            .expect("the reader ends before the deadline")
+        {
+            out.push(serde_json::to_value(&ev).unwrap());
+        }
+        out
+    })
+}
+
+fn seqs(evs: &[Value]) -> Vec<u64> {
+    evs.iter().map(|e| e["seq"].as_u64().unwrap()).collect()
+}
+
+/// Readers attached before, during and after a turn, and after the session closed, from the
+/// start and from event `n`, each read the same stream: in order, no gap, no duplicate,
+/// through `closed`. The turn is held open by the model until the test lets it go, so
+/// "during" is a fact, not a timing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_reader_sees_the_same_stream_wherever_and_whenever_it_attaches() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let llm = Arc::new(Chatty {
+        deltas: 5,
+        gate: gate.clone(),
+    });
+    let mut r = rig(llm, Arc::new(FakeExecutor::new()));
+    let n = 3;
+    let pair = |e: &EngineHandle| (drain(e.subscribe(0)), drain(e.subscribe(n)));
+    let before = pair(&r.engine);
+    r.engine.prompt("hi").unwrap();
+    r.until(|k| matches!(k, EventKind::TextDelta { .. })).await;
+    let during = pair(&r.engine);
+    gate.add_permits(1);
+    r.finish().await;
+    let after = pair(&r.engine);
+    let engine = r.engine.clone();
+    // The first reader ends after `closed`, like every other (`close` checks it).
+    let seen = r.close().await;
+    let closed = pair(&engine);
+
+    let all: Vec<Value> = seen
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap())
+        .collect();
+    let last = all.len() as u64;
+    assert_eq!(seqs(&all), (1..=last).collect::<Vec<_>>());
+    assert_eq!(all.last().unwrap()["type"], "closed");
+    assert!(last > n + 5, "{all:?}");
+    for (when, (from_start, from_n)) in [
+        ("before", before),
+        ("during", during),
+        ("after", after),
+        ("closed", closed),
+    ] {
+        assert_eq!(from_start.await.unwrap(), all, "from 0, attached {when}");
+        assert_eq!(
+            from_n.await.unwrap(),
+            all[n as usize..],
+            "from {n}, attached {when}"
+        );
+    }
+    // A reader past the end has nothing to wait for either.
+    assert!(drain(engine.subscribe(last + 5)).await.unwrap().is_empty());
+}
+
+/// `try_recv` drains what is there without waiting, and says when the stream is over.
+#[tokio::test]
+async fn try_recv_reads_what_is_there_and_reports_the_end() {
+    use sandcrab_agent::engine::TryRecvError;
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    let mut r = rig(
+        Arc::new(Chatty { deltas: 2, gate }),
+        Arc::new(FakeExecutor::new()),
+    );
+    r.turn("hi").await;
+    let mut late = r.engine.subscribe(0);
+    let mut got = Vec::new();
+    while let Ok(ev) = late.try_recv() {
+        got.push(ev.seq);
+    }
+    assert_eq!(got, (1..=r.seen.len() as u64).collect::<Vec<_>>());
+    assert!(matches!(late.try_recv(), Err(TryRecvError::Empty)));
+    let seen = r.close().await;
+    while let Ok(ev) = late.try_recv() {
+        got.push(ev.seq);
+    }
+    assert_eq!(got, (1..=seen.len() as u64).collect::<Vec<_>>());
+    assert!(matches!(late.try_recv(), Err(TryRecvError::Disconnected)));
+}

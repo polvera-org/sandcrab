@@ -27,7 +27,10 @@ pub fn anthropic_tools(defs: &[ToolDefinition]) -> Vec<Value> {
 }
 
 /// Result of running one `tool_use` block.
-#[derive(Debug, Clone)]
+///
+/// Serialised (in session events) without the attached image's bytes: `output` says what
+/// the image is (type, size); its base64 is only in the session's journal.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ToolOutcome {
     pub id: String,
     pub name: String,
@@ -37,8 +40,10 @@ pub struct ToolOutcome {
     pub is_error: bool,
     /// The sandbox is unusable (destroyed / transport lost).
     pub fatal: bool,
+    #[serde(rename = "elapsed_us", with = "crate::engine::events::micros")]
     pub elapsed: Duration,
     /// An image sent to the model as an `image` block next to `output` (see [`media`]).
+    #[serde(skip)]
     pub image: Option<ImageAttachment>,
 }
 

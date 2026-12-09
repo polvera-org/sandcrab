@@ -917,3 +917,403 @@ async fn project_instruction_files_open_the_conversation_capped_and_marked() {
         "the same system prompt after a resume"
     );
 }
+
+// ---- Stored session events (#70) ----
+
+fn wire(evs: &[Event]) -> Vec<Value> {
+    evs.iter()
+        .map(|e| serde_json::to_value(e).unwrap())
+        .collect()
+}
+
+fn seqs(evs: &[Value]) -> Vec<u64> {
+    evs.iter().map(|e| e["seq"].as_u64().unwrap()).collect()
+}
+
+/// Everything a reader gets, through its end, read on its own task.
+fn drain(mut events: Events) -> tokio::task::JoinHandle<Vec<Value>> {
+    tokio::spawn(async move {
+        let mut out = Vec::new();
+        while let Some(ev) = tokio::time::timeout(DEADLINE, events.recv())
+            .await
+            .expect("the reader ends before the deadline")
+        {
+            out.push(serde_json::to_value(&ev).unwrap());
+        }
+        out
+    })
+}
+
+fn append(path: &Path, bytes: &[u8]) {
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn events_are_stored_beside_the_journal_and_replay_from_any_seq() {
+    use base64::Engine as _;
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = store::sessions_dir(dir.path());
+    let path = store::journal_path(&sessions, "s1");
+    let events = store::events_path(&sessions, "s1");
+    assert_eq!(events, store::events_path_for_journal(&path));
+    assert_eq!(events.file_name().unwrap(), "s1.events");
+
+    let (mut r, _llm) = new_session(&path, "s1", two_turns());
+    r.until(|k| matches!(k, EventKind::Ready { .. })).await;
+    assert!(!events.exists(), "no events file before the journal");
+    r.turn("what is in shot.png?").await;
+    // On disk by the time `TurnFinished` is delivered, from `seq` 1 (the events before the
+    // turn were held until it began).
+    assert_eq!(
+        wire(&store::read_events(&events, 0).unwrap()),
+        wire(&r.seen)
+    );
+    r.turn("sure?").await;
+    let seen = r.close().await;
+    let all = wire(&seen);
+    assert_eq!(seqs(&all), (1..=all.len() as u64).collect::<Vec<_>>());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&events).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Replay from the start and from any `seq`.
+    assert_eq!(wire(&store::read_events(&events, 0).unwrap()), all);
+    for n in [1, 5, all.len() - 1, all.len()] {
+        let from = wire(&store::read_events(&events, n as u64).unwrap());
+        assert_eq!(from, all[n..], "after {n}");
+    }
+    assert_eq!(
+        wire(&store::read_events_id(&sessions, "s1", 3).unwrap()),
+        all[3..]
+    );
+    assert!(matches!(
+        store::read_events_id(&sessions, "gone", 0),
+        Err(store::StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        store::read_events_id(&sessions, "../s1", 0),
+        Err(store::StoreError::BadId(_))
+    ));
+    // The listing reads journals only.
+    let listed = store::list(&sessions).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "s1");
+
+    // The image of `download` is in the journal; the event keeps what `output` says of it.
+    let png = sandcrab_agent::media::fixtures::png(1, 1);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    assert!(std::fs::read_to_string(&path).unwrap().contains(&b64));
+    let text = std::fs::read_to_string(&events).unwrap();
+    assert!(!text.contains(&b64), "image bytes in the events file");
+    let finished = all
+        .iter()
+        .find(|e| e["type"] == "tool_call_finished" && e["outcome"]["id"] == "t1")
+        .unwrap();
+    assert!(finished["outcome"].get("image").is_none());
+    let live = seen
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ToolCallFinished { outcome, .. } if outcome.id == "t1" => Some(outcome),
+            _ => None,
+        })
+        .unwrap();
+    assert!(live.image.is_some(), "live readers still get the image");
+    assert_eq!(finished["outcome"]["output"], live.output);
+
+    // A crash leaves an incomplete last line: it is not read. Nor is a complete last line
+    // that does not parse. A broken line with more after it is damage.
+    let whole = std::fs::read(&events).unwrap();
+    append(&events, b"{\"session\":\"s1\",\"seq\":");
+    assert_eq!(wire(&store::read_events(&events, 0).unwrap()), all);
+    append(&events, b"\n");
+    assert_eq!(wire(&store::read_events(&events, 2).unwrap()), all[2..]);
+    append(&events, b"{\"seq\": 999}\n");
+    let e = store::read_events(&events, 0).unwrap_err();
+    assert!(
+        matches!(e, store::StoreError::Corrupt { line, .. } if line == all.len() + 1),
+        "{e}"
+    );
+    std::fs::write(&events, &whole).unwrap();
+
+    // A session that never ran a turn leaves no events file (and no journal).
+    let empty = store::journal_path(&sessions, "s2");
+    let (r, _llm) = new_session(&empty, "s2", Vec::new());
+    r.close().await;
+    assert!(!store::events_path(&sessions, "s2").exists());
+    assert!(!empty.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resumed_session_continues_the_event_numbers_and_replays_every_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store::journal_path(dir.path(), "s1");
+    let events = store::events_path_for_journal(&path);
+    let (mut r, _llm) = new_session(&path, "s1", vec![reply(vec![text("One.")], "end_turn")]);
+    r.turn("one").await;
+    let first = wire(&r.close().await);
+    // The process died while writing an event: an incomplete line is left.
+    append(&events, b"{\"session\":\"s1\",\"seq\":99,\"at_us\":");
+
+    let s = store::load(&path).unwrap();
+    let (mut r, _llm) = resumed_session(&s, vec![Ok(reply(vec![text("Two.")], "end_turn"))]);
+    let ready = r.until(|k| matches!(k, EventKind::Ready { .. })).await;
+    assert_eq!(ready.seq, first.len() as u64 + 1, "numbers go on");
+    // The torn line was cut when the session took the file over.
+    let bytes = std::fs::read(&events).unwrap();
+    assert_eq!(bytes.last(), Some(&b'\n'));
+    // Readers of the whole session, attached while it runs, from the start and from `n`.
+    let n = 2;
+    let (from_start, from_n) = (drain(r.engine.subscribe(0)), drain(r.engine.subscribe(n)));
+    r.turn("two").await;
+    let second = wire(&r.close().await);
+
+    let all: Vec<Value> = first.iter().chain(&second).cloned().collect();
+    assert_eq!(seqs(&all), (1..=all.len() as u64).collect::<Vec<_>>());
+    let closed = all.iter().filter(|e| e["type"] == "closed").count();
+    assert_eq!(
+        closed, 2,
+        "one `closed` per run; readers go on past the first"
+    );
+    assert_eq!(from_start.await.unwrap(), all);
+    assert_eq!(from_n.await.unwrap(), all[n as usize..]);
+    assert_eq!(wire(&store::read_events(&events, 0).unwrap()), all);
+
+    // A session stored before its events were: numbering starts over, the file appears
+    // with the next turn.
+    std::fs::remove_file(&events).unwrap();
+    assert!(
+        store::read_events_id(dir.path(), "s1", 0)
+            .unwrap()
+            .is_empty()
+    );
+    let s = store::load(&path).unwrap();
+    let (mut r, _llm) = resumed_session(&s, vec![Ok(reply(vec![text("Three.")], "end_turn"))]);
+    assert_eq!(
+        r.until(|k| matches!(k, EventKind::Ready { .. })).await.seq,
+        1
+    );
+    r.turn("three").await;
+    let third = wire(&r.close().await);
+    assert_eq!(wire(&store::read_events(&events, 0).unwrap()), third);
+}
+
+/// The events file comes with the journal, under its lock: while the first turn waits for
+/// the model there is neither (a process killed there leaves no events file that nothing
+/// lists or resumes). A failed first turn is journaled, and its events are saved with it.
+#[tokio::test]
+async fn the_events_file_never_exists_without_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let new = |id: &str, llm: ScriptedLlm| {
+        let mut cfg = EngineConfig::new(Arc::new(llm), executor(), "sys", Vec::new());
+        cfg.session_id = id.to_owned();
+        cfg.store = Some(SessionWriter::create(
+            &store::journal_path(dir.path(), id),
+            header(id),
+        ));
+        Rig::start(cfg)
+    };
+
+    let llm = ScriptedLlm::new(vec![reply(vec![text("One.")], "end_turn")])
+        .with_delay(Duration::from_secs(1));
+    let mut r = new("s1", llm);
+    r.engine.prompt("one").unwrap();
+    r.until(|k| matches!(k, EventKind::TurnStarted { .. }))
+        .await;
+    assert!(!store::journal_path(dir.path(), "s1").exists());
+    assert!(
+        !store::events_path(dir.path(), "s1").exists(),
+        "events file before the journal"
+    );
+    r.until(|k| matches!(k, EventKind::TurnFinished { .. }))
+        .await;
+    let all = wire(&r.close().await);
+    assert_eq!(
+        wire(&store::read_events_id(dir.path(), "s1", 0).unwrap()),
+        all,
+        "from `seq` 1, the events held until the journal started included"
+    );
+
+    let mut r = new(
+        "s2",
+        ScriptedLlm::with_results(vec![Err(bad_request("invalid x-api-key"))]),
+    );
+    let (_, outcome) = r.turn("one").await;
+    assert!(matches!(outcome, TurnOutcome::Failed(_)), "{outcome:?}");
+    let all = wire(&r.close().await);
+    assert!(store::journal_path(dir.path(), "s2").exists());
+    assert_eq!(
+        wire(&store::read_events_id(dir.path(), "s2", 0).unwrap()),
+        all
+    );
+
+    // An events file with no journal is no session.
+    std::fs::write(store::events_path(dir.path(), "s3"), b"").unwrap();
+    assert!(matches!(
+        store::read_events_id(dir.path(), "s3", 0),
+        Err(store::StoreError::NotFound(_))
+    ));
+}
+
+/// A model that streams `deltas` one-character text deltas, then answers with their text.
+struct Chatty(usize);
+
+impl sandcrab_agent::llm::LlmClient for Chatty {
+    fn model(&self) -> &str {
+        "chatty"
+    }
+    fn send(&self, _req: &Request<'_>) -> sandcrab_agent::llm::LlmStream {
+        use sandcrab_agent::llm::{EventSink as _, LlmEvent};
+        let deltas = self.0;
+        sandcrab_agent::llm::LlmStream::spawn(move |mut tx| async move {
+            tx.on_event(LlmEvent::RequestSent);
+            tx.on_event(LlmEvent::BlockStart {
+                index: 0,
+                kind: "text".into(),
+            });
+            for _ in 0..deltas {
+                tx.on_event(LlmEvent::TextDelta("x".into()));
+            }
+            let block = text(&"x".repeat(deltas));
+            tx.on_event(LlmEvent::BlockStop {
+                index: 0,
+                block: block.clone(),
+                invalid_input: None,
+            });
+            Ok(reply(vec![block], "end_turn"))
+        })
+    }
+}
+
+/// A stored session keeps a bounded tail of its events in memory: a reader behind it (one
+/// that did not read for a whole long turn, or attached late) gets the older events from
+/// the file, and the same stream as everyone else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_far_behind_reads_older_events_back_from_disk() {
+    use sandcrab_agent::engine::events::TAIL_EVENTS;
+    let dir = tempfile::tempdir().unwrap();
+    let path = store::journal_path(dir.path(), "s1");
+    let events = store::events_path_for_journal(&path);
+    let mut cfg = EngineConfig::new(
+        Arc::new(Chatty(3 * TAIL_EVENTS)),
+        executor(),
+        "sys",
+        Vec::new(),
+    );
+    cfg.session_id = "s1".into();
+    cfg.store = Some(SessionWriter::create(&path, header("s1")));
+    let mut r = Rig::start(cfg);
+    // Attached at the start, read only once the session is over.
+    let idle = r.engine.subscribe(0);
+    r.turn("talk").await;
+    let engine = r.engine.clone();
+    let all = wire(&r.close().await);
+    assert!(all.len() > 3 * TAIL_EVENTS);
+    assert_eq!(drain(idle).await.unwrap(), all);
+    let n = TAIL_EVENTS as u64 / 2;
+    assert_eq!(drain(engine.subscribe(n)).await.unwrap(), all[n as usize..]);
+    let mut stepwise = engine.subscribe(0);
+    let mut got = Vec::new();
+    while let Ok(ev) = stepwise.try_recv() {
+        got.push(serde_json::to_value(&ev).unwrap());
+    }
+    assert_eq!(got, all);
+
+    // What memory holds is a tail: with the file cut short, a reader from the start gets
+    // the file's events, then only the tail (the gap is passed over, not waited on).
+    let bytes = std::fs::read(&events).unwrap();
+    let ten = bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == b'\n')
+        .nth(9)
+        .unwrap()
+        .0;
+    std::fs::write(&events, &bytes[..=ten]).unwrap();
+    let cut = drain(engine.subscribe(0)).await.unwrap();
+    assert_eq!(cut[..10], all[..10]);
+    let tail = cut.len() - 10;
+    assert!(
+        tail > 0 && tail <= TAIL_EVENTS,
+        "{tail} events held in memory"
+    );
+    assert_eq!(cut[10..], all[all.len() - tail..]);
+}
+
+/// Events that cannot be written are said once, in the stream, and the session goes on
+/// with them in memory. A resume that finds a complete line it cannot read does not cut
+/// it: it says so, writes nothing, and still numbers after the last event it could read.
+#[tokio::test]
+async fn events_that_cannot_be_saved_are_reported_and_kept_in_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store::journal_path(dir.path(), "s1");
+    let events = store::events_path_for_journal(&path);
+    std::fs::create_dir_all(&events).unwrap();
+    let (mut r, _llm) = new_session(
+        &path,
+        "s1",
+        vec![
+            reply(vec![text("One.")], "end_turn"),
+            reply(vec![text("Two.")], "end_turn"),
+        ],
+    );
+    assert_eq!(r.turn("one").await, (1, TurnOutcome::Done));
+    assert_eq!(r.turn("two").await, (2, TurnOutcome::Done));
+    let seen = wire(&r.close().await);
+    assert_eq!(seqs(&seen), (1..=seen.len() as u64).collect::<Vec<_>>());
+    let errors: Vec<&Value> = seen.iter().filter(|e| e["type"] == "error").collect();
+    assert_eq!(errors.len(), 1, "said once: {errors:?}");
+    let message = errors[0]["message"].as_str().unwrap();
+    assert!(message.contains("events are no longer saved"), "{message}");
+    // Inside the first turn, when its journal started (the file is opened then).
+    let at = seen.iter().position(|e| e["type"] == "error").unwrap();
+    let started = seen
+        .iter()
+        .position(|e| e["type"] == "turn_started")
+        .unwrap();
+    let finished = seen
+        .iter()
+        .position(|e| e["type"] == "turn_finished")
+        .unwrap();
+    assert!(
+        started < at && at < finished,
+        "{at} not in {started}..{finished}"
+    );
+    std::fs::remove_dir(&events).unwrap();
+
+    // A stored file whose last line is complete but not understood (a newer version).
+    let (mut r, _llm) = new_session(
+        &store::journal_path(dir.path(), "s2"),
+        "s2",
+        vec![reply(vec![text("One.")], "end_turn")],
+    );
+    r.turn("one").await;
+    let first = r.close().await.len() as u64;
+    let events = store::events_path(dir.path(), "s2");
+    append(&events, b"{\"seq\":\"next\"}\n");
+    let stored = std::fs::read(&events).unwrap();
+    let s = store::load(&store::journal_path(dir.path(), "s2")).unwrap();
+    let (mut r, _llm) = resumed_session(&s, vec![Ok(reply(vec![text("Two.")], "end_turn"))]);
+    assert_eq!(r.turn("two").await, (2, TurnOutcome::Done));
+    let second = wire(&r.close().await);
+    assert_eq!(second[0]["seq"], first + 1);
+    assert_eq!(second[1]["type"], "error");
+    let message = second[1]["message"].as_str().unwrap();
+    assert!(
+        message.contains("events are not saved") && message.contains("line"),
+        "{message}"
+    );
+    assert_eq!(
+        std::fs::read(&events).unwrap(),
+        stored,
+        "nothing cut, nothing added"
+    );
+}

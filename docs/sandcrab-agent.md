@@ -714,6 +714,31 @@ for a summary again.
 
 Journals of format 2 are refused by older builds; this build reads format 1.
 
+### Session events
+
+Beside the journal, a saved session keeps its events (what the REPL and an ACP client are
+shown: text and thinking deltas, tool calls and results, usage, retries, notices, turn
+ends) in `<session id>.events` (`0600`): one JSON object per line, flat, with `session`,
+`seq` (from 1, no gaps), `at_us` (microseconds since that run's engine started), `type`
+(`ready`, `text_delta`, `tool_call_finished`, `turn_finished`, `closed`, ...) and the
+event's fields. Durations are microseconds, in fields named `*_us`. A tool result's
+attached image is not in the file (its `output` still says what the image is); the bytes
+are in the journal.
+
+The file appears with the journal, when the model first answers or the first turn ends (the
+events before it are written then, so it always starts at `seq` 1; there is never one
+without the other), and a resume continues the numbering after the last stored event: a
+session that ran several times is one stream, with a `closed` event at the end of each run.
+Each event is one `write`; `fdatasync` follows every `turn_finished` and `closed`. A line
+cut short by a crash is not read, and is removed on the next resume. Sessions saved before
+this file existed have none; their next run starts one at `seq` 1. `sandcrab-agent sessions`
+lists journals only.
+
+A reader that is behind the events a running session holds in memory reads the older ones
+back from this file, each line once. A read that fails with an I/O error is tried again a
+few times; events it still cannot read, or that are damaged in the file, are skipped with a
+warning in the log, and the reader sees the jump in `seq`.
+
 Journals contain everything the model saw and wrote, image bytes and file contents included:
 treat them as sensitive and scan before sharing. The older `--transcript` log is gone: the
 journal replaces it (per-request records and response ids are no longer written; the

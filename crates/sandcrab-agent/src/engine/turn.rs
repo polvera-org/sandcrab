@@ -198,6 +198,8 @@ impl Session {
     /// The journal could not be written: say so once and stop saving. The session goes on.
     fn store_failed(&mut self, e: &crate::store::StoreError) {
         self.store = None;
+        // Its lock covered the events file too.
+        self.out.stop_saving();
         self.emit(EventKind::Error {
             message: format!("this session is no longer saved: {e}"),
         });
@@ -208,8 +210,9 @@ impl Session {
         let Some(store) = &mut self.store else {
             return;
         };
-        if let Err(e) = store.append(record) {
-            self.store_failed(&e);
+        match store.append(record) {
+            Ok(()) => self.out.journal_started(),
+            Err(e) => self.store_failed(&e),
         }
     }
 
@@ -256,6 +259,7 @@ impl Session {
                 }
                 self.store = Some(store);
                 self.history.mark_stored();
+                self.out.journal_started();
             }
             Err(e) => self.store_failed(&e),
         }
@@ -303,6 +307,7 @@ impl Session {
             Ok(()) => {
                 self.store = Some(store);
                 self.history.mark_stored();
+                self.out.journal_started();
             }
             Err(e) => self.store_failed(&e),
         }
@@ -1291,10 +1296,6 @@ async fn attach_media(exec: &dyn ToolExecutor, o: &mut ToolOutcome, cancel: &Can
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
-    use tokio::sync::mpsc;
-
     use super::super::exec::fake::FakeExecutor;
     use super::super::history::tests::{assistant_with_thinking, image_result};
     use super::*;
@@ -1302,12 +1303,7 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_images_edit_history_in_batches() {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let out = Arc::new(Emitter {
-            session: Arc::from("s"),
-            started: Instant::now(),
-            out: Mutex::new((0, tx)),
-        });
+        let out = Arc::new(Emitter::unsaved("s"));
         let cfg = EngineConfig::new(
             Arc::new(ScriptedLlm::new(Vec::new())),
             Arc::new(FakeExecutor::new()),
