@@ -441,7 +441,8 @@ pub async fn pick_model(
 /// The model of a start that has none: the provider has no default and neither a flag, a
 /// variable nor a saved choice names one. Asks like `/model` (a filter first, since a
 /// provider may list hundreds), saves the pick as the provider's default model and returns
-/// it. `Ok(None)`: the person cancelled with an empty answer or the end of input.
+/// it. `Ok(None)`: the person cancelled (Ctrl-C or Ctrl-D at any question, or an empty
+/// answer to another filter).
 pub async fn choose_start_model(
     p: &mut dyn Prompter,
     catalog: &dyn Catalog,
@@ -454,9 +455,11 @@ pub async fn choose_start_model(
         r.provider.name(),
         r.base_url
     ));
-    let mut filter = p
-        .ask("filter the list (text, or Enter for all)› ")
-        .map(|f| f.trim().to_owned());
+    // Ctrl-C or Ctrl-D here stops before the list is asked for.
+    let Some(first) = p.ask("filter the list (text, or Enter for all)› ") else {
+        return Ok(None);
+    };
+    let mut filter = Some(first.trim().to_owned());
     let id = loop {
         if let Some(id) = pick_model(
             p,
@@ -855,7 +858,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_start_without_a_model_asks_for_one_and_saves_it() {
-        let (url, _) = provider(openai_like).await;
+        let (url, seen) = provider(openai_like).await;
         let cat = HttpCatalog::new().unwrap();
         let (_d, store) = store();
         let base = format!("{url}/v1");
@@ -887,6 +890,13 @@ mod tests {
         let mut p = Script::new(&[Some(""), None]);
         let m = choose_start_model(&mut p, &cat, &store2, &r).await.unwrap();
         assert_eq!(m, None);
+        assert_eq!(store2.saved().unwrap().model(ProviderArg::Openai), None);
+        // Ctrl-C or Ctrl-D at the first question stops before the list is asked for.
+        let asked = seen.lock().unwrap().len();
+        let mut p = Script::new(&[None]);
+        let m = choose_start_model(&mut p, &cat, &store2, &r).await.unwrap();
+        assert_eq!(m, None);
+        assert_eq!(seen.lock().unwrap().len(), asked);
         assert_eq!(store2.saved().unwrap().model(ProviderArg::Openai), None);
     }
 

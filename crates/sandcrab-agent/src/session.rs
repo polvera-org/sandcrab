@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -954,6 +955,23 @@ struct Front {
 /// A tool call under way. A line says so once it has run for [`RUNNING_FIRST`], then every
 /// [`RUNNING_EVERY`]: a quick call never shows one, a long command is not mistaken for a
 /// hung session.
+/// Ctrl-C at the prompt: notes whether the line held text, and lets the editor interrupt as
+/// always (`None` keeps the default action).
+struct NoteClearedText(Arc<AtomicBool>);
+
+impl rustyline::ConditionalEventHandler for NoteClearedText {
+    fn handle(
+        &self,
+        _: &rustyline::Event,
+        _: rustyline::RepeatCount,
+        _: bool,
+        ctx: &rustyline::EventContext,
+    ) -> Option<rustyline::Cmd> {
+        self.0.store(!ctx.line().is_empty(), Ordering::Relaxed);
+        None
+    }
+}
+
 struct RunningCall {
     id: String,
     name: String,
@@ -1189,6 +1207,12 @@ impl Front {
 
         let mut ed = rustyline::DefaultEditor::new().context("starting the line editor")?;
         let _ = ed.load_history(history);
+        // Ctrl-C keeps its usual action; the handler only notes whether it threw away text.
+        let cleared_text = Arc::new(AtomicBool::new(false));
+        ed.bind_sequence(
+            rustyline::KeyEvent::ctrl('C'),
+            rustyline::EventHandler::Conditional(Box::new(NoteClearedText(cleared_text.clone()))),
+        );
         // Prints above the prompt while the editor owns the terminal (the sandbox banner
         // arrives while the user may already be typing). Without a terminal there is no
         // prompt to protect and output goes straight to stdout.
@@ -1209,6 +1233,7 @@ impl Front {
             if let Some(m) = &self.spawn_error {
                 return Err(spawn_error(&self.template, m));
             }
+            cleared_text.store(false, Ordering::Relaxed);
             let mut read = tokio::task::spawn_blocking(move || {
                 let r = ed.readline("\ncrab› ");
                 (ed, r)
@@ -1247,7 +1272,12 @@ impl Front {
             let line = match line {
                 Ok(l) => l,
                 Err(ReadlineError::Interrupted) => {
-                    // At the prompt, Ctrl-C clears the line; twice in a row quits.
+                    // Ctrl-C that throws away typed text only clears the line. At an empty
+                    // prompt the first one says how to leave and a second in a row leaves.
+                    if cleared_text.load(Ordering::Relaxed) {
+                        idle_interrupt = false;
+                        continue;
+                    }
                     if idle_interrupt {
                         break;
                     }
@@ -1661,7 +1691,7 @@ const HELP: &str = "/exit  quit (destroys the sandbox; the workspace persists)\n
                     /login [provider]  save an API key (checked first; mode 0600)\n\
                     /logout [provider]  remove a saved key\n\
                     /model [text]  pick the model from the provider's list\n\
-                    Ctrl-C during a turn interrupts it; at the prompt, twice quits (Ctrl-D too).";
+                    Ctrl-C during a turn interrupts it; at an empty prompt, twice quits (Ctrl-D too).";
 
 /// `--crabd`, else `$SANDCRAB_CRABD`, else the `crabd` next to this program (its links
 /// resolved: a release ships the two side by side, and `install.sh` links only `sandcrab-agent`
