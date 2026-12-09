@@ -323,6 +323,18 @@ impl ToolExecutor for PermissionExecutor {
     async fn close(&self) -> Result<Option<String>, String> {
         self.inner.close().await
     }
+
+    fn is_lazy(&self) -> bool {
+        self.inner.is_lazy()
+    }
+
+    fn needs_sandbox(&self, name: &str) -> bool {
+        self.inner.needs_sandbox(name)
+    }
+
+    async fn stop_idle(&self) -> Result<Option<String>, String> {
+        self.inner.stop_idle().await
+    }
 }
 
 #[cfg(test)]
@@ -360,6 +372,20 @@ mod tests {
             .map(|o| o["kind"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(kinds, ["allow_once", "allow_always", "reject_once"]);
+    }
+
+    /// The gate changes nothing about where calls run or when the sandbox lives (#72).
+    #[tokio::test]
+    async fn the_gate_passes_the_sandbox_life_on() {
+        let (g, _out) = gate(Mode::Auto, Duration::from_secs(5));
+        let inner = Arc::new(FakeExecutor::lazy().host_tool("mcp__app__x"));
+        let pe = PermissionExecutor::new(inner.clone(), g);
+        assert!(pe.is_lazy());
+        assert!(!pe.needs_sandbox("mcp__app__x"));
+        assert!(pe.needs_sandbox("bash"));
+        pe.ready().await.unwrap();
+        assert_eq!(pe.stop_idle().await, Ok(Some("fake-sandbox-1".into())));
+        assert_eq!(inner.stops(), 1);
     }
 
     #[tokio::test]
