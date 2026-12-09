@@ -106,6 +106,16 @@ measured on `main` when the test was added (after the rename to `sandcrab-agent`
 | 20 | 6,774 tok (system 1,020, tools 5,754) | 6,774 | 2,500 | 4,274 |
 | 100 | 21,846 tok (system 2,556, tools 19,290) | 21,846 | 2,500 | 19,346 |
 
+A **sandboxed** session's prefix is measured too (`sandbox_prefix`: an `acp` session on a
+Sandcrab sandbox, template `base`, network `disabled`, no MCP tools). Its system prompt carries
+the text a host-sandbox prefix leaves out: the sandbox's opening line, the `/tmp` and `$HOME`
+notes and the template's browser. The tools are the same. Lines only a command-line session
+writes (published ports, one-shot, cache directory) are not in it.
+
+| Session | Measured, 2026-12-09 | Ceiling (`SANDBOX_CEILINGS`) | Target | Gap to target |
+|---|---:|---:|---:|---:|
+| sandboxed, `base`, 0 MCP tools | 3,038 tok (system 698, tools 2,340) | 3,038 | 2,500 | 538 |
+
 The test fails when a count goes over its ceiling, and names the parts of the prefix with their
 token counts. It also fails when a count falls more than 50 tokens under its ceiling, and says
 what to lower the ceiling to: the ceiling only moves down. Once a count is at or under 2,500, the

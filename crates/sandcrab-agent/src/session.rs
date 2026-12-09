@@ -1948,6 +1948,10 @@ fn context_report() -> anyhow::Result<String> {
 /// The `sandcrab-agent` command. `started` is when the process began (for the start-up marks).
 pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
     if cli.context_report {
+        anyhow::ensure!(
+            cli.command.is_none(),
+            "--context-report takes no subcommand: it prints the report and exits"
+        );
         print!("{}", context_report()?);
         return Ok(0);
     }

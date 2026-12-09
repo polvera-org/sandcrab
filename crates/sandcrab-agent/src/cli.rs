@@ -762,8 +762,9 @@ pub struct Cli {
 
     /// Print the fixed prefix of an `acp --host-sandbox` session in the current directory
     /// (the system prompt and the tool definitions every model request starts with), part
-    /// by part with its size, then exit. Starts no sandbox and calls no model.
-    #[arg(long)]
+    /// by part with its size, then exit. Starts no sandbox and calls no model. Takes no task,
+    /// session or subcommand.
+    #[arg(long, conflicts_with_all = ["prompt", "resume", "continue_last"])]
     pub context_report: bool,
 
     /// Debug logs to stderr (-vv for more).
@@ -1037,6 +1038,20 @@ mod tests {
         );
         // Not an agent variable: untouched.
         assert_eq!(env_of("sandcrab-agent state_dir"), "SANDCRAB_HOME");
+    }
+
+    #[test]
+    fn context_report_takes_no_task_or_session() {
+        assert!(Cli::try_parse_from(["sandcrab-agent", "--context-report"]).is_ok());
+        for extra in [
+            &["-p", "fix the build"][..],
+            &["--resume", "abc"],
+            &["--continue"],
+        ] {
+            let argv = [&["sandcrab-agent", "--context-report"][..], extra].concat();
+            let e = Cli::try_parse_from(argv).unwrap_err();
+            assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict, "{e}");
+        }
     }
 
     #[test]

@@ -13,6 +13,11 @@
 //! ceiling is a ratchet. When the prefix shrinks by more than [`SLACK`] tokens the test fails
 //! too and says what to lower the ceiling to, so the room gained cannot be spent again
 //! unnoticed. Once a count is at or under the target, the target is its ceiling.
+//!
+//! A sandboxed session's prefix (`acp` on a Sandcrab sandbox, template `base`, network
+//! `disabled`: `sandbox_prefix`) is measured too, with no MCP tools, against
+//! [`SANDBOX_CEILINGS`]: its system prompt has sandbox-only text (the sandbox's opening line,
+//! the `/tmp` and `$HOME` notes, the template's browser) that a host-sandbox prefix leaves out.
 
 /// Accepted target for the fixed prefix, in `o200k_base` tokens, at every MCP tool count
 /// (owner, 2026-12-08, on #21).
@@ -22,12 +27,31 @@ pub const TARGET: u64 = 2_500;
 /// an entry when the prefix shrinks (#26, #27); never raise one to make a change pass.
 pub const CEILINGS: [(usize, u64); 3] = [(0, 2_925), (20, 6_774), (100, 21_846)];
 
+/// The same for a sandboxed session's prefix (template `base`, network `disabled`).
+/// Measured 2026-12-09 (#25 review), above [`TARGET`] like the host-sandbox counts.
+pub const SANDBOX_CEILINGS: [(usize, u64); 1] = [(0, 3_038)];
+
 /// How far under its ceiling a count may fall before the ceiling has to be lowered.
 pub const SLACK: u64 = 50;
 
-/// Whether `tokens` at `mcp_tools` MCP tools keeps the budget; else what to say.
+/// Whether `tokens` at `mcp_tools` MCP tools keeps the budget of an `acp --host-sandbox`
+/// session; else what to say.
 pub fn verdict(mcp_tools: usize, tokens: u64) -> Result<(), String> {
-    let recorded = CEILINGS
+    verdict_in(&CEILINGS, "CEILINGS", mcp_tools, tokens)
+}
+
+/// [`verdict`] for a sandboxed session's prefix ([`SANDBOX_CEILINGS`]).
+pub fn sandbox_verdict(mcp_tools: usize, tokens: u64) -> Result<(), String> {
+    verdict_in(&SANDBOX_CEILINGS, "SANDBOX_CEILINGS", mcp_tools, tokens)
+}
+
+fn verdict_in(
+    table: &[(usize, u64)],
+    name: &str,
+    mcp_tools: usize,
+    tokens: u64,
+) -> Result<(), String> {
+    let recorded = table
         .iter()
         .find(|(n, _)| *n == mcp_tools)
         .map_or(TARGET, |(_, c)| *c);
@@ -43,7 +67,7 @@ pub fn verdict(mcp_tools: usize, tokens: u64) -> Result<(), String> {
         let lower = tokens.max(TARGET);
         return Err(format!(
             "the fixed prefix with {mcp_tools} MCP tools is down to {tokens} tokens: lower its \
-             entry in CEILINGS from {recorded} to {lower} (crates/sandcrab-bench/src/agent/\
+             entry in {name} from {recorded} to {lower} (crates/sandcrab-bench/src/agent/\
              budget.rs), so the room gained is kept."
         ));
     }
@@ -56,7 +80,7 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use sandcrab_agent::acp::prefix::{Prefix, host_sandbox_prefix};
+    use sandcrab_agent::acp::prefix::{Prefix, host_sandbox_prefix, sandbox_prefix};
     use sandcrab_agent::acp::server::{DirSpec, SessionDirs};
     use sandcrab_agent::mcp::{HttpServer, McpTools};
     use serde_json::{Value, json};
@@ -135,6 +159,36 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    #[test]
+    fn a_sandboxed_prefix_keeps_its_budget() {
+        let mut failures = Vec::new();
+        for (n, _) in SANDBOX_CEILINGS {
+            assert_eq!(n, 0, "the sandboxed budget is measured without MCP tools");
+            let p = sandbox_prefix("base", "disabled", &dirs(0), &[]);
+            let c = counted(&p);
+            let tokens = c.prefix_tokens();
+            eprintln!(
+                "sandboxed prefix (base, network disabled): {tokens} tokens (system {}, tools {})",
+                c.system_tokens, c.tools_tokens
+            );
+            if let Err(why) = sandbox_verdict(n, tokens) {
+                failures.push(format!("{why}\n{}", breakdown(&p)));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn the_sandboxed_prefix_has_the_sandbox_only_text() {
+        let host = host_sandbox_prefix(&dirs(0), &[]);
+        let sandboxed = sandbox_prefix("base", "disabled", &dirs(0), &[]);
+        assert_ne!(host.system, sandboxed.system);
+        assert_eq!(
+            host.tools, sandboxed.tools,
+            "the tools are the same in both places"
+        );
+    }
+
     #[tokio::test]
     async fn the_prefix_is_counted_like_a_request() {
         let p = prefix(20).await;
@@ -197,9 +251,9 @@ mod tests {
         // A count without a recorded ceiling has the target as its ceiling.
         assert!(verdict(7, TARGET).is_ok());
         assert!(verdict(7, TARGET + 1).is_err());
-        for (_, c) in CEILINGS {
+        for (_, c) in CEILINGS.iter().chain(SANDBOX_CEILINGS.iter()) {
             assert!(
-                c > TARGET,
+                *c > TARGET,
                 "a ceiling at or under the target is the target: remove it"
             );
         }

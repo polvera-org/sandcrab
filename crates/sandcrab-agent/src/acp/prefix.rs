@@ -117,6 +117,21 @@ pub fn host_sandbox_prefix(dirs: &SessionDirs, mcp: &[Value]) -> Prefix {
     )
 }
 
+/// The prefix of a sandboxed `acp` session (a Sandcrab sandbox on `template` with `network`,
+/// not `--host-sandbox`) in `dirs`, with these MCP tools and no appended text. Its system
+/// prompt carries the sandbox-only text a host-sandbox prefix leaves out, so the context budget
+/// measures it too. Command-line-only lines (published ports, one-shot, cache directory) are
+/// not in it.
+#[must_use]
+pub fn sandbox_prefix(template: &str, network: &str, dirs: &SessionDirs, mcp: &[Value]) -> Prefix {
+    session_prefix(
+        prompt_context(template, network, false, dirs),
+        &sandcrab_sdk::tool_definitions(),
+        mcp,
+        None,
+    )
+}
+
 /// The session's system prompt: the agent's own, what it must know about this front end,
 /// then the client's text.
 pub(crate) fn session_system_prompt(
