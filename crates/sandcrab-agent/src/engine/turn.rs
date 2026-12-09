@@ -1227,6 +1227,22 @@ impl Session {
             .zip(calls)
             .map(|(slot, (id, name, input))| {
                 slot.unwrap_or_else(|| {
+                    // A caller call stopped by force after its answer was taken: the
+                    // caller was told so, so the answer is the result.
+                    if let Some(a) = self.pending.take_left(id) {
+                        let mut o = ToolOutcome::from_caller(
+                            id,
+                            name,
+                            input.clone(),
+                            a.output,
+                            a.is_error,
+                            Duration::ZERO,
+                        );
+                        cap_result(name, &mut o.output, cap);
+                        let o = Arc::new(o);
+                        self.finish_tool(&o, None);
+                        return o;
+                    }
                     let (code, msg) = if let Some(m) = &lost {
                         ("sandbox_unavailable", m.as_str())
                     } else if interrupted && dispatched {

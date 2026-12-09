@@ -29,6 +29,9 @@ pub(crate) struct CallerAnswer {
 pub(crate) struct PendingCallerCalls {
     calls: Mutex<HashMap<String, (u64, oneshot::Sender<CallerAnswer>)>>,
     next: Mutex<u64>,
+    /// Answers taken by a call that was dropped before it read them (its task aborted by
+    /// a forced stop), by call id: the turn uses them as the results ([`Self::take_left`]).
+    left: Mutex<HashMap<String, CallerAnswer>>,
 }
 
 /// Why an answer was not taken.
@@ -50,6 +53,8 @@ impl PendingCallerCalls {
         };
         let (tx, rx) = oneshot::channel();
         calls.insert(id.to_owned(), (key, tx));
+        // A new call with this id: an answer an old one left is not for it.
+        self.left.lock().expect("lock").remove(id);
         Some(Waiting {
             pending: self.clone(),
             id: id.to_owned(),
@@ -67,13 +72,19 @@ impl PendingCallerCalls {
         tx.send(answer).map_err(|_| NotWaiting)
     }
 
+    /// The answer the dropped call `id` took and never read, if any.
+    pub(crate) fn take_left(&self, id: &str) -> Option<CallerAnswer> {
+        self.left.lock().expect("lock").remove(id)
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.calls.lock().expect("lock").len()
     }
 }
 
-/// One call waiting for its answer. Dropping it takes the call out of the pending ones.
+/// One call waiting for its answer. Dropping it takes the call out of the pending ones;
+/// an answer it was handed and never read is kept for [`PendingCallerCalls::take_left`].
 #[derive(Debug)]
 pub(crate) struct Waiting {
     pending: Arc<PendingCallerCalls>,
@@ -87,6 +98,16 @@ impl Drop for Waiting {
         let mut calls = self.pending.calls.lock().expect("lock");
         if calls.get(&self.id).is_some_and(|(k, _)| *k == self.key) {
             calls.remove(&self.id);
+        }
+        drop(calls);
+        // Closed first, so an answer is either in now or refused ([`PendingCallerCalls::answer`]).
+        self.rx.close();
+        if let Ok(answer) = self.rx.try_recv() {
+            self.pending
+                .left
+                .lock()
+                .expect("lock")
+                .insert(self.id.clone(), answer);
         }
     }
 }
@@ -201,6 +222,28 @@ mod tests {
         assert_eq!(p.len(), 1);
         drop(new);
         assert_eq!(p.len(), 0);
+    }
+
+    #[test]
+    fn an_answer_a_dropped_call_never_read_is_left_for_the_turn() {
+        let p = Arc::new(PendingCallerCalls::default());
+        // Dropped with its answer in (its task aborted): the answer is left, once.
+        let w = p.wait("c1").unwrap();
+        assert_eq!(p.answer("c1", answer(json!("taken"))), Ok(()));
+        drop(w);
+        assert_eq!(p.len(), 0);
+        assert_eq!(p.take_left("c1").map(|a| a.output), Some(json!("taken")));
+        assert!(p.take_left("c1").is_none());
+        // Dropped with no answer: nothing left, and a later answer is refused.
+        drop(p.wait("c2").unwrap());
+        assert!(p.take_left("c2").is_none());
+        assert_eq!(p.answer("c2", answer(json!(2))), Err(NotWaiting));
+        // A new call with the id of an old one does not get the old one's answer.
+        let w = p.wait("c3").unwrap();
+        assert_eq!(p.answer("c3", answer(json!("old"))), Ok(()));
+        drop(w);
+        let _new = p.wait("c3").unwrap();
+        assert!(p.take_left("c3").is_none());
     }
 
     fn call() -> (&'static str, &'static str, Value) {

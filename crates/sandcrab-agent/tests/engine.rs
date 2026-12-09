@@ -1782,6 +1782,63 @@ async fn cancel_or_close_ends_the_wait_for_a_caller_answer_at_once() {
     assert_eq!(names[names.len() - 2..], ["turn_finished:1", "closed"]);
 }
 
+/// An answer taken just before a second cancel stops the turn without waiting is the
+/// call's result: the forced stop drops the waiting call, not the answer it was handed.
+///
+/// The answer and both cancels are queued at once. The engine task handles them without
+/// yielding, so on this single-threaded runtime the call's task never runs between the
+/// answer and the forced stop.
+#[tokio::test]
+async fn an_answer_taken_before_a_forced_cancel_is_the_result() {
+    let llm = Arc::new(ScriptedLlm::new(vec![reply(
+        vec![tool_use("c1", "lookup", json!({}))],
+        "tool_use",
+    )]));
+    let mut r = caller_rig(llm, Arc::new(FakeExecutor::not_ready()), |c| {
+        c.cancel_wait = Duration::from_secs(3600);
+        c.caller_tool_timeout = Duration::from_secs(3600);
+    });
+    r.engine.prompt("go").unwrap();
+    r.until(|k| matches!(k, EventKind::ToolCallWaiting { .. }))
+        .await;
+    r.engine
+        .submit_tool_result("c1", json!("taken"), false)
+        .unwrap();
+    r.engine.cancel().unwrap();
+    r.engine.cancel().unwrap();
+    let done = r.finish().await;
+    assert_eq!(done.outcome, TurnOutcome::Interrupted);
+    assert_eq!(
+        done.in_flight,
+        Some(InFlight::Tools {
+            step: 1,
+            running: vec![("c1".into(), "lookup".into())],
+            unconfirmed: Vec::new(),
+        })
+    );
+    let o = r
+        .seen
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::ToolCallFinished { outcome, .. } => Some(outcome.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!o.is_error, "a taken answer was dropped: {}", o.output);
+    assert_eq!(o.output, json!("taken"));
+    let h = r.history().await;
+    assert_eq!(h.last().unwrap()["content"][0]["content"], json!("taken"));
+    // The caller was told the answer was taken: no error for it.
+    assert!(
+        !r.seen
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::Error { .. })),
+        "{:?}",
+        r.names()
+    );
+    r.close().await;
+}
+
 /// Answers no call waits for are refused and change nothing: between turns, an unknown
 /// id during a turn, and a second answer to one call.
 #[tokio::test]
