@@ -16,7 +16,8 @@
 // a release, a `## [<version>] - <date>` heading the base does not have (the release commit,
 // which may then also fix older entries), or with --release. A diff that only removes lines
 // passes (the move of the [Unreleased] block into changes/). With no base to compare with (a
-// shallow clone, or no git), it checks the entries only and says so.
+// shallow clone, or no git), it checks the entries only and says so; a shallow clone with an
+// explicit --base is an error, so CI cannot skip the comparison by fetching too little.
 //
 // One line per problem and exit 1; one summary line when all is well. CHANGELOG_ROOT replaces the
 // repository root (tests). Node only, no dependencies.
@@ -105,6 +106,12 @@ export function parseFragment(text, sections) {
   if (body === "") errors.push("no text after the front matter");
   else {
     if (bodyLines.includes("")) errors.push("the text is one paragraph: no blank line in it");
+    // The bullet's `- ` or indent adds two columns, and CHANGELOG.md keeps to WIDTH.
+    bodyLines.forEach((l, i) => {
+      if (l.length > WIDTH - 2) {
+        errors.push(`text line ${i + 1} is ${l.length} characters (at most ${WIDTH - 2})`);
+      }
+    });
     if (/^([-*+] |#)/.test(bodyLines[0])) {
       errors.push("write the text without the leading `- ` or `#`: the release adds the bullet");
     }
@@ -309,6 +316,10 @@ function baseOf(root, base, git) {
   // under /var, which is /private/var) is still this checkout.
   if (realPath(top) !== realPath(root)) return { why: "not a git checkout" };
   if (git("rev-parse", "--is-shallow-repository").trim() === "true") {
+    // An explicit --base (CI) must compare; only the default may fall back to the entries.
+    if (base) {
+      return { error: `--base ${base}: a shallow clone has no history to compare with (fetch-depth: 0)` };
+    }
     return { why: "a shallow clone has no base (fetch the history, or pass --base in one that has it)" };
   }
   if (base) return { ref: base, label: base };
@@ -333,6 +344,10 @@ export function check({ root, base, release: isRelease = false, git = gitIn(root
     errors.push("CHANGELOG.md has an [Unreleased] block: its entries belong in changes/");
   }
   const found = base === null ? { why: "no base asked for" } : baseOf(root, base, git);
+  if (found.error) {
+    errors.push(found.error);
+    return { entries: entries.length, errors, note: "" };
+  }
   if (!found.ref)
     return { entries: entries.length, errors, note: `CHANGELOG.md not compared: ${found.why}` };
   let mergeBase;
