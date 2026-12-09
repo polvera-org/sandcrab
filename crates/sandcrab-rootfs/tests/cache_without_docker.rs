@@ -75,6 +75,7 @@ fn cached_entry(cache_root: &Path, image_id: &str, arch: Arch, crabd: &Path) -> 
         mkfs: MkfsStrategy::NativeTar,
         rootfs_sha256: sha256_bytes(content),
         rootfs_stamp: None,
+        image_env: vec!["HOME=/home/sandcrab".into()],
         created_at: Utc::now(),
     }
     .save(&dir.join(MANIFEST_FILE))
@@ -109,6 +110,8 @@ fn a_cached_rootfs_is_found_with_no_docker_on_path() {
     assert!(built.cache_hit);
     assert_eq!(built.manifest.cache_key, key);
     assert_eq!(built.manifest.image_id, PIN);
+    // The image's `ENV` comes from the manifest too: no `docker image inspect`.
+    assert_eq!(built.manifest.image_env, ["HOME=/home/sandcrab"]);
     assert_eq!(built.image_path, built.dir.join(ROOTFS_FILE));
 }
 

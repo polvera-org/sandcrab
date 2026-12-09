@@ -38,6 +38,17 @@ fn builds_base_rootfs() {
     let built = builder.build(&req).unwrap();
     assert!(!built.cache_hit);
     assert_eq!(built.manifest.arch, req.arch);
+    // The template's `ENV`, which `docker export` drops, is kept for the backends (#83).
+    for entry in [
+        "HOME=/home/sandcrab",
+        "XDG_CACHE_HOME=/home/sandcrab/.cache",
+    ] {
+        assert!(
+            built.manifest.image_env.iter().any(|e| e == entry),
+            "{entry} not in {:?}",
+            built.manifest.image_env
+        );
+    }
     let img = &built.image_path;
 
     let fsck = Command::new("e2fsck").arg("-fn").arg(img).output().unwrap();
