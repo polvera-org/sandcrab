@@ -22,8 +22,8 @@
 # host-local pin, or whose local ID is not the pin, is refused; nothing is pulled.
 #
 # Prints the pushed reference and the config's `[vercel.images.<template>]` entry: the image by
-# registry digest and its ENV. The digest is content-addressed, so unlike a host image ID it may
-# be committed to an operator's own config.
+# registry digest and its ENV. The entry copies the image's whole ENV, so it is safe to commit only
+# when the image sets no secret in ENV: secrets belong in the caller's env, not in the image.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
