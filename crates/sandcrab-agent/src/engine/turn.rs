@@ -1099,10 +1099,10 @@ impl Session {
             Some(Err(m)) => Some(m),
         };
 
-        // What one result of this round may take of the conversation.
-        let cap = self
-            .ctx
-            .result_cap(self.meter.window(&self.ctx, self.llm.model()), calls.len());
+        // What one result of this round may take of the room the conversation has left.
+        let window = self.meter.window(&self.ctx, self.llm.model());
+        let used = self.meter.used(self.history.as_slice());
+        let cap = self.ctx.result_cap(window, used, calls.len());
         let mut set = JoinSet::new();
         if !interrupted && lost.is_none() {
             for (i, (id, name, input)) in calls.iter().enumerate() {
@@ -1140,7 +1140,7 @@ impl Session {
                     attach_media(&*exec, &mut o, &token).await;
                     // Whatever the tool is (the sandbox's, a host's MCP server), its
                     // result cannot fill the window: the middle is cut out and says so.
-                    cap_result(&mut o.output, cap);
+                    cap_result(&name, &mut o.output, cap);
                     let end = Instant::now();
                     o.elapsed = end.duration_since(start);
                     (i, o, start, end)

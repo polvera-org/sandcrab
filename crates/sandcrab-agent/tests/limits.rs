@@ -144,8 +144,9 @@ async fn a_conversation_near_the_window_is_compacted_and_resumes_compacted() {
     let path = store::journal_path(dir.path(), "s1");
     let llm = Arc::new(ScriptedLlm::new(vec![
         call("t1", "make"),
-        // The provider counts 5000 prompt tokens for the second request.
-        call_after("t2", "make test", 5_000),
+        // The provider counts 5800 prompt tokens for the second request: the result of
+        // `make test`, cut to fit the little room left, takes the conversation over.
+        call_after("t2", "make test", 5_800),
         // Asked for the summary.
         said("1. Task: build it. 4. Commands: make passed, make test passed."),
         said("All built."),
@@ -162,6 +163,9 @@ async fn a_conversation_near_the_window_is_compacted_and_resumes_compacted() {
     cfg.context.window = Some(10_000);
     cfg.context.reserve_output = 2_000;
     assert_eq!(cfg.context.compact_at(10_000), Some(6_400));
+    // Results are cut to 2 KiB in a window this small: with 5% of the threshold (320
+    // tokens) kept verbatim, not even the last result is, and all of it is summarised.
+    cfg.context.keep_recent_pct = 5;
     let mut r = Rig::start(cfg);
 
     assert_eq!(
@@ -211,7 +215,7 @@ async fn a_conversation_near_the_window_is_compacted_and_resumes_compacted() {
     assert_eq!(usages.len(), 4);
     assert!(usages.iter().all(|(_, window)| *window == 10_000));
     // The meter: the provider's count of each request plus its answer.
-    assert_eq!((usages[0].0, usages[1].0), (120, 5_020));
+    assert_eq!((usages[0].0, usages[1].0), (120, 5_820));
     let compacted = r
         .seen
         .iter()
@@ -434,15 +438,20 @@ async fn a_huge_tool_result_is_cut_with_a_marker() {
     let exec = Arc::new(FakeExecutor::new().on("mcp__docs__search", |_| {
         Ok(json!({"text": format!("HEAD{}TAIL", "y".repeat(400_000))}))
     }));
-    let mut r = Rig::start(EngineConfig::new(llm.clone(), exec, "sys", Vec::new()));
+    let mut cfg = EngineConfig::new(llm.clone(), exec, "sys", Vec::new());
+    cfg.context.window = Some(200_000);
+    // The provider counted 120 tokens for the request and its answer: a tenth of the
+    // room left before compaction (144k), at 2 bytes a token.
+    let cap = cfg.context.result_cap(200_000, 120, 1);
+    assert_eq!(cap, 28_776);
+    let mut r = Rig::start(cfg);
     assert_eq!(r.turn("search").await, TurnOutcome::Done);
     let result = llm.requests()[1][2]["content"][0]["content"]
         .as_str()
         .unwrap()
         .to_owned();
-    // The default cap is 96 KiB.
-    assert!(result.len() <= 96 * 1024, "{}", result.len());
-    assert!(result.len() > 90 * 1024, "{}", result.len());
+    assert!(result.len() <= cap, "{}", result.len());
+    assert!(result.len() > cap - 1024, "{}", result.len());
     let body: Value = serde_json::from_str(&result).unwrap();
     let text = body["text"].as_str().unwrap();
     assert!(text.starts_with("HEAD") && text.ends_with("TAIL"));
@@ -450,6 +459,8 @@ async fn a_huge_tool_result_is_cut_with_a_marker() {
         text.contains("\n[truncated: ") && text.contains("bytes omitted here by sandcrab-agent"),
         "no marker"
     );
+    // An MCP tool's parameters are not known: the generic way to ask for less.
+    assert!(text.contains("ask for a smaller piece"), "no hint");
     // The front end sees what the model sees.
     let shown = r
         .seen
@@ -461,6 +472,57 @@ async fn a_huge_tool_result_is_cut_with_a_marker() {
         .unwrap();
     assert_eq!(shown, body);
     r.close().await;
+}
+
+/// The same large output takes less of a fuller conversation: the cap is a share of the
+/// room left before compaction, not of the whole window. The marker names the tool's own
+/// way to ask for less.
+#[tokio::test]
+async fn a_tool_result_is_cut_tighter_the_fuller_the_context() {
+    async fn read_after(input: u64) -> String {
+        let mut first = reply(
+            vec![tool_use(
+                "t1",
+                "file_read",
+                json!({"path": "/work/big.log"}),
+            )],
+            "tool_use",
+        );
+        first.usage.input_tokens = input;
+        let llm = Arc::new(ScriptedLlm::new(vec![first, said("ok")]));
+        let exec = Arc::new(FakeExecutor::new().on("file_read", |_| {
+            let content: String = (0..40_000).map(|i| format!("line {i}\n")).collect();
+            Ok(json!({"path": "/work/big.log", "content": content}))
+        }));
+        let mut cfg = EngineConfig::new(llm.clone(), exec, "sys", Vec::new());
+        cfg.context.window = Some(200_000);
+        let mut r = Rig::start(cfg);
+        assert_eq!(r.turn("read it").await, TurnOutcome::Done);
+        let result = llm.requests()[1][2]["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        r.close().await;
+        result
+    }
+    // 10% and 50% of the window taken (plus the 20 tokens of the answer).
+    let early = read_after(20_000).await;
+    let late = read_after(100_000).await;
+    assert!(
+        early.len() <= 24_800 && early.len() > 23_000,
+        "{}",
+        early.len()
+    );
+    assert!(late.len() <= 8_800 && late.len() > 7_500, "{}", late.len());
+    for result in [&early, &late] {
+        let body: Value = serde_json::from_str(result).unwrap();
+        let text = body["content"].as_str().unwrap();
+        assert!(text.starts_with("line 0\n") && text.ends_with("line 39999\n"));
+        assert!(
+            text.contains("call file_read again with `offset` and `limit`"),
+            "no file_read hint"
+        );
+    }
 }
 
 /// M7: a model that keeps making the same call and getting the same answer used to run to
@@ -636,6 +698,9 @@ async fn a_mid_turn_compaction_tells_the_model_to_go_on_and_a_turn_boundary_one_
     let mut cfg = EngineConfig::new(llm.clone(), exec.clone(), "sys", Vec::new());
     cfg.context.window = Some(10_000);
     cfg.context.reserve_output = 2_000;
+    // Results are cut to 2 KiB in a window this small: 15% of the threshold (960 tokens)
+    // keeps one round verbatim, not two.
+    cfg.context.keep_recent_pct = 15;
     let mut r = Rig::start(cfg);
 
     assert_eq!(
