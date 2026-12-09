@@ -98,6 +98,11 @@ jobs:
       # Only after a green run above, and before the cleanup, which also removes what this
       # may leave. The SDK's two dev dependencies (the compiler and Node's types) are installed
       # from the lockfile; the tests load neither.
+      # The pnpm version is `packageManager` in the SDK's package.json, as in ci.yml.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: ${{ inputs.typescript }}
+        with:
+          package_json_file: sdk/typescript/package.json
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: ${{ inputs.typescript }}
         with:
@@ -106,7 +111,6 @@ jobs:
         if: ${{ inputs.typescript }}
         run: |
           cargo build --locked -p sandcrab-cli --bin sandcrab
-          npm install --global pnpm@10.30.3
           cd sdk/typescript && pnpm install --frozen-lockfile
       - name: TypeScript SDK live e2e
         if: ${{ inputs.typescript }}
