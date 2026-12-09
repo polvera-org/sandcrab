@@ -583,11 +583,13 @@ The ssh target is `SANDCRAB_AGENT_SSH_HOST` (environment or `.env`), else `$USER
 
 ## Caches
 
-`$HOME` is the image's home (`/home/sandcrab` in the templates), never the working directory,
+`$HOME` is the image's home (`/home/sandcrab` in the templates), not the working directory,
 so caches and dotfiles do not land in your project: commands run with the image's `ENV`
 (`HOME`, `XDG_*`, `PATH`, ...) and `--env` on top. On Vercel the image's `ENV` is the `env` of
 its `[vercel.images]` entry, which `templates/push-vercel.sh` prints
-([cloud-vercel.md](cloud-vercel.md#config)).
+([cloud-vercel.md](cloud-vercel.md#config)). An entry without `env` (the reference alone, or
+upload mode onto the managed image unless you add `env`) leaves `HOME` in the working
+directory, and `doctor` warns.
 
 `$HOME` and everything outside the read-write mounts is reset every session. So that
 `npm i`, `uv sync` or a Playwright browser download survive, sandcrab-agent points the package

@@ -229,6 +229,18 @@ fn images(config: &VercelConfig, templates: &[String], bad: Status) -> Vec<Line>
                     ),
                 ));
             }
+            Some(entry) if entry.env.is_none() => {
+                out.push(line(
+                    name,
+                    Status::Warn,
+                    format!(
+                        "{} has no `env`: in upload mode the image's ENV is not read, so HOME is \
+                         the working directory (a synced mount). Give the entry an `env` list \
+                         with a HOME outside it (docs/cloud-vercel.md, Config)",
+                        entry.image
+                    ),
+                ));
+            }
             Some(entry) => out.push(line(
                 name,
                 Status::Ok,
@@ -435,7 +447,8 @@ mod tests {
     async fn a_good_setup_passes_with_one_list_call_and_no_sandbox() {
         let tmp = tempfile::tempdir().unwrap();
         let fake = FakeProvider::start().await;
-        let config = load(&write_config(tmp.path(), &fake, "")).unwrap();
+        let mut config = load(&write_config(tmp.path(), &fake, "")).unwrap();
+        config.images.get_mut("base").unwrap().env = Some(vec!["HOME=/home/dev".into()]);
         let lines = checks(&config, &["base".to_owned()], None, Status::Fail).await;
         for name in [
             "vercel:crabd",
@@ -468,6 +481,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let fake = FakeProvider::start().await;
         let mut config = load(&write_config(tmp.path(), &fake, "")).unwrap();
+        config.images.get_mut("base").unwrap().env = Some(vec!["HOME=/home/dev".into()]);
 
         // No token file and nothing in the environment.
         config.token_file = None;
@@ -511,7 +525,7 @@ mod tests {
     }
 
     /// #87: in image mode an entry without the image's ENV is a warning that says how to
-    /// record it; with it (or in upload mode, onto a managed image) the line passes.
+    /// record it; with it the line passes.
     #[tokio::test]
     async fn an_image_without_its_env_recorded_is_a_warning_in_image_mode() {
         let tmp = tempfile::tempdir().unwrap();
@@ -520,13 +534,6 @@ mod tests {
         let base = || ["base".to_owned()];
 
         assert_eq!(config.images["base"].env, None);
-        let lines = checks(&config, &base(), None, Status::Fail).await;
-        assert_eq!(
-            find(&lines, "vercel:image:base").1,
-            Status::Ok,
-            "upload mode"
-        );
-
         config.crabd = CrabdDelivery::Image;
         config.crabd_path = None;
         config.crabd_sha256 = None;
@@ -543,6 +550,35 @@ mod tests {
         let (_, status, detail) = find(&lines, "vercel:image:base");
         assert_eq!(*status, Status::Ok, "{detail}");
         assert!(detail.contains(IMAGE), "{detail}");
+    }
+
+    /// #87: in upload mode the managed image's ENV is read from nowhere, so an entry without
+    /// `env` leaves HOME in the working directory: a warning that points to the `env` list.
+    #[tokio::test]
+    async fn an_entry_without_env_is_a_warning_in_upload_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = FakeProvider::start().await;
+        let mut config = load(&write_config(tmp.path(), &fake, "")).unwrap();
+        let base = || ["base".to_owned()];
+        assert_eq!(config.crabd, CrabdDelivery::Upload);
+        assert_eq!(config.images["base"].env, None);
+
+        let lines = checks(&config, &base(), None, Status::Fail).await;
+        let (_, status, detail) = find(&lines, "vercel:image:base");
+        assert_eq!(*status, Status::Warn, "{detail}");
+        assert!(
+            detail.contains(IMAGE)
+                && detail.contains("`env`")
+                && detail.contains("HOME")
+                && detail.contains("docs/cloud-vercel.md"),
+            "{detail}"
+        );
+        assert!(!detail.contains("push-vercel.sh"), "{detail}");
+
+        config.images.get_mut("base").unwrap().env = Some(vec!["HOME=/home/dev".into()]);
+        let lines = checks(&config, &base(), None, Status::Fail).await;
+        let (_, status, detail) = find(&lines, "vercel:image:base");
+        assert_eq!(*status, Status::Ok, "{detail}");
     }
 
     #[tokio::test]

@@ -135,8 +135,8 @@ Pin it by the digest the provider reports; the reference the live tests use is t
 The shipped templates (`base`, `ts-dev`, ...) are **names** here: the sandbox gets the image
 you map the name to, not the template's Docker image, so on the managed image a `ts-dev`
 sandbox has whatever that image has. Its `ENV` is not read from anywhere: give the entry an
-`env` list yourself (the table form above) if commands need a `HOME` other than the working
-directory.
+`env` list yourself (the table form above) with a `HOME` outside the working directory.
+Without `env`, `HOME` is the working directory, a synced mount, and `doctor` warns.
 
 ### How `crabd` gets in
 
@@ -209,7 +209,7 @@ sandcrab --backend vercel --vercel-config vercel.toml \
 | `vercel:config` | The file does not parse, has an unknown key, or an image without a digest |
 | `vercel:crabd` | Upload mode: `crabd_path` is missing or its SHA-256 is not `crabd_sha256`. Image mode: never; it says what the images must carry |
 | `vercel:token`, `vercel:project` | No token, a token file with open permissions, or the provider refuses the list call (a bad token is `403` there, not `401`) |
-| `vercel:image:<template>` | Never; it **warns** for each template on this host without an entry (spawns from it are refused), and in image mode for an entry without `env` (push it again and use the entry printed). Whether the provider has an image is first seen at a spawn |
+| `vercel:image:<template>` | Never; it **warns** for each template on this host without an entry (spawns from it are refused), and for an entry without `env`: in image mode push it again and use the entry printed, in upload mode give the entry an `env` list with a `HOME` outside the working directory. Whether the provider has an image is first seen at a spawn |
 | `vercel:session` | Never: it prints the longest TTL your `max_session_secs` allows |
 
 **Resources.** `--vcpu` and `--memory-mb` are not optional in practice. The shipped
