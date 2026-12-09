@@ -729,13 +729,20 @@ cached ones included, plus the answer) is the size of the conversation; what is 
 afterwards (tool results, the next prompt) is estimated at 3 bytes per token until the next
 count. `/cost` prints it; ACP reports it in `usage_update`.
 
-**Result caps.** One tool result may put at most 96 KiB (`--max-result-bytes`) into the
-conversation, and the results of one round together at most a quarter of the window. This
-is applied to every tool, MCP tools included (`crabd` already bounds `bash` at 32 KiB per
-stream, `file_read` at 2000 lines and `grep` at 100 matches per file; an MCP result was
-bounded only at 64 KiB of text per call, and a `file_read` of very long lines not at all).
-A larger result keeps its start and its end around a line that says how many bytes were
-left out and to ask for a smaller piece.
+**Result caps.** The results of one round together may take a tenth of the room the
+conversation has left before automatic compaction (before the window minus the reserve
+when `--compact-at 0`), counted at 2 bytes per token because logs and numbers are dense,
+shared evenly by the round's calls. One result never takes more than 96 KiB
+(`--max-result-bytes`) and is never cut below 2 KiB. On a 200k window that is about 28 KiB
+at the start of a session, 8.8 KiB when it is half full and 2 KiB past the threshold, so a
+late call cannot fill the window right before a compaction. This is applied to every tool,
+MCP tools included (`crabd` already bounds `bash` at 32 KiB per stream, `file_read` at 2000
+lines and `grep` at 100 matches per file; an MCP result was bounded only at 64 KiB of text
+per call, and a `file_read` of very long lines not at all). A larger result keeps its start
+and its end around a line that says how many bytes were left out and how to ask that tool
+for less: `offset` and `limit` for `file_read`, filtering or a file for `bash` and
+`process_poll`, a narrower `pattern`, `root` or `glob` for `grep` and `glob`, a narrower
+`path` or smaller `depth` for `list_dir`, a smaller piece for any other tool.
 
 **Automatic compaction.** Before a model request, when the conversation takes 80%
 (`--compact-at`) of the window minus the reserve for the answer (`--context-reserve`, 20k
