@@ -304,7 +304,8 @@ mounts `/proc /sys /dev /dev/pts /dev/shm cgroup2`, mounts the block root
 
 **Why not pass config via argv/env:** both end up on the kernel cmdline (`/proc/cmdline` is readable by every guest
 process), are ASCII-only, and abort libkrun on a newline **[spike]**. argv is fixed (`["init"]`), and env is fixed
-(`KRUN_INIT_PID1=1`, `PATH`). User env, hostname, user, mounts and `default_cwd` go over `init.configure`, which already
+(`KRUN_INIT_PID1=1`, `PATH`). User env (the image's `ENV` from the rootfs manifest with the caller's env on top, as on
+Docker, #83), hostname, user, mounts and `default_cwd` go over `init.configure`, which already
 exists. **Rejected:** `krun_disable_implicit_init` plus our own init (we would lose the block-root remount, and
 `init.krun` is small).
 

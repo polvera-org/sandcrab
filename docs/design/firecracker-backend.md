@@ -87,7 +87,8 @@ sandcrab/<tpl>:0.1.0 ──docker create+export──▶ rootfs.tar ──augmen
      throwaway `debian:trixie-slim` container.
    - Size = `ceil(tar_bytes × 1.15) + 64 MiB`, rounded up to 64 MiB. The image is read-only, so no free-space headroom is needed. No journal, because the image is read-only.
 4. Cache: `~/.sandcrab/cache/rootfs/<key>/{rootfs.ext4, manifest.json}` with `key = sha256(image_digest ‖ crabd_sha256 ‖ PIPELINE_VERSION)`.
-   `manifest.json` records `rootfs_sha256`, which is checked on load. A fixed UUID and hash seed make the build *mostly*
+   `manifest.json` records `rootfs_sha256`, which is checked on load, and the image's `Config.Env` (`image_env`;
+   `docker export` drops it), which guest init gets under the caller's env, as on Docker (#83). A fixed UUID and hash seed make the build *mostly*
    reproducible. We pin **integrity** (the sha recorded at build). Bit-for-bit rebuilds are best-effort (set `E2FSPROGS_FAKE_TIME`).
 
 **Writable layer, decided: shared ro base plus overlayfs on a per-sandbox scratch drive.**
