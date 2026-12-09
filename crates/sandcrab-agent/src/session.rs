@@ -1948,6 +1948,7 @@ fn context_report() -> anyhow::Result<String> {
 /// The `sandcrab-agent` command. `started` is when the process began (for the start-up marks).
 pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
     if cli.context_report {
+        crate::cli::check_context_report(&cli).map_err(anyhow::Error::msg)?;
         print!("{}", context_report()?);
         return Ok(0);
     }

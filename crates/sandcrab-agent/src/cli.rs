@@ -762,8 +762,15 @@ pub struct Cli {
 
     /// Print the fixed prefix of an `acp --host-sandbox` session in the current directory
     /// (the system prompt and the tool definitions every model request starts with), part
-    /// by part with its size, then exit. Starts no sandbox and calls no model.
-    #[arg(long)]
+    /// by part with its size, then exit. Starts no sandbox and calls no model. Refused with
+    /// a task, a resume, a subcommand or a sandbox flag, which it would not honour.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "prompt", "resume", "continue_last", "dir", "workspace", "template", "mounts",
+            "mount_hosts", "rw", "ro", "cwd", "network", "ports", "env",
+        ]
+    )]
     pub context_report: bool,
 
     /// Debug logs to stderr (-vv for more).
@@ -939,6 +946,15 @@ pub fn check_host_sandbox(cli: &Cli, args: &AcpArgs) -> Result<(), String> {
             "--env",
             "there is no sandbox environment; tools inherit this process's",
         );
+    }
+    Ok(())
+}
+
+/// `--context-report` with a subcommand is refused rather than the subcommand dropped in
+/// silence (clap's conflicts cover the flags, not subcommands).
+pub fn check_context_report(cli: &Cli) -> Result<(), String> {
+    if cli.context_report && cli.command.is_some() {
+        return Err("--context-report takes no subcommand".to_owned());
     }
     Ok(())
 }
@@ -1406,6 +1422,39 @@ mod tests {
             parse_backend("qemu")
                 .unwrap_err()
                 .contains("unknown backend")
+        );
+    }
+
+    #[test]
+    fn context_report_refuses_what_it_would_ignore() {
+        let c = Cli::try_parse_from(["sandcrab-agent", "--context-report"]).unwrap();
+        assert!(c.context_report);
+        assert_eq!(check_context_report(&c), Ok(()));
+        for extra in [
+            &["-p", "fix the build"][..],
+            &["--resume", "x"],
+            &["--continue"],
+            &["."],
+            &["--rw", "."],
+            &["--ro", "."],
+            &["--template", "ts-dev"],
+            &["--workspace", "w"],
+            &["--cwd", "/w"],
+            &["--network", "disabled"],
+            &["--port", "8080"],
+            &["--env", "A=1"],
+        ] {
+            let argv: Vec<&str> = ["sandcrab-agent", "--context-report"]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .collect();
+            let e = Cli::try_parse_from(&argv).unwrap_err();
+            assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict, "{argv:?}: {e}");
+        }
+        let c = Cli::try_parse_from(["sandcrab-agent", "--context-report", "sessions"]).unwrap();
+        assert_eq!(
+            check_context_report(&c),
+            Err("--context-report takes no subcommand".to_owned())
         );
     }
 
