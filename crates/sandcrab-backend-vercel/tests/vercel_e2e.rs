@@ -158,7 +158,9 @@ impl LiveEnv {
         config.api_base.clone_from(&self.api_base);
         config.images.insert(
             "base".into(),
-            ImageRef::parse(&self.image).expect("the image is pinned by digest"),
+            ImageRef::parse(&self.image)
+                .expect("the image is pinned by digest")
+                .into(),
         );
         config
     }

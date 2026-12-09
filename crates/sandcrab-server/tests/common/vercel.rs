@@ -92,7 +92,7 @@ impl VercelEnv {
         config.crabd_path = Some(crabd);
         config
             .images
-            .insert("base".into(), ImageRef::parse(IMAGE).unwrap());
+            .insert("base".into(), ImageRef::parse(IMAGE).unwrap().into());
 
         let template = base.join("templates/base");
         fs::create_dir_all(&template).unwrap();

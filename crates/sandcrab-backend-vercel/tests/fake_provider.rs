@@ -22,8 +22,8 @@ use sandcrab_backend_vercel::reap::{TAG_INSTANCE, TAG_MANAGED};
 use sandcrab_backend_vercel::testing::guest::CrabdGuest;
 use sandcrab_backend_vercel::testing::{FakeProvider, Fault};
 use sandcrab_backend_vercel::{
-    CAPABILITIES, CrabdDelivery, ImageRef, InstanceId, TIMEOUT_MARGIN, VercelBackend, VercelConfig,
-    WsTiming,
+    CAPABILITIES, CrabdDelivery, ImageRef, InstanceId, TIMEOUT_MARGIN, TemplateImage,
+    VercelBackend, VercelConfig, WsTiming,
 };
 use sandcrab_core::sync::SyncOutOptions;
 use sandcrab_core::{
@@ -97,7 +97,7 @@ impl Env {
         config.crabd_path = Some(crabd);
         config
             .images
-            .insert("base".into(), ImageRef::parse(IMAGE).unwrap());
+            .insert("base".into(), ImageRef::parse(IMAGE).unwrap().into());
 
         let mut setup = Setup {
             config,
@@ -393,6 +393,59 @@ async fn a_process_runs_through_crabd() {
     assert_eq!(bash(&sb, "echo ok").await.unwrap().stdout, "ok\n");
     sb.destroy().await.unwrap();
     assert!(env.fake.sandboxes().is_empty());
+}
+
+/// #87: `crabd prepare` clears its environment, so the image's `ENV` recorded in
+/// `[vercel.images]` reaches commands only through the prepare config, under the caller's.
+#[tokio::test]
+async fn the_prepare_config_carries_the_image_env_under_the_caller_env() {
+    let env = Env::start_with(|s| {
+        s.config.images.insert(
+            "base".into(),
+            TemplateImage {
+                image: ImageRef::parse(IMAGE).unwrap(),
+                env: Some(
+                    [
+                        "PATH=/usr/local/bin:/usr/bin:/bin",
+                        "HOME=/home/sandcrab",
+                        "XDG_CACHE_HOME=/home/sandcrab/.cache",
+                        "LANG=C.UTF-8",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                ),
+            },
+        );
+    })
+    .await;
+    let sb = env
+        .mgr
+        .spawn(env.config().env("LANG", "pt_BR.UTF-8").env("TOKEN", "t"))
+        .await
+        .unwrap();
+    let prepared = env.guest.prepared(&env.name(&sb)).unwrap();
+    let expected: BTreeMap<String, String> = [
+        ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        ("HOME", "/home/sandcrab"),
+        ("XDG_CACHE_HOME", "/home/sandcrab/.cache"),
+        ("LANG", "pt_BR.UTF-8"),
+        ("TOKEN", "t"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    assert_eq!(prepared.env, expected);
+    sb.destroy().await.unwrap();
+
+    // An entry with no ENV recorded: the caller's env alone.
+    let env = Env::start().await;
+    let sb = env.mgr.spawn(env.config().env("TOKEN", "t")).await.unwrap();
+    let prepared = env.guest.prepared(&env.name(&sb)).unwrap();
+    assert_eq!(
+        prepared.env,
+        BTreeMap::from([("TOKEN".to_owned(), "t".to_owned())])
+    );
+    sb.destroy().await.unwrap();
 }
 
 // ---------------------------------------------------------------------------------------

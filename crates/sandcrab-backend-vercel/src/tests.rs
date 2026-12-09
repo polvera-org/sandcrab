@@ -1716,7 +1716,9 @@ async fn the_token_and_the_port_url_never_reach_debug_display_or_logs() {
     config.api_base = Some(fake.base_url());
     config.images.insert(
         "base".into(),
-        crate::ImageRef::parse(&format!("team/base@sha256:{}", "c".repeat(64))).unwrap(),
+        crate::ImageRef::parse(&format!("team/base@sha256:{}", "c".repeat(64)))
+            .unwrap()
+            .into(),
     );
     let token = config.load_token_with(None).unwrap();
     assert_eq!(token.expose(), secret);

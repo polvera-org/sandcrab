@@ -275,8 +275,9 @@ project_id = "prj_..."
 token_file = "/etc/sandcrab/vercel-token"   # 0600; or SANDCRAB_VERCEL_TOKEN
 max_session_secs = 86400                    # the plan's session limit
 
-[vercel.images]
-base = "<repo>@sha256:<digest>"
+[vercel.images.base]                        # as templates/push-vercel.sh prints it
+image = "<repo>@sha256:<digest>"
+env = ["PATH=...", "HOME=/home/sandcrab"]   # the image's ENV
 ```
 
 This example is image mode, which is **not verified** yet. The mode that is verified adds
