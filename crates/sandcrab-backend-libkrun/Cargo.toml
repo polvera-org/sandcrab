@@ -35,6 +35,7 @@ sha2 = { workspace = true, features = ["asm"] }
 
 [dev-dependencies]
 sandcrab-core = { workspace = true, features = ["test-util"] }
+chrono.workspace = true
 tempfile.workspace = true
 
 # Spawn → helper config → ctl.sock → init.* → tools → destroy against a fake `sandcrab-krun`
