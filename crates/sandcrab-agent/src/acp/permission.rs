@@ -16,7 +16,7 @@ use tokio::sync::Notify;
 
 use super::conn::{Conn, RequestError};
 use super::map::{self, McpNames, Mode};
-use crate::engine::{CancelToken, ExecutorInfo, ToolCallRef, ToolExecutor};
+use crate::engine::{CancelToken, ExecutorInfo, IdleStop, ToolCallRef, ToolExecutor};
 
 /// How long a call waits for its own `tool_call` update to be written before it asks
 /// anyway (it is written by another task, a moment after the engine starts the call).
@@ -332,7 +332,7 @@ impl ToolExecutor for PermissionExecutor {
         self.inner.needs_sandbox(name)
     }
 
-    async fn stop_idle(&self) -> Result<Option<String>, String> {
+    async fn stop_idle(&self) -> Result<IdleStop, String> {
         self.inner.stop_idle().await
     }
 }
@@ -384,7 +384,10 @@ mod tests {
         assert!(!pe.needs_sandbox("mcp__app__x"));
         assert!(pe.needs_sandbox("bash"));
         pe.ready().await.unwrap();
-        assert_eq!(pe.stop_idle().await, Ok(Some("fake-sandbox-1".into())));
+        assert_eq!(
+            pe.stop_idle().await,
+            Ok(IdleStop::Stopped("fake-sandbox-1".into()))
+        );
         assert_eq!(inner.stops(), 1);
     }
 

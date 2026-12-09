@@ -2182,10 +2182,10 @@ async fn an_eager_sandbox_is_never_stopped_idle() {
     r.close().await;
 }
 
-/// A turn cancelled while its sandbox starts: the sandbox comes up anyway, unused and never
-/// reported. The idle stop removes it without an event, and the next prompt has no note.
-#[tokio::test(start_paused = true)]
-async fn an_unreported_sandbox_is_stopped_quietly() {
+/// A turn cancelled while its sandbox starts (`start` long): the sandbox comes up anyway,
+/// unused and never reported. The idle stop removes it without an event, and the next prompt
+/// has no note.
+async fn an_unused_sandbox_is_stopped_quietly(start: Duration) {
     let llm = Arc::new(ScriptedLlm::new(vec![
         reply(
             vec![tool_use("t1", "bash", json!({"command": "ls"}))],
@@ -2193,7 +2193,7 @@ async fn an_unreported_sandbox_is_stopped_quietly() {
         ),
         reply(vec![text("ok")], "end_turn"),
     ]));
-    let exec = Arc::new(FakeExecutor::lazy().slow_start(IDLE * 2));
+    let exec = Arc::new(FakeExecutor::lazy().slow_start(start));
     let mut r = lazy_rig(llm.clone(), exec.clone(), Some(IDLE));
     r.engine.prompt("go").unwrap();
     while exec.starts() == 0 {
@@ -2201,14 +2201,31 @@ async fn an_unreported_sandbox_is_stopped_quietly() {
     }
     r.engine.cancel().unwrap();
     assert_eq!(r.finish().await.outcome, TurnOutcome::Interrupted);
-    tokio::time::sleep(IDLE * 10).await;
+    tokio::time::sleep(start + IDLE * 10).await;
     assert_eq!(exec.stops(), 1, "the unused sandbox is stopped");
-    assert!(matches!(
-        r.events.try_recv(),
-        Err(engine::TryRecvError::Empty)
-    ));
+    assert!(
+        matches!(r.events.try_recv(), Err(engine::TryRecvError::Empty)),
+        "{:?}",
+        r.names()
+    );
     assert_eq!(r.turn("again").await.outcome, TurnOutcome::Done);
     assert_eq!(last_prompt_texts(&llm), ["again"]);
     assert!(ready_ids(&r).is_empty(), "{:?}", r.names());
+    assert_eq!(exec.starts(), 1);
     r.close().await;
+}
+
+/// The start ends before the idle timeout: the first idle stop finds the sandbox up.
+#[tokio::test(start_paused = true)]
+async fn an_unreported_sandbox_is_stopped_quietly() {
+    an_unused_sandbox_is_stopped_quietly(IDLE / 2).await;
+}
+
+/// The start outlasts the idle timeout (several times over): each idle stop before it ends
+/// finds the sandbox still starting and keeps it, quietly, and the session goes on counting.
+/// Once it is up and idle for the timeout, it is stopped.
+#[tokio::test(start_paused = true)]
+async fn an_idle_stop_that_finds_the_sandbox_starting_tries_again() {
+    an_unused_sandbox_is_stopped_quietly(IDLE * 3 / 2).await;
+    an_unused_sandbox_is_stopped_quietly(IDLE * 7 / 2).await;
 }

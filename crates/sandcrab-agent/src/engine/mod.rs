@@ -43,7 +43,7 @@ pub use self::context::{ContextConfig, ContextUsage};
 use self::events::EventLog;
 pub use self::events::{Events, TryRecvError};
 pub use self::exec::{
-    CancelSource, CancelToken, DEFAULT_CANCEL_GRACE, DEFAULT_CLOSE_WAIT, ExecutorInfo,
+    CancelSource, CancelToken, DEFAULT_CANCEL_GRACE, DEFAULT_CLOSE_WAIT, ExecutorInfo, IdleStop,
     SandboxExecutor, SandboxSlot, SandboxSpawner, ToolCallRef, ToolExecutor,
 };
 pub use self::timing::{StepTimings, ToolTiming, TurnTimings};
@@ -669,6 +669,8 @@ async fn run(
                     },
                     () = idle => {
                         s.stop_idle_sandbox().await;
+                        // A sandbox it found still starting is tried again a timeout later.
+                        idle_since = tokio::time::Instant::now();
                         continue;
                     }
                 }

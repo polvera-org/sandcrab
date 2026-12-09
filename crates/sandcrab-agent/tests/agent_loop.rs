@@ -715,7 +715,11 @@ async fn a_lazy_executor_stops_idle_and_starts_a_fresh_sandbox() {
     let sc = Arc::new(sc);
     let spawner = Arc::new(Spawner::new(sc.clone()));
     let exec = SandboxExecutor::lazy(spawner.clone());
-    assert_eq!(exec.stop_idle().await, Ok(None), "cold: nothing to stop");
+    assert_eq!(
+        exec.stop_idle().await,
+        Ok(engine::IdleStop::Nothing),
+        "cold: nothing to stop"
+    );
     assert_eq!(spawner.asked(), 0);
 
     let bash = |c: &str| json!({"command": c});
@@ -733,9 +737,12 @@ async fn a_lazy_executor_stops_idle_and_starts_a_fresh_sandbox() {
     assert_eq!(mock1.tool_calls.load(Ordering::SeqCst), 1);
     assert_eq!(mock1.processes.opened.load(Ordering::SeqCst), 2);
 
-    assert_eq!(exec.stop_idle().await, Ok(Some(first.to_string())));
+    assert_eq!(
+        exec.stop_idle().await,
+        Ok(engine::IdleStop::Stopped(first.to_string()))
+    );
     assert!(sc.list_sandboxes().is_empty());
-    assert_eq!(exec.stop_idle().await, Ok(None));
+    assert_eq!(exec.stop_idle().await, Ok(engine::IdleStop::Nothing));
 
     let info = exec.ready().await.unwrap();
     let out = exec
@@ -793,7 +800,7 @@ async fn closing_a_lazy_executor_spawns_nothing_and_leaks_nothing() {
         .await
         .unwrap_err();
     assert!(e.fatal, "{e:?}");
-    assert_eq!(exec.stop_idle().await, Ok(None));
+    assert_eq!(exec.stop_idle().await, Ok(engine::IdleStop::Nothing));
     assert_eq!(spawner.asked(), 0);
 
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -818,4 +825,39 @@ async fn closing_a_lazy_executor_spawns_nothing_and_leaks_nothing() {
     })
     .await;
     assert!(exec.ready().await.is_err());
+}
+
+/// Stopped idle while a spawn is still in flight past `close_wait`: nothing is stopped and
+/// the executor says so; the spawn comes up, and the next idle stop destroys it.
+#[tokio::test]
+async fn an_idle_stop_keeps_a_spawn_in_flight_for_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sc, _backend) = setup(dir.path());
+    let sc = Arc::new(sc);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let spawner = Arc::new(Spawner {
+        gate: Some(gate.clone()),
+        ..Spawner::new(sc.clone())
+    });
+    let mut exec = SandboxExecutor::lazy(spawner.clone());
+    exec.close_wait = Duration::from_millis(50);
+    let exec = Arc::new(exec);
+    // A caller that stops waiting (a cancelled turn): the spawn goes on in its own task.
+    let waiter = {
+        let exec = exec.clone();
+        tokio::spawn(async move { exec.ready().await })
+    };
+    eventually("the spawn started", || spawner.asked() == 1).await;
+    waiter.abort();
+    assert_eq!(exec.stop_idle().await, Ok(engine::IdleStop::Starting));
+    gate.add_permits(1);
+    eventually("the spawn finished", || sc.list_sandboxes().len() == 1).await;
+    let id = spawner.spawned()[0];
+    assert_eq!(
+        exec.stop_idle().await,
+        Ok(engine::IdleStop::Stopped(id.to_string()))
+    );
+    assert!(sc.list_sandboxes().is_empty());
+    assert_eq!(spawner.asked(), 1);
+    assert_eq!(exec.close().await, Ok(None));
 }

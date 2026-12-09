@@ -35,7 +35,7 @@ pub use self::client::{
     McpClient, McpError, RemoteTool, ServerMessage, SseReader, answer_to_server, classify,
     session_is_gone, sse_response,
 };
-use crate::engine::{CancelToken, ExecutorInfo, ToolExecutor};
+use crate::engine::{CancelToken, ExecutorInfo, IdleStop, ToolExecutor};
 
 /// Longest tool result text given to the model.
 pub const RESULT_TEXT_MAX: usize = 64 * 1024;
@@ -832,7 +832,7 @@ impl ToolExecutor for RoutedExecutor {
     }
 
     /// The MCP sessions stay: only the sandbox is idle-stopped.
-    async fn stop_idle(&self) -> Result<Option<String>, String> {
+    async fn stop_idle(&self) -> Result<IdleStop, String> {
         self.inner.stop_idle().await
     }
 }
@@ -870,13 +870,16 @@ mod tests {
         assert!(!routed.needs_sandbox("mcp__app__x"));
         assert!(routed.needs_sandbox("bash"));
         assert!(routed.is_lazy());
-        assert_eq!(routed.stop_idle().await, Ok(None));
+        assert_eq!(routed.stop_idle().await, Ok(IdleStop::Nothing));
         routed.ready().await.unwrap();
-        assert_eq!(routed.stop_idle().await, Ok(Some("fake-sandbox-1".into())));
+        assert_eq!(
+            routed.stop_idle().await,
+            Ok(IdleStop::Stopped("fake-sandbox-1".into()))
+        );
         assert_eq!((inner.starts(), inner.stops()), (1, 1));
         let eager = RoutedExecutor::new(Arc::new(FakeExecutor::new()), Arc::new(routes_only(&[])));
         assert!(!eager.is_lazy());
-        assert_eq!(eager.stop_idle().await, Ok(None));
+        assert_eq!(eager.stop_idle().await, Ok(IdleStop::Nothing));
     }
 
     #[test]

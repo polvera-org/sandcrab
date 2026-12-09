@@ -246,7 +246,8 @@ and `sandcrab-agent config unset backend|provider` change them. `sandcrab-agent 
   `EngineConfig::sandbox_idle_timeout`, the sandbox is stopped once no turn has run for that
   long (never during a turn), `SandboxStopped` says so, and the next prompt tells the model
   that processes and everything outside the mounts are gone; its next sandbox call starts a
-  new sandbox. The command line and `sandcrab-agent acp` still start theirs up front.
+  new sandbox. A sandbox still starting at that point (a cancelled turn's) is kept and tried
+  again a timeout later. The command line and `sandcrab-agent acp` still start theirs up front.
 - **Model layer.** `LlmClient::send` returns a stream of events: each content block as soon
   as it is finished, then the complete message. It is the only boundary between the loop
   and a provider; the Anthropic client behind it is owned code (`llm/anthropic.rs`).

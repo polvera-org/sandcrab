@@ -30,7 +30,7 @@ use super::budget::{Budget, TurnGuard};
 use super::caller::{PendingCallerCalls, answer_of};
 use super::compact::{MAX_TOKENS_CONTINUE, cut_index, rebuild, summary_request, summary_text};
 use super::context::{ContextConfig, ContextUsage, Meter, cap_result};
-use super::exec::{CancelToken, ToolCallRef, ToolExecutor};
+use super::exec::{CancelToken, IdleStop, ToolCallRef, ToolExecutor};
 use super::history::{
     History, count_images, echo_content, replace_images, short, strip_thinking_from,
     unanswered_calls,
@@ -220,16 +220,21 @@ impl Session {
 
     /// Stop the lazy executor's sandbox between turns ([`EngineConfig::sandbox_idle_timeout`]).
     /// Unless what it stopped was never reported (and so never used), the next prompt says
-    /// the sandbox may be new; the next call that needs one reports the one it gets.
+    /// the sandbox may be new; the next call that needs one reports the one it gets. A
+    /// sandbox still starting is not stopped, and stays the session's to stop: the caller
+    /// counts the idle time again.
     pub(crate) async fn stop_idle_sandbox(&mut self) {
         let stopped = self.exec.stop_idle().await;
+        if stopped == Ok(IdleStop::Starting) {
+            return;
+        }
         let reported = std::mem::take(&mut self.sandbox).reported;
         match stopped {
-            Ok(None) => return,
+            Ok(IdleStop::Nothing | IdleStop::Starting) => return,
             // Started for a turn that was cancelled before it got it: no call ran in it and
             // no event named it, so there is nothing to tell.
-            Ok(Some(id)) if reported.as_deref() != Some(id.as_str()) => return,
-            Ok(Some(id)) => self.emit(EventKind::SandboxStopped {
+            Ok(IdleStop::Stopped(id)) if reported.as_deref() != Some(id.as_str()) => return,
+            Ok(IdleStop::Stopped(id)) => self.emit(EventKind::SandboxStopped {
                 id,
                 reason: SandboxStopReason::Idle,
             }),

@@ -161,11 +161,23 @@ pub trait ToolExecutor: Send + Sync + 'static {
     }
 
     /// Destroy the running sandbox, in bounded time, and stay usable: the next
-    /// [`Self::ready`] or call starts a new one. Returns the id of what was destroyed, `None`
-    /// when nothing was up. An executor that cannot start again keeps its sandbox.
-    async fn stop_idle(&self) -> Result<Option<String>, String> {
-        Ok(None)
+    /// [`Self::ready`] or call starts a new one. An executor that cannot start again keeps
+    /// its sandbox ([`IdleStop::Nothing`]).
+    async fn stop_idle(&self) -> Result<IdleStop, String> {
+        Ok(IdleStop::Nothing)
     }
+}
+
+/// What [`ToolExecutor::stop_idle`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdleStop {
+    /// Nothing was up.
+    Nothing,
+    /// The sandbox with this id was destroyed.
+    Stopped(String),
+    /// A start was still in flight (past [`SandboxExecutor::close_wait`]): nothing was
+    /// stopped, and the sandbox comes up when the start ends. Stop it again later.
+    Starting,
 }
 
 /// Starts a sandbox for a lazy [`SandboxExecutor`]: once at the first call, again after
@@ -387,11 +399,7 @@ impl SandboxExecutor {
             slot.closed = true;
             slot.sandbox.take()
         };
-        Closing {
-            running,
-            settled,
-            close: true,
-        }
+        Closing { running, settled }
     }
 
     /// Wait (bounded) for a lazy spawn in flight, then take the running sandbox out: the
@@ -421,27 +429,21 @@ impl SandboxExecutor {
                 }
             }
         };
-        Closing {
-            running,
-            settled,
-            close,
-        }
+        Closing { running, settled }
     }
 
     /// Destroy what [`Self::close_eager`] or [`Self::take_lazy`] took, in bounded time.
     async fn destroy(&self, closing: Closing) -> Result<Option<String>, String> {
         let Some(running) = closing.running else {
-            return match (closing.settled, closing.close) {
-                (true, _) => Ok(None),
-                (false, true) => Err(format!(
+            // An idle stop that finds a spawn in flight says so itself ([`IdleStop::Starting`]).
+            return if closing.settled {
+                Ok(None)
+            } else {
+                Err(format!(
                     "the sandbox was still starting after {:?}; it is destroyed as soon as \
                      the spawn returns",
                     self.close_wait
-                )),
-                (false, false) => Err(format!(
-                    "the sandbox was still starting after {:?}; it is kept",
-                    self.close_wait
-                )),
+                ))
             };
         };
         let id = running.sb.id().to_string();
@@ -471,8 +473,6 @@ struct Closing {
     running: Option<Arc<Running>>,
     /// No spawn was left in flight.
     settled: bool,
-    /// A close (else an idle stop).
-    close: bool,
 }
 
 impl Lazy {
@@ -608,13 +608,20 @@ impl ToolExecutor for SandboxExecutor {
     }
 
     /// Lazy only; an eager executor cannot start again, so it keeps its sandbox. A spawn in
-    /// flight is waited for (bounded) and its sandbox stopped; past the bound it is kept.
-    async fn stop_idle(&self) -> Result<Option<String>, String> {
+    /// flight is waited for (bounded) and its sandbox stopped; past the bound it is kept
+    /// ([`IdleStop::Starting`]).
+    async fn stop_idle(&self) -> Result<IdleStop, String> {
         let Mode::Lazy(lazy) = &self.mode else {
-            return Ok(None);
+            return Ok(IdleStop::Nothing);
         };
         let closing = self.take_lazy(lazy, false).await;
-        self.destroy(closing).await
+        if closing.running.is_none() && !closing.settled {
+            return Ok(IdleStop::Starting);
+        }
+        Ok(self
+            .destroy(closing)
+            .await?
+            .map_or(IdleStop::Nothing, IdleStop::Stopped))
     }
 }
 
@@ -649,10 +656,11 @@ pub mod fake {
         start_delay: Duration,
     }
 
-    /// A lazy fake's sandbox: the id of the one up, and how many were started and stopped.
+    /// A lazy fake's sandbox: the id of the one started and when it is up, and how many were
+    /// started and stopped.
     #[derive(Debug, Default)]
     struct FakeLife {
-        running: Option<String>,
+        running: Option<(String, tokio::time::Instant)>,
         starts: usize,
         stops: usize,
     }
@@ -723,8 +731,9 @@ pub mod fake {
             self
         }
 
-        /// A lazy start counts (and its sandbox is up) at once, but [`ToolExecutor::ready`]
-        /// answers only `delay` later.
+        /// A lazy start counts at once, and its sandbox is up `delay` later, whether anybody
+        /// still waits for it or not (a real spawn runs in its own task). Stopped idle before
+        /// that, it is kept, as a real one still starting is.
         #[must_use]
         pub fn slow_start(mut self, delay: Duration) -> Self {
             self.start_delay = delay;
@@ -808,20 +817,22 @@ pub mod fake {
             if self.is_closed() {
                 return Err("the session is closed".into());
             }
-            let (id, started) = {
+            let (id, up_at) = {
                 let mut life = self.life.lock().expect("lock");
-                match &life.running {
-                    Some(id) => (id.clone(), false),
-                    None => {
-                        life.starts += 1;
-                        let id = format!("fake-sandbox-{}", life.starts);
-                        life.running = Some(id.clone());
-                        (id, true)
-                    }
-                }
+                let life = &mut *life;
+                let starts = &mut life.starts;
+                life.running
+                    .get_or_insert_with(|| {
+                        *starts += 1;
+                        (
+                            format!("fake-sandbox-{starts}"),
+                            tokio::time::Instant::now() + self.start_delay,
+                        )
+                    })
+                    .clone()
             };
-            if started && !self.start_delay.is_zero() {
-                tokio::time::sleep(self.start_delay).await;
+            if up_at > tokio::time::Instant::now() {
+                tokio::time::sleep_until(up_at).await;
             }
             Ok(ExecutorInfo {
                 id,
@@ -876,7 +887,13 @@ pub mod fake {
         async fn close(&self) -> Result<Option<String>, String> {
             *self.closed.lock().expect("lock") = true;
             if self.lazy {
-                return Ok(self.life.lock().expect("lock").running.take());
+                return Ok(self
+                    .life
+                    .lock()
+                    .expect("lock")
+                    .running
+                    .take()
+                    .map(|(id, _)| id));
             }
             Ok(Some(self.info.id.clone()))
         }
@@ -889,16 +906,22 @@ pub mod fake {
             !self.host.contains(name)
         }
 
-        async fn stop_idle(&self) -> Result<Option<String>, String> {
+        async fn stop_idle(&self) -> Result<IdleStop, String> {
             if !self.lazy {
-                return Ok(None);
+                return Ok(IdleStop::Nothing);
             }
             let mut life = self.life.lock().expect("lock");
-            let stopped = life.running.take();
-            if stopped.is_some() {
-                life.stops += 1;
+            match life.running.take() {
+                None => Ok(IdleStop::Nothing),
+                Some(starting @ (_, up_at)) if up_at > tokio::time::Instant::now() => {
+                    life.running = Some(starting);
+                    Ok(IdleStop::Starting)
+                }
+                Some((id, _)) => {
+                    life.stops += 1;
+                    Ok(IdleStop::Stopped(id))
+                }
             }
-            Ok(stopped)
         }
     }
 }
