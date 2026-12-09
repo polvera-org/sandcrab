@@ -97,12 +97,34 @@ const CANCELLED: &str = "the user interrupted the turn while this tool call wait
     answer; no answer was taken (whether the caller ran it is not known)";
 
 /// The result of a caller tool call: its answer, or an error when none came within
-/// `timeout` or the turn was cancelled first.
+/// `timeout` or the turn was cancelled first. An answer is the result exactly when
+/// [`PendingCallerCalls::answer`] took it.
 pub(crate) async fn answer_of(
+    waiting: Waiting,
+    cancel: CancelToken,
+    timeout: Duration,
+    call: (&str, &str, Value),
+) -> ToolOutcome {
+    answer_of_with(waiting, cancel, timeout, call, |_| {}).await
+}
+
+/// Where [`answer_of_with`] lets a test answer, as an answer racing the timeout or cancel
+/// would.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gap {
+    /// The wait picked its outcome; the call still waits.
+    Decided,
+    /// The outcome is final; the call has not stopped waiting yet.
+    Settled,
+}
+
+/// [`answer_of`], running `gap` at each [`Gap`].
+async fn answer_of_with(
     mut waiting: Waiting,
     cancel: CancelToken,
     timeout: Duration,
     (id, name, input): (&str, &str, Value),
+    mut gap: impl FnMut(Gap),
 ) -> ToolOutcome {
     let start = Instant::now();
     let got = tokio::select! {
@@ -119,6 +141,15 @@ pub(crate) async fn answer_of(
             ),
         )),
     };
+    gap(Gap::Decided);
+    // An answer can land after the wait picked the timeout or cancel and before the call
+    // stops waiting. Closing the receiver makes any later one refused (the caller gets an
+    // error); one already in was reported taken, so it is the result.
+    let got = got.or_else(|e| {
+        waiting.rx.close();
+        waiting.rx.try_recv().map_err(|_| e)
+    });
+    gap(Gap::Settled);
     drop(waiting);
     let mut o = match got {
         Ok(a) => ToolOutcome::from_caller(id, name, input, a.output, a.is_error, start.elapsed()),
@@ -169,6 +200,85 @@ mod tests {
         drop(old);
         assert_eq!(p.len(), 1);
         drop(new);
+        assert_eq!(p.len(), 0);
+    }
+
+    fn call() -> (&'static str, &'static str, Value) {
+        ("c1", "ask", json!({}))
+    }
+
+    /// The wait of call `c1` ends by `cancel` (else by a zero timeout), and an answer lands
+    /// at `at`. Returns what the caller was told and the call's result.
+    async fn race(cancel: bool, at: Gap) -> (Result<(), NotWaiting>, ToolOutcome) {
+        let p = Arc::new(PendingCallerCalls::default());
+        let w = p.wait("c1").unwrap();
+        let source = super::super::exec::CancelSource::new();
+        let timeout = if cancel {
+            source.cancel();
+            Duration::from_secs(300)
+        } else {
+            Duration::ZERO
+        };
+        let mut taken = None;
+        let o = answer_of_with(w, source.token(), timeout, call(), |gap| {
+            if gap == at {
+                taken = Some(p.answer("c1", answer(json!("raced"))));
+            }
+        })
+        .await;
+        assert_eq!(p.len(), 0);
+        // Once the wait is over, an answer is refused.
+        assert_eq!(p.answer("c1", answer(json!(2))), Err(NotWaiting));
+        (taken.expect("the gap was reached"), o)
+    }
+
+    /// Taken answer = result; refused answer = the timeout or cancel error. Never taken and lost.
+    fn assert_kept_or_refused(taken: Result<(), NotWaiting>, o: &ToolOutcome, code: &str) {
+        match taken {
+            Ok(()) => {
+                assert!(!o.is_error, "a taken answer was dropped: {}", o.output);
+                assert_eq!(o.output, json!("raced"));
+            }
+            Err(NotWaiting) => {
+                assert!(o.is_error);
+                assert_eq!(o.output["error"]["code"], code);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_races_the_timeout_is_used_or_refused() {
+        // It lands after the wait picked the timeout: still in time to be the result.
+        let (taken, o) = race(false, Gap::Decided).await;
+        assert_eq!(taken, Ok(()));
+        assert_kept_or_refused(taken, &o, TIMEOUT_CODE);
+        // It lands once the timeout is final: refused, so the caller gets an error.
+        let (taken, o) = race(false, Gap::Settled).await;
+        assert_eq!(taken, Err(NotWaiting));
+        assert_kept_or_refused(taken, &o, TIMEOUT_CODE);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_races_a_cancel_is_used_or_refused() {
+        let (taken, o) = race(true, Gap::Decided).await;
+        assert_eq!(taken, Ok(()));
+        assert_kept_or_refused(taken, &o, "interrupted");
+        let (taken, o) = race(true, Gap::Settled).await;
+        assert_eq!(taken, Err(NotWaiting));
+        assert_kept_or_refused(taken, &o, "interrupted");
+    }
+
+    #[tokio::test]
+    async fn an_answer_in_before_the_cancel_is_seen_is_the_result() {
+        let p = Arc::new(PendingCallerCalls::default());
+        let w = p.wait("c1").unwrap();
+        let cancel = super::super::exec::CancelSource::new();
+        // The answer lands and the turn is cancelled before the call's task runs again: the
+        // (biased) wait sees both and picks the cancel.
+        assert_eq!(p.answer("c1", answer(json!("raced"))), Ok(()));
+        cancel.cancel();
+        let o = answer_of(w, cancel.token(), Duration::from_secs(300), call()).await;
+        assert_kept_or_refused(Ok(()), &o, "interrupted");
         assert_eq!(p.len(), 0);
     }
 }
