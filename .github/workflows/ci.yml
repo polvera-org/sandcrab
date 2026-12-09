@@ -12,8 +12,13 @@ on:
   # path-filtered workflow never reports its required checks on docs-only PRs. The `changes` job
   # decides instead, and `ci-ok` always reports.
   pull_request:
+  merge_group:
+    types: [checks_requested]
   push:
-    branches: [main, "release/**"]
+    branches: ["release/**"]
+  schedule:
+    # Nightly cache warm on main (keeps Swatinem/rust-cache fresh without per-merge push runs).
+    - cron: "47 3 * * *"
   workflow_dispatch:
 
 permissions:
@@ -48,14 +53,19 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" != "pull_request" ]; then
+          if [ "$EVENT_NAME" = "merge_group" ]; then
+            base="$MERGE_GROUP_BASE"
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            base="$BASE_SHA"
+          else
             echo "rust=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # Fail safe: if the diff cannot be computed, run everything.
-          if ! files=$(git diff --name-only "$BASE_SHA" HEAD); then
+          if [ -z "$base" ] || ! files=$(git diff --name-only "$base" HEAD); then
             echo "rust=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -98,9 +108,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS (Blacksmith, paid per minute) runs on PRs, release branches and manual runs, not on
-        # pushes to `main`: code reaches `main` through a PR or a release branch that already ran it.
-        os: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '["ubuntu-24.04", "ubuntu-24.04-arm"]' || '["ubuntu-24.04", "ubuntu-24.04-arm", "blacksmith-6vcpu-macos-15"]') }}
+        # PRs into main run x86_64 Linux for fast feedback; arm64 and paid Blacksmith macOS run in
+        # merge_group (and on release/** PRs/pushes and manual runs). Nightly schedule warms Linux
+        # rust-cache on main without billing Blacksmith macOS.
+        os: ${{ fromJSON((github.event_name == 'pull_request' && github.base_ref == 'main') && '["ubuntu-24.04"]' || (github.event_name == 'schedule' && '["ubuntu-24.04", "ubuntu-24.04-arm"]' || '["ubuntu-24.04", "ubuntu-24.04-arm", "blacksmith-6vcpu-macos-15"]')) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -127,7 +138,7 @@ jobs:
   crabd-musl:
     name: crabd static musl (${{ matrix.arch }})
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'main')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -200,12 +211,14 @@ jobs:
         with:
           shared-key: sdk-typescript
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10.30.3
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
-      # The version `packageManager` in sdk/typescript/package.json names.
-      - name: Install pnpm
-        run: npm install --global pnpm@10.30.3
+          cache: pnpm
+          cache-dependency-path: sdk/typescript/pnpm-lock.yaml
       - name: Install SDK dependencies
         working-directory: sdk/typescript
         run: pnpm install --frozen-lockfile

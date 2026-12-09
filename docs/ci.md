@@ -5,31 +5,45 @@ them run on GitHub-hosted runners only.
 
 | Workflow | File | Runs on | What it does |
 | --- | --- | --- | --- |
-| CI | `ci.yml` | every PR, push to `main`, manual | fmt, clippy, unit tests, static `crabd` build |
+| CI | `ci.yml` | every PR, the merge queue, push to `release/**`, nightly 03:47 UTC, manual | fmt, clippy, unit tests, static `crabd` build |
 | release | `release.yml` | `v*` tag push, manual | per-target tarballs and a **draft** GitHub release |
 | E2E | `e2e.yml` | nightly 03:17 UTC, manual | Docker and Firecracker end-to-end suites |
 | E2E Vercel (live) | `e2e-vercel.yml` | manual only, after an approval | The Vercel backend against real provider sandboxes |
 
 ## CI (`ci.yml`)
 
-Triggers: every pull request, every push to `main` or a `release/**` branch, and
-`workflow_dispatch`. A newer push to a PR cancels the older run; pushes always finish.
+Triggers: every pull request, the merge queue (`merge_group`), every push to a `release/**`
+branch, a nightly run on `main` (03:47 UTC) and `workflow_dispatch`. A newer push to a PR cancels
+the older run; pushes always finish.
+
+**`main` is merge-queued** (ruleset `Merge queue on main`: merge commit, one group built at a
+time, up to 5 PRs per group). A PR into `main` runs the fast checks only; the full matrix runs
+on the merge group, the exact commit that lands on `main`, so there is no second run after the
+merge. The nightly run keeps the Linux Rust cache on `main` warm, since merge-group caches are
+not readable by later runs.
+
+| Event | `check` OS | `crabd-musl` |
+| --- | --- | --- |
+| PR into `main` | `ubuntu-24.04` | skipped |
+| merge group, PR into or push to `release/**`, manual | all three | both |
+| nightly (`main`) | both Linux | both |
 
 Jobs:
 
-1. **`changes`** decides whether the Rust jobs run. A PR that touches only `docs/` or `*.md`
-   files skips them. Pushes and manual runs always run them. If the diff cannot be computed,
+1. **`changes`** decides whether the Rust jobs run. A PR or merge group that touches only
+   `docs/` or `*.md` files skips them (a merge group compares with its base commit). Pushes,
+   the nightly run and manual runs always run them. If the diff cannot be computed,
    everything runs.
 2. **`fmt`**: `cargo fmt --all -- --check` on `ubuntu-24.04`.
 3. **`check`**: `cargo clippy --workspace --all-targets --locked -- -D warnings` and
    `cargo test --workspace --locked` on `ubuntu-24.04` (x86_64), `ubuntu-24.04-arm` (arm64) and
-   `blacksmith-6vcpu-macos-15` (Apple Silicon, on Blacksmith). macOS is left out on pushes to
-   `main`: its minutes are paid, and code reaches `main` through a PR or a release branch, where
-   macOS runs. Linux also installs `e2fsprogs` and `fakeroot`, so the rootfs and
+   `blacksmith-6vcpu-macos-15` (Apple Silicon, on Blacksmith), per the table above. macOS
+   minutes are paid, so they run once per merge group, not on every PR push, and never nightly.
+   Linux also installs `e2fsprogs` and `fakeroot`, so the rootfs and
    fake-VMM tests run instead of skipping. Only non-ignored tests run here.
-4. **`crabd-musl`**: `scripts/build-crabd.sh` for x86_64 and aarch64; the static `crabd` and its
+4. **`crabd-musl`**: `scripts/build-crabd.sh` for x86_64 and aarch64 (not on PRs into `main`); the static `crabd` and its
    `.sha256` are uploaded as workflow artifacts (kept 3 days).
-5. **`sdk-typescript`** (`ubuntu-24.04`, Node 26): `pnpm typecheck` and `pnpm test` in
+5. **`sdk-typescript`** (`ubuntu-24.04`, Node 26, pnpm store cached): `pnpm typecheck` and `pnpm test` in
    `sdk/typescript`, then `pnpm test:e2e:vercel`: the SDK's synced-mount cases
    (`test/e2e/vercel.test.ts`) through the real `sandcrab server` binary on the vercel backend.
    The provider is `fake-vercel-provider`, an example of `sandcrab-backend-vercel` (test code,
