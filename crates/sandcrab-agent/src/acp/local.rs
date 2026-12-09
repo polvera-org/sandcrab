@@ -1,9 +1,9 @@
-//! `crabagent acp --host-sandbox`: a session's tools run in this process, through the same
+//! `sandcrab-agent acp --host-sandbox`: a session's tools run in this process, through the same
 //! native tool code `crabd` runs (`sandcrab-guest`), on the machine this process runs on.
 //!
 //! **The caller owns isolation.** This is the second deliberate exception to invariant 2
 //! (AGENTS.md §2): no `crabd`, no sandbox, no mount. It is for a host program that already
-//! runs `crabagent` inside a sandbox of its own (a container, a per-run user), where a nested
+//! runs `sandcrab-agent` inside a sandbox of its own (a container, a per-run user), where a nested
 //! sandbox cannot start. What this executor adds is hygiene inside that boundary, not a
 //! boundary:
 //!

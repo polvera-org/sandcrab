@@ -34,7 +34,7 @@ pub const KNOWN_MODELS: [&str; 4] = [
     "claude-fable-5-2",
 ];
 
-/// What `crabagent acp` runs sessions on.
+/// What `sandcrab-agent acp` runs sessions on.
 pub struct SandboxHost {
     cli: Cli,
     fake_executor: bool,
@@ -54,7 +54,7 @@ pub struct SandboxHost {
     live: Mutex<HashMap<String, Arc<Sandcrab>>>,
     /// Set once [`SandboxHost::sweep`] has run.
     swept: tokio::sync::OnceCell<()>,
-    /// The operator's bound on what a session may mount (`CRABAGENT_ALLOWED_ROOTS`),
+    /// The operator's bound on what a session may mount (`SANDCRAB_AGENT_ALLOWED_ROOTS`),
     /// canonical. Empty: no bound, the client decides.
     allowed_roots: Vec<PathBuf>,
     /// Whether to start the orphan watcher ([`super::reaper`]).
@@ -89,8 +89,10 @@ impl std::fmt::Debug for SandboxHost {
     }
 }
 
+/// A variable of the process environment, by both its names for an agent variable
+/// ([`crate::names::read`]).
 fn env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+    crate::names::read(name, &|k| std::env::var(k).ok())
 }
 
 /// The operator's list of directories sessions may work in, made canonical. A listed
@@ -101,17 +103,17 @@ fn allowed_roots(given: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
     for p in given.iter().filter(|p| !p.as_os_str().is_empty()) {
         if !p.is_absolute() {
             anyhow::bail!(
-                "CRABAGENT_ALLOWED_ROOTS: `{}` is not an absolute path",
+                "SANDCRAB_AGENT_ALLOWED_ROOTS: `{}` is not an absolute path",
                 p.display()
             );
         }
         match std::fs::canonicalize(p) {
             Ok(c) if c.is_dir() => out.push(c),
             Ok(_) => anyhow::bail!(
-                "CRABAGENT_ALLOWED_ROOTS: `{}` is not a directory",
+                "SANDCRAB_AGENT_ALLOWED_ROOTS: `{}` is not a directory",
                 p.display()
             ),
-            Err(e) => anyhow::bail!("CRABAGENT_ALLOWED_ROOTS: `{}`: {e}", p.display()),
+            Err(e) => anyhow::bail!("SANDCRAB_AGENT_ALLOWED_ROOTS: `{}`: {e}", p.display()),
         }
     }
     Ok(out)
@@ -134,7 +136,7 @@ fn outside_allowed<'a>(allowed: &[PathBuf], dirs: &'a SessionDirs) -> Option<&'a
 fn check_sessions_dir(dir: &std::path::Path) -> anyhow::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
     let hint = "each OS user needs a state root of its own (SANDCRAB_HOME), or its own \
-                CRABAGENT_SESSIONS_DIR";
+                SANDCRAB_AGENT_SESSIONS_DIR";
     if let Err(e) = crate::store::create_private_dir(dir) {
         anyhow::bail!(
             "cannot create the sessions directory {}: {e}; {hint}",
@@ -167,7 +169,7 @@ fn check_sessions_dir(dir: &std::path::Path) -> anyhow::Result<()> {
 }
 
 impl SandboxHost {
-    /// Settles the provider like the command line does (flags, then `CRABAGENT_*`, then
+    /// Settles the provider like the command line does (flags, then `SANDCRAB_AGENT_*`, then
     /// the provider's defaults), with one difference: variables are read from the
     /// environment only. A host program hands this process its exact environment, so no
     /// `.env` file is looked for.
@@ -189,10 +191,12 @@ impl SandboxHost {
         } else if !args.fake_executor && cli.backend.is_none() {
             anyhow::bail!(
                 "no backend selected: pass --backend <{}> before `acp` (or set \
-                 SANDCRAB_BACKEND); crabagent never picks one",
+                 SANDCRAB_BACKEND); sandcrab-agent never picks one",
                 crate::cli::compiled_backends()
             );
         }
+        // The host hands this process its environment: no `.env` file to name.
+        crate::session::say_old_names(None);
         let state_root = match &cli.state_dir {
             Some(d) => Some(d.clone()),
             None => sandcrab_sdk::core::default_state_root().ok(),
@@ -227,7 +231,7 @@ impl SandboxHost {
         match &provider {
             // Anthropic by its own key needs no announcement, as on the command line.
             Ok(p) if p.inferred || p.provider != ProviderArg::Anthropic => {
-                eprintln!("crabagent: {}", p.notice());
+                eprintln!("sandcrab-agent: {}", p.notice());
             }
             Ok(_) => {}
             Err(e) => tracing::warn!("no session can start: {}", auth_message(e)),
@@ -254,7 +258,7 @@ impl SandboxHost {
         })
     }
 
-    /// Remove the sandboxes that an earlier `crabagent acp` (or any other Sandcrab process
+    /// Remove the sandboxes that an earlier `sandcrab-agent acp` (or any other Sandcrab process
     /// of this user on this state root) left behind when it was killed before it could
     /// destroy them. Runs once per process; a second call waits for the first.
     ///
@@ -309,9 +313,9 @@ impl SandboxHost {
                     }
                     Err(e) => {
                         eprintln!(
-                            "crabagent: warning: the orphan watcher could not be started \
+                            "sandcrab-agent: warning: the orphan watcher could not be started \
                              ({e}): if this process is killed, its sandboxes stay until the \
-                             next `crabagent acp` starts on this state root"
+                             next `sandcrab-agent acp` starts on this state root"
                         );
                         None
                     }
@@ -343,7 +347,7 @@ impl SandboxHost {
             Ok(report) => {
                 // Not an error of this run, but the operator should know it happened.
                 eprintln!(
-                    "crabagent: removed {} sandbox container(s) that an earlier process left \
+                    "sandcrab-agent: removed {} sandbox container(s) that an earlier process left \
                      behind",
                     report.containers.len()
                 );
@@ -521,7 +525,7 @@ impl Host for SandboxHost {
         if let Some(outside) = outside_allowed(&self.allowed_roots, dirs) {
             return Err(RpcError::invalid_params(format!(
                 "`{}` is not inside a directory this agent may work in (the operator's \
-                 CRABAGENT_ALLOWED_ROOTS)",
+                 SANDCRAB_AGENT_ALLOWED_ROOTS)",
                 outside.display()
             ))
             .with_data(json!({"kind": "directory_not_allowed"})));

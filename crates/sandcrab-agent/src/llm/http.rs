@@ -28,7 +28,7 @@ pub fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("crabagent/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("sandcrab-agent/", env!("CARGO_PKG_VERSION")))
 }
 
 /// A `Retry-After` value in seconds, when it is one: finite, not negative, at most five

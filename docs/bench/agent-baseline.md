@@ -139,19 +139,20 @@ below.
 cargo build --release -p sandcrab-bench -p sandcrab-agent
 
 # Measure (about 40 s). Prints the tables; writes docs/bench/agent/<UTC>-<label>.json
-target/release/sandcrab-bench agent --crabagent target/release/crabagent --host-label <label>
+target/release/sandcrab-bench agent --agent target/release/sandcrab-agent --host-label <label>
 ```
 
 Options: `--mcp-tools 0,20,100`, `--long-turns 50`, `--start-runs 20`, `--settle-ms 2000`
 (wait before each memory sample), `--work-dir <dir>` (where the scratch directory
-`sandcrab-agent-bench` is made, removed before and after the run), `--no-write`. Any crabagent
-binary works with `--crabagent`, for example a release archive's.
+`sandcrab-agent-bench` is made, removed before and after the run), `--no-write`. Any agent
+binary works with `--agent` (`--crabagent` still works), for example a release archive's, a 0.3.x
+`crabagent` too.
 
 **For the Mac column** (Apple Silicon, from the repository root, Docker not needed):
 
 ```bash
 cargo build --release -p sandcrab-bench -p sandcrab-agent
-target/release/sandcrab-bench agent --crabagent target/release/crabagent \
+target/release/sandcrab-bench agent --agent target/release/sandcrab-agent \
   --host-label mac-m2 --work-dir /tmp
 ```
 
@@ -161,4 +162,4 @@ instead of a local one, pass the `crabagent` from `sandcrab-0.3.0-aarch64-apple-
 On macOS, memory is read with `ps -o rss=`, which gives no peak.
 
 A test runs the whole bench against a binary and checks what it reports:
-`SANDCRAB_BENCH_CRABAGENT=<crabagent> cargo test -p sandcrab-bench -- --ignored measures_a_real_crabagent`.
+`SANDCRAB_BENCH_AGENT=<binary> cargo test -p sandcrab-bench -- --ignored measures_a_real_agent`.

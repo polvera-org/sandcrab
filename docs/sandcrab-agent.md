@@ -1,0 +1,1521 @@
+# sandcrab-agent
+
+`sandcrab-agent` is a minimal coding agent: a model (Claude through the Anthropic Messages API, or
+any model behind an OpenAI-compatible Chat Completions server, see
+[Model providers](#model-providers)) whose only tools are Sandcrab's 16 tools, running inside one ephemeral sandbox per session, on persistent
+workspaces that survive across sessions. It is the V1 test harness. It drives the SDK the
+way a real agent product would. Crate: [`crates/sandcrab-agent`](../crates/sandcrab-agent/README.md).
+
+### Names before 0.4.0
+
+The agent was called `crabagent` before 0.4.0. During 0.4.x the old names keep working:
+
+- **Binary.** `crabagent` is a second binary of the same program (cargo builds both; a release
+  archive holds a `crabagent` link and `install.sh` links both names). `--version` and `--help`
+  follow the name it was started by: `crabagent --version` prints `crabagent <version>`. The
+  static musl release ships under both archive names, `sandcrab-agent-<version>-<arch>-unknown-linux-musl.tar.gz`
+  and `crabagent-<version>-<arch>-unknown-linux-musl.tar.gz`, the same binary in each.
+- **Variables.** Every `SANDCRAB_AGENT_X` is also read as `CRABAGENT_X`, from the environment and
+  from a `.env` file, flags included. Where both are set, `SANDCRAB_AGENT_X` wins, and the
+  environment beats the file whatever the spelling. The process prints one line on stderr naming
+  the old variables it found and where. The `.env` guard (a file may not send an exported key
+  elsewhere) and the host-sandbox key scrubbing cover both spellings.
+- **What changed on the wire.** ACP `agentInfo.name`, the HTTP `User-Agent`
+  (`sandcrab-agent/<version>`), the MCP `clientInfo.name`, the `originator` header of the
+  `codex` provider, the system prompt's "You are sandcrab-agent", and the prefix of what the
+  agent prints to stderr all say `sandcrab-agent`. The state on disk did not move
+  (`<state root>/agent/`, `<state root>/crabagent_history`).
+
+Backends, compiled in exactly as in the `sandcrab` CLI ([cli.md](cli.md)). The command line uses `--backend`
+(or `SANDCRAB_BACKEND`), else the saved default (`sandcrab-agent config set backend <name>`), else the platform's:
+**libkrun on Apple Silicon macOS, Docker elsewhere**. The choice is printed at start, and a backend that is not
+ready ends the run: there is never a fallback to another one ([Zero-config start](#zero-config-start)).
+`sandcrab-agent acp` has no default: its host names the backend.
+
+| `--backend` | Where | Isolation |
+| --- | --- | --- |
+| `docker` (alias `docker-dev`) | anywhere with Docker | hardened container, **shared host kernel** |
+| `libkrun` (alias `krun`) | macOS Apple Silicon, Linux (KVM) | hardware isolated microVM; host-dir workspaces shared live over virtio-fs |
+| `firecracker` (alias `fc`) | Linux x86_64 + `/dev/kvm` | hardware isolated microVM; workspaces are block drives copied in at spawn and synced back at exit |
+
+A backend that is not compiled into the build (cargo features `docker`, `libkrun`, `firecracker`, all on by
+default; the last two compile to nothing off their targets) is a "not compiled into this build" error. A compiled
+backend whose prerequisites are missing is an error naming them (`sandcrab doctor --backend <name>` lists them).
+`cloud-hypervisor` is not available yet. Before spawning, the session prints one line with the backend's declared
+capabilities, for example:
+
+```text
+warning: backend `docker`: not hardware isolated (shared host kernel), not multi-tenant safe, live host-dir mounts, template disk_mb is not enforced
+backend `libkrun`: hardware isolated (microVM), not multi-tenant safe, live host-dir mounts
+```
+
+The network policy behaves as in the CLI. On libkrun, `--network unrestricted` uses the pinned userspace netstack
+installed by `sandcrab libkrun install` and is refused when it is missing (never TSI; the CLI's deprecated
+`--libkrun-tsi` is not offered).
+
+## Setup
+
+Prerequisites are the same as the [README quickstart](../README.md#quickstart-linux--docker):
+Docker, a static `crabd` (`scripts/build-crabd.sh`) and pinned template images
+(`templates/build.sh`, which pins them on this host). For `--backend libkrun`, also run
+`sandcrab libkrun install` once (signed helper, pinned libkrun, userspace netstack); for `--backend firecracker`,
+see [hosting.md](hosting.md).
+
+```sh
+cargo build --release -p sandcrab-agent      # binaries: target/release/sandcrab-agent (and crabagent)
+```
+
+The API key comes from the environment, a `.env` file, or the keys saved by `/login`
+([Saved settings and `/login`](#saved-settings-and-login)). Without `--env-file`, sandcrab-agent
+uses the first `.env` from the current directory up to the repository root.
+
+```sh
+echo 'ANTHROPIC_API_KEY=sk-ant-...' >> .env
+# Optional: the ssh target printed in port-forward hints
+echo 'SANDCRAB_AGENT_SSH_HOST=user@your-dev-host' >> .env
+```
+
+**Never commit `.env`.** It is in `.gitignore`. Debug output redacts its values. The
+key never enters the sandbox: sandcrab-agent calls the API from the host. `ANTHROPIC_BASE_URL`
+in the environment or `.env` overrides the API endpoint.
+
+## Zero-config start
+
+```sh
+cd ~/code/app
+sandcrab-agent          # the same as `sandcrab-agent .`
+```
+
+With no mount, workspace or resume on the command line, sandcrab-agent mounts the current
+directory read-write at `/work/<directory name>` and works there, with no other mount.
+`sandcrab-agent <dir>` does the same for another directory (like a first `--rw <dir>`, and it can
+be combined with other mount flags).
+
+The backend is the platform's default unless `--backend` or a saved default says otherwise,
+and the first line says which and why:
+
+```text
+sandcrab-agent: backend docker (the default on this platform; --backend or `sandcrab-agent config set backend` changes it)
+```
+
+Before the session starts the backend is checked: the microVM backends verify their helper,
+libraries and `crabd` as they are built, and Docker must answer. A backend that is not ready
+ends the run with exit code 1 and the reason, for example:
+
+```text
+error: backend libkrun (saved default; `sandcrab-agent config unset backend` drops it) is not ready: ...
+sandcrab-agent never falls back to another backend: fix it (`sandcrab doctor --backend libkrun` lists what it needs) or choose another with --backend <docker, firecracker, libkrun>
+```
+
+Provider, model and key come from the saved settings when no flag or variable sets them
+([Precedence](#precedence)). On a terminal, with no key anywhere, sandcrab-agent offers
+`/login` before the session starts; without a terminal (`-p`, a pipe) the error says to save
+a key with `/login` or to set the variable.
+
+## Saved settings and `/login`
+
+The command line keeps two files under the state root (`$SANDCRAB_HOME`, else `~/.sandcrab`):
+
+| File | Holds | Written by |
+| --- | --- | --- |
+| `agent/settings.json` | default backend, default provider, default model of each provider | `sandcrab-agent config set`, `/login` (the provider), `/model` |
+| `agent/credentials.json` | saved API keys, by provider | `/login`, `/logout` |
+
+Both are written whole (a temporary file, then a rename) with mode 0600 in a 0700
+directory. A `credentials.json` that another user can read is refused, like an `ssh` key:
+the run goes on without saved settings and says `chmod 600 <file>`. Keys are never printed.
+An OS keychain is a later step.
+
+REPL commands:
+
+- `/login [provider]` lists `anthropic`, `openai`, `opencode` and `openrouter` (marking those
+  with a saved key), takes a pasted key without echoing it, and checks it with one request
+  that spends no tokens: the model list (`GET /v1/models` on Anthropic, `GET <base>/models`
+  on OpenAI and OpenCode) or, on OpenRouter, `GET <base>/key` (its model list is public and
+  proves nothing). Only a key the provider accepted is saved; a refused key, or one that
+  could not be checked (network, server error), is not. The provider becomes the saved
+  default. For the provider of the running session, the session uses the new key from the
+  next request on; another provider is used from the next start, since a conversation cannot
+  move between providers.
+- `/model [text]` lists the provider's models (those containing `text`), numbered, and takes
+  a number or an id from the list. The session uses it from the next request on, and it is
+  saved as that provider's default model. `/model <exact id>` takes it at once.
+- `/logout [provider]` removes a saved key (and the default provider, when it was that one).
+  A running session keeps the key it holds until it ends.
+
+`sandcrab-agent config` prints the saved defaults and the providers with a saved key;
+`sandcrab-agent config set backend|provider <value>` and `sandcrab-agent config unset backend|provider`
+change them. Models are saved by `/model`, keys by `/login`.
+
+Only pasted keys. None of these providers offers a sign-in that a third-party client may use
+here, and reusing the Codex CLI's stored ChatGPT sign-in is not allowed by OpenAI's terms
+([agent-providers.md](design/agent-providers.md), part C), so `codex` is not in the list and
+cannot be a saved default. `openai-compatible` has no address of its own and is not in the
+list either.
+
+`sandcrab-agent acp` does not read these files: it takes everything from its host's environment.
+
+## Model providers
+
+sandcrab-agent speaks three wire APIs, each through its own small client behind one boundary
+(`LlmClient`); no provider framework is involved. The engine and its history are the same
+on all of them.
+
+| `--provider` | Wire API | Base URL | Key variable | Default model |
+| --- | --- | --- | --- | --- |
+| `anthropic` | Anthropic Messages | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` | `claude-sonnet-5-5` |
+| `openai-compatible` | OpenAI Chat Completions, or Responses with `--wire-api responses` | none: `--base-url` is required | `OPENAI_API_KEY`, optional (a local server may need none) | none: `--model` is required |
+| `opencode` | OpenAI Chat Completions (preset; built from OpenCode Console's docs, not verified) | `https://opencode.ai/inference/openai/v1` | `OPENCODE_API_KEY` | none: `--model` is required |
+| `openrouter` | OpenAI Chat Completions (preset) | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | none: `--model` is required |
+| `openai` | OpenAI Responses | `https://api.openai.com/v1` | `OPENAI_API_KEY` | none: `--model` is required |
+| `codex` | OpenAI Responses | `https://chatgpt.com/backend-api/codex` | none: the ChatGPT sign-in stored by `codex login`. Refused without `--allow-codex-token-reuse`, see [below](#the-codex-provider-not-allowed-by-openais-terms) | none: `--model` is required |
+
+```sh
+# OpenRouter: one key, many vendors' models (both models checked live with the gateway probe)
+OPENROUTER_API_KEY=... sandcrab-agent --provider openrouter --model openai/gpt-5.4-nano -w demo --backend docker
+OPENROUTER_API_KEY=... sandcrab-agent --provider openrouter --model anthropic/claude-haiku-5.5 -w demo --backend docker
+
+# The OpenAI API (Responses; not verified live)
+OPENAI_API_KEY=... sandcrab-agent --provider openai --model gpt-5.4-mini -w demo --backend docker
+
+# Any OpenAI-compatible server
+sandcrab-agent --provider openai-compatible --base-url http://127.0.0.1:11434/v1 --model <id> \
+  -w demo --backend docker
+sandcrab-agent --provider openai-compatible --base-url https://llm.example/v1 --api-key-env MY_LLM_KEY \
+  --model <id> -w demo --backend docker
+
+# Any server that speaks the Responses API
+sandcrab-agent --provider openai-compatible --wire-api responses --base-url https://llm.example/v1 \
+  --model <id> -w demo --backend docker
+```
+
+For OpenAI-compatible providers the base URL ends with the version segment (`.../v1`);
+sandcrab-agent appends `/chat/completions`, or `/responses` on the Responses API. `openai` used
+to be accepted as another spelling of `openai-compatible`; it is now the OpenAI API itself.
+
+### Precedence
+
+Each setting is settled on its own, in this order:
+
+| Setting | 1. Flag | 2. Variable | 3. Saved (command line only) | 4. Otherwise |
+| --- | --- | --- | --- | --- |
+| Provider | `--provider` | `SANDCRAB_AGENT_PROVIDER`, else the one of `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` that is set. More than one set: an error that asks for `--provider`. `openai` and `codex` are never chosen this way: `OPENAI_API_KEY` is set on many machines for other tools | The saved default provider, else the provider of the only saved key (more than one saved and no default: an error that asks for `--provider`) | An error |
+| Wire API | `--wire-api chat\|responses` | `SANDCRAB_AGENT_WIRE_API` | | The provider's. Only `openai-compatible` has a choice; naming another API for any other provider is an error |
+| Base URL | `--base-url` | `SANDCRAB_AGENT_BASE_URL` (then `ANTHROPIC_BASE_URL`, for `anthropic` only) | | The provider's |
+| Key | `--api-key-env <VAR>` names the variable | `SANDCRAB_AGENT_API_KEY_ENV` names it; else the provider's own variable | The key `/login` saved for the provider; never when a key variable is named | An error (`openai-compatible`: no key) |
+| Model | `--model` | `SANDCRAB_AGENT_MODEL` | The provider's model saved by `/model` | `claude-sonnet-5-5` for `anthropic`; required for every other provider |
+
+Variables are read from the process environment, then from the `.env` file; an empty value
+counts as unset. A base URL without a provider is an error: the URL does not say which API
+it speaks. There is never a silent switch: when the provider follows from a key (other than
+plain Anthropic, the behaviour before providers existed) or is not `anthropic`, the session
+starts with a line on stderr such as
+
+```text
+sandcrab-agent: provider openrouter (chosen because only $OPENROUTER_API_KEY is set): https://openrouter.ai/api/v1, model openai/gpt-5.4-nano, key from $OPENROUTER_API_KEY
+```
+
+The key itself is never printed: it is held in a type whose `Debug` output is
+`<redacted>`, sent only in the `Authorization: Bearer` header, and replaced by `<redacted>`
+in any error text a server echoes it into. It does not appear in session journals or events.
+
+**A `.env` file cannot send an exported or saved key somewhere else.** The file is found by walking
+up from the current directory, so it can be a file someone else wrote (a cloned
+repository). When the key's value comes from the process environment, the base URL
+(`SANDCRAB_AGENT_BASE_URL`, `ANTHROPIC_BASE_URL`) and the name of the key variable
+(`SANDCRAB_AGENT_API_KEY_ENV`) must come from a flag, the environment or the provider's default:
+a `.env` that sets one of them ends the run with `a .env file may not decide where an
+exported key is sent`, before any request. The same holds for a key saved by `/login`
+(`a .env file may not decide where a saved key is sent`). A file that holds the key itself
+may say where it goes. Whenever the base URL is not the provider's own, the start-up line above is
+printed, also for `anthropic`.
+
+A base URL with user info (`https://user:password@host/`) is refused, and the message does
+not repeat it.
+
+**Redirects and proxies.** No model client follows a redirect: a 3xx answer is an error. (A
+followed redirect would carry the conversation, and for Anthropic the `x-api-key` header, to
+whatever host the answer names.) The model clients use the proxy named in the environment:
+`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and their lower-case forms, with `NO_PROXY`
+honoured, `http://` proxies only (no SOCKS; on macOS the system proxy settings are not
+read). A host that lets this process out only through a proxy sets those variables. The MCP
+client never uses a proxy ([MCP servers](#mcp-servers)).
+
+A session records its provider and base URL (never the key) next to its model. A resume
+(`--resume`, `--continue`) must run on the same provider: a history written through one
+wire API is not valid on another, so a different provider is refused with the flag to use,
+and a different base URL is a warning. Sessions stored before this was recorded count as
+`anthropic`.
+
+### What the OpenAI-compatible path translates
+
+The history stays in the Anthropic shape; the client translates at its boundary.
+
+| Engine (Anthropic shape) | Chat Completions |
+| --- | --- |
+| System prompt | First message, `role: "system"` |
+| Tool `{name, description, input_schema}` | `{type: "function", function: {name, description, parameters}}` |
+| User text | `role: "user"` |
+| `image` block | `image_url` part (`data:` URL) |
+| `tool_result` block | `role: "tool"` message with `tool_call_id`, text only. Images of a tool result follow in a `user` message |
+| Assistant `text` blocks | `content` |
+| Assistant `tool_use` blocks | `tool_calls[]`, `arguments` as a JSON string |
+| `delta.content` | `text` block |
+| `delta.tool_calls[]` pieces, by `index` | One `tool_use` block per call, arguments parsed when the message finishes. Arguments that are not a JSON object are answered with an error and the tool is not run |
+| `delta.reasoning_content` or `delta.reasoning` | `thinking` block for display, without a signature; the field name is recorded in the block |
+| `delta.reasoning_details[]` pieces | Merged by `index` and `type` into the block's `reasoning_details` (text grows, a signature is kept), stored opaque |
+| `finish_reason` `stop` / `tool_calls` / `length` / `content_filter` | `end_turn` / `tool_use` / `max_tokens` / `refusal` |
+| `usage.prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens` and `cache_write_tokens` (also `prompt_cache_hit_tokens`) | Uncached input, output, cache-read and cache-write tokens |
+| `usage.cost` (US dollars) | The cost shown, in place of the price table |
+| `--effort` | `reasoning_effort` (`xhigh` and `max` become `high`) |
+| `--max-tokens` | `max_tokens`, only when given |
+
+### What degrades on the OpenAI-compatible path
+
+- **Prompt-cache control.** By default no `cache_control` breakpoints are sent, so caching
+  is whatever the server does on its own (an OpenAI-family model on OpenRouter cached a
+  repeated prefix by itself). `--cache-control` (`SANDCRAB_AGENT_CACHE_CONTROL=1`) sends the same
+  two breakpoints as the Anthropic client (system prompt, end of the history) as content
+  parts. It is **on by default for `openrouter` with an `anthropic/` model**, where the
+  server accepts them (seen live: 12614 tokens written, then read); `--cache-control=false`
+  turns it off. A server that rejects them answers with an error that names the field.
+- **Thinking round-trip.** Reasoning is shown and stored, without Anthropic signatures. It
+  is not sent back by default, because servers disagree on whether they want it.
+  `--echo-reasoning` (`SANDCRAB_AGENT_ECHO_REASONING=1`) sends it back: the stored
+  `reasoning_details` unchanged and in order when the server sent them, else the text in the
+  field it arrived in. It is **on by default for `openrouter`**, whose documentation asks for
+  reasoning to be passed back unmodified for tool-calling continuity;
+  `--echo-reasoning=false` turns it off. The engine still strips thinking blocks after it
+  edits an earlier message (image elision), as on Anthropic.
+- **No adaptive thinking configuration, no beta headers, no server-side refusal fallback**
+  (`--no-fallback` has no effect). A `content_filter` finish is reported as a refusal.
+- **Tool calls start when the message is finished,** not block by block: this API does not
+  mark the end of one call.
+- **Tool-result images** arrive as a separate user message; a model without vision rejects
+  them, and the engine then retries once without images, as it does on Anthropic.
+- **Cost.** When the server reports what a response cost (`usage.cost`, as OpenRouter does),
+  that is what the summary and `/cost` show. Otherwise the estimate uses Anthropic list
+  prices by model id, and models without a known price show tokens only.
+- A session history is not portable between providers; a resume on another one is refused.
+
+### Errors
+
+| Answer | Reported as | Retried |
+| --- | --- | --- |
+| 401 / 403 | `authentication_error` / `permission_error`, naming the variable the key came from | no |
+| 402, or a credit, quota, billing or budget message on 400 / 403 / 429 | `insufficient_credits`: add credits or raise the budget | no |
+| 404 or 400 about the model (OpenRouter: HTTP 400, `... is not a valid model ID`) | `model_not_available`, naming the model and the base URL | no |
+| Other 404 | `not_found_error`: check `--base-url` | no |
+| 429 | `rate_limit_error`; `Retry-After` is honoured | yes |
+| 400 / 422 | `invalid_request_error`; when the server names a field sandcrab-agent sent (`reasoning_effort`, `cache_control`, `reasoning_details`, `max_tokens`, ...), the message names it and the flag that drops it | no |
+| 408, 409, 5xx, a cut stream, an in-stream overload | as on Anthropic | yes, with backoff |
+
+### What the Responses path translates
+
+`--provider openai`, `--provider codex` and `--wire-api responses`. Requests are stateless
+(`store: false`): the whole history is sent each time, as on the other paths.
+
+| Engine (Anthropic shape) | Responses API |
+| --- | --- |
+| System prompt | `instructions` (`codex`: the first `input` message, `role: "developer"`) |
+| Tool `{name, description, input_schema}` | `{type: "function", name, description, parameters}`, with `tool_choice: "auto"` and `parallel_tool_calls: true` |
+| User text, `image` block | `message` item, `role: "user"`, parts `input_text`, `input_image` (`data:` URL) |
+| `tool_result` block | `function_call_output` item with `call_id`; `output` is the text, or an array of `input_text` / `input_image` parts when the result holds images |
+| Assistant `text` blocks | `message` item, `role: "assistant"`, `output_text` parts |
+| Assistant `tool_use` block | `function_call` item: `call_id`, `name`, `arguments` as a JSON string |
+| Assistant `thinking` block that holds a stored reasoning item | That `reasoning` item as it arrived, without `id` and `status`. Only with `encrypted_content`, only when echo is on, and not when nothing follows it in the turn |
+| `response.created` | Response id and model |
+| `response.output_item.added` (`reasoning`, `message`, `function_call`) | `thinking`, `text`, `tool_use` block, one per `output_index` |
+| `response.output_text.delta`, `response.refusal.delta` | Text of the `text` block |
+| `response.reasoning_summary_text.delta` | Text of the `thinking` block (parts separated by a blank line) |
+| `response.function_call_arguments.delta` / `.done`, `response.output_item.done` | The `tool_use` block, finished when its item is: arguments parsed then. Arguments that are not a JSON object are answered with an error and the tool is not run |
+| `response.output_item.done` of a reasoning item | The whole item, stored opaque in the `thinking` block under `responses_item` |
+| `response.completed` | `tool_use` when a function was called, else `end_turn`; `refusal` after a refusal part |
+| `response.incomplete`, reason `max_output_tokens` / `content_filter` | `max_tokens` / `refusal` |
+| `response.failed`, `error` | An in-stream error: rate limit, overload and server errors are retried |
+| `usage.input_tokens`, `output_tokens`, `input_tokens_details.cached_tokens` and `cache_write_tokens` | Uncached input (input minus cached), output, cache-read and cache-write tokens |
+| `--effort` | `reasoning.effort`, unchanged |
+| `--max-tokens` | `max_output_tokens`, only when given; never for `codex` |
+| Always | `store: false`, `stream: true`; `reasoning.summary: "auto"` unless `SANDCRAB_AGENT_REASONING_SUMMARY=0`; `include: ["reasoning.encrypted_content"]` unless `--echo-reasoning=false`; `prompt_cache_key` (one id per session) on `openai` and `codex` |
+
+What differs from the Chat Completions path:
+
+- **Reasoning round-trips by default.** The encrypted reasoning items are stored in the
+  history and sent back, so the model keeps its reasoning between the tool calls of a task.
+  `--echo-reasoning=false` (`SANDCRAB_AGENT_ECHO_REASONING=0`) asks for none and sends none.
+- **Tool calls start as each one finishes,** as on Anthropic.
+- **Tool-result images stay in the tool result.**
+- **No cache breakpoints** (`--cache-control` has no effect): caching is automatic, helped
+  by `prompt_cache_key`.
+- No adaptive thinking configuration, no beta headers, no server-side refusal fallback, and
+  cost is shown only for models with a known price, as on the Chat Completions path.
+- The 400 / 422 advice names this path's fields (`reasoning.effort`, `reasoning.summary`,
+  `encrypted_content`, `max_output_tokens`, `prompt_cache_key`, `input_image`).
+
+**Nothing on this path is verified live.** It is built from OpenAI's documentation (read
+2026-12-03) and tested on hand-written fixtures in
+`tests/fixtures/openai-responses/synthetic/`, replayed through the client over a loopback
+HTTP server: a tool-calling turn, parallel calls, reasoning items echoed on the next
+request, usage, error mapping. The design note
+[`docs/design/agent-providers.md`](design/agent-providers.md#what-a-live-check-must-cover)
+lists what a live check must cover; the probe sends the same request shapes:
+
+```sh
+OPENAI_API_KEY=... crates/sandcrab-agent/scripts/responses-probe.sh openai <cheap model>
+```
+
+### The `codex` provider: not allowed by OpenAI's terms
+
+`--provider codex` reuses the ChatGPT sign-in that the official `codex login` stored in
+`$CODEX_HOME/auth.json` (default `~/.codex/auth.json`), on the ChatGPT-backed Responses
+endpoint. sandcrab-agent has no sign-in of its own.
+
+**On our reading of OpenAI's published terms (2026-12-03) this is prohibited,** and the
+account holder risks rate limits, suspension or loss of the ChatGPT account. The quotes and
+the reasoning are in [`docs/design/agent-providers.md`](design/agent-providers.md#c-what-openais-terms-say-about-reusing-that-sign-in).
+It is therefore refused unless you pass `--allow-codex-token-reuse` (a flag only: no
+variable turns it on). Use `--provider openai` with an API key instead where you can.
+
+With the flag:
+
+- The file is read again for every request and never copied. A file readable by group or
+  others is refused. A sign-in kept in the OS keyring is not read.
+- An access token within five minutes of its expiry is refreshed before the request, and
+  once more after a 401, at `auth.openai.com` as the Codex CLI does. The new tokens are
+  written back the way Codex writes them (lock file, private temporary file, rename), unless
+  another process refreshed the file first, in which case its tokens are used.
+- When the refresh token is dead the error says to run `codex login`.
+- Tokens are never printed, logged, put in an error or event, or written to the session
+  journal. The session start line names the file, not its content.
+- Not verified live, like the rest of the Responses path.
+
+### What is verified
+
+The Chat Completions client was checked against OpenRouter on 2026-12-03 with the probe script, on
+`openai/gpt-5.4-nano`, `anthropic/claude-haiku-5.5` and `deepseek/deepseek-v4.1-flash`. The
+responses are kept, sanitized, in `tests/fixtures/openai-compatible/openrouter/`, and the
+tests replay them through the client over a loopback HTTP server. Two hand-written fixtures
+remain in `tests/fixtures/openai-compatible/synthetic/` for what no recording covers
+(interleaved argument pieces, `reasoning_content`). OpenCode Console is built from its
+documentation only.
+
+| | OpenRouter | OpenCode Console |
+| --- | --- | --- |
+| Base URL, `Authorization: Bearer` | verified live | from the docs (read 2026-12-03) |
+| Streamed tool call: argument pieces assemble to valid JSON, `finish_reason` `tool_calls` / `stop` / `length`, `[DONE]` | verified live, three models | not verified |
+| Follow-up request with the `tool` result, through to a text answer | verified live with the probe's request, which has the same shape as the client's; replayed through the client | not verified |
+| Two parallel tool calls in one message | verified live, three models | not verified |
+| Usage in the stream: `prompt_tokens`, `completion_tokens`, `cached_tokens`, `cache_write_tokens`, `cost` | verified live | not verified |
+| Automatic caching (OpenAI family): 6912 of 7021 prompt tokens read on the repeat | verified live | not verified |
+| `cache_control` parts on the system prompt (Claude): 12614 tokens written, then read | verified live | not verified |
+| `cache_control` on the last `tool` / `user` message (the second breakpoint) | not verified | not verified |
+| Reasoning arrives as `delta.reasoning` with `delta.reasoning_details` (Claude, DeepSeek) | verified live | not verified (field name unknown) |
+| Two-step tool loop with `reasoning_details` echoed back | not verified live: built from OpenRouter's documentation, tested on replayed recordings | not verified |
+| Unknown model: HTTP 400, `{"error":{"message":"... is not a valid model ID","code":400}}` | verified live | not verified |
+| Wrong key | the probe's fake key was answered 401 `Missing Authentication header`; a well-formed wrong key is not verified | not verified |
+| Rate-limit and no-credit answers | not verified: mapped from the documented shapes | not verified |
+| `x-opencode-session` header (sent by the `opencode` preset only, one id per session) | not sent | from the docs; the id format is a guess |
+| A real `sandcrab-agent` run end to end on this path | not verified | not verified |
+
+To verify more, or another server, run the probe with a key in the environment. It sends
+the same request shapes, prints a summary and writes sanitized responses:
+
+```sh
+OPENROUTER_API_KEY=... crates/sandcrab-agent/scripts/gateway-probe.sh openrouter <cheap model>
+PROBE_API_KEY=...      crates/sandcrab-agent/scripts/gateway-probe.sh https://llm.example/v1 <cheap model>
+```
+
+## Usage
+
+```sh
+# Interactive REPL on a persistent workspace
+sandcrab-agent -w myproj --backend docker
+
+# One-shot task (exit 0 = done, 1 = not done, 130 = Ctrl-C)
+sandcrab-agent -w myproj --backend docker -p "add a footer with a GitHub link"
+echo "run the tests and fix failures" | sandcrab-agent -w myproj --backend docker -p -
+
+# The live-check run: Vite site, read-only kit from the repo, a published dev port
+sandcrab-agent --workspace landing --template ts-dev \
+  --mount-host docs/site:/kit:ro --network unrestricted --port 5173 \
+  --backend docker
+
+# Hardware-isolated microVM on a Mac (or Linux): work on a host directory, live over virtio-fs
+sandcrab-agent --template base --mount-host ~/code/myrepo:/workspace:rw --network disabled \
+  --backend libkrun
+
+# Several host directories: read-write ones to work in, read-only ones to read from.
+# They land at /work/app, /work/lib and /work/design-system; /work/app is the working directory.
+sandcrab-agent --backend libkrun --rw ~/code/app --rw ~/code/lib --ro ~/code/design-system
+
+# Pick up the last session of these mounts in a new sandbox (see "Sessions and resume")
+sandcrab-agent --backend libkrun --rw ~/code/app --rw ~/code/lib --ro ~/code/design-system --continue
+```
+
+`SANDCRAB_BACKEND=<backend>` can replace the flag.
+
+### REPL vs `-p`
+
+| | REPL (no `-p`) | One-shot (`-p <task>` or `-p -` for stdin) |
+| --- | --- | --- |
+| Sandbox | Lives until `/exit` or Ctrl-D (no TTL: an idle session keeps it) | Destroyed when the task ends, unless `--keep-alive` |
+| Published ports | Reachable for the whole session | Reachable only while the task runs (the banner says so, and the model is told not to present the URL as live) |
+| Exit code | 0 | 0 done, 1 not done (a limit of the prompt, a loop, refusal, API error, full context, lost sandbox), 130 Ctrl-C |
+
+REPL commands: `/exit` (or Ctrl-D) quits, destroys the sandbox and keeps the workspace;
+`/reset` forgets the conversation and keeps the sandbox; `/compact` replaces the older part
+of the conversation by a summary (see [Context window and compaction](#context-window-and-compaction));
+`/ports` lists published ports; `/cost` shows token usage, estimated cost and how full the
+context window is; `/login`, `/logout` and `/model` save a key, remove one and pick the model
+([Saved settings and `/login`](#saved-settings-and-login)); `/help`. Ctrl-C interrupts the current turn
+(model call or running tools). REPL history is saved at `<state root>/crabagent_history`.
+Quitting does not lose the conversation: `--continue` or `--resume <id>` picks it up again.
+
+### `--keep-alive SECS`
+
+Only with `-p`. After the task finishes, the sandbox and its published ports stay up for
+`SECS` seconds so a preview URL is reachable. Ctrl-C ends the hold early. The model is
+told the sandbox stays up and to leave its server running. Default `0` (destroy at once).
+The hold is skipped when the run was interrupted or the sandbox was lost.
+
+```sh
+sandcrab-agent -w landing --port 5173 --network unrestricted --backend docker \
+  -p "start the dev server on 5173" --keep-alive 600
+```
+
+## Flags
+
+| Flag | Default | |
+| --- | --- | --- |
+| `[DIR]` (positional) | the current directory, when no mount, workspace or resume is given | A host directory mounted read-write as the working directory, like a first `--rw` (`<dir>[:<path>]`). See [Zero-config start](#zero-config-start) |
+| `-w, --workspace <name>` | none | Persistent workspace, created if missing, mounted read-write at `--cwd` (default `/workspace`) |
+| `-t, --template <name>` | `ts-dev`; on a resume, the session's | Sandbox template |
+| `-m, --mount <ws>:<path>[:rw\|ro]` | none | Mount an existing workspace (default `rw`). Repeatable |
+| `--mount-host <dir>:<path>[:ro\|rw]` | `ro` | Register a host directory as a workspace and mount it. Repeatable |
+| `--rw <dir>[:<path>]` | guest path `/work/<dir name>` | Mount a host directory read-write. Repeatable |
+| `--ro <dir>[:<path>]` | guest path `/work/<dir name>` | Mount a host directory read-only. Repeatable |
+| `--cwd <path>` | `/workspace` with `-w`, else the first rw mount, else the first mount, else the template workdir | Working directory in the sandbox |
+| `--network disabled\|unrestricted` | template's (`disabled` for all four) | Network policy |
+| `--port <n>` | none | Publish a guest port on host `127.0.0.1:<random>`. Repeatable |
+| `-e, --env KEY=VALUE` | none | Sandbox environment variable. Repeatable |
+| `--backend docker\|libkrun\|firecracker` | the saved default, else libkrun on Apple Silicon macOS, Docker elsewhere | Only backends compiled into the build parse. Also `SANDCRAB_BACKEND`. Printed at start; one that is not ready ends the run, never a fallback |
+| `--allow-insecure` | off | **Deprecated no-op**, hidden from `--help`: prints a warning, no other effect. Same for `SANDCRAB_ALLOW_INSECURE` |
+| `--state-dir <dir>` | `$SANDCRAB_HOME`, else `~/.sandcrab` | State root |
+| `--templates-dir <dir>` | `./templates`, then `<state root>/templates` | Repeatable, first wins |
+| `--crabd <path>` | `$SANDCRAB_CRABD`, else the `crabd` next to the `sandcrab-agent` binary (links resolved, so an installed release finds its own), else `<target dir>/<arch>-unknown-linux-musl/release/crabd` (target dir: `$CARGO_TARGET_DIR`, else `target/`) | Static `crabd` |
+| `--provider anthropic\|openai-compatible\|opencode\|openrouter\|openai\|codex` | the one of the first, third and fourth whose key is set, else the saved default | See [Model providers](#model-providers). Also `SANDCRAB_AGENT_PROVIDER` |
+| `--wire-api chat\|responses` | `chat` | `openai-compatible` only: the API the server is spoken to in. Also `SANDCRAB_AGENT_WIRE_API` |
+| `--allow-codex-token-reuse` | off | Allows `--provider codex`, which [OpenAI's terms do not allow](#the-codex-provider-not-allowed-by-openais-terms). No variable |
+| `--base-url <url>` | the provider's | Needs a provider. Also `SANDCRAB_AGENT_BASE_URL` |
+| `--api-key-env <VAR>` | the provider's | Name of the variable that holds the key. Also `SANDCRAB_AGENT_API_KEY_ENV` |
+| `--model <id>` | the model saved by `/model`, else `claude-sonnet-5-5` on `anthropic`; required otherwise | Also `SANDCRAB_AGENT_MODEL` |
+| `--effort low\|medium\|high\|xhigh\|max` | model default | `output_config.effort`; `reasoning_effort` on Chat Completions; `reasoning.effort` on Responses. Also `SANDCRAB_AGENT_EFFORT` |
+| `--max-tokens <n>` | `64000` on `anthropic`; not sent otherwise | Per model response. Never sent on `codex` |
+| `--echo-reasoning[=true\|false]` | on for `openrouter` and on the Responses API, off otherwise | OpenAI paths: send reasoning back. Also `SANDCRAB_AGENT_ECHO_REASONING` |
+| `--cache-control[=true\|false]` | on for `openrouter` with an `anthropic/` model, off otherwise | OpenAI-compatible providers: send `cache_control` breakpoints. Also `SANDCRAB_AGENT_CACHE_CONTROL` |
+| `--max-turns <n>` | `100` | Model calls per user turn. Also `SANDCRAB_AGENT_MAX_TURNS` |
+| `--max-retries <n>` | `20` | Retries of model requests per user turn, summed over its requests; `0`: no cap. Also `SANDCRAB_AGENT_MAX_RETRIES` |
+| `--max-wall-secs <s>` | no cap | Seconds one user turn may run. Also `SANDCRAB_AGENT_MAX_WALL_SECS` |
+| `--max-turn-tokens <n>` | no cap | Tokens one user turn may use (prompt tokens of every request plus output). Also `SANDCRAB_AGENT_MAX_TURN_TOKENS` |
+| `--max-turn-cost <usd>` | no cap | US dollars one user turn may cost, where the cost is known. Also `SANDCRAB_AGENT_MAX_TURN_COST` |
+| `--loop-limit <n>` | `8` | Stop a turn when the same tool calls returned the same results this many rounds in a row; `0`: never. Also `SANDCRAB_AGENT_LOOP_LIMIT` |
+| `--context-window <tokens>` | per model family, else `128000` | The model's context window. Also `SANDCRAB_AGENT_CONTEXT_WINDOW` |
+| `--compact-at <percent>` | `80` | Compact when the conversation takes this share of the window after the reserve; `0`: never automatically. Also `SANDCRAB_AGENT_COMPACT_AT` |
+| `--context-reserve <tokens>` | `20000` | Part of the window kept free for the answer. Also `SANDCRAB_AGENT_CONTEXT_RESERVE` |
+| `--max-result-bytes <n>` | `98304` | The most bytes one tool result may put into the conversation. Also `SANDCRAB_AGENT_MAX_RESULT_BYTES` |
+| `--no-fallback` | off | Do not send the server-side refusal fallback (`anthropic` only) |
+| `--resume <id>` | none | Continue the stored session `<id>` in a new sandbox with its mounts |
+| `--continue` | off | Continue the most recent session with the mounts given, or, with none given, the one started from the current directory |
+| `--override-mounts` | off | With `--resume` / `--continue`: accept mounts that differ from the stored ones |
+| `-p, --prompt <task>` | REPL | One task; `-` reads it from stdin |
+| `--keep-alive <secs>` | `0` | Requires `-p`; see above |
+| `--env-file <path>` | first `.env` from cwd up to the repo root | Where the API key and the `SANDCRAB_AGENT_*` variables are read |
+| `--timings` | off | Print timing marks: start-up, sandbox spawn, and per turn the time to first token, each tool round trip and the harness overhead of every step |
+| `-v` / `-vv` | off | Debug logs to stderr |
+
+`sandcrab-agent sessions` lists the stored sessions (it takes `--state-dir`). `sandcrab-agent config`
+shows and changes the saved defaults ([Saved settings and `/login`](#saved-settings-and-login)).
+
+## Mounts
+
+- No mount, workspace or resume at all: the current directory is mounted read-write at
+  `/work/<directory name>` and is the working directory (`sandcrab-agent` is `sandcrab-agent .`).
+- `-w <name>` mounts the workspace read-write at `/workspace` (or `--cwd`).
+- `--mount-host dir:/path[:ro|rw]` registers `dir` as a host-dir workspace named
+  `host-<basename>` (suffix `-2`, `-3`... on name clashes) and mounts it, **read-only by
+  default**. Running it again for the same canonical directory reuses the registration.
+  Sandcrab never deletes a registered host directory.
+- `--rw dir[:/path]` and `--ro dir[:/path]` are the short form of `--mount-host`: the mode
+  comes from the flag and the guest path defaults to `/work/<directory name>`. With
+  several of them, `--rw` mounts come before `--ro` mounts, each in command-line order;
+  the first read-write mount of the session is the working directory unless `--cwd` (or
+  `-w`) says otherwise; with no read-write mount, the first mount is. A directory that does not exist, and two host mounts that would
+  land on the same guest path (two directories with the same name), are errors before
+  anything starts; give one of them its own path, e.g. `--ro ~/other/app:/work/app-2`.
+- Two mounts of any kind on one guest path are refused before the sandbox is spawned.
+- **Overlap is refused.** A `--mount-host` directory that is inside another workspace's
+  directory, or that contains one, is an error (nested workspaces are unsafe). The message
+  says what to do instead: mount the parent workspace with `--mount <ws>:/parent:ro` and
+  use the sub-path, or remove the inner workspace with `sandcrab workspace rm`.
+- Read-only mounts are enforced by the backend (`Read-only file system`), and the system
+  prompt marks them `READ-ONLY`.
+- Between sessions you can change workspace files from the host, for example
+  `sandcrab workspace put landing NOTES.md ./NOTES.md`. The next session sees the file.
+  Host writes are refused while another process holds a read-write lease on the workspace.
+
+## Ports and SSH tunnels
+
+`--port 5173` publishes guest port 5173 on `127.0.0.1:<random host port>`. The banner
+prints the address. Servers must listen on `0.0.0.0` and on that exact port (the system
+prompt tells the model, e.g. `vite --host 0.0.0.0 --port 5173 --strictPort`). The host
+port changes every session.
+
+When you work on a remote host, the banner also prints a tunnel command:
+
+```text
+   port 127.0.0.1:32789 → 5173  (http://127.0.0.1:32789)
+     tunnel: ssh -L 32789:127.0.0.1:32789 user@your-dev-host
+```
+
+The ssh target is `SANDCRAB_AGENT_SSH_HOST` (environment or `.env`), else `$USER@<hostname>`.
+
+## Caches
+
+`$HOME` and everything outside the read-write mounts is reset every session. So that
+`npm i`, `uv sync` or a Playwright browser download survive, sandcrab-agent points the package
+caches into the workspace when the cwd is a read-write workspace mount:
+
+- `XDG_CACHE_HOME=<cwd>/.cache` (pip / uv, Playwright on Linux)
+- `npm_config_cache=<cwd>/.cache/npm`
+
+The redirect applies to **Sandcrab-managed workspaces** (`-w`), not to registered host
+directories (your own repos mounted with `--mount-host ... :rw`), so sandcrab-agent does not
+write cache folders into them. `--env` overrides both variables. Templates that set an
+explicit path in the image keep it (`render` sets `PLAYWRIGHT_BROWSERS_PATH`). The model is
+told to keep `.cache` out of git and out of build output.
+
+Other sandbox facts the system prompt states:
+
+- `/tmp` may be `noexec` (it is on Docker): binaries and shared libraries cannot run
+  from it. Use `$HOME` or the workspace (e.g. `export TMPDIR=$HOME/.tmp`).
+- Core dumps are disabled on Docker (`ulimit -c` is 0), so crashing processes do not
+  leave `core.*` files in the workspace.
+
+## Images
+
+The model can look at images. When `download` (or a `file_read` of a binary image file)
+returns a PNG, JPEG, GIF or WebP (detected by magic bytes), sandcrab-agent sends it to the
+model as an `image` content block inside the `tool_result`, next to a short text note.
+The model never receives base64 as text:
+
+- An image is attached only if it is intact and within the API's limits (5 MiB of base64
+  per image, and a maximum pixel size per side). Otherwise the model gets a text summary.
+- Other text files up to 64 KiB come back as text; any other file is summarised as size,
+  sha256 and MIME type.
+- Only the most recent few images stay in the conversation history. Older ones are
+  replaced with placeholders, which keeps requests small.
+- If the API rejects an image (HTTP 400), sandcrab-agent removes it and retries the request
+  once.
+
+Browsers: only the **`render`** template ships headless Chromium + Playwright
+(`require('playwright')`, `chromium` on PATH). `ts-dev` has no browser. Use `-t render`
+for tasks that need screenshots, or expect a Playwright download into the workspace cache
+on the first run.
+
+## Templates
+
+| Template | Contents | Browser |
+| --- | --- | --- |
+| `base` | Debian 13 trixie-slim + core CLI utilities | no |
+| `python-dev` | Python 3.15 + uv + ruff + pytest + mypy | no |
+| `ts-dev` (default) | Node.js 26 + pnpm + bun + TypeScript + vitest + biome, plus Debian `python3` (no pip/venv) | no |
+| `render` | Node + Playwright with bundled Chromium, ffmpeg, ImageMagick, Typst | **yes** |
+
+## Sessions and resume
+
+Every session is saved to a journal, `<state root>/agent/sessions/<session id>.jsonl`
+(directory `0700`, files `0600`). The banner and the last line of a run print the id.
+
+```sh
+sandcrab-agent sessions                                  # id, last activity, turns, template, directory, mounts
+sandcrab-agent --backend libkrun --continue              # the most recent session started from this directory
+sandcrab-agent --backend libkrun --rw ~/code/app --continue   # ... or the most recent one with these mounts
+sandcrab-agent --backend libkrun --resume 20261202-101500-ab12cd
+```
+
+A resume replays the journal into a **new sandbox with the mounts the session was started
+with**. The conversation continues where it stopped: the model receives the earlier messages
+exactly as they were (thinking blocks with their signatures included), the turn counter and
+the usage totals go on, and `/cost` covers the whole session. With the first prompt the
+model is told that the sandbox is new: processes started earlier and everything outside the
+mounts are gone, the mounted directories are as they were left.
+
+- **What comes from the session**: mounts (`-w`, `--mount`, `--mount-host`, `--rw`, `--ro`),
+  and, unless the command line gives them, `--template`, `--network`, `--cwd` and `--port`.
+  The backend, the model, `--env` values and `ANTHROPIC_API_KEY` always come from the
+  command line and the environment (`--env` values are not stored: they may be secrets).
+- **Mounts that differ are refused.** If the command line gives mounts and they are not the
+  stored ones (another directory, another guest path, `ro` instead of `rw`), the resume
+  stops before anything is spawned and prints both lists. `--override-mounts` says the new
+  mounts are meant; the session then keeps them.
+- **A mount that is gone is an error.** A stored host directory that no longer exists, or a
+  workspace that was removed, stops the resume with a message that names it.
+- `--continue` with mount flags picks the most recent session with exactly those mounts;
+  without them, the most recent session started from the current directory.
+- One process per session: a journal that another `sandcrab-agent` has open is refused.
+- `/reset` forgets the conversation in the journal too (a later resume starts empty).
+
+### What the journal holds
+
+One JSON object per line, each with a wall-clock `ts` (RFC 3339, UTC):
+
+| Record | Written | Contents |
+| --- | --- | --- |
+| `session` | first line | `v` (format version, 2; version 1 journals are still read), `id`, `model`, `system` (the system prompt), `spec`: `dir` (where the command was run), `template`, `backend`, `network`, `cwd`, `ports`, `mounts` (`kind` `primary` / `workspace` / `host`, `workspace` or `host`, `guest`, `read_only`) |
+| `step` | during a turn: after every assistant message and after every round of tool results; after a compaction | `turn`, `step` (the model request it follows; `0` between turns), `model`, `base`, `messages`, `totals`, and for a compaction `compaction` (`reason` `auto` / `manual` / `overflow`, messages and tokens before and after) |
+| `turn` | once per user turn, when it ends | `turn`, `started`, `model`, `base`, `messages` (what the steps have not written, usually none), `outcome`, `in_flight` (a cancelled turn), `usage` (this turn), `totals` (the session, per model), `timings` (the marks of `--timings`, in microseconds) |
+| `reset` | `/reset` | |
+| `spec` | a resume with another spec (`--override-mounts`, another template or directory) | the new `spec` |
+| `end` | the session closes | `turns`, `totals` |
+
+`messages` are the exact API messages. `base` says how many messages of the history before
+the record stay: a plain turn appends (`base` is the previous length), a turn that changed
+earlier messages (old images replaced by placeholders, an image the API rejected, a rejected
+turn rolled back) has a smaller `base` and carries everything after it again. Replaying is
+"keep `base` messages, then append `messages`", record by record.
+
+The journal is written **step by step**. Every assistant message and every round of tool
+results is appended as it completes, in one `write` of what changed; the file of a new
+session appears with its first answer. A process that is killed or crashes in the middle of
+a turn therefore loses nothing that finished: a resume has the prompt, every completed
+round, and the model's last message. Tool calls of that message that have no result (the
+process died while they ran) are answered on resume with an `interrupted` error that says
+their effect is unknown, so the model checks before it repeats them. Nothing is run again.
+
+Durability: a `step` record is in the file at once (which is what survives the death of the
+process) and its `fdatasync` runs on another thread, at most every 250 ms, so the turn loop
+never waits for a disk. The `turn` record that closes a turn is followed by `fdatasync`
+before the turn is reported as finished. A power cut can therefore cost the last steps of a
+running turn, never a finished turn. A record cut short by a crash is dropped when the
+journal is loaded, and removed on the next resume. Measured cost of a step record on the
+build host (debug build, 4 KiB tool result, spinning disks): 0.3 ms at the median and at
+p95, so at most 0.6 ms for a step with a tool round (budget: 1 ms).
+
+A compaction is a `step` record with `base: 0` whose `messages` are the compacted
+conversation. Replaying the journal gives that conversation: a resume never asks a model
+for a summary again.
+
+Journals of format 2 are refused by older builds; this build reads format 1.
+
+Journals contain everything the model saw and wrote, image bytes and file contents included:
+treat them as sensitive and scan before sharing. The older `--transcript` log is gone: the
+journal replaces it (per-request records and response ids are no longer written; the
+messages, usage and timing marks are).
+
+## Context window and compaction
+
+A session never runs into the end of the model's context window by surprise.
+
+**The window.** `--context-window` (or `SANDCRAB_AGENT_CONTEXT_WINDOW`) says how large it is.
+Without it a table by model family is used: `claude-*` 200k tokens, `gpt-5*` 272k,
+`gpt-4.1*` / `o3*` / `o4*` 200k, `gpt-4*` / `deepseek*` / `kimi*` 128k (a vendor prefix such
+as `anthropic/` is ignored); any other model is taken to have 128k. Only the Claude figure
+is checked against a provider's documentation; set the variable where another one is wrong.
+If a provider answers "context too long" below the assumed window, the session uses the
+size of that request as the window from then on.
+
+**The meter.** After every model request the provider's own count (all prompt tokens,
+cached ones included, plus the answer) is the size of the conversation; what is added
+afterwards (tool results, the next prompt) is estimated at 3 bytes per token until the next
+count. `/cost` prints it; ACP reports it in `usage_update`.
+
+**Result caps.** One tool result may put at most 96 KiB (`--max-result-bytes`) into the
+conversation, and the results of one round together at most a quarter of the window. This
+is applied to every tool, MCP tools included (`crabd` already bounds `bash` at 32 KiB per
+stream, `file_read` at 2000 lines and `grep` at 100 matches per file; an MCP result was
+bounded only at 64 KiB of text per call, and a `file_read` of very long lines not at all).
+A larger result keeps its start and its end around a line that says how many bytes were
+left out and to ask for a smaller piece.
+
+**Automatic compaction.** Before a model request, when the conversation takes 80%
+(`--compact-at`) of the window minus the reserve for the answer (`--context-reserve`, 20k
+tokens), the older part is replaced by a summary. With the defaults and a 200k window that
+is at 144k tokens. `--compact-at 0` turns it off. The reserve is a fixed number of tokens
+(at most half the window), so on a small window it dominates: a 40k window compacts at 16k
+(80% of 40k − 20k), a 32k one at 12.8k. For a model with a small window, lower
+`--context-reserve` to what its answers need.
+
+- The model writes the summary, in one extra request: the conversation up to the cut, then
+  a fixed instruction to summarise the task, the decisions, the files touched, the commands
+  and their outcomes, the open todos and the instructions in force. It is sent with the
+  same system prompt and tools, so it is read from the prompt cache. Its text is not shown
+  as an answer; its tokens are counted.
+- **Kept as they are**: the most recent messages, up to a quarter of the threshold (36k
+  tokens with the defaults). The cut never separates a tool call from its result. A single
+  recent round larger than that is summarised with the rest.
+- **Kept word for word by the harness, not by the model**: everything the user wrote, in
+  order (6 KiB per message, 24 KiB in all; beyond that the first message and the most
+  recent ones), carried again through later compactions.
+- **Not touched**: the system prompt, the tool definitions and the project instruction
+  block, which stays the first block of the first message byte for byte. The cached prefix
+  up to there survives; everything after it is new, so the first request after a compaction
+  writes the cache again (once, for a much smaller conversation).
+- The thinking blocks of the kept messages are removed (their preceding history changed).
+- **In the middle of a turn** the work must go on afterwards. The summary has a fixed
+  "Done so far / Remaining / Next step" section, and the conversation ends with a note
+  from the harness (`<harness_note>`, the last block after the last tool result) that says
+  the request is not finished and to continue from "Next step" without reporting progress.
+  A compaction before the first request of a turn, or on `/compact`, carries no such note:
+  the user speaks next.
+- `--timings` shows the time a compaction took as `compaction`, per step and per turn; it
+  is not counted as harness overhead (journal: `timings.steps[].compaction_us`).
+- The CLI prints one line; ACP sends a `usage_update` with `_meta.sandcrab.compaction`.
+
+`/compact` does the same on request, between turns (there is no ACP method for it yet).
+
+**When the provider says the conversation is too long anyway** (the window was assumed too
+large, or the estimate was off): the conversation is compacted and the request is sent
+again, once. That answer is recognised from the provider's error type or code where it has
+one (`context_length_exceeded`), and otherwise from a short list of exact phrases. If
+compacting does not help either, the turn ends with its own outcome (CLI: an error line,
+exit 1; ACP: error `-32603` with `data.kind: "context_limit"`). Nothing is rolled back:
+what the turn did stays in the conversation and in the journal, and the session can be
+used (`/compact`, `/reset`, a smaller request).
+
+## Limits of one prompt
+
+| Limit | Default | When it is reached |
+| --- | --- | --- |
+| Model requests (`--max-turns`) | 100 | outcome `max_turns` |
+| Retries of model requests, summed (`--max-retries`) | 20 | outcome `budget_exceeded`, `retries: ...` |
+| Wall time (`--max-wall-secs`) | none | outcome `budget_exceeded`, `wall_time: ...` |
+| Tokens (`--max-turn-tokens`) | none | outcome `budget_exceeded`, `tokens: ...` |
+| Cost (`--max-turn-cost`) | none | outcome `budget_exceeded`, `cost: ...` |
+| The same tool calls with the same input and the same results, in a row (`--loop-limit`) | 8 rounds | outcome `loop_detected` |
+
+The defaults stop only turns that are not getting anywhere: a provider that keeps failing
+(each request is retried up to five times by its client; the cap bounds the sum) and a
+model that repeats itself. A call that is repeated with a result that changes (a log that
+grows, a poll) is not a loop. Wall time, tokens and cost are checked before each model
+request: a request or a tool call that is running is not cut short. A cost cap needs a
+known cost (reported by the server, or a list price); for a model without one the session
+says once that the cap cannot be enforced. A turn that is stopped keeps what it did, and
+the next prompt has its own budget. For `sandcrab-agent acp` the flags and variables apply to
+every session of the process; a client cannot set them per session.
+
+## Project instruction files
+
+When a session starts, sandcrab-agent reads `AGENTS.md` and `CLAUDE.md` from the root of every
+mounted host directory (`--rw`, `--ro`, `--mount-host`) and gives them to the model with the
+first prompt, each under its path in the sandbox (`/work/app/AGENTS.md`). The start-up output
+lists what was loaded:
+
+```text
+project instructions: /work/app/AGENTS.md (3.1 KiB)
+project instructions: /work/kit/CLAUDE.md (truncated: first 32.0 KiB of 51.4 KiB)
+```
+
+- **A mounted repository can steer the agent.** These files are read on the host and put
+  into the conversation, so whoever can write `AGENTS.md` or `CLAUDE.md` in a directory you
+  mount decides part of what the model is told, including in a read-only mount. The agent
+  also writes to read-write mounts, so a session can leave instructions for the next one.
+  The model is told the files are project content and do not override your requests; that
+  is a request to the model, not a guarantee. What bounds the damage is the sandbox: the
+  mounts, their modes and the network policy. Mount only directories you would run code from.
+- **Size cap.** At most 32 KiB per file and 96 KiB per session. A file that is cut is
+  followed by a note in the conversation saying how much is shown and that the rest can be
+  read with `file_read`; files past the session limit are not loaded and a warning says so.
+- **Only files inside the mount.** A regular file, or a link to another file of the same
+  directory, by its plain name (`CLAUDE.md` linked to `AGENTS.md` is loaded once). Any other
+  link (an absolute target, one with a `/` or `..` in it, a link to a link) is not
+  followed, and neither is anything that is not a regular file (a FIFO, a device). The
+  files are opened through the directory that was checked, without following links, so a
+  directory or file that is swapped for a link while the session starts is not read either.
+  `@file` imports inside these files are not expanded.
+- **Placement.** The files go into the first user message of the conversation, never the
+  system prompt, which stays the same bytes for the whole session, so the cached prefix
+  does not move. (A resume builds the system prompt again from the same facts; with
+  `--port` the host addresses in it are new.) The files are a snapshot: a resume replays the
+  stored message, and the files as they are now are used only for a conversation that
+  starts in that run (after `/reset`).
+- Workspaces mounted by name (`-w`, `--mount`) are not searched.
+
+## ACP mode
+
+`sandcrab-agent acp` is the same agent behind the [Agent Client Protocol](https://agentclientprotocol.com)
+(version 1): a host program (an editor, an orchestrator) starts the process and speaks
+newline-delimited JSON-RPC 2.0 on its stdin and stdout. Stdout carries protocol messages
+only; logs go to stderr. One process serves one client and any number of sessions; each
+session has its own sandbox, created when the session is opened and destroyed when it is
+closed, when stdin ends, or on SIGTERM / SIGINT / SIGHUP / SIGQUIT (exit code 128 + signal). Every
+one of these ends the process within 8 seconds, and a process that is killed outright
+(SIGKILL) does not leave its Docker sandbox running:
+[Stopping the process](#stopping-the-process-and-what-a-kill-leaves).
+
+### Launching it
+
+```sh
+sandcrab-agent --backend docker --template base acp
+```
+
+The backend is explicit, by `--backend` or `SANDCRAB_BACKEND`: without one (and without
+[`--host-sandbox`](#host-sandbox-mode---host-sandbox)) the process exits with an error
+before it reads a message. It never picks one, and the command line's
+saved settings (default backend, provider, model, keys saved by `/login`) are not read in
+ACP mode. Docker and libkrun can
+mount a session's directories; Firecracker cannot (block volumes only), and `session/new`
+says so.
+
+Everything can come from the environment, so a host that passes an exact environment and no
+secret on the command line needs only `sandcrab-agent acp`:
+
+| Variable | Meaning |
+| :--- | :--- |
+| `SANDCRAB_AGENT_PROVIDER` | `anthropic`, `openai-compatible`, `opencode`, `openrouter` or `openai` (the OpenAI API over Responses). Not `codex`: see below. Unset: the one of `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` that is set |
+| `SANDCRAB_AGENT_BASE_URL` | The provider's API base URL. Required for `openai-compatible` (it ends with the version segment, `.../v1`); the presets have their own. Needs a named provider. For `anthropic`, `ANTHROPIC_BASE_URL` is read too |
+| `SANDCRAB_AGENT_API_KEY_ENV` | The **name** of the variable that holds the API key. Default by provider: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` (`openai-compatible` and `openai`), `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` |
+| `SANDCRAB_AGENT_WIRE_API` | `openai-compatible` only: `chat` (default) or `responses` |
+| the key variable | The API key itself. Needed to open a session, except for `openai-compatible` when no key variable is named (a local server) |
+| `SANDCRAB_AGENT_MODEL` | The model a new session starts with. Required for every provider but `anthropic` (`claude-sonnet-5-5`) |
+| `SANDCRAB_AGENT_ECHO_REASONING` | OpenAI-compatible providers: `1` sends the model's reasoning back with its earlier messages, `0` does not. Default: on for `openrouter` |
+| `SANDCRAB_AGENT_CACHE_CONTROL` | OpenAI-compatible providers: `1` sends `cache_control` breakpoints, `0` does not. Default: on for `openrouter` with an `anthropic/` model |
+| `SANDCRAB_AGENT_EFFORT` | Effort, as for the CLI |
+| `SANDCRAB_BACKEND` | `docker` or `libkrun` |
+| `SANDCRAB_HOME` | State root (template pins, artifacts, journals). Default `~/.sandcrab` |
+| `SANDCRAB_AGENT_SESSIONS_DIR` | Where session journals go, when they should not live under the state root (a per-run directory, say). Default `<state root>/agent/sessions` |
+| `SANDCRAB_AGENT_ALLOWED_ROOTS` | Directories a session may work in, separated by `:` (absolute, existing). Set: a `cwd` or additional directory that is not one of them or inside one is refused. Unset: the client decides. See [Sessions and their directories](#sessions-and-their-directories) |
+| `SANDCRAB_AGENT_ACP_MODE` | The mode a session starts in: `ask` (default) or `auto` |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | The proxy for requests to the model API (see [Redirects and proxies](#precedence)). Never used for MCP servers |
+| `SANDCRAB_AGENT_PERMISSION_TIMEOUT_SECS` | How long the client has to answer a permission request (default 600) |
+| `SANDCRAB_AGENT_MCP_CONNECT_TIMEOUT_SECS` | How long `session/new` waits for the session's MCP servers before it fails (default 20) |
+| `SANDCRAB_AGENT_MCP_CALL_TIMEOUT_SECS` | How long one call of an MCP tool may take (default 120) |
+| `SANDCRAB_CRABD` | Host path of the static `crabd` |
+| `RUST_LOG` | Log filter for stderr |
+
+`--template`, `--templates-dir`, `--network`, `--env`, `--max-turns`, `--max-tokens`, the
+context and limit flags (`--context-window`, `--compact-at`, `--max-retries`,
+`--max-wall-secs`, `--max-turn-tokens`, `--max-turn-cost`, `--loop-limit`, ...) and
+`--crabd` go before `acp` and mean what they mean for the CLI. The workspace, mount, port,
+prompt and resume flags are not used: sessions say what they need.
+
+The provider is settled exactly as on the command line ([Model providers](#model-providers),
+the same code), with one difference: every variable is read from the **process environment
+only**. ACP mode looks for no `.env` file, and `--env-file` is not used. The provider flags
+(`--provider`, `--base-url`, `--api-key-env`, `--model`, `--echo-reasoning`,
+`--cache-control`) work before `acp` and win over their variables; the key itself has no
+flag, so it is never on a command line. A host on an OpenAI-compatible endpoint sets:
+
+```sh
+SANDCRAB_AGENT_PROVIDER=openai-compatible
+SANDCRAB_AGENT_BASE_URL=https://llm.example.com/v1
+SANDCRAB_AGENT_API_KEY_ENV=HOST_LLM_KEY     # optional; default OPENAI_API_KEY
+HOST_LLM_KEY=...
+SANDCRAB_AGENT_MODEL=openai/gpt-5.4-nano
+SANDCRAB_BACKEND=docker
+```
+
+What happens when the provider cannot be settled:
+
+| Problem | Result |
+| :--- | :--- |
+| The key variable is unset or empty, or no provider is named and no key is set | The process runs. `session/new`, `session/resume` and `session/load` fail with `-32000`, `Authentication required: <VAR> is not set in the agent's environment (the key for provider <name>)`: the variable named is the one this process reads |
+| Provider `codex`, with or without `--allow-codex-token-reuse`: it reuses the Codex CLI's ChatGPT sign-in, and its opt-in is for a person at a command line, not for a host program | The process exits with code 1 and says to use `openai` with an API key |
+| Anything else: an unknown provider, a base URL without a provider or with user info, `openai-compatible` without a base URL, no model where there is no default, more than one hosted key and no `SANDCRAB_AGENT_PROVIDER` | The process exits with code 1 and the reason on stderr, before it reads a message: no session could work |
+| `SANDCRAB_AGENT_ALLOWED_ROOTS` names a path that is relative, missing or not a directory | The same: exit code 1 at start |
+| The sessions directory cannot be created or written, or belongs to another OS user (two users on one state root) | The same: exit code 1 at start, naming the directory. Each OS user needs its own `SANDCRAB_HOME` or `SANDCRAB_AGENT_SESSIONS_DIR` |
+
+The chosen provider, base URL, model and the **name** of the key variable are printed once
+on stderr (not for `anthropic` by its own key). The key is in no log line, error or update.
+
+### Host-sandbox mode (`--host-sandbox`)
+
+```sh
+sandcrab-agent acp --host-sandbox
+```
+
+For a host program that **already runs `sandcrab-agent` inside isolation of its own** (a
+container, a per-run user, a sandbox), where no backend can start: no `/dev/kvm`, no Docker
+socket, no nesting. The session's tools then run in the `sandcrab-agent` process itself, through
+the same native tool code `crabd` runs (`sandcrab-guest`), on the machine and file system
+that process sees. There is no Sandcrab sandbox and no `crabd`. This is the second
+deliberate exception to "every tool goes through `crabd`" ([AGENTS.md](../AGENTS.md) §2).
+
+**Isolation comes entirely from the caller.** Commands run as the user of the `sandcrab-agent`
+process, see what it sees and reach what it reaches on the network; nothing here confines
+them. The model key sits in the same process as the tools: it is left out of the
+environment of `bash` and `process_start` programs (the variable the provider was settled
+with, and `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `OPENCODE_API_KEY`),
+but a program running as the same user can still read it from `/proc/<pid>/environ` of the
+agent. **Hand this process a proxy token, not a real key.**
+
+Every other variable of the `sandcrab-agent` process (MCP tokens, cloud credentials) is inherited
+by `bash` and `process_start` programs. A key saved by `/login` under `<state root>/agent/`
+(mode 0600) is readable by `file_read` as the same user, even though ACP mode does not use
+it. So start `sandcrab-agent` in this mode with no saved keys in its state root and only a proxy
+token in its environment.
+
+How it is kept explicit:
+
+- It is a flag of `sandcrab-agent acp` only. The interactive `sandcrab-agent` does not accept it, and
+  `sandcrab-core`, `sandcrab-sdk` and `sandcrab server` have no backend without a sandbox.
+- Never a default and never a fallback: without the flag, ACP mode still needs a backend
+  and fails without one.
+- Every start prints, on stderr: `sandcrab-agent: host-sandbox mode (tools run in this process;
+  caller owns isolation)`.
+- It is refused, with exit code 1 before a message is read, together with `--backend` or
+  `SANDCRAB_BACKEND`, `--fake-executor`, and the flags it could not honour: `--template`,
+  `--network` (this process cannot apply a network policy to its tools) and `--env`.
+- A build without the cargo feature `host-sandbox` (on by default) refuses the flag.
+
+**Prebuilt static binary.** Each release also ships
+`sandcrab-agent-<version>-<arch>-unknown-linux-musl.tar.gz` for `x86_64` and `aarch64` (with a
+`.sha256`, and in the release's `SHA256SUMS`): one static musl `sandcrab-agent` built with
+`--no-default-features --features host-sandbox`, plus `LICENSE`. It needs no shared library,
+so it runs in containers whose glibc is older than the `*-linux-gnu` archives need (2.39),
+such as `debian:bookworm-slim`. It has no backend: only `sandcrab-agent acp --host-sandbox` works.
+Build it yourself with `scripts/package-sandcrab-agent-musl.sh` ([ci.md](ci.md#releases-releaseyml)).
+
+What stays the same: the provider and its variables, `SANDCRAB_AGENT_ALLOWED_ROOTS`, the checks of
+a session's directories, the sessions directory and its journals (`session/resume` and
+`session/load` work; the journal records template `host` and backend `host-sandbox`),
+`AGENTS.md` / `CLAUDE.md`, the modes and permission requests, MCP tools, cancellation, the
+exit bounds. Not needed: `--template`, `SANDCRAB_CRABD`, a Docker daemon; there is no sweep
+of earlier sandboxes and no orphan watcher. `SANDCRAB_HOME` is still the state root the
+journals live under.
+
+`SANDCRAB_AGENT_ALLOWED_ROOTS` still checks only the directories a session names (`cwd` and
+additional directories); it does not confine the tools. `bash`, `file_read` and `download`
+reach everything the agent's user can, `/proc/self/environ` included.
+
+What differs from a sandbox:
+
+- Directories are used where they are, not mounted. `_meta.sandcrab.readOnlyDirectories` is
+  enforced for the file tools that change something (`file_write`, `file_edit`,
+  `file_delete`, `file_move`, `upload`): a target inside a read-only directory, by its path
+  or through symlinks, fails with `path_not_allowed`. `bash` and `process_start` programs
+  can still write there: only the caller's isolation (a read-only mount) prevents that.
+- `session/cancel` stops a running `bash` by its process group (`SIGTERM`, 500 ms,
+  `SIGKILL`) and the model gets what it printed with `"cancelled": true`. A descendant that
+  left the group (`setsid`) is not stopped.
+- When a session closes (also at the end of stdin or on a signal) every `process_start`
+  program it started is stopped. A `sandcrab-agent` killed with `SIGKILL` stops nothing: the
+  caller's isolation has to end what is left.
+- The system prompt tells the model that its tools run in the caller's environment, with no
+  template, instead of describing a Sandcrab sandbox.
+- A caller whose egress goes through a proxy sets `HTTPS_PROXY` as usual; credentials in its
+  URL (`http://user:pass@proxy:port`) are sent as Basic `Proxy-Authorization` on the tunnel
+  to the model API.
+
+### Sessions and their directories
+
+`session/new` takes `cwd`, `additionalDirectories`, `mcpServers` and an optional
+`systemPrompt` in `append` mode (its text is added after the agent's own system prompt).
+
+- Every directory must be absolute and exist. Paths are made canonical (symlinks resolved)
+  and mounted **at the same path** inside the sandbox, so a path means the same thing to the
+  client and to the model. `cwd` is the working directory.
+- All of them are read-write, except those listed in `_meta.sandcrab.readOnlyDirectories`
+  (a list of paths that are also in `additionalDirectories`). `cwd` cannot be read-only.
+- A directory inside another one of the session is covered by that mount when both have the
+  same mode. Different modes cannot nest: that request is refused, not quietly widened.
+- Nothing else of the host is visible, and the state root can never be mounted. At most 16
+  mounts.
+- **The operator's bound.** By default the client decides which directories a session gets,
+  and the client is trusted with that. A deployment where it should not be sets
+  `SANDCRAB_AGENT_ALLOWED_ROOTS` on the process (`/srv/spaces/a:/srv/shared`): every directory
+  of a session, after links are resolved, must then be one of the listed ones or inside
+  one. Anything else fails `session/new`, `session/load` and `session/resume` with
+  `-32602`, `data.kind` = `directory_not_allowed`. The listed roots are made canonical
+  once, at start.
+- `AGENTS.md` / `CLAUDE.md` of these directories are loaded as [project instruction
+  files](#project-instruction-files), as on the command line.
+- The sandbox starts in the background: `session/new` answers at once, and the first tool
+  call waits for it. A sandbox that cannot start fails the running prompt with an error
+  (`data.kind` = `sandbox_unavailable`), and every later one.
+
+Sessions are journaled like CLI sessions. `session/resume` continues one by id in a new
+sandbox, without output; `session/load` does the same and first replays the conversation as
+`user_message_chunk`, `agent_message_chunk`, `agent_thought_chunk` and tool call updates.
+Both take the same parameters as `session/new` plus `sessionId`; the directories given are
+the ones mounted (the stored ones are not consulted), and the system prompt is built again
+from them. One process at a time holds a session: a second one is refused. The journal is
+read after it is locked, and only an incomplete last line (a torn write) is cut off; a
+complete last line that this version cannot read fails the open and is left alone. A session stays
+on the provider it ran on (a history is not portable between wire APIs): opening it from a
+process on another provider fails with `-32602`, `data.kind` = `provider_mismatch`.
+
+### Modes and permissions
+
+| Mode | Behaviour |
+| :--- | :--- |
+| `ask` (default) | Before a call that can change something, the client gets `session/request_permission` |
+| `auto` | Every call runs without asking |
+
+The mode is reported in `modes.currentModeId` of the session answers, set with
+`session/set_mode` (answered with `{}` after a `current_mode_update` notification, also when
+the mode did not change) or with the `mode` config option, and never changes by itself.
+
+In `ask`, these never ask: `file_read`, `list_dir`, `glob`, `grep`, `process_poll`,
+`process_list`, `download`. Everything else does: `bash`, `file_write`, `file_edit`,
+`file_delete`, `file_move`, `process_start`, `process_stdin`, `process_kill`, `upload`, and
+every MCP tool (what it does is not known here; a host that wants its own tools to run
+unasked answers these requests itself: [the frames](#what-a-host-sees-of-its-own-tools)).
+The request names a call that was already announced (`tool_call`, status
+`pending`) and repeats its title, kind, locations, diff, raw input and `_meta`. The options are
+`allow_once`, `allow_always` (that tool, for the rest of the session) and `reject_once`.
+A rejection, a `cancelled` outcome, an error answer or no answer within the time limit
+all mean the call is not run: the model gets a `permission_denied` error result and the turn
+goes on. An allowed call moves to `in_progress`.
+
+Permissions decide what runs; the sandbox decides what a run can reach. `auto` inside a
+sandbox with one read-write directory is still confined to that directory.
+
+### Config options
+
+`session/set_config_option` with `configId` `model` switches the model from the next
+request on and answers with all `configOptions`, the new `currentValue` among them. The
+provider, its base URL and its key stay: only the model id changes. Any well-formed model id
+is accepted, on every provider (`openai/gpt-5.4-nano`, `vendor/model:tag`): letters, digits
+and `._:/@[]-`, at most 128 characters; the provider decides whether it exists, and a
+request for an unknown model fails that prompt. The values offered are the configured model
+and, on `anthropic`, a few Claude ids; on the other providers only the configured one (their
+catalogues are not known here). On `opencode`, a switch starts a new provider-side
+conversation id (`x-opencode-session`), so the prompt cache starts again.
+`configId` `mode` is the same as `session/set_mode`.
+
+### What a prompt produces
+
+| Update | When |
+| :--- | :--- |
+| `agent_message_chunk`, `agent_thought_chunk` | Text and thinking as they stream, with a `messageId` per block |
+| `tool_call` | A call starts: `toolCallId`, `title`, `kind`, `status`, `locations`, `rawInput`, for edits a `diff` in `content`, the tool's name in `_meta.sandcrab.toolName` (for an MCP tool also `mcpServer` and `mcpTool`) |
+| `tool_call_update` | `in_progress` after an approval; `completed` or `failed` with the output as text `content` and as `rawOutput` |
+| `usage_update` | After every model request: `used` (tokens the conversation takes of the context window), `size` (the window), `cost`. Also after a compaction, then with `_meta.sandcrab.compaction` (`reason` `auto` / `manual` / `overflow`, `messagesBefore`, `messagesAfter`, `tokensBefore`, `tokensAfter`) and the smaller `used` |
+| `current_mode_update` | After `session/set_mode` |
+
+Kinds: `execute` (`bash`, `process_*`), `read` (`file_read`, `list_dir`, `download`), `edit`
+(`file_write`, `file_edit`, `upload`), `delete`, `move`, `search` (`glob`, `grep`), `other`
+(MCP tools). An edit's diff is the replaced fragment (`oldText` → `newText`), not the whole
+file; a new file has `oldText: null`. Long values are cut. Every call that starts ends
+exactly once, also when its turn is cancelled (`failed`).
+
+`cost.amount` (USD) is the cost of the **whole session**, earlier runs of a resumed session
+included; `_meta.sandcrab.runCostUsd` is the cost since this process started. A cost is what
+the server says it charged when it says so (`usage.cost`, as OpenRouter sends it), else the
+list price of a known Claude model. When neither exists for a model the session used,
+`cost` is left out and `_meta.sandcrab.costKnown` is `false`: no number is made up. When a
+model was served both with and without a reported cost, the unreported part is added at its
+list price. Attempts that failed and were retried are in no total: no provider reports
+them. `used` and the `usage` of the prompt answer are reported on every provider (Chat
+Completions `prompt_tokens`, `completion_tokens` and cached tokens are mapped). `used` is
+the provider's count for the last request plus its answer, `size` the window the session
+works with (see [Context window and compaction](#context-window-and-compaction)); `size` is
+never `0`.
+
+The `session/prompt` answer carries `stopReason` and the turn's token `usage`:
+
+| Turn ends | Answer |
+| :--- | :--- |
+| The model finished | `end_turn` |
+| `--max-turns` model requests used up | `max_turn_requests` |
+| Another limit of the prompt (retries, wall time, tokens, cost) | `max_turn_requests`, with `_meta.sandcrab.stop`: `{"kind": "budget_exceeded", "limit": "retries" \| "wall_time" \| "tokens" \| "cost", "message"}` |
+| The model repeats the same calls with the same results | `max_turn_requests`, with `_meta.sandcrab.stop`: `{"kind": "loop_detected", "message"}` |
+| The conversation does not fit the context window and compacting did not help | JSON-RPC error `-32603`, `data.kind` = `context_limit`. The session stays usable |
+| The model refused | `refusal` |
+| `session/cancel` | `cancelled` |
+| The API rejects the key | JSON-RPC error `-32000` (authentication required) |
+| Another model failure, or the sandbox is lost | JSON-RPC error `-32603`, `data.kind` = `model_error` (with `data.class`: `credits`, `model_unavailable`, `rate_limited`, `invalid_request`, `transient`, ...) / `sandbox_lost` |
+
+A prompt is text, embedded text resources and resource links. One prompt runs per session
+at a time; a second one is refused with `-32600`.
+
+### MCP servers
+
+`mcpServers` entries of type `http` (streamable HTTP) are connected when the session opens:
+`initialize`, `notifications/initialized`, then `tools/list` (every page). Their tools are
+offered to the model next to the sandbox tools and run from the agent process, not from the
+sandbox (a sandbox without network still reaches them). stdio and legacy SSE servers are
+refused by name with `-32602`.
+
+The client is checked against the official TypeScript SDK's server
+(`@modelcontextprotocol/sdk` 1.32, `StreamableHTTPServerTransport`): with sessions and
+without (stateless), answering in SSE and in plain JSON.
+
+**The configured headers** (a bearer token) are sent to that server and nowhere else: they
+are in no log line, error, update or journal, redirects are not followed, a URL is shown
+without its user info and query, and a result, an error or a tool description that quotes a
+header value is scrubbed before the model or the client sees it. The MCP client **never
+uses a proxy**, whatever `HTTP_PROXY` / `ALL_PROXY` say: the server is the host's own,
+usually on loopback, and its token must not pass through a proxy meant for the model API.
+
+**When the session opens.** All servers are connected at the same time, and each has
+`SANDCRAB_AGENT_MCP_CONNECT_TIMEOUT_SECS` (default 20) for the three steps: that is the longest
+`session/new` waits for MCP. A server that is down, does not answer in time, refuses the
+credentials or answers nonsense fails `session/new` (and `session/load`, `session/resume`):
+a session that silently lacks the host's tools is worse than none. The error is `-32603`
+with `data` = `{"kind": "mcp_unavailable", "server": "<name>"}` and a message such as
+``MCP server `app` (http://127.0.0.1:4421/mcp): cannot connect``, `...: HTTP 401` or
+``MCP server `app`: no answer in time while connecting (20 s)``. The servers that did
+answer get the DELETE that ends their session.
+
+**Opening and closing do not hold up the connection.** `session/new`, `session/load`,
+`session/resume` and `session/close` run next to the read loop: while one waits for an MCP
+server (or a close for its sandbox), prompts, cancels and permission answers of the other
+sessions are handled. Messages of one session keep their order: what arrives for a session
+that is still being loaded is held until its answer is sent (at most 256 messages; more is
+answered with an error), and what arrives for a session that is closing is answered as an
+unknown session.
+
+**During the session**, per call:
+
+| Situation | What happens |
+| :--- | :--- |
+| The server forgot the session (it restarted, the session expired): HTTP 404, or HTTP 400 whose body mentions the session (as the TypeScript SDK's example server answers) | A new session is opened (`initialize`, `notifications/initialized`) and the call is sent once more. The model notices nothing. Calls that find the session gone at the same time share one new session |
+| Any other HTTP 400 | The server refused the call: the model gets `mcp_error`. The call is **not** sent again (a tool with a side effect would run twice) |
+| The server is down, or dies during the call | The model gets the error `mcp_unavailable` (naming the server) and goes on; the session stays. Every request uses a new connection, so the next call reaches a server that is back |
+| The server sends a request of its own on the answer's stream | `ping` is answered. Anything else (`sampling/createMessage`, `elicitation/create`, `roots/list`) gets the JSON-RPC error `-32601`, at once, so the tool does not wait for a timeout |
+| Notifications on the answer's stream (`notifications/progress`, `notifications/message`, ...) | Read and dropped |
+| `notifications/tools/list_changed` | Logged. The session keeps the tools it started with: a tool added later is not offered, one that was removed fails when called |
+| `session/cancel` during a call | The call ends at once with a `cancelled` error result, the server gets `notifications/cancelled` with the `requestId` of the `tools/call`, the HTTP request is dropped. The turn ends as `cancelled` |
+| No answer within `SANDCRAB_AGENT_MCP_CALL_TIMEOUT_SECS` (default 120) | The model gets `mcp_timeout`; the server gets `notifications/cancelled` |
+| The tool reports a failure (`isError`) | The model gets `mcp_tool_error` with the tool's text |
+| The server answers a JSON-RPC error | The model gets `mcp_error` with the code and message (the first 2 KiB of it) |
+
+When the session closes (or the process ends in an orderly way), a server that gave a
+session id gets an HTTP DELETE for it, so a host that keeps per-session state can drop it.
+
+**Results** are text: text content and the text of embedded resources, joined by newlines,
+cut at 64 KiB (the cut says how much is missing). An image, audio or a binary resource is
+named (`[image content not shown (image/png)]`), not passed on. `structuredContent` is used
+when there is no text content (the SDK sends both, the text being the same JSON). A
+response body or a single event may be up to 8 MiB.
+
+#### Tool names
+
+A tool reaches the model as `mcp__<server>__<tool>`: `<server>` is the `name` of the
+`mcpServers` entry, `<tool>` the name its server lists. Model APIs take `[a-zA-Z0-9_-]`
+and at most 64 characters (the OpenAI function name rule, which Anthropic takes too), MCP
+allows more, so both parts are reduced:
+
+- Every other character becomes `_`; runs of `_` become one, and `_` at either end is
+  dropped (so `__` only ever separates the parts). `send.message` → `send_message`,
+  `files/read all` → `files_read_all`.
+- A tool whose name was changed and is then the same as another tool's keeps apart by `_`
+  and 8 hex digits of the SHA-256 of its real name: with `send_message` and `send.message`
+  on one server, the first is `mcp__app__send_message` and the second
+  `mcp__app__send_message_<8 hex>`. A name that needed no change always keeps it.
+- A name too long for 64 characters is cut and marked the same way. A server name longer
+  than 24 characters is cut to 15 and marked.
+- A name does not depend on the order of the list or on the session's other tools, so it is
+  the same in every session. Two servers of one session with the same reduced name are
+  refused. At most 128 tools per server are taken.
+
+Built-in tools never start with `mcp__`, so an MCP tool cannot take the place of one.
+
+#### Tool schemas
+
+A tool's `inputSchema` goes to the provider as it is (to Anthropic as `input_schema`, to
+Chat Completions and Responses as `parameters`, never in strict mode), with the changes
+without which a provider refuses the whole request:
+
+- The top level is always `"type": "object"` with a `properties` object. A schema of another
+  type becomes an object without constraints, and the original is quoted in the description.
+- `anyOf`, `oneOf`, `allOf`, `not` and `enum` at the top level are removed, with `required`
+  and `additionalProperties`; the properties of the variants are offered, none required, and
+  the removed part is quoted in the tool's description (`The input must also satisfy: ...`).
+- `$schema` is removed.
+
+Everything below the top level is untouched. A provider that is stricter than that about
+nested keywords can still refuse a tool; the input is validated by the MCP server, not here.
+
+**Limits.** Tool definitions are sent with every model request, so what a server can put
+there is bounded. Every cut is marked in the tool's description.
+
+| What | Limit | Past it |
+| :--- | :--- | :--- |
+| Tools of one server | 128 | The rest is not offered (logged) |
+| MCP tools of one session, all servers | 256 | The rest is not offered (logged) |
+| A tool's name, as the server lists it | 128 characters, no control characters | The tool is not offered (logged): the name is shown unchanged in approval dialogs |
+| A description | 4 KiB | Cut, `[truncated ...]` |
+| One `inputSchema` | 16 KiB of JSON | Replaced by an object without constraints; the description says `[input schema left out ...]` |
+| Descriptions and schemas of a session together | 256 KiB | Later tools keep 256 bytes of description and get no schema |
+| A JSON-RPC error message | 2 KiB | Cut, `[truncated ...]` |
+| A result's text | 64 KiB | Cut (see above) |
+
+#### What a host sees of its own tools
+
+A host that gives the session its own MCP server recognises its tools in the updates and
+answers their permission requests itself. The names it needs are the ones it chose, not the
+model's: `_meta.sandcrab.mcpServer` is the `name` of its `mcpServers` entry and
+`_meta.sandcrab.mcpTool` the tool's name as its server lists it, both unchanged.
+`_meta.sandcrab.toolName` is the name the model used.
+
+With `{"type": "http", "name": "my app", "url": ..., "headers": [...]}` and a tool
+`send.message`, a call in `ask` mode produces, in this order:
+
+```json
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<id>","update":{
+  "sessionUpdate":"tool_call","toolCallId":"toolu_01","status":"pending",
+  "title":"my app: send.message","kind":"other","rawInput":{"to":"ada"},
+  "_meta":{"sandcrab":{"toolName":"mcp__my_app__send_message","mcpServer":"my app","mcpTool":"send.message"}}}}}
+
+{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"<id>",
+  "toolCall":{"toolCallId":"toolu_01","title":"my app: send.message","kind":"other","rawInput":{"to":"ada"},
+    "_meta":{"sandcrab":{"toolName":"mcp__my_app__send_message","mcpServer":"my app","mcpTool":"send.message"}}},
+  "options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"},
+    {"optionId":"allow_always","name":"Always allow every call of my app: send.message in this session","kind":"allow_always"},
+    {"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}
+```
+
+The host answers `{"jsonrpc":"2.0","id":7,"result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}`
+(`allow_always` stops the questions for that tool for the rest of the session: every later
+call of it, whatever its input, which for `bash` means every command; the option's text
+says so, and names an MCP tool as its server does, not as the model does), the agent
+sends `tool_call_update` with `in_progress`, calls the tool, and ends with
+
+```json
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<id>","update":{
+  "sessionUpdate":"tool_call_update","toolCallId":"toolu_01","status":"completed",
+  "content":[{"type":"content","content":{"type":"text","text":"sent to ada"}}],
+  "rawOutput":{"content":"sent to ada"}}}}
+```
+
+A failed call has `status` `failed`, the text `<code>: <message>` and
+`rawOutput` = `{"error": {"code", "message"}}`. In `auto` mode there is no request and the
+`tool_call` starts as `in_progress`. `_meta` is on the `tool_call` update and in the
+permission request, not on later `tool_call_update`s: match those by `toolCallId`. In a
+replayed conversation (`session/load`) a call of a tool that the session no longer has
+carries the two parts of the model's name instead.
+
+#### Not supported
+
+stdio and legacy SSE servers; serving the server's own requests (sampling, elicitation,
+roots); the listening GET stream, so a changed tool list is only noticed when its
+notification arrives on an answer's stream, and is not applied; resuming a broken event
+stream (`Last-Event-ID`): a stream that ends without the answer fails the call
+(`mcp_protocol_error`), also when the server closed it to be polled; prompts and resources;
+images in results; OAuth.
+
+### What is and is not implemented
+
+| Method | State |
+| :--- | :--- |
+| `initialize` | Yes. Protocol version 1; no `authMethods` (the key comes from the environment) |
+| `session/new`, `session/resume`, `session/load`, `session/close` | Yes |
+| `session/set_mode`, `session/set_config_option` | Yes (`mode`, `model`) |
+| `session/prompt`, `session/cancel`, `$/cancel_request` (for a prompt) | Yes |
+| `session/request_permission` (agent → client) | Yes |
+| `session/list`, `session/fork`, `session/delete` | No |
+| `authenticate` | No |
+| `fs/*`, `terminal/*` (agent → client) | Not used: files and commands live in the sandbox |
+| Image and audio prompts, `plan` and `available_commands_update` updates | No |
+
+Unknown methods get `-32601`, malformed lines `-32700`, anything before `initialize`
+`-32600`, an unknown session `-32002`; unknown notifications are ignored.
+
+### Stopping the process, and what a kill leaves
+
+A sandbox is destroyed by the process that started it, and when that process is killed, by
+the watcher it left behind.
+
+| The host does | What happens |
+| :--- | :--- |
+| `session/close` | That session's sandbox is destroyed |
+| Closes stdin | Running turns are cancelled, every sandbox is destroyed, exit code 0. At the latest 8 s after the end of stdin; a process that had to give up by then exits with code 1 and a warning on stderr |
+| SIGTERM, SIGINT, SIGHUP or SIGQUIT | The same, exit code 128 + signal, at the latest 8 s after the signal. Also after stdin was closed |
+| `session/cancel` | The turn ends with `cancelled`. A running `bash` is stopped in the sandbox (SIGTERM, 500 ms, SIGKILL to its process tree), a pending permission request is no longer waited for (its call is not run), an MCP call is no longer waited for and its server is sent `notifications/cancelled`. The sandbox and the session stay |
+| SIGKILL (also of the whole process group) | The process destroys nothing. A libkrun microVM ends with it (stdin lifeline of its helper). A Docker container is removed by the orphan watcher, about a second later |
+| SIGKILL, then SIGTERM (or SIGHUP, SIGINT, SIGQUIT) to every process of the user | The same: the watcher ignores these signals, removes the container and exits, at the latest 30 s after the agent is gone |
+| The machine loses power, or every process of the user or cgroup gets SIGKILL | A Docker container stays until the next `sandcrab-agent acp` on the same state root starts |
+
+**Every way out is bounded: 8 seconds.** The bound holds in every state: a backend that does
+not answer, a signal that arrives after stdin has ended, and a host that stopped reading
+stdout (the last messages are then dropped: the agent waits 2 s for them to be read). A
+host can therefore close stdin, or send SIGTERM, wait 8 s and know the process is gone,
+without ever needing SIGKILL. Within the bound: sessions get 5 s together to end their
+turns and destroy their sandboxes, and whatever is left is destroyed again from the process
+itself.
+
+On a signal the sandboxes are destroyed at once, all at the same time, and without a grace
+period inside the container (the session's directories are host directories; nothing is
+lost). On Linux the process then exits about a second after SIGTERM (1.0 to 1.6 s measured
+with one Docker session).
+
+**The outgoing queue is bounded.** At most 1024 messages wait for the client to read them.
+When it is full, the agent stops reading stdin and the sessions' updates wait (streamed text
+is merged meanwhile), so a client that does not read slows the agent down instead of growing
+its memory. Signals are still handled, within the bound above.
+
+**A killed process does not leave its Docker sandbox running.** Before its first sandbox, a
+`sandcrab-agent acp` on the Docker backend starts one small process of its own: the same binary,
+as `sandcrab-agent reap-on-exit`, in a session of its own (`setsid`), holding the read end of a
+pipe whose other end only the agent holds. When the agent is gone, however it went, the
+pipe ends, and the watcher removes the containers that carry the agent's pid and start time
+in their owner labels, then exits. A host sees it as a second `sandcrab-agent` process per agent
+that outlives the agent by about a second, and never by more than 30 seconds.
+
+The contract for a host that cleans up after an agent it killed: **a per-user SIGTERM sweep
+does not stop the cleanup; a per-user SIGKILL sweep does, and then the next start removes
+the container.**
+
+- It is one per agent process, not per session; it sleeps in a read and holds no key, no
+  session and no Docker connection until it has work. It is started with a cleared
+  environment: `PATH`, `HOME`, `TMPDIR`, `XDG_RUNTIME_DIR`, the `DOCKER_*` variables and
+  `SANDCRAB_DOCKER_TRANSPORT`, nothing else.
+- Being in its own session, it survives a kill of the agent's process group.
+- It ignores SIGTERM, SIGHUP, SIGINT and SIGQUIT for its whole life, from before the agent
+  starts its first sandbox. It has one job and ends by itself, so there is nothing these
+  signals could ask of it, and a host that sends SIGTERM to every process the user has
+  left, right after killing the agent, would otherwise stop it in the middle of that job.
+- Its life after the agent is bounded: **30 seconds**, as a hard deadline for the whole
+  process and not per try, also when Docker does not answer. Within it, it retries every
+  5 s. A host never has to kill it; one that waits for the user's processes to be gone
+  waits at most that long.
+- It holds nothing of the agent's that a host could be waiting for: it is not in the
+  agent's process group or session, its working directory is `/`, and it has none of the
+  agent's stdin, stdout or stderr.
+- It does not survive SIGKILL: a SIGKILL to every process of the user or of the cgroup (a
+  systemd unit stopped with `KillMode=control-group` once its stop timeout is over, the
+  container the agent runs in being torn down) ends it like any process. The same holds
+  when Docker does not answer within the 30 s. Then the sweep below is what is left.
+- If it cannot be started, a warning on stderr says so, once, and the agent runs.
+- Its stdout and stderr are not the agent's: a host that waits for the end of the agent's
+  pipes does not wait for the watcher.
+
+**What even that leaves is removed by the next start.** As `sandcrab-agent acp` starts on
+the Docker backend, and before it starts a sandbox of its own, it removes the Sandcrab
+containers whose owner is gone. Every container carries labels with the uid, the pid, the
+start time and the boot id of the process that started it and with its state directory,
+and the sweep is the one `sandcrab server` and `sandcrab doctor --fix` use. A container is
+removed only when all of this holds:
+
+- it is a Sandcrab Docker container (`sandcrab.managed=true`),
+- it was started by the same user, on the same state root (`SANDCRAB_HOME`),
+- the process that started it is dead (or a zombie), or belongs to an earlier boot.
+
+Sandboxes of processes that are alive are not touched: other `sandcrab-agent acp` processes,
+`sandcrab server`, a CLI session. The sweep is logged on stderr when it removed something,
+does not delay `initialize`, and the first `session/new` waits for it (at most 30 seconds).
+
+Limits of the sweep:
+
+- It runs when a `sandcrab-agent acp` starts **on the same state root as the same user**, and
+  from `sandcrab doctor --fix`. No timer runs it.
+- On Linux the owner is recognised by its pid and its start time, so a pid that was given
+  to another process does not keep an orphan alive. On macOS only the pid is known (and
+  there is no boot id): an orphan whose owner's pid is in use again stays until that
+  process is gone too. Containers started by an older `sandcrab-agent` carry no start time and
+  are matched by pid alone.
+- Firecracker and libkrun remove the leftovers of dead owners themselves when the backend is
+  built, that is at the first `session/new`.
+
+## How it works
+
+- **Engine and front end.** The conversation lives in a session engine
+  (`sandcrab_agent::engine`): one task per session owns the history and the sandbox. A
+  front end sends it operations (`Prompt`, `Cancel`, `Reset`, `Compact`, `Close`) and reads an ordered
+  stream of events (turn started, text and thinking deltas, tool call started and
+  finished, usage, turn finished with its timing marks, errors). The REPL and `-p` are one
+  consumer of that stream; the tests are another, with a fake model and a fake tool
+  executor. The engine has no terminal code.
+- **Session store.** The engine is the only writer of the session's journal. It tracks
+  which messages the journal already holds and appends the difference as one record after
+  every assistant message and every round of tool results, then closes the turn with a
+  record before it reports the turn as finished. A request the API rejects as invalid
+  (other than as too long) still rolls the turn back; the journal records that as a
+  smaller `base`.
+- **Start-up.** Mounts are checked first, so their errors are immediate. The sandbox is
+  then spawned while the session starts: the prompt is ready and the first model request
+  leaves without waiting for it, and only the first tool call waits. The banner is printed
+  when the sandbox is up. One exception: with `--port` the system prompt names the host
+  addresses, which exist only after the spawn, so the session waits for the sandbox.
+- **Ctrl-C** cancels the turn, in the sandbox too. The model stream is dropped (nothing of
+  that response is kept). A running `bash` command is stopped with every process it
+  started (`SIGTERM`, 500 ms, `SIGKILL`), and its result is what it had printed, marked
+  `"cancelled": true`. This works because the agent runs `bash` through `crabd`'s process
+  API (`process.open`, `process.cancel`) with the `bash` tool's result format, not through
+  the `bash` tool call, which cannot be cancelled. The engine waits up to 2 s for the
+  sandbox to confirm; a call that has not returned by then is dropped (for `bash` that
+  closes its connection, which stops the command as well) and answered as interrupted. A
+  second Ctrl-C ends the wait at once. The file and search tools cannot be interrupted:
+  they finish what they were doing (a `grep` or `glob` over a large tree walks on until
+  its result limit), and their result is kept if it arrives within the wait.
+- **Exit.** The sandbox is destroyed on every way out: `/exit`, Ctrl-D or end of input,
+  the end of a `-p` run, and `SIGTERM` / `SIGHUP` / `SIGQUIT` (exit code `128 + signal`,
+  within 8 s). The engine waits at most 4 s for a sandbox that is still starting and 4 s
+  for the destroy, then reports what it could not finish; the last cleanup before the
+  process exits waits up to 8 s more.
+- **Timing marks** are always recorded and returned with every finished turn; `--timings`
+  prints them (see below).
+- Each tool definition maps to `{name, description, input_schema}`. A `tool_use` goes to
+  `Sandbox::tool_dispatch(name, input)`; a reply of `{"error": {...}}` is marked
+  `is_error`. Inputs that are not valid JSON, or cut off by `max_tokens`, get an error
+  result and the tool is not run.
+- All `tool_use` blocks in one response run concurrently; results return in call order.
+- Requests stream over SSE with adaptive thinking. Prompt caching covers the system
+  prompt, tools and the append-only history. Retries with backoff on 408, 409, 429, 5xx
+  and `overloaded_error`.
+- Each call prints one line (`▸ bash  npm run build  (1.2s, exit 0)`) and at most 8 output
+  lines. The model receives the full, crabd-bounded output.
+
+### `--timings`
+
+```text
+⏱ prompt ready 12 ms after process start
+⏱ sandbox ready in 161 ms
+⏱ turn 4.31 s  first token 640 ms (harness 0.35 ms, model 639 ms)  harness overhead 1.10 ms over 2 step(s)
+⏱   step 1: 2.90 s  model 2.85 s  overhead 0.62 ms  tools 48 ms (bash 48 ms, file_read 3.10 ms)
+⏱   step 2: 1.41 s  model 1.41 s  overhead 0.48 ms
+```
+
+(The numbers above show the format; they are not measurements.)
+
+| Mark | Meaning |
+| --- | --- |
+| prompt ready | Process start to the REPL accepting input. With `-p`: `engine ready`, process start to the engine accepting the task |
+| sandbox ready | Spawn request to a sandbox whose `crabd` answers |
+| first token | Prompt accepted to the first streamed token. `harness` is our share (prompt accepted to request handed to the HTTP client, plus first byte to first decoded event); `model` is the rest: request in flight to first byte, then first event to first token |
+| step | One model request and its tool calls. `model`: request sent to complete message, retries included. `tools`: first dispatch to last result (calls run side by side), then each call's round trip |
+| overhead | Step wall time minus model time, tool time and the time the first tool call waited for the sandbox. What is left is the harness |
+| waited for sandbox | Shown on the step whose tool calls had to wait for the spawn |
+
+The same marks are in the `turn` record of the session's journal, in microseconds.
+
+## What the live check found
+
+From [bench/live-check.md](bench/live-check.md) (Docker on a 2-vCPU VPS, model
+`claude-sonnet-5-5`, three one-shot sessions building [the landing page](site/landing/index.html)):
+
+- **Cost and time:** 36m36s, 170 model calls, 188 tool calls, **$4.51** total. Prompt
+  caching carried it: cache reads were about 98 % of input tokens. Model time and tool
+  time were about equal (1 094 s vs 1 100 s).
+- **Reliability:** 0 tool errors, 0 timeouts, 0 API retries, no lost sandbox. Read-only
+  mount, host mutation between turns and persistence across sessions all passed.
+- **Fluidity:** startup and teardown under 1 s each (`spawn→ready` 351 ms, teardown 130 ms
+  for a `ts-dev` sandbox with two mounts). Review feedback converged in one round.
+- **Friction (most of it fixed since):** most of turn 1 went into installing a browser in
+  `ts-dev` so the agent could check its own work, because images reached the model as
+  base64 text. Images are now image blocks, caches persist in the workspace, `render`
+  ships Chromium, `ts-dev` has `python3`, core dumps are off, `/tmp noexec` is documented,
+  and `-p` no longer advertises a preview URL as live (`--keep-alive` exists for that).
+- `bash` dominated (160 of 188 calls): the model prefers heredocs and `sed -i` over
+  `file_write` / `file_edit`, and shell `grep` over the `grep` tool.
+
+## Tests
+
+```sh
+cargo test -p sandcrab-agent                                  # unit tests, the engine on a fake model and a fake executor, the session on core's fake backend
+cargo test -p sandcrab-agent --test sessions                  # the session store: journal round trip, a journal cut by a crash, resume, mounts, instruction files
+cargo test -p sandcrab-agent --test engine harness_overhead -- --nocapture   # harness overhead numbers, no model and no sandbox
+cargo test -p sandcrab-agent --test acp                       # ACP mode: the built binary on pipes, a loopback model and MCP server, a scripted executor
+cargo test -p sandcrab-agent --test acp -- --ignored          # ACP mode on a real Docker sandbox, and against the TypeScript SDK's MCP server (see below)
+cargo test -p sandcrab-agent --test mcp_interop -- --ignored  # the MCP client against the TypeScript SDK's server: sessions or none, SSE or JSON
+cargo test -p sandcrab-agent --test docker_e2e -- --ignored   # fake LLM against a real Docker sandbox
+cargo test -p sandcrab-agent --test libkrun_e2e -- --ignored  # fake LLM in a libkrun microVM, host dir over virtio-fs
+```
+
+The MCP interop tests start `crates/sandcrab-agent/tests/fixtures/mcp-server/server.mjs`, a
+server on the official `@modelcontextprotocol/sdk` (pinned by the lockfile next to it). They
+need Node on `PATH` (run with Node 26) (or `SANDCRAB_TEST_NODE=/path/to/node`) and the fixture's
+dependencies, installed once with `npm ci` in that directory; without either they print
+`SKIPPED` with the reason and pass. They need no model, no key and no sandbox.

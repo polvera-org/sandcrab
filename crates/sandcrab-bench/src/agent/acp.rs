@@ -1,4 +1,4 @@
-//! `crabagent acp --host-sandbox` driven over its stdin and stdout, as a host program
+//! `sandcrab-agent acp --host-sandbox` driven over its stdin and stdout, as a host program
 //! drives it: the tools run in the agent's own process, so no backend is needed and the
 //! same run works on Linux and on macOS.
 
@@ -46,6 +46,8 @@ pub fn command(bin: &Path, place: &Place, model_url: &str) -> Command {
         .env("TMPDIR", &place.home)
         .env("ANTHROPIC_BASE_URL", model_url)
         .env("ANTHROPIC_API_KEY", "bench-not-a-key")
+        .env("SANDCRAB_AGENT_ACP_MODE", "auto")
+        // A 0.3.x `crabagent` knows only the old name (0.4.x reads both, and says so).
         .env("CRABAGENT_ACP_MODE", "auto")
         .current_dir(&place.work)
         .args(["acp", "--host-sandbox"]);
@@ -66,7 +68,7 @@ impl Agent {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().context("start crabagent")?;
+        let mut child = cmd.spawn().context("start the agent")?;
         let stdout = child.stdout.take().context("stdout")?;
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -193,7 +195,7 @@ impl Agent {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
-        bail!("crabagent did not exit within 10 s of stdin closing")
+        bail!("the agent did not exit within 10 s of stdin closing")
     }
 }
 

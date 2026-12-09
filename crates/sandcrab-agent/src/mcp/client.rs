@@ -367,7 +367,7 @@ impl McpClient {
             "params": {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "crabagent", "version": env!("CARGO_PKG_VERSION")},
+                "clientInfo": {"name": "sandcrab-agent", "version": env!("CARGO_PKG_VERSION")},
             },
         });
         let answer = match self.post(&message, Some(id), true).await {

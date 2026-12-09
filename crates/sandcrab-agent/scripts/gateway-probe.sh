@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Probe an OpenAI-compatible Chat Completions server with the requests crabagent sends, and
+# Probe an OpenAI-compatible Chat Completions server with the requests sandcrab-agent sends, and
 # record what comes back as sanitized fixtures. Costs a few cents on a cheap model.
 #
 #   OPENCODE_API_KEY=...   scripts/gateway-probe.sh opencode   <model> [out_dir]

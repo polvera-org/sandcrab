@@ -1,12 +1,12 @@
-//! Zero-config start of the `crabagent` command line: the backend it picks, says and
+//! Zero-config start of the `sandcrab-agent` command line: the backend it picks, says and
 //! checks (never a fallback), the saved defaults and keys it uses after flags and
-//! variables, and `crabagent config`. Runs the binary; needs no Docker, no VM and no
+//! variables, and `sandcrab-agent config`. Runs the binary; needs no Docker, no VM and no
 //! network: every run here stops at the backend check, before a sandbox.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const BIN: &str = env!("CARGO_BIN_EXE_crabagent");
+const BIN: &str = env!("CARGO_BIN_EXE_sandcrab-agent");
 
 struct Dirs {
     _tmp: tempfile::TempDir,
@@ -26,7 +26,7 @@ impl Dirs {
         self.root.join("state")
     }
 
-    /// Write a file of the saved settings, as `/login` and `crabagent config` do.
+    /// Write a file of the saved settings, as `/login` and `sandcrab-agent config` do.
     fn save(&self, name: &str, json: &str, mode: u32) {
         let dir = self.state().join("agent");
         std::fs::create_dir_all(&dir).unwrap();
@@ -82,7 +82,7 @@ fn the_default_backend_is_said_and_one_that_is_not_ready_ends_the_run() {
     let name = platform_default();
     assert!(
         stderr.contains(&format!(
-            "crabagent: backend {name} (the default on this platform"
+            "sandcrab-agent: backend {name} (the default on this platform"
         )),
         "{stderr}"
     );
@@ -116,7 +116,7 @@ fn a_saved_default_backend_is_used_and_the_flag_overrides_it() {
     let (code, stderr, _) = dirs.run(&KEY, &["-p", "hi"]);
     assert_eq!(code, Some(1), "{stderr}");
     assert!(
-        stderr.contains("crabagent: backend libkrun (saved default")
+        stderr.contains("sandcrab-agent: backend libkrun (saved default")
             && stderr.contains("backend libkrun (saved default")
             && stderr.contains("is not ready"),
         "{stderr}"
@@ -125,7 +125,7 @@ fn a_saved_default_backend_is_used_and_the_flag_overrides_it() {
 
     let (_, stderr, _) = dirs.run(&KEY, &["--backend", "docker", "-p", "hi"]);
     assert!(
-        stderr.contains("crabagent: backend docker (chosen with --backend"),
+        stderr.contains("sandcrab-agent: backend docker (chosen with --backend"),
         "{stderr}"
     );
     assert!(!stderr.contains("backend libkrun"), "{stderr}");
@@ -203,12 +203,12 @@ fn saved_provider_model_and_key_come_after_flags_and_variables() {
         "{stderr}"
     );
     // A variable beats the saved setting; the flag beats the variable.
-    let env = [("CRABAGENT_MODEL", "vendor/env-model")];
+    let env = [("SANDCRAB_AGENT_MODEL", "vendor/env-model")];
     let (_, stderr, _) = dirs.run(&env, &["-p", "hi"]);
     assert!(stderr.contains("model vendor/env-model"), "{stderr}");
     let (_, stderr, _) = dirs.run(&env, &["--model", "vendor/flag-model", "-p", "hi"]);
     assert!(stderr.contains("model vendor/flag-model"), "{stderr}");
-    let (_, stderr, _) = dirs.run(&[("CRABAGENT_PROVIDER", "anthropic")], &["-p", "hi"]);
+    let (_, stderr, _) = dirs.run(&[("SANDCRAB_AGENT_PROVIDER", "anthropic")], &["-p", "hi"]);
     assert!(
         stderr.contains("provider anthropic") && stderr.contains("key saved by /login"),
         "{stderr}"

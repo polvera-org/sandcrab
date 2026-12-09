@@ -108,16 +108,29 @@ impl TapPoolConfig {
 }
 
 /// An exclusively held tap; released on drop.
-///
-/// The `flock` belongs to the lock file's open file description. The fd is `O_CLOEXEC`, but
-/// a child forked by *another thread* of this process holds a copy of it until its `execve`
-/// completes, so the release can lag a drop by that fork→exec window (sub-millisecond).
-/// [`acquire_tap`] then just moves on to the next tap.
 #[derive(Debug)]
 pub struct TapLease {
     pub plan: TapPlan,
     lock_path: PathBuf,
-    _lock: File,
+    _lock: FileLock,
+}
+
+/// A held `flock`, unlocked explicitly (`LOCK_UN`) when dropped, before the file closes.
+///
+/// A `flock` belongs to the open file description, not to the descriptor. A process
+/// spawned by any thread (the backend spawns Firecracker) gets a copy of every descriptor,
+/// and keeps it until its `exec` closes the `O_CLOEXEC` ones. Closing our own descriptor
+/// alone would leave the tap locked through that copy, so the next VM would skip it. The
+/// unlock releases it whoever holds a copy.
+#[derive(Debug)]
+struct FileLock(File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // Best effort: Drop cannot report errors; closing still releases the lock once
+        // every copy of the descriptor is gone.
+        let _ = self.0.unlock();
+    }
 }
 
 impl TapLease {
@@ -267,7 +280,7 @@ pub fn acquire_tap(cfg: &TapPoolConfig, uid: u32) -> Result<TapLease> {
                 return Ok(TapLease {
                     plan,
                     lock_path,
-                    _lock: file,
+                    _lock: FileLock(file),
                 });
             }
             Err(TryLockError::WouldBlock) => continue,
@@ -375,21 +388,35 @@ mod tests {
         let err = acquire_tap(&cfg, 1000).unwrap_err().to_string();
         assert!(err.contains("in use"), "{err}");
         drop(a);
-        // Not necessarily immediate: a process spawned concurrently by another test can hold
-        // the lock fd for its fork→exec window (see `TapLease`), so retry briefly.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let c = loop {
-            match acquire_tap(&cfg, 1000) {
-                Ok(c) => break c,
-                Err(e) if std::time::Instant::now() < deadline => {
-                    assert!(e.to_string().contains("in use"), "{e}");
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(e) => panic!("sctap1 not released after drop: {e}"),
-            }
-        };
+        // Immediate, even while a process spawned by another test holds a copy of the lock
+        // descriptor (see `FileLock`).
+        let c = acquire_tap(&cfg, 1000).unwrap();
         assert_eq!(c.plan.name, "sctap1");
         assert!(c.lock_path().ends_with("sctap1.lock"));
+    }
+
+    /// A process spawned while a tap is leased gets a copy of the lock descriptor (`fork`
+    /// copies it; `O_CLOEXEC` only closes it at `exec`), and a `flock` belongs to the shared
+    /// open file description. `try_clone` makes the same copy deterministically: dropping
+    /// the lease must still free the tap.
+    #[test]
+    fn release_unlocks_even_while_a_spawned_child_holds_the_descriptor() {
+        let dir = private_tempdir();
+        let sysfs = dir.path().join("net");
+        let cfg = TapPoolConfig {
+            prefix: "sctap".into(),
+            size: 1,
+            sysfs_net: sysfs.clone(),
+            lock_dir: Some(dir.path().join("locks")),
+        };
+        fake_tap(&sysfs, "sctap0", "1000");
+        let lease = acquire_tap(&cfg, 1000).unwrap();
+        let inherited = lease._lock.0.try_clone().unwrap();
+        drop(lease);
+        let again = acquire_tap(&cfg, 1000)
+            .unwrap_or_else(|e| panic!("sctap0 still taken after its lease dropped: {e}"));
+        assert_eq!(again.plan.name, "sctap0");
+        drop(inherited);
     }
 
     /// A tempdir with mode 0700 (with umask 002 `tempfile` can leave it group-writable,

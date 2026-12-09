@@ -33,7 +33,7 @@
 //!   gets the timeout's teardown with the caller's grace, and the call returns what was
 //!   printed so far with `cancelled = true`, `exit_code = None` and the signal that ended
 //!   `bash` (as for a timeout). `crabd` itself never cancels a `bash` call (its host stops a
-//!   command through `process.open`); `crabagent acp --host-sandbox` runs tools in its own
+//!   command through `process.open`); `sandcrab-agent acp --host-sandbox` runs tools in its own
 //!   process and cancels through this.
 //! - `ctx.env_remove` names variables of the daemon's environment that the child does not
 //!   inherit; `p.env` is applied after, so a call can still set them.

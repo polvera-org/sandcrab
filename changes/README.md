@@ -19,7 +19,7 @@ the section names differ.
 
 ```markdown
 ---
-section: crabagent
+section: sandcrab-agent (formerly crabagent)
 issues: [24]
 ---
 A command-line session's sandbox has no TTL: it lives until the session ends, instead of being removed under an
@@ -37,7 +37,7 @@ idle session after the 30-minute default (`crabagent acp` already set none).
 
 - `Breaking changes (upgrade notes)`: what an upgrade needs from the reader.
 - `Release`: release archives, packaging and installing.
-- `crabagent`: the coding agent harness and its ACP mode.
+- `sandcrab-agent (formerly crabagent)`: the coding agent harness and its ACP mode.
 - `Backends`: Docker, libkrun, Firecracker, Vercel and the backend boundary.
 - `Rootfs (libkrun, Firecracker)`: microVM root file systems and their cache.
 - `Protocol and server API`: the `crabd` protocol and `sandcrab server`'s API.

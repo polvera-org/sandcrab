@@ -22,14 +22,14 @@ use super::openai_responses::request::Instructions;
 use super::openai_responses::{OpenAiResponsesClient, OpenAiResponsesConfig};
 use super::{LlmClient, LlmError};
 
-pub const PROVIDER_ENV: &str = "CRABAGENT_PROVIDER";
-pub const BASE_URL_ENV: &str = "CRABAGENT_BASE_URL";
-pub const API_KEY_ENV_ENV: &str = "CRABAGENT_API_KEY_ENV";
-pub const MODEL_ENV: &str = "CRABAGENT_MODEL";
-pub const ECHO_REASONING_ENV: &str = "CRABAGENT_ECHO_REASONING";
-pub const CACHE_CONTROL_ENV: &str = "CRABAGENT_CACHE_CONTROL";
-pub const WIRE_API_ENV: &str = "CRABAGENT_WIRE_API";
-pub const REASONING_SUMMARY_ENV: &str = "CRABAGENT_REASONING_SUMMARY";
+pub const PROVIDER_ENV: &str = "SANDCRAB_AGENT_PROVIDER";
+pub const BASE_URL_ENV: &str = "SANDCRAB_AGENT_BASE_URL";
+pub const API_KEY_ENV_ENV: &str = "SANDCRAB_AGENT_API_KEY_ENV";
+pub const MODEL_ENV: &str = "SANDCRAB_AGENT_MODEL";
+pub const ECHO_REASONING_ENV: &str = "SANDCRAB_AGENT_ECHO_REASONING";
+pub const CACHE_CONTROL_ENV: &str = "SANDCRAB_AGENT_CACHE_CONTROL";
+pub const WIRE_API_ENV: &str = "SANDCRAB_AGENT_WIRE_API";
+pub const REASONING_SUMMARY_ENV: &str = "SANDCRAB_AGENT_REASONING_SUMMARY";
 
 pub const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 pub const OPENCODE_KEY_ENV: &str = "OPENCODE_API_KEY";
@@ -294,7 +294,7 @@ pub struct ProviderRequest<'a> {
     /// [`CODEX_OPT_IN_FLAG`] was given.
     pub allow_codex_token_reuse: bool,
     /// What `/login` and `/model` saved, used after the flags and the variables. `None`
-    /// where only the environment counts (`crabagent acp`).
+    /// where only the environment counts (`sandcrab-agent acp`).
     pub saved: Option<&'a Saved>,
 }
 
@@ -390,7 +390,7 @@ impl ResolvedProvider {
 }
 
 /// Why [`resolve`] could not settle a provider. The two sign-in cases are their own
-/// variants: a front end without a terminal (`crabagent acp`) answers them with
+/// variants: a front end without a terminal (`sandcrab-agent acp`) answers them with
 /// "authentication required" and names the variable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolveError {
@@ -436,7 +436,7 @@ impl From<String> for ResolveError {
 /// Settle provider, base URL, key and model. `lookup` reads a variable (process
 /// environment, then `.env`); empty values count as unset.
 ///
-/// Precedence, each on its own: a flag, then its `CRABAGENT_*` variable, then the saved
+/// Precedence, each on its own: a flag, then its `SANDCRAB_AGENT_*` variable, then the saved
 /// settings (`req.saved`), then the provider's default. Without a named provider: the one
 /// of `ANTHROPIC_API_KEY` / `OPENCODE_API_KEY` / `OPENROUTER_API_KEY` that is set; more
 /// than one set is an error, never a silent pick; none set: the saved default provider, or
@@ -730,7 +730,7 @@ pub fn openai_responses_config(
             cfg.instructions = Instructions::DeveloperMessage;
             cfg.max_output_tokens = None;
             cfg.extra_headers = vec![
-                ("originator".to_owned(), "crabagent".to_owned()),
+                ("originator".to_owned(), "sandcrab-agent".to_owned()),
                 ("session-id".to_owned(), session.clone()),
             ];
             cfg.prompt_cache_key = Some(session);
@@ -1313,7 +1313,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            e.contains("CRABAGENT_WIRE_API") && e.contains("chat|responses"),
+            e.contains("SANDCRAB_AGENT_WIRE_API") && e.contains("chat|responses"),
             "{e}"
         );
         // Not a choice for a provider with one wire API.
@@ -1399,7 +1399,7 @@ mod tests {
                 .find(|(h, _)| h == name)
                 .map(|(_, v)| v.clone())
         };
-        assert_eq!(header("originator").as_deref(), Some("crabagent"));
+        assert_eq!(header("originator").as_deref(), Some("sandcrab-agent"));
         assert_eq!(header("session-id"), cfg.prompt_cache_key);
         let origin = cfg.token.as_ref().unwrap().origin();
         assert!(origin.contains("/home/dev/.codex/auth.json"), "{origin}");
