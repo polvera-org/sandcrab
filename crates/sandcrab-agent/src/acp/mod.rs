@@ -9,6 +9,8 @@
 //! - [`conn`]: the ordered outgoing queue and this side's pending requests.
 //! - [`permission`]: modes, and asking the client before a call that changes something.
 //! - [`llm`]: a model client whose model can change between turns.
+//! - [`prefix`]: a session's system prompt and tool definitions, and the
+//!   `--context-report` that prints them.
 //! - [`server`]: the method handlers, one engine per session, over any reader / writer and
 //!   any [`server::Host`].
 //! - [`host`]: the real host (Anthropic API, a sandbox per session).
@@ -29,6 +31,7 @@ pub mod llm;
 pub mod local;
 pub mod map;
 pub mod permission;
+pub mod prefix;
 pub mod reaper;
 pub mod rpc;
 pub mod server;

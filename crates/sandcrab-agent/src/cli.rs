@@ -760,6 +760,12 @@ pub struct Cli {
     #[arg(long)]
     pub timings: bool,
 
+    /// Print the fixed prefix of an `acp --host-sandbox` session in the current directory
+    /// (the system prompt and the tool definitions every model request starts with), part
+    /// by part with its size, then exit. Starts no sandbox and calls no model.
+    #[arg(long)]
+    pub context_report: bool,
+
     /// Debug logs to stderr (-vv for more).
     #[arg(long, short = 'v', action = clap::ArgAction::Count)]
     pub verbose: u8,

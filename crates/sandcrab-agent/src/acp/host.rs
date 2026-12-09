@@ -409,7 +409,7 @@ impl SandboxHost {
             exec: Arc::new(LocalExecutor::new(session, dirs, self.env_remove.clone())),
             template: HOST_TEMPLATE.into(),
             backend: HOST_BACKEND.into(),
-            network: "whatever the caller's environment allows".into(),
+            network: super::prefix::HOST_NETWORK.into(),
             tools: sandcrab_sdk::tool_definitions(),
             host_sandbox: true,
         }

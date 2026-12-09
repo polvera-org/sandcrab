@@ -33,8 +33,8 @@ use serde_json::Value;
 use super::server::SessionDirs;
 use crate::engine::exec::{CancelToken, DEFAULT_CANCEL_GRACE, ExecutorInfo, ToolExecutor};
 
-/// The `template` and `backend` a host-sandbox session reports (journal, `ready`).
-pub const HOST_TEMPLATE: &str = "host";
+pub use super::prefix::HOST_TEMPLATE;
+/// The `backend` a host-sandbox session reports (journal, `ready`).
 pub const HOST_BACKEND: &str = "host-sandbox";
 
 /// Most symlinks followed when a target is checked against the read-only directories.
