@@ -1,7 +1,8 @@
 // node --test scripts/changelog.test.mjs
 // The changelog from per-PR entries (changelog.mjs, #52): parsing an entry, the checks on
 // changes/, the rule on CHANGELOG.md edits (against a real git base), preview, release in Keep a
-// Changelog form, and that releasing the migrated entries gives back the old [Unreleased] block.
+// Changelog form, that releasing the migrated entries (a fixture from before the rename, #23)
+// gives back the old [Unreleased] block, and that this repository's own changes/ checks out.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -120,6 +121,11 @@ describe("parseFragment", () => {
     ["a blank line in the text", entry("Release", "One.\n\nTwo."), /one paragraph/],
     ["a leading list marker", entry("Release", "- Text."), /without the leading/],
     ["a leading heading", entry("Release", "### Release"), /without the leading/],
+    [
+      "a text line over 118 characters",
+      entry("Release", `Short.\n${"x".repeat(119)}`),
+      /text line 2 is 119 characters \(at most 118\)/,
+    ],
     ["the issue in the text too", entry("Release", "Text (#24).", "[24]"), /\(#24\) is in the text/],
     [
       "the issue in the middle of a list in the text",
@@ -137,6 +143,11 @@ describe("parseFragment", () => {
       );
     });
   }
+
+  test("a text line of exactly 118 characters passes", () => {
+    const { errors } = parseFragment(entry("Release", "x".repeat(118)), sections);
+    assert.deepEqual(errors, []);
+  });
 
   test("an issue number that only begins another in the text is no repeat", () => {
     for (const body of ["Text (#24).", "Text (#20, #1).", "Text (#1, #24)."]) {
@@ -249,6 +260,17 @@ describe("check: CHANGELOG.md edits against the base", () => {
     const r = check({ root });
     assert.deepEqual(r.errors, []);
     assert.match(r.note, /CHANGELOG\.md not compared: a shallow clone has no base/);
+  });
+
+  test("a shallow clone with an explicit --base: an error, not a silent pass", () => {
+    const source = gitRepo();
+    writeFileSync(path.join(source, "CHANGELOG.md"), HISTORY + "- Sneaked in.\n");
+    git(source, "commit", "-qam", "edit");
+    const root = path.join(tmp, `shallow${++n}`);
+    git(tmp, "-c", "protocol.file.allow=always", "clone", "-q", "--depth", "1", "--branch", "work", `file://${source}`, root);
+    const r = check({ root, base: "base" });
+    assert.equal(r.errors.length, 1, JSON.stringify(r.errors));
+    assert.match(r.errors[0], /--base base: a shallow clone has no history to compare with/);
   });
 
   test("a line added to CHANGELOG.md outside a release: refused", () => {
@@ -492,4 +514,20 @@ describe("fixture: releasing the entries migrated from 0.4.0's [Unreleased] bloc
     assert.deepEqual(readdirSync(path.join(root, "changes")), ["README.md"]);
   });
 
+});
+
+describe("this repository's changes/", () => {
+  // The fixture above is the migration as it was before the rename (#23); this checks the real
+  // entries, whatever they are now.
+  const root = path.join(HERE, "..");
+
+  test("every entry checks out", () => {
+    const r = check({ root, base: null });
+    assert.deepEqual(r.errors, []);
+  });
+
+  test("preview renders them, every line within 120 columns", () => {
+    const notes = preview({ root });
+    for (const line of notes.split("\n")) assert.ok(line.length <= 120, line);
+  });
 });
