@@ -30,13 +30,16 @@ use super::budget::{Budget, TurnGuard};
 use super::caller::{PendingCallerCalls, answer_of};
 use super::compact::{MAX_TOKENS_CONTINUE, cut_index, rebuild, summary_request, summary_text};
 use super::context::{ContextConfig, ContextUsage, Meter, cap_result};
-use super::exec::{CancelToken, ToolCallRef, ToolExecutor};
+use super::exec::{CancelToken, IdleStop, ToolCallRef, ToolExecutor};
 use super::history::{
     History, count_images, echo_content, replace_images, short, strip_thinking_from,
     unanswered_calls,
 };
 use super::timing::{Clock, StepTimings, ToolTiming, TurnTimings};
-use super::{CompactReason, Emitter, EngineConfig, EventKind, InFlight, Notice, TurnOutcome};
+use super::{
+    CompactReason, Emitter, EngineConfig, EventKind, IDLE_RESTART_NOTE, InFlight, Notice,
+    SandboxStopReason, TurnOutcome,
+};
 use crate::cost::UsageTotals;
 use crate::llm::{ErrorClass, LlmClient, LlmError, LlmEvent, Request, Response, Usage};
 use crate::media;
@@ -123,6 +126,15 @@ pub(crate) struct Session {
     caller_tool_timeout: Duration,
     /// Their calls that wait for an answer.
     pending: Arc<PendingCallerCalls>,
+    /// A lazy executor's sandbox ([`ToolExecutor::is_lazy`]): asked for since the last
+    /// idle stop, and the id last reported in [`EventKind::SandboxReady`].
+    sandbox: LazySandbox,
+}
+
+#[derive(Debug, Default)]
+struct LazySandbox {
+    asked: bool,
+    reported: Option<String>,
 }
 
 /// What ended a model request.
@@ -197,7 +209,42 @@ impl Session {
             caller_tools: cfg.caller_tools,
             caller_tool_timeout: cfg.caller_tool_timeout,
             pending: Arc::default(),
+            sandbox: LazySandbox::default(),
         }
+    }
+
+    /// A lazy executor's sandbox may be up: there is something an idle stop would stop.
+    pub(crate) fn sandbox_active(&self) -> bool {
+        self.sandbox.asked
+    }
+
+    /// Stop the lazy executor's sandbox between turns ([`EngineConfig::sandbox_idle_timeout`]).
+    /// Unless what it stopped was never reported (and so never used), the next prompt says
+    /// the sandbox may be new; the next call that needs one reports the one it gets. A
+    /// sandbox still starting is not stopped, and stays the session's to stop: the caller
+    /// counts the idle time again.
+    pub(crate) async fn stop_idle_sandbox(&mut self) {
+        let stopped = self.exec.stop_idle().await;
+        if stopped == Ok(IdleStop::Starting) {
+            return;
+        }
+        let reported = std::mem::take(&mut self.sandbox).reported;
+        match stopped {
+            Ok(IdleStop::Nothing | IdleStop::Starting) => return,
+            // Started for a turn that was cancelled before it got it: no call ran in it and
+            // no event named it, so there is nothing to tell.
+            Ok(IdleStop::Stopped(id)) if reported.as_deref() != Some(id.as_str()) => return,
+            Ok(IdleStop::Stopped(id)) => self.emit(EventKind::SandboxStopped {
+                id,
+                reason: SandboxStopReason::Idle,
+            }),
+            Err(e) => self.emit(EventKind::Error {
+                message: format!("stopping the idle sandbox: {e}"),
+            }),
+        }
+        // A note not yet sent (a resume's) already says as much.
+        self.prompt_note
+            .get_or_insert_with(|| IDLE_RESTART_NOTE.to_owned());
     }
 
     /// Where answers to caller tool calls go ([`super::Op::ToolResult`]).
@@ -1084,8 +1131,9 @@ impl Session {
     /// output); one that does not is dropped and answered with a note.
     ///
     /// Calls of caller tools ([`EngineConfig::caller_tools`]) wait for their answer in the
-    /// same set; they stop at once on a cancel. A round of only those does not wait for
-    /// the sandbox.
+    /// same set; they stop at once on a cancel. A round of only those, or of tools that do
+    /// not run in the sandbox ([`ToolExecutor::needs_sandbox`]), does not wait for (or
+    /// start) the sandbox.
     #[allow(clippy::type_complexity)]
     async fn run_tools(
         &mut self,
@@ -1105,18 +1153,44 @@ impl Session {
         let mut interrupted = false;
 
         // The first tool call of a session is what waits for the sandbox, not the model
-        // request before it. Once the sandbox is up this returns at once.
-        let sandbox = calls
-            .iter()
-            .any(|(id, name, _)| !invalid.contains_key(id) && !self.caller_tools.contains(name));
+        // request before it (and, lazy, what starts it). Once the sandbox is up this returns
+        // at once.
+        let sandbox = calls.iter().any(|(id, name, _)| {
+            !invalid.contains_key(id)
+                && !self.caller_tools.contains(name)
+                && self.exec.needs_sandbox(name)
+        });
+        let lazy = sandbox && self.exec.is_lazy();
+        if lazy {
+            self.sandbox.asked = true;
+        }
         let waited = Instant::now();
         let ready = tokio::select! {
             biased;
             () = stop.cancel.cancelled() => None,
-            r = self.exec.ready(), if sandbox => Some(r.err()),
-            () = std::future::ready(()), if !sandbox => Some(None),
+            r = self.exec.ready(), if sandbox => Some(r.map(Some)),
+            () = std::future::ready(()), if !sandbox => Some(Ok(None)),
         };
         t.sandbox_wait_us = super::timing::us(waited.elapsed());
+        // A lazy start is the turn's to report (an eager one is reported at startup).
+        let ready = ready.map(|r| match r {
+            Ok(Some(info))
+                if lazy && self.sandbox.reported.as_deref() != Some(info.id.as_str()) =>
+            {
+                self.sandbox.reported = Some(info.id.clone());
+                self.emit(EventKind::SandboxReady { info });
+                None
+            }
+            Ok(_) => None,
+            Err(message) => {
+                if lazy {
+                    self.emit(EventKind::SandboxFailed {
+                        message: message.clone(),
+                    });
+                }
+                Some(message)
+            }
+        });
         let lost = ready.unwrap_or_else(|| {
             interrupted = true;
             None

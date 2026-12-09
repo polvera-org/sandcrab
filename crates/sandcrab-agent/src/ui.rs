@@ -153,7 +153,8 @@ impl Ui {
     }
 
     /// Render one engine event of a turn. Session-level events (`Ready`, `SandboxReady`,
-    /// `SandboxFailed`, `Closed`) are the session's to render: it knows the banner.
+    /// `SandboxFailed`, `SandboxStopped`, `Closed`) are the session's to render: it knows
+    /// the banner.
     pub fn render(&mut self, ev: &EventKind) {
         match ev {
             EventKind::BlockStarted { kind } => {
@@ -232,6 +233,7 @@ impl Ui {
             EventKind::Ready { .. }
             | EventKind::SandboxReady { .. }
             | EventKind::SandboxFailed { .. }
+            | EventKind::SandboxStopped { .. }
             | EventKind::TurnStarted { .. }
             | EventKind::Usage { .. }
             | EventKind::ToolCallStarted { .. }

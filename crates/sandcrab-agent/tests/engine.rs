@@ -123,6 +123,7 @@ fn name(k: &EventKind) -> String {
         EventKind::Ready { .. } => "ready".into(),
         EventKind::SandboxReady { .. } => "sandbox_ready".into(),
         EventKind::SandboxFailed { .. } => "sandbox_failed".into(),
+        EventKind::SandboxStopped { .. } => "sandbox_stopped".into(),
         EventKind::TurnStarted { turn } => format!("turn_started:{turn}"),
         EventKind::BlockStarted { kind } => format!("block_started:{kind}"),
         EventKind::TextDelta { text } => format!("text:{text}"),
@@ -1269,12 +1270,17 @@ fn every_kind() -> Vec<EventKind> {
             name: "lookup".into(),
             input: json!({"q": "x"}),
         },
+        EventKind::SandboxStopped {
+            id: "sb-1".into(),
+            reason: sandcrab_agent::engine::SandboxStopReason::Idle,
+        },
     ];
     for k in &kinds {
         match k {
             EventKind::Ready { .. }
             | EventKind::SandboxReady { .. }
             | EventKind::SandboxFailed { .. }
+            | EventKind::SandboxStopped { .. }
             | EventKind::TurnStarted { .. }
             | EventKind::BlockStarted { .. }
             | EventKind::TextDelta { .. }
@@ -1360,6 +1366,10 @@ fn every_event_round_trips_through_json_in_a_flat_stable_shape() {
     assert_eq!(
         wire(kinds[25].clone()),
         json!({"session": "s1", "seq": 1, "at_us": 0, "type": "tool_call_waiting", "id": "c1", "name": "lookup", "input": {"q": "x"}})
+    );
+    assert_eq!(
+        wire(kinds[26].clone()),
+        json!({"session": "s1", "seq": 1, "at_us": 0, "type": "sandbox_stopped", "id": "sb-1", "reason": "idle"})
     );
 }
 
@@ -1923,4 +1933,356 @@ async fn a_repeated_caller_call_id_is_not_run() {
         1
     );
     r.close().await;
+}
+
+// ---- A lazy sandbox: started by the first call that needs it, stopped while idle (#72) ----
+
+const IDLE: Duration = Duration::from_secs(5);
+
+/// A session on a lazy fake whose caller runs `lookup` and whose host answers `web_search`
+/// (an MCP tool, say); `idle`: [`EngineConfig::sandbox_idle_timeout`].
+fn lazy_rig(llm: Arc<ScriptedLlm>, exec: Arc<FakeExecutor>, idle: Option<Duration>) -> Rig {
+    caller_rig(llm, exec, |cfg| {
+        cfg.caller_tools = ["lookup"].map(str::to_owned).into();
+        cfg.sandbox_idle_timeout = idle;
+    })
+}
+
+fn lazy_exec() -> Arc<FakeExecutor> {
+    Arc::new(FakeExecutor::lazy().host_tool("web_search"))
+}
+
+fn ready_ids(r: &Rig) -> Vec<String> {
+    r.seen
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::SandboxReady { info } => Some(info.id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The first user message of the last request, as text blocks.
+fn last_prompt_texts(llm: &ScriptedLlm) -> Vec<String> {
+    let reqs = llm.requests();
+    let msgs = reqs.last().unwrap();
+    let prompt = msgs
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user" && m["content"][0]["type"] != "tool_result")
+        .unwrap();
+    match &prompt["content"] {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(blocks) => blocks
+            .iter()
+            .map(|b| b["text"].as_str().unwrap_or_default().to_owned())
+            .collect(),
+        other => panic!("{other}"),
+    }
+}
+
+/// Text, a caller tool and a host tool: none of them starts a sandbox.
+#[tokio::test]
+async fn a_lazy_session_starts_no_sandbox_for_text_caller_or_host_rounds() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(vec![text("hello")], "end_turn"),
+        reply(
+            vec![
+                tool_use("c1", "lookup", json!({"q": "x"})),
+                tool_use("m1", "web_search", json!({"q": "y"})),
+            ],
+            "tool_use",
+        ),
+        reply(vec![text("ok")], "end_turn"),
+    ]));
+    let exec = lazy_exec();
+    let mut r = lazy_rig(llm, exec.clone(), None);
+    assert_eq!(r.turn("hi").await.outcome, TurnOutcome::Done);
+    r.engine.prompt("look it up").unwrap();
+    r.until(|k| matches!(k, EventKind::ToolCallWaiting { .. }))
+        .await;
+    r.engine
+        .submit_tool_result("c1", json!("42"), false)
+        .unwrap();
+    assert_eq!(r.finish().await.outcome, TurnOutcome::Done);
+    assert_eq!(exec.starts(), 0);
+    assert_eq!(exec.calls().len(), 1, "the host tool ran");
+    let seen = r.close().await;
+    assert!(
+        !seen.iter().any(|e| matches!(
+            e.kind,
+            EventKind::SandboxReady { .. } | EventKind::SandboxFailed { .. }
+        )),
+        "{:?}",
+        seen.iter().map(|e| name(&e.kind)).collect::<Vec<_>>()
+    );
+    match &seen.last().unwrap().kind {
+        EventKind::Closed {
+            sandbox,
+            destroy_error,
+        } => assert_eq!((sandbox, destroy_error), (&None, &None)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(exec.starts(), 0, "closing a cold session starts nothing");
+}
+
+/// Two sandbox calls in one step: one start, one `SandboxReady`, before the calls start.
+#[tokio::test]
+async fn the_first_sandbox_call_starts_one_sandbox() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(vec![text("hello")], "end_turn"),
+        reply(
+            vec![
+                tool_use("t1", "bash", json!({"command": "ls"})),
+                tool_use("t2", "bash", json!({"command": "pwd"})),
+            ],
+            "tool_use",
+        ),
+        reply(vec![text("ok")], "end_turn"),
+        reply(
+            vec![tool_use("t3", "bash", json!({"command": "id"}))],
+            "tool_use",
+        ),
+        reply(vec![text("ok")], "end_turn"),
+    ]));
+    let exec = lazy_exec();
+    let mut r = lazy_rig(llm, exec.clone(), None);
+    assert_eq!(r.turn("hi").await.outcome, TurnOutcome::Done);
+    assert_eq!(exec.starts(), 0);
+    assert_eq!(r.turn("go").await.outcome, TurnOutcome::Done);
+    assert_eq!(r.turn("again").await.outcome, TurnOutcome::Done);
+    assert_eq!(exec.starts(), 1);
+    assert_eq!(ready_ids(&r), ["fake-sandbox-1"]);
+    let names = r.names();
+    let turn = names.iter().position(|n| n == "turn_started:2").unwrap();
+    let ready = names.iter().position(|n| n == "sandbox_ready").unwrap();
+    let started = names.iter().position(|n| n == "tool_started:t1").unwrap();
+    assert!(turn < ready && ready < started, "{names:?}");
+    let seen = r.close().await;
+    match &seen.last().unwrap().kind {
+        EventKind::Closed { sandbox, .. } => {
+            assert_eq!(sandbox.as_deref(), Some("fake-sandbox-1"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A lazy start that fails ends the turn that needed it, and says so.
+#[tokio::test]
+async fn a_failed_lazy_start_ends_the_turn() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(vec![text("hello")], "end_turn"),
+        reply(
+            vec![tool_use("t1", "bash", json!({"command": "ls"}))],
+            "tool_use",
+        ),
+    ]));
+    let exec = lazy_exec();
+    exec.set_ready(Err("no such template".into()));
+    let mut r = lazy_rig(llm, exec.clone(), None);
+    assert_eq!(r.turn("hi").await.outcome, TurnOutcome::Done);
+    let done = r.turn("go").await;
+    assert_eq!(
+        done.outcome,
+        TurnOutcome::SandboxLost("no such template".into())
+    );
+    let names = r.names();
+    assert_eq!(
+        names.iter().filter(|n| *n == "sandbox_failed").count(),
+        1,
+        "{names:?}"
+    );
+    // Not at startup, as an eager session reports it: in the turn that needed it.
+    let turn = names.iter().position(|n| n == "turn_started:2").unwrap();
+    let failed = names.iter().position(|n| n == "sandbox_failed").unwrap();
+    assert!(turn < failed, "{names:?}");
+    r.close().await;
+}
+
+/// Idle past the timeout: stopped once, with an event; the next prompt carries the note and
+/// its sandbox call starts a new sandbox.
+#[tokio::test(start_paused = true)]
+async fn an_idle_sandbox_is_stopped_and_the_next_call_starts_a_new_one() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(
+            vec![tool_use("t1", "bash", json!({"command": "ls"}))],
+            "tool_use",
+        ),
+        reply(vec![text("ok")], "end_turn"),
+        reply(
+            vec![tool_use("t2", "bash", json!({"command": "ls"}))],
+            "tool_use",
+        ),
+        reply(vec![text("ok")], "end_turn"),
+    ]));
+    let exec = lazy_exec();
+    let mut r = lazy_rig(llm.clone(), exec.clone(), Some(IDLE));
+    assert_eq!(r.turn("go").await.outcome, TurnOutcome::Done);
+    let ended = tokio::time::Instant::now();
+    let ev = r
+        .until(|k| matches!(k, EventKind::SandboxStopped { .. }))
+        .await;
+    assert!(ended.elapsed() >= IDLE, "{:?}", ended.elapsed());
+    match ev.kind {
+        EventKind::SandboxStopped { id, reason } => {
+            assert_eq!(id, "fake-sandbox-1");
+            assert_eq!(reason, engine::SandboxStopReason::Idle);
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(exec.stops(), 1);
+    // Stopped once: idle for much longer, nothing more happens.
+    tokio::time::sleep(IDLE * 10).await;
+    assert!(matches!(
+        r.events.try_recv(),
+        Err(engine::TryRecvError::Empty)
+    ));
+    assert_eq!(exec.stops(), 1);
+
+    assert_eq!(r.turn("again").await.outcome, TurnOutcome::Done);
+    assert_eq!(
+        last_prompt_texts(&llm),
+        [engine::IDLE_RESTART_NOTE, "again"]
+    );
+    assert_eq!(ready_ids(&r), ["fake-sandbox-1", "fake-sandbox-2"]);
+    assert_eq!(exec.starts(), 2);
+    // Only once: the prompt after that has no note.
+    let seen = r.close().await;
+    match &seen.last().unwrap().kind {
+        EventKind::Closed { sandbox, .. } => {
+            assert_eq!(sandbox.as_deref(), Some("fake-sandbox-2"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The timer runs only between turns, from the end of the last one; a session whose
+/// sandbox is not up has nothing to stop.
+#[tokio::test(start_paused = true)]
+async fn the_idle_timer_never_fires_during_a_turn() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(vec![text("hello")], "end_turn"),
+        reply(
+            vec![tool_use("t1", "bash", json!({"command": "ls"}))],
+            "tool_use",
+        ),
+        reply(
+            vec![tool_use("c1", "lookup", json!({"q": "x"}))],
+            "tool_use",
+        ),
+        reply(vec![text("ok")], "end_turn"),
+    ]));
+    let exec = Arc::new(
+        FakeExecutor::lazy()
+            .host_tool("web_search")
+            .slow("bash", IDLE * 3),
+    );
+    let mut r = lazy_rig(llm.clone(), exec.clone(), Some(IDLE));
+    // No sandbox yet: idle for long, nothing is stopped.
+    assert_eq!(r.turn("hi").await.outcome, TurnOutcome::Done);
+    tokio::time::sleep(IDLE * 10).await;
+    assert!(matches!(
+        r.events.try_recv(),
+        Err(engine::TryRecvError::Empty)
+    ));
+
+    // A turn that runs for many timeouts: a slow sandbox call, then a caller call answered
+    // late.
+    r.engine.prompt("work").unwrap();
+    r.until(|k| matches!(k, EventKind::ToolCallWaiting { .. }))
+        .await;
+    tokio::time::sleep(IDLE * 3).await;
+    r.engine
+        .submit_tool_result("c1", json!("42"), false)
+        .unwrap();
+    assert_eq!(r.finish().await.outcome, TurnOutcome::Done);
+    let ended = tokio::time::Instant::now();
+    assert_eq!(exec.stops(), 0, "stopped during the turn");
+    r.until(|k| matches!(k, EventKind::SandboxStopped { .. }))
+        .await;
+    assert!(ended.elapsed() >= IDLE, "{:?}", ended.elapsed());
+    assert_eq!(exec.stops(), 1);
+    let names = r.names();
+    let finished = names.iter().position(|n| n == "turn_finished:2").unwrap();
+    assert_eq!(names[finished + 1], "sandbox_stopped", "{names:?}");
+    // An idle-stopped session closes with nothing to destroy, and starts nothing.
+    let seen = r.close().await;
+    match &seen.last().unwrap().kind {
+        EventKind::Closed {
+            sandbox,
+            destroy_error,
+        } => assert_eq!((sandbox, destroy_error), (&None, &None)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(exec.starts(), 1);
+}
+
+/// An eager executor is reported at startup, as before; the engine never stops it.
+#[tokio::test(start_paused = true)]
+async fn an_eager_sandbox_is_never_stopped_idle() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(
+            vec![tool_use("t1", "bash", json!({"command": "ls"}))],
+            "tool_use",
+        ),
+        reply(vec![text("ok")], "end_turn"),
+    ]));
+    let exec = Arc::new(FakeExecutor::new());
+    let mut r = lazy_rig(llm, exec, Some(IDLE));
+    assert_eq!(r.turn("go").await.outcome, TurnOutcome::Done);
+    tokio::time::sleep(IDLE * 10).await;
+    assert!(matches!(
+        r.events.try_recv(),
+        Err(engine::TryRecvError::Empty)
+    ));
+    assert_eq!(ready_ids(&r), ["fake-sandbox"]);
+    r.close().await;
+}
+
+/// A turn cancelled while its sandbox starts (`start` long): the sandbox comes up anyway,
+/// unused and never reported. The idle stop removes it without an event, and the next prompt
+/// has no note.
+async fn an_unused_sandbox_is_stopped_quietly(start: Duration) {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(
+            vec![tool_use("t1", "bash", json!({"command": "ls"}))],
+            "tool_use",
+        ),
+        reply(vec![text("ok")], "end_turn"),
+    ]));
+    let exec = Arc::new(FakeExecutor::lazy().slow_start(start));
+    let mut r = lazy_rig(llm.clone(), exec.clone(), Some(IDLE));
+    r.engine.prompt("go").unwrap();
+    while exec.starts() == 0 {
+        tokio::task::yield_now().await;
+    }
+    r.engine.cancel().unwrap();
+    assert_eq!(r.finish().await.outcome, TurnOutcome::Interrupted);
+    tokio::time::sleep(start + IDLE * 10).await;
+    assert_eq!(exec.stops(), 1, "the unused sandbox is stopped");
+    assert!(
+        matches!(r.events.try_recv(), Err(engine::TryRecvError::Empty)),
+        "{:?}",
+        r.names()
+    );
+    assert_eq!(r.turn("again").await.outcome, TurnOutcome::Done);
+    assert_eq!(last_prompt_texts(&llm), ["again"]);
+    assert!(ready_ids(&r).is_empty(), "{:?}", r.names());
+    assert_eq!(exec.starts(), 1);
+    r.close().await;
+}
+
+/// The start ends before the idle timeout: the first idle stop finds the sandbox up.
+#[tokio::test(start_paused = true)]
+async fn an_unreported_sandbox_is_stopped_quietly() {
+    an_unused_sandbox_is_stopped_quietly(IDLE / 2).await;
+}
+
+/// The start outlasts the idle timeout (several times over): each idle stop before it ends
+/// finds the sandbox still starting and keeps it, quietly, and the session goes on counting.
+/// Once it is up and idle for the timeout, it is stopped.
+#[tokio::test(start_paused = true)]
+async fn an_idle_stop_that_finds_the_sandbox_starting_tries_again() {
+    an_unused_sandbox_is_stopped_quietly(IDLE * 3 / 2).await;
+    an_unused_sandbox_is_stopped_quietly(IDLE * 7 / 2).await;
 }

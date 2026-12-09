@@ -35,7 +35,7 @@ pub use self::client::{
     McpClient, McpError, RemoteTool, ServerMessage, SseReader, answer_to_server, classify,
     session_is_gone, sse_response,
 };
-use crate::engine::{CancelToken, ExecutorInfo, ToolExecutor};
+use crate::engine::{CancelToken, ExecutorInfo, IdleStop, ToolExecutor};
 
 /// Longest tool result text given to the model.
 pub const RESULT_TEXT_MAX: usize = 64 * 1024;
@@ -821,11 +821,66 @@ impl ToolExecutor for RoutedExecutor {
         let ((), closed) = tokio::join!(self.mcp.close(), self.inner.close());
         closed
     }
+
+    fn is_lazy(&self) -> bool {
+        self.inner.is_lazy()
+    }
+
+    /// An MCP call runs on its server: it neither waits for the sandbox nor starts one.
+    fn needs_sandbox(&self, name: &str) -> bool {
+        !self.mcp.has(name) && self.inner.needs_sandbox(name)
+    }
+
+    /// The MCP sessions stay: only the sandbox is idle-stopped.
+    async fn stop_idle(&self) -> Result<IdleStop, String> {
+        self.inner.stop_idle().await
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tools of one server, with no connection behind them: routing only.
+    fn routes_only(exposed: &[&str]) -> McpTools {
+        McpTools {
+            clients: Vec::new(),
+            routes: exposed
+                .iter()
+                .map(|e| {
+                    let route = Route {
+                        client: 0,
+                        name: (*e).to_owned(),
+                    };
+                    ((*e).to_owned(), route)
+                })
+                .collect(),
+            definitions: Vec::new(),
+            call_timeout: Duration::from_secs(1),
+        }
+    }
+
+    /// MCP calls need no sandbox; a lazy sandbox underneath stays lazy and is stopped
+    /// through the router (#72).
+    #[tokio::test]
+    async fn the_router_says_which_calls_need_the_sandbox_and_passes_its_life_on() {
+        use crate::engine::exec::fake::FakeExecutor;
+        let inner = Arc::new(FakeExecutor::lazy());
+        let routed = RoutedExecutor::new(inner.clone(), Arc::new(routes_only(&["mcp__app__x"])));
+        assert!(!routed.needs_sandbox("mcp__app__x"));
+        assert!(routed.needs_sandbox("bash"));
+        assert!(routed.is_lazy());
+        assert_eq!(routed.stop_idle().await, Ok(IdleStop::Nothing));
+        routed.ready().await.unwrap();
+        assert_eq!(
+            routed.stop_idle().await,
+            Ok(IdleStop::Stopped("fake-sandbox-1".into()))
+        );
+        assert_eq!((inner.starts(), inner.stops()), (1, 1));
+        let eager = RoutedExecutor::new(Arc::new(FakeExecutor::new()), Arc::new(routes_only(&[])));
+        assert!(!eager.is_lazy());
+        assert_eq!(eager.stop_idle().await, Ok(IdleStop::Nothing));
+    }
 
     #[test]
     fn servers_are_read_from_acp_and_never_show_their_headers() {
