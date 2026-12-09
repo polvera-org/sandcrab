@@ -51,7 +51,10 @@ Jobs:
    directory tree. No secret, no Docker. `SANDCRAB_VERCEL_REQUIRED=1` turns a skipped suite
    into a failure. The SDK's Docker and libkrun e2e files need template images or a
    hypervisor and stay a local run (`sdk/typescript/test/e2e/README.md`).
-6. **`ci-ok`** always reports. It fails if any job above failed or was cancelled; skipped jobs
+6. **`changelog`** (`ubuntu-24.04`, Node 26, every run, docs-only PRs included): the script's
+   tests, then `node scripts/changelog.mjs check`, against the PR's base on a pull request and
+   on the entries only otherwise (merge group, push, nightly, manual).
+7. **`ci-ok`** always reports. It fails if any job above failed or was cancelled; skipped jobs
    (docs-only PRs) count as success.
 
 **Branch protection: require only `ci-ok`.** It reports on every PR, including docs-only ones,
@@ -64,6 +67,11 @@ for the same reason.
 
 The Rust cache (`Swatinem/rust-cache`) is saved only from `main`; PRs restore it but never
 write it.
+
+**Changelog entries.** A PR's changelog line is a file in [`changes/`](../changes/README.md),
+never a line in `CHANGELOG.md`. `node scripts/changelog.mjs check` checks every entry and
+refuses a PR that adds lines to `CHANGELOG.md` outside a release (a new `## [<version>] - <date>`
+heading). CI runs it in the `changelog` job (job 6 above); run it before you push too.
 
 ## Releases (`release.yml`)
 
@@ -99,8 +107,15 @@ match the workspace version (`v0.2.0` ↔ `0.2.0`), or the build fails.
 
 To cut a release:
 
-1. On a `release/0.2.0` branch: bump the workspace version in `Cargo.toml`, update
-   `CHANGELOG.md`, push the branch, and wait for CI to pass there, macOS included.
+1. On a `release/0.2.0` branch: bump the workspace version in `Cargo.toml`, then write the
+   changelog from the entries in `changes/` (one file per pull request, see
+   [changes/README.md](../changes/README.md)): `node scripts/changelog.mjs preview` shows the
+   notes, and `node scripts/changelog.mjs release 0.2.0 --date <day>` writes
+   `## [0.2.0] - <day>` into `CHANGELOG.md` grouped by section, deletes the entries and prints
+   the notes (paste them into the GitHub release, or use them as its body). An opening paragraph
+   or upgrade notes are still written by hand under the new heading. Commit, push the branch,
+   and wait for CI to pass there, macOS included. A release candidate leaves the entries in
+   place.
 2. Move `main` to it (fast-forward), then tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
 3. Wait for the release workflow, then open the draft on GitHub, check the assets and notes, and
    publish it by hand.
