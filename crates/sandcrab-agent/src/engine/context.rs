@@ -338,9 +338,14 @@ fn narrower(tool: &str) -> &'static str {
             "To see them, call file_read again with `offset` and `limit` for a smaller line \
              range, or grep for the lines you need."
         }
-        "bash" | "process_poll" => {
+        "bash" => {
             "To see them, filter in the command (head, tail, grep), or redirect the output to \
              a file and read a slice of it with file_read."
+        }
+        // Polling drains the process's buffers: the cut bytes cannot be asked for again.
+        "process_poll" => {
+            "Those bytes are gone. Next time, start the process with its output filtered \
+             (head, tail, grep) or redirected to a file, then read a slice of it with file_read."
         }
         "grep" => "To see them, search again with a narrower `pattern`, `root` or `glob`.",
         "glob" => "To see them, ask again with a narrower `pattern` or `root`.",
@@ -526,6 +531,10 @@ mod tests {
             );
             assert!(m.contains("file_read"), "{m}");
         }
+        // Polling drained the cut bytes: the marker must not promise them back.
+        let poll = marker("process_poll");
+        assert!(poll.contains("gone") && !poll.contains("To see them"), "{poll}");
+        assert!(poll.contains("start the process"), "{poll}");
         let grep = marker("grep");
         assert!(
             grep.contains("`pattern`") && grep.contains("`root`") && grep.contains("`glob`"),

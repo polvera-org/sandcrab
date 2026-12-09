@@ -740,8 +740,9 @@ MCP tools included (`crabd` already bounds `bash` at 32 KiB per stream, `file_re
 lines and `grep` at 100 matches per file; an MCP result was bounded only at 64 KiB of text
 per call, and a `file_read` of very long lines not at all). A larger result keeps its start
 and its end around a line that says how many bytes were left out and how to ask that tool
-for less: `offset` and `limit` for `file_read`, filtering or a file for `bash` and
-`process_poll`, a narrower `pattern`, `root` or `glob` for `grep` and `glob`, a narrower
+for less: `offset` and `limit` for `file_read`, filtering or a file for `bash`, for
+`process_poll` that polling drained those bytes and the process must be started again with
+its output filtered or sent to a file, a narrower `pattern`, `root` or `glob` for `grep` and `glob`, a narrower
 `path` or smaller `depth` for `list_dir`, a smaller piece for any other tool.
 
 **Automatic compaction.** Before a model request, when the conversation takes 80%
