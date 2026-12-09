@@ -234,10 +234,19 @@ and `sandcrab-agent config unset backend|provider` change them. `sandcrab-agent 
   | `Steer`, `Compact` | Reserved; answered with an error. |
 
   Events, each with the session id and a gapless sequence number: `Ready`, `SandboxReady` /
-  `SandboxFailed`, `TurnStarted`, `BlockStarted`, `TextDelta`, `ThinkingDelta`,
+  `SandboxFailed` / `SandboxStopped` (an idle sandbox was stopped), `TurnStarted`, `BlockStarted`, `TextDelta`, `ThinkingDelta`,
   `BlockFinished`, `Retry`, `Usage`, `ToolCallStarted`, `ToolCallWaiting` (a caller tool
   call), `ToolCallFinished` (result and timing), `Notice`, `Error`, `TurnFinished` (outcome, usage, timing marks, and what was in
   flight if the turn was cancelled), `HistoryReset`, `Closed`.
+
+  A lazy executor (`SandboxExecutor::lazy`, given a `SandboxSpawner`) starts no sandbox with
+  the session: the first round with a call that runs in the sandbox starts it (calls that
+  wait together share one spawn) and the turn reports it with `SandboxReady`, or ends with
+  `SandboxLost` after `SandboxFailed`. Text, caller-tool and MCP rounds never start one. With
+  `EngineConfig::sandbox_idle_timeout`, the sandbox is stopped once no turn has run for that
+  long (never during a turn), `SandboxStopped` says so, and the next prompt tells the model
+  that processes and everything outside the mounts are gone; its next sandbox call starts a
+  new sandbox. The command line and `sandcrab-agent acp` still start theirs up front.
 - **Model layer.** `LlmClient::send` returns a stream of events: each content block as soon
   as it is finished, then the complete message. It is the only boundary between the loop
   and a provider; the Anthropic client behind it is owned code (`llm/anthropic.rs`).
