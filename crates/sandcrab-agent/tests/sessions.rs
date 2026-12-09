@@ -1275,9 +1275,18 @@ async fn events_that_cannot_be_saved_are_reported_and_kept_in_memory() {
     assert!(message.contains("events are no longer saved"), "{message}");
     // Inside the first turn, when its journal started (the file is opened then).
     let at = seen.iter().position(|e| e["type"] == "error").unwrap();
-    let started = seen.iter().position(|e| e["type"] == "turn_started").unwrap();
-    let finished = seen.iter().position(|e| e["type"] == "turn_finished").unwrap();
-    assert!(started < at && at < finished, "{at} not in {started}..{finished}");
+    let started = seen
+        .iter()
+        .position(|e| e["type"] == "turn_started")
+        .unwrap();
+    let finished = seen
+        .iter()
+        .position(|e| e["type"] == "turn_finished")
+        .unwrap();
+    assert!(
+        started < at && at < finished,
+        "{at} not in {started}..{finished}"
+    );
     std::fs::remove_dir(&events).unwrap();
 
     // A stored file whose last line is complete but not understood (a newer version).

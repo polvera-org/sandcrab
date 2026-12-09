@@ -338,8 +338,7 @@ impl Emitter {
     /// The session's journal was written: its events are saved from here on (those held
     /// until now first). Cheap to call again.
     pub(crate) fn journal_started(&self) {
-        self.log
-            .begin_saving(&self.session, self.started.elapsed());
+        self.log.begin_saving(&self.session, self.started.elapsed());
     }
 
     /// The session's journal is no longer written: its events are not either.
