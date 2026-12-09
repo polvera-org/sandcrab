@@ -44,7 +44,7 @@ use self::events::EventLog;
 pub use self::events::{Events, TryRecvError};
 pub use self::exec::{
     CancelSource, CancelToken, DEFAULT_CANCEL_GRACE, DEFAULT_CLOSE_WAIT, ExecutorInfo,
-    SandboxExecutor, SandboxSlot, ToolCallRef, ToolExecutor,
+    SandboxExecutor, SandboxSlot, SandboxSpawner, ToolCallRef, ToolExecutor,
 };
 pub use self::timing::{StepTimings, ToolTiming, TurnTimings};
 use self::turn::{Session, TurnStop};
@@ -156,6 +156,22 @@ impl CompactReason {
     }
 }
 
+/// Why the engine stopped a sandbox the session goes on without. Serialised as `"idle"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxStopReason {
+    /// No turn used it for [`EngineConfig::sandbox_idle_timeout`].
+    Idle,
+}
+
+/// What the model is told with the first prompt after its sandbox was stopped while idle
+/// ([`EngineConfig::sandbox_idle_timeout`]).
+pub const IDLE_RESTART_NOTE: &str = "[The sandbox was stopped while this session was idle. \
+    The next tool call starts a fresh sandbox: processes started earlier are gone, and so is \
+    everything outside the mounts ($HOME, /tmp, packages installed system-wide). The mounted \
+    directories are as they were left, unless they were changed from outside in the meantime: \
+    look before you rely on what you remember.]";
+
 /// What a cancelled turn was doing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "during", rename_all = "snake_case")]
@@ -226,13 +242,22 @@ pub enum EventKind {
         #[serde(rename = "startup_us", with = "events::opt_micros")]
         startup: Option<Duration>,
     },
-    /// Tool calls can run. May arrive at any point, a running turn included.
+    /// Tool calls can run. May arrive at any point, a running turn included. With a lazy
+    /// executor ([`ToolExecutor::is_lazy`]) it comes inside the turn whose call started the
+    /// sandbox, again after each [`EventKind::SandboxStopped`].
     SandboxReady {
         info: ExecutorInfo,
     },
-    /// Tool calls will never run: the session cannot do its work.
+    /// Tool calls will never run: the session cannot do its work. With a lazy executor
+    /// ([`ToolExecutor::is_lazy`]): this start failed, and the turn that needed it ends.
     SandboxFailed {
         message: String,
+    },
+    /// The sandbox `id` was destroyed and the session goes on: the next call that needs a
+    /// sandbox starts a new one (a new [`EventKind::SandboxReady`]).
+    SandboxStopped {
+        id: String,
+        reason: SandboxStopReason,
     },
     TurnStarted {
         turn: u64,
@@ -417,6 +442,10 @@ pub struct EngineConfig {
     /// How long a call of a caller tool waits for its answer. Past that it is answered as
     /// an error (`caller_tool_timeout`) and the turn goes on.
     pub caller_tool_timeout: Duration,
+    /// With a lazy executor ([`ToolExecutor::is_lazy`]): stop its sandbox after this long
+    /// with no turn running ([`EventKind::SandboxStopped`]). The next prompt then carries
+    /// [`IDLE_RESTART_NOTE`]. Never during a turn. `None`: the sandbox stays up.
+    pub sandbox_idle_timeout: Option<Duration>,
 }
 
 /// The limits a front end is configured with and hands to every session it starts.
@@ -459,6 +488,7 @@ impl EngineConfig {
             budget: Budget::default(),
             caller_tools: HashSet::new(),
             caller_tool_timeout: DEFAULT_CALLER_TOOL_TIMEOUT,
+            sandbox_idle_timeout: None,
         }
     }
 }
@@ -589,6 +619,7 @@ async fn run(
 ) {
     let startup = cfg.process_start.map(|t| t.elapsed());
     let exec = cfg.exec.clone();
+    let idle_timeout = cfg.sandbox_idle_timeout;
     let mut s = Session::new(cfg, out.clone());
     let pending = s.caller_calls();
     out.emit(EventKind::Ready { startup });
@@ -598,8 +629,9 @@ async fn run(
         });
     }
 
-    // Report the sandbox as soon as it is up (or failed), whatever the session is doing.
-    let watcher = {
+    // Report the sandbox as soon as it is up (or failed), whatever the session is doing. A
+    // lazy one is not started here: the turn whose call starts it reports it.
+    let watcher = (!exec.is_lazy()).then(|| {
         let (exec, out) = (exec.clone(), out.clone());
         tokio::spawn(async move {
             out.emit(match exec.ready().await {
@@ -607,17 +639,39 @@ async fn run(
                 Err(message) => EventKind::SandboxFailed { message },
             });
         })
-    };
+    });
 
     let mut deferred: VecDeque<Op> = VecDeque::new();
     let mut closing = false;
+    // The end of the last turn (or compaction): what the idle timer counts from.
+    let mut idle_since = tokio::time::Instant::now();
     while !closing {
         let op = match deferred.pop_front() {
             Some(op) => op,
-            None => match ops.recv().await {
-                Some(op) => op,
-                None => break,
-            },
+            None => {
+                // Between turns only: a running turn is in the arm below, never here.
+                let stop_at = idle_timeout
+                    .filter(|_| s.sandbox_active())
+                    .map(|d| idle_since + d);
+                let idle = async {
+                    match stop_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    // An operation that is there goes first.
+                    biased;
+                    op = ops.recv() => match op {
+                        Some(op) => op,
+                        None => break,
+                    },
+                    () = idle => {
+                        s.stop_idle_sandbox().await;
+                        continue;
+                    }
+                }
+            }
         };
         match op {
             // The two operations that take time (model requests): they run while the
@@ -671,6 +725,7 @@ async fn run(
                         },
                     }
                 }
+                idle_since = tokio::time::Instant::now();
             }
             Op::Cancel => {}
             Op::Reset => {
@@ -695,8 +750,10 @@ async fn run(
     drop(s);
     // The watcher only reports; `close` itself waits for a spawn that is still in flight.
     let closed = exec.close().await;
-    watcher.abort();
-    let _ = watcher.await;
+    if let Some(watcher) = watcher {
+        watcher.abort();
+        let _ = watcher.await;
+    }
     let (sandbox, destroy_error) = match closed {
         Ok(id) => (id, None),
         Err(e) => (None, Some(e)),

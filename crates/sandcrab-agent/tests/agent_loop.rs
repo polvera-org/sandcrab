@@ -613,3 +613,209 @@ async fn closing_while_the_sandbox_starts_destroys_it_when_it_arrives() {
     assert!(e.fatal, "{e:?}");
     sc.shutdown().await.unwrap();
 }
+
+// ---- A lazy executor: spawned by the first call, stopped idle, spawned again (#72) ----
+
+/// Spawns `base` sandboxes on the fake backend: counts them, can hold each spawn until a
+/// permit of `gate` is given, and can fail the first ones.
+struct Spawner {
+    sc: Arc<Sandcrab>,
+    spawned: std::sync::Mutex<Vec<sandcrab_sdk::SandboxId>>,
+    asked: std::sync::atomic::AtomicUsize,
+    gate: Option<Arc<tokio::sync::Semaphore>>,
+    fail_first: std::sync::atomic::AtomicUsize,
+}
+
+impl Spawner {
+    fn new(sc: Arc<Sandcrab>) -> Self {
+        Self {
+            sc,
+            spawned: std::sync::Mutex::default(),
+            asked: 0.into(),
+            gate: None,
+            fail_first: 0.into(),
+        }
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+
+    fn spawned(&self) -> Vec<sandcrab_sdk::SandboxId> {
+        self.spawned.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl engine::SandboxSpawner for Spawner {
+    async fn spawn(&self) -> Result<sandcrab_sdk::Sandbox, String> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = &self.gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        if self.fail_first.load(Ordering::SeqCst) > 0 {
+            self.fail_first.fetch_sub(1, Ordering::SeqCst);
+            return Err("no capacity".into());
+        }
+        let sb = self
+            .sc
+            .spawn(SandboxConfig::from_template("base"))
+            .await
+            .map_err(|e| e.to_string())?;
+        self.spawned.lock().unwrap().push(sb.id());
+        Ok(sb)
+    }
+}
+
+/// Calls that arrive while the sandbox starts share that one spawn.
+#[tokio::test]
+async fn a_lazy_executor_spawns_once_for_calls_that_wait_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sc, _backend) = setup(dir.path());
+    let sc = Arc::new(sc);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let spawner = Arc::new(Spawner {
+        gate: Some(gate.clone()),
+        ..Spawner::new(sc.clone())
+    });
+    let exec = Arc::new(SandboxExecutor::lazy(spawner.clone()));
+    assert!(exec.is_lazy());
+    assert_eq!(spawner.asked(), 0, "nothing is spawned up front");
+    let waiters: Vec<_> = (0..3)
+        .map(|_| {
+            let exec = exec.clone();
+            tokio::spawn(async move { exec.ready().await })
+        })
+        .collect();
+    // On this one-thread runtime the waiters, and the spawn task they started, run up to
+    // their waits before this goes on.
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(spawner.asked(), 1);
+    // Enough permits for every waiter to have spawned its own.
+    gate.add_permits(3);
+    let mut ids = Vec::new();
+    for w in waiters {
+        ids.push(w.await.unwrap().unwrap().id);
+    }
+    assert_eq!(spawner.asked(), 1);
+    assert_eq!(sc.list_sandboxes().len(), 1);
+    assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+    assert_eq!(exec.close().await.unwrap(), Some(ids[0].clone()));
+    assert!(sc.list_sandboxes().is_empty());
+}
+
+/// Stopped while idle, the executor starts a new sandbox for the next call, and `bash`
+/// reads that sandbox's own environment.
+#[tokio::test]
+async fn a_lazy_executor_stops_idle_and_starts_a_fresh_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sc, backend) = setup(dir.path());
+    let sc = Arc::new(sc);
+    let spawner = Arc::new(Spawner::new(sc.clone()));
+    let exec = SandboxExecutor::lazy(spawner.clone());
+    assert_eq!(exec.stop_idle().await, Ok(None), "cold: nothing to stop");
+    assert_eq!(spawner.asked(), 0);
+
+    let bash = |c: &str| json!({"command": c});
+    let out = exec
+        .dispatch("bash", bash("echo one"), CancelToken::never())
+        .await
+        .unwrap();
+    assert_eq!(out["stdout"], "echo one");
+    exec.dispatch("bash", bash("echo two"), CancelToken::never())
+        .await
+        .unwrap();
+    let first = spawner.spawned()[0];
+    let mock1 = backend.mock_of(first).unwrap();
+    // `env -0`, once for the sandbox; the commands are programs.
+    assert_eq!(mock1.tool_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mock1.processes.opened.load(Ordering::SeqCst), 2);
+
+    assert_eq!(exec.stop_idle().await, Ok(Some(first.to_string())));
+    assert!(sc.list_sandboxes().is_empty());
+    assert_eq!(exec.stop_idle().await, Ok(None));
+
+    let info = exec.ready().await.unwrap();
+    let out = exec
+        .dispatch("bash", bash("echo three"), CancelToken::never())
+        .await
+        .unwrap();
+    assert_eq!(out["stdout"], "echo three");
+    assert_eq!(spawner.asked(), 2);
+    let second = spawner.spawned()[1];
+    assert_ne!(first, second);
+    assert_eq!(info.id, second.to_string());
+    // The new sandbox's environment was read from it, not kept from the first one (the
+    // fake backend's sandboxes share their call counter: one more `env -0`).
+    let mock2 = backend.mock_of(second).unwrap();
+    assert_eq!(mock2.tool_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(mock2.processes.opened.load(Ordering::SeqCst), 1);
+
+    assert_eq!(exec.close().await, Ok(Some(second.to_string())));
+    assert!(sc.list_sandboxes().is_empty());
+}
+
+/// A failed spawn leaves the executor cold: the next call tries again.
+#[tokio::test]
+async fn a_failed_lazy_spawn_is_tried_again_by_the_next_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sc, _backend) = setup(dir.path());
+    let spawner = Arc::new(Spawner {
+        fail_first: 1.into(),
+        ..Spawner::new(Arc::new(sc))
+    });
+    let exec = SandboxExecutor::lazy(spawner.clone());
+    assert_eq!(exec.ready().await, Err("no capacity".into()));
+    let e = exec
+        .dispatch("bash", json!({"command": "ls"}), CancelToken::never())
+        .await
+        .unwrap();
+    assert_eq!(e["stdout"], "ls");
+    assert_eq!(spawner.asked(), 2);
+    assert!(exec.close().await.unwrap().is_some());
+}
+
+/// Closed cold, nothing is spawned, then or later; closed while it starts, the sandbox is
+/// destroyed when it arrives.
+#[tokio::test]
+async fn closing_a_lazy_executor_spawns_nothing_and_leaks_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sc, _backend) = setup(dir.path());
+    let sc = Arc::new(sc);
+    let spawner = Arc::new(Spawner::new(sc.clone()));
+    let exec = SandboxExecutor::lazy(spawner.clone());
+    assert_eq!(exec.close().await, Ok(None));
+    assert_eq!(exec.ready().await, Err("the session is closed".into()));
+    let e = exec
+        .dispatch("bash", json!({"command": "ls"}), CancelToken::never())
+        .await
+        .unwrap_err();
+    assert!(e.fatal, "{e:?}");
+    assert_eq!(exec.stop_idle().await, Ok(None));
+    assert_eq!(spawner.asked(), 0);
+
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let spawner = Arc::new(Spawner {
+        gate: Some(gate.clone()),
+        ..Spawner::new(sc.clone())
+    });
+    let mut exec = SandboxExecutor::lazy(spawner.clone());
+    exec.close_wait = Duration::from_millis(50);
+    let exec = Arc::new(exec);
+    let waiter = {
+        let exec = exec.clone();
+        tokio::spawn(async move { exec.ready().await })
+    };
+    eventually("the spawn started", || spawner.asked() == 1).await;
+    let e = exec.close().await.unwrap_err();
+    assert!(e.contains("still starting"), "{e}");
+    gate.add_permits(1);
+    assert!(waiter.await.unwrap().is_err());
+    eventually("the late sandbox is destroyed", || {
+        spawner.spawned().len() == 1 && sc.list_sandboxes().is_empty()
+    })
+    .await;
+    assert!(exec.ready().await.is_err());
+}

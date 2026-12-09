@@ -63,6 +63,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 sandcrab-core = { workspace = true, features = ["test-util"] }
+# A paused clock for the engine's idle timer (`tests/engine.rs`).
+tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
