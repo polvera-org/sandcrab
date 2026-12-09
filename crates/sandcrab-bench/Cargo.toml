@@ -42,6 +42,8 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# The context budget test (src/agent/budget.rs) builds the agent's prefix with its own code.
+sandcrab-agent = { path = "../sandcrab-agent", default-features = false }
 tempfile.workspace = true
 
 [lints]

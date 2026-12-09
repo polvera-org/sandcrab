@@ -7,6 +7,8 @@
 //! provider is called and nothing is spent. See `docs/bench/agent-baseline.md`.
 
 mod acp;
+#[cfg(test)]
+mod budget;
 mod http;
 mod mcp;
 mod model;
