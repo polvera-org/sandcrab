@@ -19,6 +19,11 @@ All notable changes to Sandcrab. The format follows [Keep a Changelog](https://k
   idle session after the 30-minute default (`crabagent acp` already set none) (#24).
 - `crabd` is found next to the `crabagent` binary (links resolved, so an installed release finds its own) after
   `--crabd` and `$SANDCRAB_CRABD`, before the cargo build path (#24).
+- Session events are stored and can be replayed: a saved session writes every event as one JSON line to
+  `<id>.events` beside its journal (`0600`, from its first turn on; a resumed session continues the `seq` numbers),
+  read back with `store::read_events`. Any number of readers can follow a running session with
+  `EngineHandle::subscribe(after_seq)` and each gets the same stream, in order, with no gap and no duplicate, whenever
+  it attaches; a slow reader loses nothing and memory holds only a bounded tail (#70).
 
 ### Rootfs (libkrun, Firecracker)
 - A pinned template's cached rootfs is keyed from the host-local pin: a cache hit runs no `docker`, so libkrun starts

@@ -1293,10 +1293,6 @@ async fn attach_media(exec: &dyn ToolExecutor, o: &mut ToolOutcome, cancel: &Can
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
-    use tokio::sync::mpsc;
-
     use super::super::exec::fake::FakeExecutor;
     use super::super::history::tests::{assistant_with_thinking, image_result};
     use super::*;
@@ -1304,12 +1300,7 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_images_edit_history_in_batches() {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let out = Arc::new(Emitter {
-            session: Arc::from("s"),
-            started: Instant::now(),
-            out: Mutex::new((0, tx)),
-        });
+        let out = Arc::new(Emitter::unsaved("s"));
         let cfg = EngineConfig::new(
             Arc::new(ScriptedLlm::new(Vec::new())),
             Arc::new(FakeExecutor::new()),

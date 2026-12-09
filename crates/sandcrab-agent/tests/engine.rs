@@ -1299,13 +1299,16 @@ fn every_event_round_trips_through_json_in_a_flat_stable_shape() {
             kind,
         };
         let wire = serde_json::to_value(&ev).unwrap();
-        let back: Event = serde_json::from_value(wire.clone())
-            .unwrap_or_else(|e| panic!("{wire}: {e}"));
+        let back: Event =
+            serde_json::from_value(wire.clone()).unwrap_or_else(|e| panic!("{wire}: {e}"));
         assert_eq!(serde_json::to_value(&back).unwrap(), wire);
         assert_eq!((back.seq, back.at), (ev.seq, ev.at));
         assert_eq!(&*back.session, "s1");
         assert_eq!(name(&back.kind), name(&ev.kind));
-        assert_eq!((&wire["session"], &wire["seq"]), (&json!("s1"), &json!(i + 1)));
+        assert_eq!(
+            (&wire["session"], &wire["seq"]),
+            (&json!("s1"), &json!(i + 1))
+        );
         assert_eq!(wire["at_us"], 77);
         assert!(wire["type"].is_string(), "{wire}");
     }

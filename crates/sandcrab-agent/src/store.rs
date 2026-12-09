@@ -718,8 +718,8 @@ impl EventWriter {
     /// `fdatasync` follows a [`EventKind::TurnFinished`] and [`EventKind::Closed`]. Returns
     /// the length of the line.
     pub fn write(&mut self, ev: &Event) -> Result<usize, StoreError> {
-        let mut line = serde_json::to_vec(ev)
-            .map_err(|e| StoreError::io(&self.path, io::Error::from(e)))?;
+        let mut line =
+            serde_json::to_vec(ev).map_err(|e| StoreError::io(&self.path, io::Error::from(e)))?;
         line.push(b'\n');
         let len = line.len();
         if self.file.is_none() {
@@ -754,7 +754,9 @@ impl EventWriter {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let file = opts.open(&self.path).map_err(|e| StoreError::io(&self.path, e))?;
+        let file = opts
+            .open(&self.path)
+            .map_err(|e| StoreError::io(&self.path, e))?;
         Ok(file)
     }
 }

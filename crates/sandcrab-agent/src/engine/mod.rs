@@ -38,6 +38,7 @@ use tokio::sync::{mpsc, oneshot};
 
 pub use self::budget::Budget;
 pub use self::context::{ContextConfig, ContextUsage};
+use self::events::EventLog;
 pub use self::events::{Events, TryRecvError};
 pub use self::exec::{
     CancelSource, CancelToken, DEFAULT_CANCEL_GRACE, DEFAULT_CLOSE_WAIT, ExecutorInfo,
@@ -47,7 +48,6 @@ pub use self::timing::{StepTimings, ToolTiming, TurnTimings};
 use self::turn::{Session, TurnStop};
 use crate::cost::UsageTotals;
 use crate::llm::{ErrorClass, LlmClient, Usage};
-use self::events::EventLog;
 use crate::store::{EventWriter, SessionWriter};
 use crate::tools::ToolOutcome;
 
@@ -323,6 +323,16 @@ impl Emitter {
             at: self.started.elapsed(),
             kind,
         });
+    }
+
+    /// An emitter of a session that is not saved, with no reader yet.
+    #[cfg(test)]
+    pub(crate) fn unsaved(session: &str) -> Self {
+        Self {
+            session: Arc::from(session),
+            started: Instant::now(),
+            log: Arc::new(EventLog::new(0, None)),
+        }
     }
 
     /// The session's journal is no longer written: its events are not either.

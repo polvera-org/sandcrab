@@ -53,10 +53,7 @@ pub(crate) mod opt_micros {
     use serde::{Deserialize, Deserializer, Serializer};
 
     #[allow(clippy::ref_option)] // The signature `serde(with)` calls.
-    pub(crate) fn serialize<S: Serializer>(
-        d: &Option<Duration>,
-        s: S,
-    ) -> Result<S::Ok, S::Error> {
+    pub(crate) fn serialize<S: Serializer>(d: &Option<Duration>, s: S) -> Result<S::Ok, S::Error> {
         match d {
             Some(d) => s.serialize_some(&super::super::timing::us(*d)),
             None => s.serialize_none(),
@@ -242,10 +239,10 @@ impl EventLog {
     fn fetch(&self, next: u64) -> Fetch {
         let st = self.lock();
         let first = st.tail.front().map_or(st.last + 1, |(e, _)| e.seq);
-        if next < first {
-            if let Some(file) = &st.file {
-                return Fetch::Disk(file.clone(), first);
-            }
+        if next < first
+            && let Some(file) = &st.file
+        {
+            return Fetch::Disk(file.clone(), first);
         }
         // Without a file nothing ever left the tail: a cursor before it is before `seq` 1.
         let skip = usize::try_from(next.saturating_sub(first)).unwrap_or(usize::MAX);
@@ -344,10 +341,12 @@ impl Events {
                         crate::store::read_events_between(&path, after, before, BATCH)
                     })
                     .await
-                    .unwrap_or_else(|e| Err(StoreError::Io {
-                        path: PathBuf::new(),
-                        source: std::io::Error::other(e),
-                    }));
+                    .unwrap_or_else(|e| {
+                        Err(StoreError::Io {
+                            path: PathBuf::new(),
+                            source: std::io::Error::other(e),
+                        })
+                    });
                     self.take_disk(read, before);
                 }
                 Fetch::Wait => changed.await,
