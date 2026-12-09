@@ -147,7 +147,10 @@ pub struct InitConfig {
     pub hostname: String,
     /// User `crabd serve` (and so every tool process) runs as.
     pub user: InitUser,
-    /// Environment of `crabd serve` and the tool processes it starts.
+    /// Environment of `crabd serve` and the tool processes it starts, applied over the
+    /// defaults (`PATH`, `HOME`, ...). The microVM backends put the image's `ENV` here, under
+    /// the caller's env, so an image's `HOME` wins over [`InitUser::home`] and the working
+    /// directory.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// Absolute default working directory for tools.
@@ -197,7 +200,8 @@ fn default_tools_port() -> u32 {
 pub struct InitUser {
     pub uid: u32,
     pub gid: u32,
-    /// `HOME`; defaults to `default_cwd`.
+    /// `HOME` when [`InitConfig::env`] sets none; else `default_cwd` (an image with no `HOME`
+    /// at all).
     #[serde(default)]
     pub home: Option<PathBuf>,
     /// `USER` / `LOGNAME`, when known.

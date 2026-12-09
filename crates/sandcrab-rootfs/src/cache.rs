@@ -34,8 +34,10 @@ use crate::mkfs::{self, MkfsStrategy};
 use crate::stamp::{self, FileStamp, VerifiedFile};
 
 /// Bump whenever the produced image changes for the same inputs (augmentation, mkfs flags, layout)
-/// or the key derivation changes. 2: arch in the key and the manifest.
-pub const PIPELINE_VERSION: u32 = 2;
+/// or the key derivation changes. 2: arch in the key and the manifest. 3: the image's `ENV` in
+/// the manifest ([`RootfsManifest::image_env`]), so an entry built before it is rebuilt instead
+/// of booting without the image's `HOME`.
+pub const PIPELINE_VERSION: u32 = 3;
 /// ext4 label of the shared read-only base (design doc §2.3).
 pub const ROOTFS_LABEL: &str = "sc-root";
 /// ext4 label of the per-sandbox scratch drive (guest init's fallback drive lookup).
@@ -119,6 +121,12 @@ pub struct RootfsManifest {
     /// and records it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootfs_stamp: Option<FileStamp>,
+    /// The image's `ENV` (`docker image inspect .Config.Env`, `KEY=value` entries), which
+    /// `docker export` drops. The microVM backends give it to the sandbox's commands under the
+    /// caller's env ([`crate::sandbox_env`]), as Docker does for a container. Empty for an
+    /// image without `ENV`.
+    #[serde(default)]
+    pub image_env: Vec<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -381,6 +389,9 @@ impl RootfsBuilder {
         crabd_sha: &str,
         key: &str,
     ) -> Result<RootfsManifest> {
+        // 0. The image's `ENV`: `docker export` below keeps the files only.
+        let image_env = docker_image_env(&req.image)?;
+
         // 1+2. export + augment, streamed straight into rootfs.tar.
         let tar_path = tmp.join("rootfs.tar");
         let stats = {
@@ -473,6 +484,7 @@ impl RootfsBuilder {
             mkfs: strategy,
             rootfs_sha256,
             rootfs_stamp: Some(rootfs_stamp),
+            image_env,
             created_at: Utc::now(),
         };
         let mpath = tmp.join(MANIFEST_FILE);
@@ -496,6 +508,31 @@ pub fn docker_image_id(image: &str) -> Result<String> {
             .trim()
             .to_string(),
     )
+}
+
+/// `docker image inspect --format {{json .Config.Env}}`: the image's `ENV`.
+pub fn docker_image_env(image: &str) -> Result<Vec<String>> {
+    parse_image_env(&mkfs::run(Command::new("docker").args([
+        "image",
+        "inspect",
+        "--format",
+        "{{json .Config.Env}}",
+        image,
+    ]))?)
+    .map_err(|e| match e {
+        Error::Manifest(why) => Error::Manifest(format!(
+            "{image}: `docker image inspect` .Config.Env is not a list of strings: {why}"
+        )),
+        other => other,
+    })
+}
+
+/// The JSON `docker image inspect` prints for `.Config.Env`: an array of `KEY=value`
+/// strings, or `null` for an image with no `ENV`.
+fn parse_image_env(out: &str) -> Result<Vec<String>> {
+    serde_json::from_str::<Option<Vec<String>>>(out.trim())
+        .map(Option::unwrap_or_default)
+        .map_err(|e| Error::Manifest(e.to_string()))
 }
 
 /// A stopped container used only as an export source; removed on drop.
@@ -658,6 +695,20 @@ mod tests {
     }
 
     #[test]
+    fn image_env_is_read_from_docker_inspect_json() {
+        assert_eq!(
+            parse_image_env("[\"PATH=/usr/bin:/bin\",\"HOME=/home/sandcrab\"]\n").unwrap(),
+            ["PATH=/usr/bin:/bin", "HOME=/home/sandcrab"]
+        );
+        // An image with no `ENV` at all: Docker prints `null`.
+        assert_eq!(parse_image_env("null\n").unwrap(), Vec::<String>::new());
+        assert!(matches!(
+            parse_image_env("not json"),
+            Err(Error::Manifest(_))
+        ));
+    }
+
+    #[test]
     fn manifest_round_trip() {
         let m = RootfsManifest {
             cache_key: cache_key("a", Arch::Arm64, "b", PIPELINE_VERSION),
@@ -677,6 +728,7 @@ mod tests {
             mkfs: MkfsStrategy::NativeTar,
             rootfs_sha256: "c".into(),
             rootfs_stamp: None,
+            image_env: vec!["HOME=/home/sandcrab".into(), "OPTS=a=b".into()],
             created_at: Utc::now(),
         };
         let dir = tempfile::tempdir().unwrap();
@@ -742,6 +794,7 @@ mod tests {
             mkfs: MkfsStrategy::NativeTar,
             rootfs_sha256: sha256_bytes(content),
             rootfs_stamp: None,
+            image_env: Vec::new(),
             created_at: Utc::now(),
         };
         m.save(&dir.join(MANIFEST_FILE)).unwrap();

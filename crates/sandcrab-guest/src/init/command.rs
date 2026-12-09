@@ -37,6 +37,10 @@ pub fn serve_command(exe: &Path, v: &ValidatedConfig) -> Command {
     cmd.current_dir(&v.default_cwd)
         .env_clear()
         .env("PATH", DEFAULT_PATH)
+        // `HOME` defaults: the config env below wins, and the microVM backends send the image's
+        // `ENV` there (`HOME=/home/sandcrab` in the templates). The working directory is the
+        // last resort, only for an image with no `HOME` at all: it is often a host directory,
+        // so caches and dotfiles written to `HOME` would land in it (#83).
         .env(
             "HOME",
             cfg.user.home.as_deref().unwrap_or(v.default_cwd.as_path()),
@@ -147,6 +151,51 @@ mod tests {
                 "--forward-port",
                 "6379"
             ]
+        );
+    }
+
+    /// #83: an image's `HOME` (sent in the config env) wins over the working directory, and
+    /// the caller's `XDG_*` and other values reach the tools as they are.
+    #[test]
+    fn image_home_wins_over_the_working_directory() {
+        let cmd = serve_command(
+            Path::new("/sbin/crabd"),
+            &validated(
+                &[
+                    ("HOME", "/home/sandcrab"),
+                    ("XDG_CACHE_HOME", "/home/sandcrab/.cache"),
+                ],
+                None,
+            ),
+        );
+        let e = envs(&cmd);
+        assert_eq!(
+            e[OsStr::new("HOME")].as_deref(),
+            Some(OsStr::new("/home/sandcrab"))
+        );
+        assert_eq!(
+            e[OsStr::new("XDG_CACHE_HOME")].as_deref(),
+            Some(OsStr::new("/home/sandcrab/.cache"))
+        );
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/workspace")));
+        // Over a configured home too.
+        let cmd = serve_command(
+            Path::new("/sbin/crabd"),
+            &validated(&[("HOME", "/home/sandcrab")], Some("/home/agent")),
+        );
+        assert_eq!(
+            envs(&cmd)[OsStr::new("HOME")].as_deref(),
+            Some(OsStr::new("/home/sandcrab"))
+        );
+    }
+
+    /// The working directory is `HOME` only when nothing names one.
+    #[test]
+    fn working_directory_is_home_only_without_any_home() {
+        let cmd = serve_command(Path::new("/sbin/crabd"), &validated(&[("A", "1")], None));
+        assert_eq!(
+            envs(&cmd)[OsStr::new("HOME")].as_deref(),
+            Some(OsStr::new("/workspace"))
         );
     }
 

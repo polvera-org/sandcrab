@@ -118,6 +118,9 @@ type RootfsCache =
 struct RootDrive {
     path: PathBuf,
     _file: Option<std::fs::File>,
+    /// The image's `ENV` from the rootfs manifest (`docker export` drops it, #83). Empty for
+    /// an explicit image file, which has no manifest.
+    image_env: Vec<String>,
 }
 
 impl FirecrackerBackend {
@@ -206,6 +209,7 @@ impl FirecrackerBackend {
                 return Ok(RootDrive {
                     path: p.clone(),
                     _file: None,
+                    image_env: Vec::new(),
                 });
             }
             RootfsSource::Template { crabd } => crabd.clone(),
@@ -293,6 +297,7 @@ impl FirecrackerBackend {
             tracing::warn!(error = %e, "could not record the rootfs stat stamp (next process re-hashes)");
         }
         tracing::debug!(how = ?v.verified.how, "rootfs verified");
+        let image_env = v.manifest.image_env.clone();
         self.rootfs_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -306,6 +311,7 @@ impl FirecrackerBackend {
         Ok(RootDrive {
             path,
             _file: Some(v.verified.file),
+            image_env,
         })
     }
 
@@ -320,7 +326,8 @@ impl FirecrackerBackend {
         let owner = (user.uid, user.gid);
 
         // Root + scratch drives.
-        let rootfs = self.rootfs(spec).await?;
+        let mut rootfs = self.rootfs(spec).await?;
+        let image_env = std::mem::take(&mut rootfs.image_env);
         let scratch = vm.dir.join(SCRATCH_FILE);
         {
             let (cache, mib, dest) = (
@@ -471,32 +478,8 @@ impl FirecrackerBackend {
         // Firecracker opened every drive at configuration: the verified fd can go.
         drop(rootfs);
 
-        let init = InitConfig {
-            sandbox_id: spec.id.to_string(),
-            hostname: format!("sc-{}", &spec.id.to_string()[..8]),
-            user: InitUser {
-                uid: user.uid,
-                gid: user.gid,
-                home: None,
-                name: None,
-            },
-            env: spec.env.clone(),
-            default_cwd: spec.default_cwd.clone(),
-            mounts: guest_mounts,
-            network: net.is_some(),
-            dns: if net.is_some() {
-                cfg.dns.clone()
-            } else {
-                Vec::new()
-            },
-            tools_port: DEFAULT_TOOLS_PORT,
-            host_time_unix_ms: unix_ms(),
-            tmp_exec: false,
-            tmp_size_mb: None,
-            pids_max: None,
-            nofile: None,
-            forward_ports: Vec::new(),
-        };
+        let dns = net.is_some().then_some(cfg.dns.as_slice());
+        let init = init_config(spec, user, guest_mounts, dns, &image_env);
         let configured = init_guest(vm, &init, deadline, t).await?;
         vm.meta.guest_boot_ms = Some(configured.boot_ms);
         vm.meta.save(&vm.dir)?;
@@ -506,6 +489,41 @@ impl FirecrackerBackend {
         );
 
         Ok((api, sync))
+    }
+}
+
+/// `init.configure` for the guest. `dns` is `Some` when the guest has a NIC (its resolvers).
+/// `image_env` is the image's `ENV` (from the rootfs manifest): the commands get it with the
+/// caller's env on top, as on Docker, so `HOME` is the image's home and not the working
+/// directory (#83).
+fn init_config(
+    spec: &ResolvedSpec,
+    user: UserSpec,
+    mounts: Vec<GuestMount>,
+    dns: Option<&[std::net::IpAddr]>,
+    image_env: &[String],
+) -> InitConfig {
+    InitConfig {
+        sandbox_id: spec.id.to_string(),
+        hostname: format!("sc-{}", &spec.id.to_string()[..8]),
+        user: InitUser {
+            uid: user.uid,
+            gid: user.gid,
+            home: None,
+            name: None,
+        },
+        env: crate::rootfs::sandbox_env(image_env, &spec.env),
+        default_cwd: spec.default_cwd.clone(),
+        mounts,
+        network: dns.is_some(),
+        dns: dns.map(<[_]>::to_vec).unwrap_or_default(),
+        tools_port: DEFAULT_TOOLS_PORT,
+        host_time_unix_ms: unix_ms(),
+        tmp_exec: false,
+        tmp_size_mb: None,
+        pids_max: None,
+        nofile: None,
+        forward_ports: Vec::new(),
     }
 }
 
@@ -647,6 +665,154 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = check_kvm(&dir.path().join("kvm")).unwrap_err().to_string();
         assert!(err.contains("no KVM"), "{err}");
+    }
+
+    fn spec(env: &[(&str, &str)], image_sha256: Option<&str>) -> ResolvedSpec {
+        let manifest = sandcrab_core::TemplateManifest::from_toml_str(
+            "[template]\nname = \"base\"\nversion = \"0.1.0\"\nimage = \"sandcrab/base:0.1.0\"\n",
+        )
+        .unwrap();
+        ResolvedSpec {
+            id: sandcrab_core::SandboxId::new(),
+            image: manifest.image().to_owned(),
+            image_sha256: image_sha256.map(str::to_owned),
+            template: sandcrab_core::Template {
+                manifest,
+                dir: PathBuf::from("/templates/base"),
+            },
+            mounts: Vec::new(),
+            default_cwd: PathBuf::from("/workspace"),
+            env: env
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            network: NetworkConfig::disabled(),
+            ports: Vec::new(),
+            user: None,
+            resources: sandcrab_core::ResourceLimits {
+                vcpu: 1,
+                memory_mb: 256,
+                disk_mb: 1024,
+            },
+            ttl: None,
+            secrets: Vec::new(),
+            forwards: Vec::new(),
+            host_mounts: Vec::new(),
+            tmp_exec: false,
+            tmp_size_mb: None,
+            pids_max: None,
+            nofile: None,
+            timings: sandcrab_core::LifecycleTimings::start(),
+        }
+    }
+
+    const IMAGE_ENV: [&str; 4] = [
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+        "HOME=/home/sandcrab",
+        "XDG_CACHE_HOME=/home/sandcrab/.cache",
+        "A=from-image",
+    ];
+
+    /// #83: the image's `ENV` reaches the guest (`HOME` is the image's home, not the working
+    /// directory), with the caller's env on top, as on Docker.
+    #[test]
+    fn init_config_applies_the_image_env_under_the_callers() {
+        let image_env = IMAGE_ENV.map(str::to_owned);
+        let user = UserSpec::new(1000, 1000);
+        let c = init_config(
+            &spec(&[("A", "1")], None),
+            user,
+            Vec::new(),
+            None,
+            &image_env,
+        );
+        assert_eq!(c.env["HOME"], "/home/sandcrab");
+        assert_ne!(Path::new(&c.env["HOME"]), c.default_cwd);
+        assert_eq!(c.env["XDG_CACHE_HOME"], "/home/sandcrab/.cache");
+        assert_eq!(c.env["PATH"], "/usr/local/bin:/usr/bin:/bin");
+        assert_eq!(c.env["A"], "1", "the caller's value wins");
+        assert!(!c.network && c.dns.is_empty());
+
+        let s = spec(&[("HOME", "/root")], None);
+        let dns = ["10.0.2.3".parse().unwrap()];
+        let c = init_config(&s, user, Vec::new(), Some(&dns), &image_env);
+        assert_eq!(c.env["HOME"], "/root");
+        assert!(c.network);
+        assert_eq!(c.dns, dns);
+        assert_eq!((c.user.uid, c.user.gid), (1000, 1000));
+    }
+
+    /// A `crabd` stand-in: an ELF header of the host arch (all the rootfs builder reads of it).
+    fn fake_crabd(dir: &Path) -> PathBuf {
+        let p = dir.join("crabd");
+        let mut h = vec![0u8; 64];
+        h[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        h[18..20].copy_from_slice(&Arch::host().unwrap().elf_machine().to_le_bytes());
+        std::fs::write(&p, h).unwrap();
+        p
+    }
+
+    /// A cached rootfs for `pin`, as the rootfs builder publishes it, whose image had `env`.
+    fn cached_rootfs(cache_root: &Path, pin: &str, crabd: &Path, env: &[&str]) {
+        use crate::rootfs::{
+            MANIFEST_FILE, PIPELINE_VERSION, ROOTFS_FILE, ROOTFS_LABEL, RootfsManifest, cache_key,
+            hash::sha256_bytes, hash::sha256_file,
+        };
+        let arch = Arch::host().unwrap();
+        let crabd_sha256 = sha256_file(crabd).unwrap();
+        let key = cache_key(pin, arch, &crabd_sha256, PIPELINE_VERSION);
+        let dir = cache_root.join("rootfs").join(&key);
+        std::fs::create_dir_all(&dir).unwrap();
+        let content = b"ext4 image";
+        std::fs::write(dir.join(ROOTFS_FILE), content).unwrap();
+        RootfsManifest {
+            cache_key: key.clone(),
+            template: Some("base".into()),
+            image: "sandcrab/base:0.1.0".into(),
+            image_id: pin.into(),
+            arch,
+            crabd_sha256,
+            pipeline_version: PIPELINE_VERSION,
+            size_bytes: content.len() as u64,
+            content_bytes: 1,
+            entries: 1,
+            inodes: 1,
+            label: ROOTFS_LABEL.into(),
+            fs_uuid: "u".into(),
+            crabd_path: "/sbin/crabd".into(),
+            mkfs: MkfsStrategy::NativeTar,
+            rootfs_sha256: sha256_bytes(content),
+            rootfs_stamp: None,
+            image_env: env.iter().map(|e| (*e).to_owned()).collect(),
+            created_at: chrono::Utc::now(),
+        }
+        .save(&dir.join(MANIFEST_FILE))
+        .unwrap();
+    }
+
+    /// The root drive of a template comes with the image's `ENV` from its rootfs manifest,
+    /// from the build and from the per-process cache alike; an explicit image file has none.
+    #[tokio::test]
+    async fn rootfs_brings_the_image_env_of_the_manifest() {
+        const PIN: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let home = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let mut cfg = FirecrackerConfig::with_home(home.path(), "/unused/crabd");
+        cfg.mkfs = Some(MkfsStrategy::NativeTar);
+        let crabd = fake_crabd(home.path());
+        cached_rootfs(&cfg.cache_root, PIN, &crabd, &IMAGE_ENV);
+        cfg.rootfs = RootfsSource::Template { crabd };
+        let b = FirecrackerBackend::new_unchecked(cfg.clone()).unwrap();
+        for _ in 0..2 {
+            let root = b.rootfs(&spec(&[], Some(PIN))).await.unwrap();
+            assert_eq!(root.image_env, IMAGE_ENV);
+        }
+
+        let image = home.path().join("own.ext4");
+        std::fs::write(&image, b"ext4").unwrap();
+        cfg.rootfs = RootfsSource::Image(image);
+        let b = FirecrackerBackend::new_unchecked(cfg).unwrap();
+        let root = b.rootfs(&spec(&[], Some(PIN))).await.unwrap();
+        assert!(root.image_env.is_empty());
     }
 
     #[test]

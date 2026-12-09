@@ -408,15 +408,19 @@ impl LibkrunBackend {
     /// on every spawn: opened once, its stat stamp compared with the one recorded next to its
     /// SHA-256 (re-hashed through the same fd only on a mismatch, then re-stamped or refused).
     /// The helper repeats the stamp check on its own fd and hands libkrun that fd (design §12.4).
-    async fn root_disk(&self, spec: &ResolvedSpec) -> Result<DiskSpec> {
+    ///
+    /// Also returns the image's `ENV` from the rootfs manifest (`docker export` drops it, #83).
+    /// An explicit image file has no manifest, so no `ENV`.
+    async fn root_disk(&self, spec: &ResolvedSpec) -> Result<(DiskSpec, Vec<String>)> {
         let crabd = match &self.config.rootfs {
             RootfsSource::Image(p) => {
                 // An explicit image has no digest: pin the inode the backend saw, so the helper
                 // refuses a file swapped or modified in between.
                 let p = p.clone();
-                return tokio::task::spawn_blocking(move || image_disk(p))
+                let disk = tokio::task::spawn_blocking(move || image_disk(p))
                     .await
-                    .map_err(|e| krun_err("rootfs stat task", e))?;
+                    .map_err(|e| krun_err("rootfs stat task", e))??;
+                return Ok((disk, Vec::new()));
             }
             RootfsSource::Template { crabd } => crabd.clone(),
         };
@@ -479,7 +483,7 @@ impl LibkrunBackend {
         key: (String, Option<String>),
         dir: PathBuf,
         manifest: sandcrab_rootfs::RootfsManifest,
-    ) -> Result<DiskSpec> {
+    ) -> Result<(DiskSpec, Vec<String>)> {
         let t0 = Instant::now();
         let v = tokio::task::spawn_blocking(move || {
             sandcrab_rootfs::open_image(&dir, &manifest).map(|v| (dir, v))
@@ -513,11 +517,12 @@ impl LibkrunBackend {
             sha256: Some(v.manifest.rootfs_sha256.clone()),
             stamp: v.verified.stamp,
         };
+        let image_env = v.manifest.image_env.clone();
         self.rootfs_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key, (dir, v.manifest));
-        Ok(disk)
+        Ok((disk, image_env))
     }
 
     async fn spawn_vm(&self, spec: &ResolvedSpec, vm: &mut KrunVm) -> Result<()> {
@@ -528,7 +533,7 @@ impl LibkrunBackend {
         let user = self.user(spec);
 
         // Disks.
-        let root = self.root_disk(spec).await?;
+        let (root, image_env) = self.root_disk(spec).await?;
         let scratch = vm.dir.join(SCRATCH_FILE);
         {
             let (cache, mib, dest) = (
@@ -607,7 +612,7 @@ impl LibkrunBackend {
         let started = t.mark_custom("helper_started");
         t.mark_at(LifecyclePhase::BackendStarted, started);
 
-        let init = init_config(spec, user, &plan, network);
+        let init = init_config(spec, user, &plan, network, &image_env);
         let configured = vm.configure(&init, deadline, t).await?;
         vm.meta.guest_boot_ms = Some(configured.boot_ms);
         vm.meta.save(&vm.dir)?;
@@ -700,12 +705,15 @@ pub(crate) fn build_helper_config(i: &HelperInputs<'_>) -> HelperConfig {
     }
 }
 
-/// `init.configure` for the guest.
+/// `init.configure` for the guest. `image_env` is the image's `ENV` (from the rootfs manifest):
+/// the commands get it with the caller's env on top, as on Docker, so `HOME` is the image's
+/// home and not the working directory (#83).
 pub(crate) fn init_config(
     spec: &ResolvedSpec,
     user: UserSpec,
     plan: &MountPlan,
     network: HelperNetwork,
+    image_env: &[String],
 ) -> InitConfig {
     let (nic, dns) = match network {
         HelperNetwork::Disabled => (false, Vec::new()),
@@ -722,7 +730,7 @@ pub(crate) fn init_config(
             home: None,
             name: None,
         },
-        env: spec.env.clone(),
+        env: sandcrab_rootfs::sandbox_env(image_env, &spec.env),
         default_cwd: spec.default_cwd.clone(),
         mounts: plan.guest_mounts.clone(),
         network: nic,
@@ -1204,7 +1212,7 @@ image = "sandcrab/base:0.1.0"
         let s = spec();
         let p = plan();
         let user = UserSpec::new(501, 20);
-        let c = init_config(&s, user, &p, HelperNetwork::Disabled);
+        let c = init_config(&s, user, &p, HelperNetwork::Disabled, &[]);
         assert_eq!((c.user.uid, c.user.gid), (501, 20));
         assert_eq!(
             c.mounts,
@@ -1217,12 +1225,129 @@ image = "sandcrab/base:0.1.0"
         // Nothing asked: the guest keeps its defaults.
         assert!(!c.tmp_exec && c.tmp_size_mb.is_none());
         assert!(c.pids_max.is_none() && c.nofile.is_none() && c.forward_ports.is_empty());
-        let c = init_config(&s, user, &p, HelperNetwork::TsiUnrestricted);
+        let c = init_config(&s, user, &p, HelperNetwork::TsiUnrestricted, &[]);
         assert!(c.network);
         assert_eq!(c.dns, TSI_DNS);
-        let c = init_config(&s, user, &p, HelperNetwork::Userspace);
+        let c = init_config(&s, user, &p, HelperNetwork::Userspace, &[]);
         assert!(c.network);
         assert_eq!(c.dns, [IpAddr::V4(netstack::GATEWAY_IP)]);
+    }
+
+    /// #83: the image's `ENV` reaches the guest (`HOME` is the image's home, not the working
+    /// directory), with the caller's env on top, as on Docker.
+    #[test]
+    fn init_config_applies_the_image_env_under_the_callers() {
+        let mut s = spec();
+        let image_env = [
+            "PATH=/usr/local/bin:/usr/bin:/bin".to_owned(),
+            "HOME=/home/sandcrab".to_owned(),
+            "XDG_CACHE_HOME=/home/sandcrab/.cache".to_owned(),
+            "A=from-image".to_owned(),
+        ];
+        let c = init_config(
+            &s,
+            UserSpec::new(501, 20),
+            &plan(),
+            HelperNetwork::Disabled,
+            &image_env,
+        );
+        assert_eq!(c.env["HOME"], "/home/sandcrab");
+        assert_ne!(Path::new(&c.env["HOME"]), c.default_cwd);
+        assert_eq!(c.env["XDG_CACHE_HOME"], "/home/sandcrab/.cache");
+        assert_eq!(c.env["PATH"], "/usr/local/bin:/usr/bin:/bin");
+        assert_eq!(c.env["A"], "1", "the caller's value wins");
+
+        s.env.insert("HOME".into(), "/root".into());
+        let c = init_config(
+            &s,
+            UserSpec::new(501, 20),
+            &plan(),
+            HelperNetwork::Disabled,
+            &image_env,
+        );
+        assert_eq!(c.env["HOME"], "/root");
+    }
+
+    /// A `crabd` stand-in: an ELF header of the host arch (all the rootfs builder reads of it).
+    fn fake_crabd(dir: &Path) -> PathBuf {
+        let p = dir.join("crabd");
+        let mut h = vec![0u8; 64];
+        h[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        let machine = sandcrab_rootfs::Arch::host().unwrap().elf_machine();
+        h[18..20].copy_from_slice(&machine.to_le_bytes());
+        std::fs::write(&p, h).unwrap();
+        p
+    }
+
+    /// A cached rootfs for `pin`, as the rootfs builder publishes it, whose image had `env`.
+    fn cached_rootfs(cache_root: &Path, pin: &str, crabd: &Path, env: &[&str]) {
+        use sandcrab_rootfs::{
+            Arch, MANIFEST_FILE, MkfsStrategy, PIPELINE_VERSION, ROOTFS_FILE, ROOTFS_LABEL,
+            RootfsManifest, cache_key, hash::sha256_bytes, hash::sha256_file,
+        };
+        let arch = Arch::host().unwrap();
+        let crabd_sha256 = sha256_file(crabd).unwrap();
+        let key = cache_key(pin, arch, &crabd_sha256, PIPELINE_VERSION);
+        let dir = cache_root.join("rootfs").join(&key);
+        std::fs::create_dir_all(&dir).unwrap();
+        let content = b"ext4 image";
+        std::fs::write(dir.join(ROOTFS_FILE), content).unwrap();
+        RootfsManifest {
+            cache_key: key.clone(),
+            template: Some("base".into()),
+            image: "sandcrab/base:0.1.0".into(),
+            image_id: pin.into(),
+            arch,
+            crabd_sha256,
+            pipeline_version: PIPELINE_VERSION,
+            size_bytes: content.len() as u64,
+            content_bytes: 1,
+            entries: 1,
+            inodes: 1,
+            label: ROOTFS_LABEL.into(),
+            fs_uuid: "u".into(),
+            crabd_path: "/sbin/crabd".into(),
+            mkfs: MkfsStrategy::NativeTar,
+            rootfs_sha256: sha256_bytes(content),
+            rootfs_stamp: None,
+            image_env: env.iter().map(|e| (*e).to_owned()).collect(),
+            created_at: chrono::Utc::now(),
+        }
+        .save(&dir.join(MANIFEST_FILE))
+        .unwrap();
+    }
+
+    /// The root disk of a template comes with the image's `ENV` from its rootfs manifest, from
+    /// the build and from the per-process cache alike; an explicit image file has none.
+    #[tokio::test]
+    async fn root_disk_brings_the_image_env_of_the_rootfs() {
+        const PIN: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let tmp = tempfile::tempdir().unwrap();
+        let crabd = fake_crabd(tmp.path());
+        cached_rootfs(
+            tmp.path(),
+            PIN,
+            &crabd,
+            &["HOME=/home/sandcrab", "LANG=C.UTF-8"],
+        );
+        let mut cfg = config();
+        cfg.cache_root = tmp.path().to_owned();
+        cfg.rootfs = RootfsSource::Template { crabd };
+        let b = backend(cfg);
+        let mut s = spec();
+        s.image_sha256 = Some(PIN.into());
+        for _ in 0..2 {
+            let (disk, image_env) = b.root_disk(&s).await.unwrap();
+            assert!(disk.read_only && disk.sha256.is_some());
+            assert_eq!(image_env, ["HOME=/home/sandcrab", "LANG=C.UTF-8"]);
+        }
+
+        let image = tmp.path().join("own.ext4");
+        std::fs::write(&image, b"ext4").unwrap();
+        let mut cfg = config();
+        cfg.rootfs = RootfsSource::Image(image);
+        let (_, image_env) = backend(cfg).root_disk(&s).await.unwrap();
+        assert!(image_env.is_empty());
     }
 
     #[test]
@@ -1236,7 +1361,13 @@ image = "sandcrab/base:0.1.0"
             sandcrab_core::ForwardSpec::new(7801),
             sandcrab_core::ForwardSpec::new(7802),
         ];
-        let c = init_config(&s, UserSpec::new(501, 20), &plan(), HelperNetwork::Disabled);
+        let c = init_config(
+            &s,
+            UserSpec::new(501, 20),
+            &plan(),
+            HelperNetwork::Disabled,
+            &[],
+        );
         assert!(c.tmp_exec);
         assert_eq!(c.tmp_size_mb, Some(64));
         assert_eq!(c.pids_max, Some(300));

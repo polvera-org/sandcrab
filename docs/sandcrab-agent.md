@@ -582,6 +582,12 @@ The ssh target is `SANDCRAB_AGENT_SSH_HOST` (environment or `.env`), else `$USER
 
 ## Caches
 
+`$HOME` is the image's home (`/home/sandcrab` in the templates), never the working directory,
+so caches and dotfiles do not land in your project: on Docker, libkrun and Firecracker
+commands run with the image's `ENV` (`HOME`, `XDG_*`, `PATH`, ...) and `--env` on top. On
+Vercel `HOME` is still the working directory for now
+([#87](https://github.com/polvera-org/sandcrab/issues/87)).
+
 `$HOME` and everything outside the read-write mounts is reset every session. So that
 `npm i`, `uv sync` or a Playwright browser download survive, sandcrab-agent points the package
 caches into the workspace when the cwd is a read-write workspace mount:

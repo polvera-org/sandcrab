@@ -9,6 +9,7 @@
 //!
 //! Modules:
 //! - [`cache`] (re-exported at the root): [`RootfsBuilder`], cache keys, manifests, scratch drives.
+//! - [`env`]: [`sandbox_env`], the image's `ENV` under the caller's env for guest init.
 //! - [`arch`]: [`Arch`], the guest platform (`linux/amd64` | `linux/arm64`) a rootfs targets.
 //! - [`augment`]: streaming tar rewriter that injects `crabd` and the guest mountpoints.
 //! - [`mkfs`]: rootless `mke2fs` strategies (native tar, helper container, fakeroot).
@@ -20,6 +21,7 @@
 pub mod arch;
 pub mod augment;
 pub mod cache;
+pub mod env;
 pub mod error;
 pub mod hash;
 pub mod mkfs;
@@ -27,6 +29,7 @@ pub mod stamp;
 
 pub use arch::Arch;
 pub use cache::*;
+pub use env::sandbox_env;
 pub use error::{Error, IoCtx, Result};
 pub use mkfs::MkfsStrategy;
 pub use stamp::{FileStamp, Sha256Digest};
