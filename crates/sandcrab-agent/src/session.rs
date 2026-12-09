@@ -888,6 +888,7 @@ pub async fn run_session(
         spawn_error: None,
         destroyed: None,
         account: opts.account.clone(),
+        running: Vec::new(),
     };
     let start = Start {
         cwd,
@@ -946,9 +947,41 @@ struct Front {
     destroyed: Option<String>,
     /// For `/login`, `/logout`, `/model`.
     account: Option<crate::login::Account>,
+    /// Tool calls started and not finished, for the "still running" lines.
+    running: Vec<RunningCall>,
 }
 
+/// A tool call under way. A line says so once it has run for [`RUNNING_FIRST`], then every
+/// [`RUNNING_EVERY`]: a quick call never shows one, a long command is not mistaken for a
+/// hung session.
+struct RunningCall {
+    id: String,
+    name: String,
+    input: serde_json::Value,
+    started: tokio::time::Instant,
+    next_line: tokio::time::Instant,
+}
+
+const RUNNING_FIRST: Duration = Duration::from_secs(3);
+const RUNNING_EVERY: Duration = Duration::from_secs(30);
+
 impl Front {
+    /// When the next "still running" line is due, if any call is under way.
+    fn next_running_line(&self) -> Option<tokio::time::Instant> {
+        self.running.iter().map(|r| r.next_line).min()
+    }
+
+    /// Print the "still running" lines that are due at `now`.
+    fn report_running(&mut self, now: tokio::time::Instant) {
+        for r in &mut self.running {
+            if r.next_line <= now {
+                let secs = now.saturating_duration_since(r.started).as_secs();
+                self.ui.running(&r.name, &r.input, secs);
+                r.next_line = now + RUNNING_EVERY;
+            }
+        }
+    }
+
     /// The banner, printed when the sandbox is up.
     fn banner(&mut self, info: &ExecutorInfo) {
         let ui = &mut self.ui;
@@ -996,6 +1029,20 @@ impl Front {
                 self.sandbox = Some(info.clone());
             }
             EventKind::SandboxFailed { message } => self.spawn_error = Some(message.clone()),
+            EventKind::ToolCallStarted { id, name, input } => {
+                let now = tokio::time::Instant::now();
+                self.running.push(RunningCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    input: input.clone(),
+                    started: now,
+                    next_line: now + RUNNING_FIRST,
+                });
+            }
+            EventKind::ToolCallFinished { outcome, .. } => {
+                self.running.retain(|r| r.id != outcome.id);
+            }
+            EventKind::TurnFinished { .. } => self.running.clear(),
             EventKind::Usage {
                 model,
                 usage,
@@ -1028,7 +1075,19 @@ impl Front {
             }
             _ => {}
         }
-        self.ui.render(&ev.kind);
+        // The turn of a session whose sandbox could not start is cancelled by the session
+        // itself; the spawn error is what the person needs to read, not "interrupted".
+        let spawn_failed_cancel = self.spawn_error.is_some()
+            && matches!(
+                ev.kind,
+                EventKind::TurnFinished {
+                    outcome: TurnOutcome::Interrupted,
+                    ..
+                }
+            );
+        if !spawn_failed_cancel {
+            self.ui.render(&ev.kind);
+        }
         match ev.kind {
             EventKind::TurnFinished { outcome, .. } => Some(outcome),
             _ => None,
@@ -1072,6 +1131,12 @@ impl Front {
                     cancelled = true;
                     let _ = engine.cancel();
                 }
+                () = async {
+                    match self.next_running_line() {
+                        Some(t) => tokio::time::sleep_until(t).await,
+                        None => std::future::pending().await,
+                    }
+                } => self.report_running(tokio::time::Instant::now()),
             }
         }
     }
@@ -1632,8 +1697,7 @@ fn require_crabd(backend: crate::cli::BackendArg, crabd: &Path) -> anyhow::Resul
     if !crabd.is_file() {
         bail!(
             "{} backend unavailable: static crabd {} not found (build it with \
-             scripts/build-crabd.sh, or pass --crabd / SANDCRAB_CRABD); sandcrab-agent never falls \
-             back to another backend",
+             scripts/build-crabd.sh, or pass --crabd / SANDCRAB_CRABD)",
             backend.name(),
             crabd.display()
         );
@@ -2004,7 +2068,7 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
         && std::io::IsTerminal::is_terminal(&std::io::stderr());
     let mut req = cli.provider_request();
     req.saved = Some(&saved);
-    let resolved = match provider::resolve(&req, &lookup) {
+    let resolved = match provider::resolve_any_model(&req, &lookup) {
         // No key anywhere: on a terminal, /login before the session.
         Err(e @ (provider::ResolveError::NoKey | provider::ResolveError::MissingKey { .. }))
             if interactive =>
@@ -2037,11 +2101,11 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
             saved = store.saved()?;
             let mut req = cli.provider_request();
             req.saved = Some(&saved);
-            provider::resolve(&req, &lookup)
+            provider::resolve_any_model(&req, &lookup)
         }
         other => other,
     };
-    let chosen = resolved.map_err(|e| {
+    let mut chosen = resolved.map_err(|e| {
         let hint = match e {
             provider::ResolveError::NoKey | provider::ResolveError::MissingKey { .. } => {
                 "; or run sandcrab-agent in a terminal and save a key with /login"
@@ -2053,6 +2117,20 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
             None => anyhow::anyhow!("{e}{hint}"),
         }
     })?;
+    if chosen.model.is_empty() {
+        // No default model, and none chosen anywhere. On a terminal the person picks one,
+        // as with /model; the pick is saved. Otherwise the same error as ever.
+        let no_model = || anyhow::anyhow!("{}", provider::no_default_model(chosen.provider));
+        if !interactive {
+            return Err(no_model());
+        }
+        let mut ed = rustyline::DefaultEditor::new().context("starting the line editor")?;
+        let mut p = login::TermPrompter { ed: &mut ed };
+        match login::choose_start_model(&mut p, catalog.as_ref(), &store, &chosen).await? {
+            Some(model) => chosen.model = model,
+            None => return Err(no_model()),
+        }
+    }
     let process_env = |k: &str| std::env::var(k).ok();
     if let Err(e) = check_env_file_redirect(
         &dot,

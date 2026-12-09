@@ -145,6 +145,13 @@ impl Ui {
         }
     }
 
+    /// `… bash  npm run build  still running (35s)`: a tool call that has run for a while,
+    /// so a long command is not mistaken for a hung session.
+    pub fn running(&mut self, name: &str, input: &serde_json::Value, secs: u64) {
+        let args = summarize_call(name, input);
+        self.info(&format!("… {name}  {args}  still running ({secs}s)"));
+    }
+
     /// Render one engine event of a turn. Session-level events (`Ready`, `SandboxReady`,
     /// `SandboxFailed`, `Closed`) are the session's to render: it knows the banner.
     pub fn render(&mut self, ev: &EventKind) {
@@ -339,6 +346,19 @@ mod tests {
         quiet.begin_capture();
         quiet.line("x");
         assert_eq!(quiet.end_capture(), "");
+    }
+
+    #[test]
+    fn a_long_tool_call_says_it_is_still_running() {
+        let mut ui = Ui::new(false, false);
+        ui.begin_capture();
+        ui.running("bash", &serde_json::json!({"command": "npm run build"}), 35);
+        let text = ui.end_capture();
+        assert!(
+            text.contains("… bash") && text.contains("npm run build"),
+            "{text}"
+        );
+        assert!(text.contains("still running (35s)"), "{text}");
     }
 
     #[test]

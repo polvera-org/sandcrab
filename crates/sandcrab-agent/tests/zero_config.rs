@@ -92,6 +92,8 @@ fn the_default_backend_is_said_and_one_that_is_not_ready_ends_the_run() {
             && stderr.contains("never falls back"),
         "{stderr}"
     );
+    // Said once, whatever the backend's own check adds.
+    assert_eq!(stderr.matches("never falls back").count(), 1, "{stderr}");
     // Stopped there: no other backend was tried, nothing was spawned.
     let other = if name == "docker" {
         "libkrun"
