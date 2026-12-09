@@ -51,7 +51,10 @@ Jobs:
    directory tree. No secret, no Docker. `SANDCRAB_VERCEL_REQUIRED=1` turns a skipped suite
    into a failure. The SDK's Docker and libkrun e2e files need template images or a
    hypervisor and stay a local run (`sdk/typescript/test/e2e/README.md`).
-6. **`ci-ok`** always reports. It fails if any job above failed or was cancelled; skipped jobs
+6. **`changelog`** (`ubuntu-24.04`, Node 26, every run, docs-only PRs included): the script's
+   tests, then `node scripts/changelog.mjs check`, against the PR's base on a pull request and
+   on the entries only otherwise (merge group, push, nightly, manual).
+7. **`ci-ok`** always reports. It fails if any job above failed or was cancelled; skipped jobs
    (docs-only PRs) count as success.
 
 **Branch protection: require only `ci-ok`.** It reports on every PR, including docs-only ones,
@@ -68,8 +71,7 @@ write it.
 **Changelog entries.** A PR's changelog line is a file in [`changes/`](../changes/README.md),
 never a line in `CHANGELOG.md`. `node scripts/changelog.mjs check` checks every entry and
 refuses a PR that adds lines to `CHANGELOG.md` outside a release (a new `## [<version>] - <date>`
-heading). It is not in `ci.yml` yet: the job that runs it on every PR waits on a human to apply
-the diff in #57. Until then, run it before you push and in the release steps below.
+heading). CI runs it in the `changelog` job (below); run it before you push too.
 
 ## Releases (`release.yml`)
 
