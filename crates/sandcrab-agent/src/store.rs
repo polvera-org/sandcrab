@@ -655,18 +655,36 @@ impl EventWriter {
     /// cut: the writer is refused (the `seq` returned is then the last one that could be
     /// read, so the numbers still go on after it).
     pub fn resume(path: &Path) -> (u64, Result<Self, StoreError>) {
-        let bytes = match fs::read(path) {
-            Ok(b) => b,
+        use std::io::BufRead as _;
+        // Line by line, like `read_events_between`: memory holds one line, not the file.
+        let file = match File::open(path) {
+            Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return (0, Ok(Self::create(path))),
             Err(e) => return (0, Err(StoreError::io(path, e))),
         };
-        let (lines, torn) = complete_lines(&bytes);
-        let (mut last, mut valid_len, mut bad) = (0, 0, None);
-        for (n, start, line) in lines {
-            match serde_json::from_slice::<SeqOnly>(line) {
+        let mut reader = io::BufReader::new(file);
+        let mut line = Vec::new();
+        let (mut last, mut valid_len, mut bad) = (0, 0u64, None);
+        let (mut n, mut offset, mut torn) = (0, 0u64, false);
+        loop {
+            line.clear();
+            let read = match reader.read_until(b'\n', &mut line) {
+                Ok(read) => read,
+                Err(e) => return (last, Err(StoreError::io(path, e))),
+            };
+            if read == 0 {
+                break;
+            }
+            if line.last() != Some(&b'\n') {
+                torn = true;
+                break;
+            }
+            n += 1;
+            offset += read as u64;
+            match serde_json::from_slice::<SeqOnly>(&line[..line.len() - 1]) {
                 Ok(e) if bad.is_none() => {
                     last = e.seq;
-                    valid_len = (start + line.len() + 1) as u64;
+                    valid_len = offset;
                 }
                 Ok(e) => last = last.max(e.seq),
                 Err(e) => {
@@ -674,6 +692,7 @@ impl EventWriter {
                 }
             }
         }
+        drop(reader);
         if let Some((line, message)) = bad {
             return (
                 last,
@@ -1492,5 +1511,37 @@ mod tests {
         let rw = [host("/b", "/work/b", false), host("/a", "/work/a", false)];
         assert!(!same_mounts(&a, &rw), "a mode change is a different set");
         assert_eq!(a[1].to_string(), "/b at /work/b (ro)");
+    }
+
+    #[test]
+    fn resuming_events_finds_the_last_seq_and_cuts_only_a_torn_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = events_path(dir.path(), "s1");
+
+        // No file: nothing stored, a fresh writer.
+        let (last, w) = EventWriter::resume(&path);
+        assert_eq!(last, 0);
+        assert!(w.unwrap().file.is_none());
+
+        // A torn last line is cut off at the end of the last complete line.
+        let good = b"{\"seq\":1}\n{\"seq\":2}\n";
+        let mut torn = good.to_vec();
+        torn.extend(b"{\"seq\":3,\"ki");
+        fs::write(&path, &torn).unwrap();
+        let (last, w) = EventWriter::resume(&path);
+        assert_eq!(last, 2);
+        assert_eq!(w.unwrap().written(), 2);
+        assert_eq!(fs::read(&path).unwrap(), good);
+
+        // A complete line that does not parse is refused, not cut, and the seq read past
+        // it is still returned.
+        let mut bad = good.to_vec();
+        bad.extend(b"{\"oops\"\n{\"seq\":4}\n{\"seq\":5,\"ki");
+        fs::write(&path, &bad).unwrap();
+        let (last, w) = EventWriter::resume(&path);
+        assert_eq!(last, 4);
+        let e = w.unwrap_err();
+        assert!(matches!(e, StoreError::Corrupt { line: 3, .. }), "{e}");
+        assert_eq!(fs::read(&path).unwrap(), bad, "nothing was cut");
     }
 }
