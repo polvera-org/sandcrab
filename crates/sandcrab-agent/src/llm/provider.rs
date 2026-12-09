@@ -447,6 +447,29 @@ pub fn resolve(
     req: &ProviderRequest<'_>,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<ResolvedProvider, ResolveError> {
+    let r = resolve_any_model(req, lookup)?;
+    if r.model.is_empty() {
+        return Err(no_default_model(r.provider).into());
+    }
+    Ok(r)
+}
+
+/// The error for a provider with no model chosen anywhere and none of its own.
+#[must_use]
+pub fn no_default_model(provider: ProviderArg) -> String {
+    format!(
+        "provider {} has no default model: --model (or {MODEL_ENV})",
+        provider.name()
+    )
+}
+
+/// [`resolve`] without the model check: a provider that has no default model and none
+/// chosen comes back with an empty `model`, for a front end that can ask for one (the
+/// command line on a terminal). Every other choice is settled exactly as in [`resolve`].
+pub fn resolve_any_model(
+    req: &ProviderRequest<'_>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<ResolvedProvider, ResolveError> {
     let get = |k: &str| lookup(k).filter(|v| !v.trim().is_empty());
     let flag = |v: Option<&str>| {
         v.map(str::trim)
@@ -615,12 +638,7 @@ pub fn resolve(
         .or_else(|| get(MODEL_ENV))
         .or_else(|| saved.and_then(|s| s.model(provider)).map(str::to_owned))
         .or_else(|| provider.default_model().map(str::to_owned))
-        .ok_or_else(|| {
-            format!(
-                "provider {} has no default model: --model (or {MODEL_ENV})",
-                provider.name()
-            )
-        })?;
+        .unwrap_or_default();
 
     Ok(ResolvedProvider {
         provider,
@@ -991,6 +1009,41 @@ mod tests {
         assert_eq!(
             resolve(&req(None), &env(&[])).unwrap_err(),
             ResolveError::NoKey
+        );
+    }
+
+    #[test]
+    fn a_provider_with_no_model_anywhere_resolves_empty_for_a_front_end_to_ask() {
+        let vars = [(OPENROUTER_KEY_ENV, KEY)];
+        let lookup = |k: &str| {
+            vars.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| (*v).to_owned())
+        };
+        let req = ProviderRequest {
+            provider: Some(ProviderArg::Openrouter),
+            ..ProviderRequest::default()
+        };
+        // `resolve` keeps its error; the lenient one hands the choice back empty.
+        let err = resolve(&req, &lookup).unwrap_err();
+        assert_eq!(
+            err,
+            ResolveError::Invalid(no_default_model(ProviderArg::Openrouter))
+        );
+        assert!(err.to_string().contains("has no default model"), "{err}");
+        let r = resolve_any_model(&req, &lookup).unwrap();
+        assert_eq!(r.provider, ProviderArg::Openrouter);
+        assert!(r.model.is_empty());
+        // A model from anywhere settles it, in both.
+        let req = ProviderRequest {
+            provider: Some(ProviderArg::Openrouter),
+            model: Some("some/model"),
+            ..ProviderRequest::default()
+        };
+        assert_eq!(resolve(&req, &lookup).unwrap().model, "some/model");
+        assert_eq!(
+            resolve_any_model(&req, &lookup).unwrap().model,
+            "some/model"
         );
     }
 

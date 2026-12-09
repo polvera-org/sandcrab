@@ -66,7 +66,7 @@ sandcrab-core = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
-# The REPL in a pseudo-terminal (`tests/repl_interrupt.rs`): a real Ctrl-C byte.
+# The REPL in a pseudo-terminal (`tests/repl_interrupt.rs`, `tests/start_model.rs`): a real terminal.
 pty-process = "0.5"
 
 [lints]

@@ -468,7 +468,8 @@ of the conversation by a summary (see [Context window and compaction](#context-w
 `/ports` lists published ports; `/cost` shows token usage, estimated cost and how full the
 context window is; `/login`, `/logout` and `/model` save a key, remove one and pick the model
 ([Saved settings and `/login`](#saved-settings-and-login)); `/help`. Ctrl-C interrupts the current turn
-(model call or running tools). REPL history is saved at `<state root>/crabagent_history`.
+(model call or running tools). At the prompt, Ctrl-C clears a typed line; at an empty prompt a second Ctrl-C in a row
+quits, as does Ctrl-D. REPL history is saved at `<state root>/crabagent_history`.
 Quitting does not lose the conversation: `--continue` or `--resume <id>` picks it up again.
 
 ### `--keep-alive SECS`

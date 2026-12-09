@@ -414,7 +414,7 @@ pub async fn pick_model(
     }
     if shown.len() > MODELS_SHOWN {
         p.say(&format!(
-            "  … and {} more: narrow the list with /model <text>",
+            "  … and {} more: narrow the list with a filter (`/model <text>` in a session)",
             shown.len() - MODELS_SHOWN
         ));
     }
@@ -436,6 +436,55 @@ pub async fn pick_model(
         ));
     }
     picked
+}
+
+/// The model of a start that has none: the provider has no default and neither a flag, a
+/// variable nor a saved choice names one. Asks like `/model` (a filter first, since a
+/// provider may list hundreds), saves the pick as the provider's default model and returns
+/// it. `Ok(None)`: the person cancelled (Ctrl-C or Ctrl-D at any question, or an empty
+/// answer to another filter).
+pub async fn choose_start_model(
+    p: &mut dyn Prompter,
+    catalog: &dyn Catalog,
+    store: &SettingsStore,
+    r: &ResolvedProvider,
+) -> anyhow::Result<Option<String>> {
+    p.say(&format!(
+        "{} has no default model: pick one from its list at {} (the same as /model in a \
+         session). An empty answer stops.",
+        r.provider.name(),
+        r.base_url
+    ));
+    // Ctrl-C or Ctrl-D here stops before the list is asked for.
+    let Some(first) = p.ask("filter the list (text, or Enter for all)› ") else {
+        return Ok(None);
+    };
+    let mut filter = Some(first.trim().to_owned());
+    let id = loop {
+        if let Some(id) = pick_model(
+            p,
+            catalog,
+            r.provider,
+            &r.base_url,
+            r.key.as_ref(),
+            "",
+            filter.as_deref(),
+        )
+        .await
+        {
+            break id;
+        }
+        // Nothing picked: a list that could not be read ends here; otherwise another
+        // filter may find it.
+        match p.ask("another filter (empty stops)› ") {
+            Some(f) if !f.trim().is_empty() => filter = Some(f.trim().to_owned()),
+            _ => return Ok(None),
+        }
+    };
+    store.update(|s| {
+        s.models.insert(r.provider.name().to_owned(), id.clone());
+    })?;
+    Ok(Some(id))
 }
 
 /// Read one line from the terminal without echoing it (stdin not a terminal: a plain
@@ -805,6 +854,50 @@ mod tests {
             Some(ProviderArg::Anthropic)
         );
         assert!(store.saved_key_providers().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_start_without_a_model_asks_for_one_and_saves_it() {
+        let (url, seen) = provider(openai_like).await;
+        let cat = HttpCatalog::new().unwrap();
+        let (_d, store) = store();
+        let base = format!("{url}/v1");
+        let r = ResolvedProvider {
+            provider: ProviderArg::Openai,
+            wire: ProviderArg::Openai.wire(),
+            base_url: base,
+            model: String::new(),
+            key_env: "OPENAI_API_KEY".into(),
+            key: Some(Secret::new(GOOD)),
+            codex_auth_file: None,
+            inferred: false,
+            provider_saved: false,
+            key_saved: false,
+        };
+        // No filter, then a number: picked, and saved for the next start.
+        let mut p = Script::new(&[Some(""), Some("3")]);
+        let m = choose_start_model(&mut p, &cat, &store, &r).await.unwrap();
+        assert_eq!(m.as_deref(), Some("zeta-1"));
+        assert!(p.text().contains("no default model"), "{}", p.text());
+        let saved = store.saved().unwrap();
+        assert_eq!(saved.model(ProviderArg::Openai), Some("zeta-1"));
+        // A filter that matches nothing, a second one that does; then it is picked.
+        let mut p = Script::new(&[Some("nothing-like-this"), Some("zeta"), Some("1")]);
+        let m = choose_start_model(&mut p, &cat, &store, &r).await.unwrap();
+        assert_eq!(m.as_deref(), Some("zeta-1"));
+        // An empty answer stops, and saves nothing new.
+        let (_d2, store2) = self::store();
+        let mut p = Script::new(&[Some(""), None]);
+        let m = choose_start_model(&mut p, &cat, &store2, &r).await.unwrap();
+        assert_eq!(m, None);
+        assert_eq!(store2.saved().unwrap().model(ProviderArg::Openai), None);
+        // Ctrl-C or Ctrl-D at the first question stops before the list is asked for.
+        let asked = seen.lock().unwrap().len();
+        let mut p = Script::new(&[None]);
+        let m = choose_start_model(&mut p, &cat, &store2, &r).await.unwrap();
+        assert_eq!(m, None);
+        assert_eq!(seen.lock().unwrap().len(), asked);
+        assert_eq!(store2.saved().unwrap().model(ProviderArg::Openai), None);
     }
 
     #[tokio::test]
