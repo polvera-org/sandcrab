@@ -1,6 +1,7 @@
 # CI for the Rust workspace: fmt, clippy + unit tests on Linux x86_64 / Linux arm64 / macOS arm64,
 # the static musl `crabd` build, and the TypeScript SDK (unit tests, and its e2e through a real
 # `sandcrab server` on the vercel backend against the fake provider: no credentials, no Docker).
+# Also the changelog entries in changes/ (scripts/changelog.mjs check), on every run.
 # GitHub-hosted runners only (free for public repos).
 #
 # `cargo test` here runs the non-ignored tests only. The `#[ignore]`d e2e tests need Docker images,
@@ -243,11 +244,42 @@ jobs:
           SANDCRAB_VERCEL_REQUIRED: "1"
         run: pnpm test:e2e:vercel
 
+  # Changelog entries (changes/, scripts/changelog.mjs): every entry parses, and a pull request
+  # adds no line to CHANGELOG.md outside a release. Runs on every event, docs-only PRs included
+  # (an entry is Markdown). Full history so the PR's base commit is there to compare with.
+  changelog:
+    name: changelog
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - name: Script tests
+        run: node --test scripts/changelog.test.mjs
+      # A PR is compared with its base; a push (main, release/**) or a manual run checks the
+      # entries only (`--base HEAD` compares HEAD with itself).
+      - name: Check changes/ and CHANGELOG.md
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            node scripts/changelog.mjs check --base "$BASE_SHA"
+          else
+            node scripts/changelog.mjs check --base HEAD
+          fi
+
   # branch protection: require only `ci-ok`.
   # Always reports; skipped jobs (docs-only PRs) count as success, failed or cancelled ones do not.
   ci-ok:
     name: ci-ok
-    needs: [changes, fmt, check, crabd-musl, sdk-typescript]
+    needs: [changes, fmt, check, crabd-musl, sdk-typescript, changelog]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

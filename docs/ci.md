@@ -51,7 +51,10 @@ Jobs:
    directory tree. No secret, no Docker. `SANDCRAB_VERCEL_REQUIRED=1` turns a skipped suite
    into a failure. The SDK's Docker and libkrun e2e files need template images or a
    hypervisor and stay a local run (`sdk/typescript/test/e2e/README.md`).
-6. **`ci-ok`** always reports. It fails if any job above failed or was cancelled; skipped jobs
+6. **`changelog`** (`ubuntu-24.04`, Node 26, every run, docs-only PRs included): the script's
+   tests, then `node scripts/changelog.mjs check`, against the PR's base on a pull request and
+   on the entries only otherwise (merge group, push, nightly, manual).
+7. **`ci-ok`** always reports. It fails if any job above failed or was cancelled; skipped jobs
    (docs-only PRs) count as success.
 
 **Branch protection: require only `ci-ok`.** It reports on every PR, including docs-only ones,
@@ -64,6 +67,11 @@ for the same reason.
 
 The Rust cache (`Swatinem/rust-cache`) is saved only from `main`; PRs restore it but never
 write it.
+
+**Changelog entries.** A PR's changelog line is a file in [`changes/`](../changes/README.md),
+never a line in `CHANGELOG.md`. `node scripts/changelog.mjs check` checks every entry and
+refuses a PR that adds lines to `CHANGELOG.md` outside a release (a new `## [<version>] - <date>`
+heading). CI runs it in the `changelog` job (job 6 above); run it before you push too.
 
 ## Releases (`release.yml`)
 
@@ -99,16 +107,23 @@ match the workspace version (`v0.2.0` ↔ `0.2.0`), or the build fails.
 
 To cut a release:
 
-1. On a `release/0.2.0` branch: bump the workspace version in `Cargo.toml`, update
-   `CHANGELOG.md`, push the branch, and wait for CI to pass there, macOS included.
+1. On a `release/0.2.0` branch: bump the workspace version in `Cargo.toml`, then write the
+   changelog from the entries in `changes/` (one file per pull request, see
+   [changes/README.md](../changes/README.md)): `node scripts/changelog.mjs preview` shows the
+   notes, and `node scripts/changelog.mjs release 0.2.0 --date <day>` writes
+   `## [0.2.0] - <day>` into `CHANGELOG.md` grouped by section, deletes the entries and prints
+   the notes (paste them into the GitHub release, or use them as its body). An opening paragraph
+   or upgrade notes are still written by hand under the new heading. Commit, push the branch,
+   and wait for CI to pass there, macOS included. A release candidate leaves the entries in
+   place.
 2. Move `main` to that exact commit (fast-forward only), then tag it:
 
    ```bash
    git fetch origin
    sha=$(git rev-parse origin/release/0.2.0)
-   # Must print "success": ci-ok passed on this exact commit.
-   gh api "repos/polvera-org/sandcrab/commits/$sha/check-runs?check_name=ci-ok" \
-     --jq '.check_runs[0].conclusion'
+   # Must print exactly "success": every push run of CI on this commit passed.
+   gh run list --workflow ci.yml --commit "$sha" --event push \
+     --json conclusion --jq '[.[].conclusion] | unique | join(",")'
    git push origin "$sha:refs/heads/main"   # never --force
    git tag v0.2.0 "$sha" && git push origin v0.2.0
    ```
@@ -117,10 +132,13 @@ To cut a release:
    repository admins only). That is on purpose: the tag lands on the exact commit the release
    branch tested on all three systems, and a queued PR would add a merge commit and run the full
    matrix, macOS included, a second time. There is no CI run on `main` for this push, so the two
-   guards above are the check: `ci-ok` green on that SHA, and a plain push, which git refuses
-   when it is not a fast-forward. The bypass also lifts the ruleset's force-push block, so never
-   add `--force`. If the push is refused because `main` moved, merge `main` into the release
-   branch, push it, wait for CI there again, and start this step over.
+   guards above are the check: every `push` run of CI on that SHA green, and a plain push, which
+   git refuses when it is not a fast-forward. The check reads `push` runs only, because a pull
+   request from the release branch would add a Linux-only run on the same commit, and a green one
+   must not hide a red full run. Anything other than exactly `success` (empty, `failure`, a run
+   still going) means stop. The bypass also lifts the ruleset's force-push block, so never add
+   `--force`. If the push is refused because `main` moved, merge `main` into the release branch,
+   push it, wait for CI there again, and start this step over.
 3. Wait for the release workflow, then open the draft on GitHub, check the assets and notes, and
    publish it by hand.
 
