@@ -230,6 +230,7 @@ and `sandcrab-agent config unset backend|provider` change them. `sandcrab-agent 
   | Operation | |
   | --- | --- |
   | `Prompt { content }` | Start a user turn. One turn at a time. |
+  | `Continue` | Start a turn from the user message the history already ends with (for example a batch of tool results), without a new prompt (`EngineHandle::continue_turn`). Rejected with an `Error` event and no turn when the history does not end in a user message, or while a turn runs. |
   | `Cancel` | Stop the running turn. The model stream is dropped. Running tool calls are told to stop where they run: a `bash` command and every process it started are stopped in the sandbox, and its result is what it had printed, marked `"cancelled": true`. The engine waits `cancel_wait` (default 2 s) for that; a call that has not returned by then is dropped and answered as interrupted, and `TurnFinished` lists it as `unconfirmed`. A second `Cancel` ends the wait at once. |
   | `Reset` | Forget the conversation, keep the sandbox. |
   | `History` | A copy of the conversation, between turns. |

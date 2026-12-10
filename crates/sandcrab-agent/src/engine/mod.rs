@@ -58,6 +58,8 @@ use crate::tools::ToolOutcome;
 pub enum Op {
     /// Start a user turn. Rejected (an [`EventKind::Error`]) while a turn is running.
     Prompt { content: String },
+    /// Run a turn from an existing user message, such as a batch of tool results.
+    Continue,
     /// Stop the running turn. A model request is dropped. Running tool calls are told to
     /// stop where they run (in the sandbox) and get [`EngineConfig::cancel_wait`] to return
     /// what they have; those that do not are dropped and answered as interrupted. So
@@ -101,6 +103,7 @@ impl Op {
     fn name(&self) -> &'static str {
         match self {
             Self::Prompt { .. } => "prompt",
+            Self::Continue => "continue",
             Self::Cancel => "cancel",
             Self::Reset => "reset",
             Self::History(_) => "history",
@@ -547,6 +550,10 @@ impl EngineHandle {
         })
     }
 
+    pub fn continue_turn(&self) -> Result<(), EngineStopped> {
+        self.send(Op::Continue)
+    }
+
     pub fn cancel(&self) -> Result<(), EngineStopped> {
         self.send(Op::Cancel)
     }
@@ -702,9 +709,9 @@ async fn run(
             }
         };
         match op {
-            // The two operations that take time (model requests): they run while the
+            // Operations that take time (model requests) run while the
             // others keep being read, so that they can be cancelled.
-            op @ (Op::Prompt { .. } | Op::Compact) => {
+            op @ (Op::Prompt { .. } | Op::Continue | Op::Compact) => {
                 let (cancel, force) = (CancelSource::new(), CancelSource::new());
                 let stop = TurnStop {
                     cancel: cancel.token(),
@@ -714,7 +721,8 @@ async fn run(
                 let writer = s.writer().map(Arc::downgrade);
                 let work = async {
                     match op {
-                        Op::Prompt { content } => s.run_turn(content, &stop).await,
+                        Op::Prompt { content } => s.run_turn(Some(content), &stop).await,
+                        Op::Continue => s.run_turn(None, &stop).await,
                         _ => s.run_compact(&stop).await,
                     }
                 };
@@ -748,7 +756,7 @@ async fn run(
                                 tool_result(&out, &pending, id, output, is_error);
                             }
                             Some(op @ Op::Steer { .. }) => unsupported(&out, &op),
-                            Some(op @ (Op::Prompt { .. } | Op::Reset | Op::Compact)) => {
+                            Some(op @ (Op::Prompt { .. } | Op::Continue | Op::Reset | Op::Compact)) => {
                                 out.emit(EventKind::Error {
                                     message: format!(
                                         "`{}` rejected: a turn is running (cancel it first)",

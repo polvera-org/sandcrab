@@ -629,12 +629,19 @@ async fn operations_that_cannot_run_are_answered_with_an_error() {
     let e = error(r.until(|k| matches!(k, EventKind::Error { .. })).await);
     assert!(e.starts_with("nothing to compact"), "{e}");
 
+    r.engine.continue_turn().unwrap();
+    let e = error(r.until(|k| matches!(k, EventKind::Error { .. })).await);
+    assert!(e.contains("history must end in a user message"), "{e}");
+
     // One turn at a time.
     r.engine.prompt("first").unwrap();
     r.until(|k| matches!(k, EventKind::TextDelta { .. })).await;
     r.engine.prompt("second").unwrap();
     let e = error(r.until(|k| matches!(k, EventKind::Error { .. })).await);
     assert!(e.contains("`prompt` rejected: a turn is running"), "{e}");
+    r.engine.continue_turn().unwrap();
+    let e = error(r.until(|k| matches!(k, EventKind::Error { .. })).await);
+    assert!(e.contains("`continue` rejected: a turn is running"), "{e}");
     r.engine.reset().unwrap();
     let e = error(r.until(|k| matches!(k, EventKind::Error { .. })).await);
     assert!(e.contains("`reset` rejected"), "{e}");
@@ -1649,11 +1656,20 @@ async fn caller_calls_are_answered_in_any_order_beside_sandbox_calls() {
     ]));
     let exec = Arc::new(FakeExecutor::new());
     let mut r = caller_rig(llm.clone(), exec.clone(), |_| {});
+    use sandcrab_agent::serve::{translate::ResponseTranslator, wire::CreateResponseRequest};
+    let request = CreateResponseRequest::parse(
+        br#"{"tools":[
+        {"type":"function","name":"lookup"},{"type":"function","name":"fetch"}
+    ]}"#,
+    )
+    .unwrap();
+    let mut first = ResponseTranslator::new("resp_one", "fake", 1, &request);
     r.engine.prompt("go").unwrap();
     let mut waiting = Vec::new();
     let mut bash_done = false;
     while waiting.len() < 3 || !bash_done {
         let ev = r.next().await;
+        first.push(&ev);
         match &ev.kind {
             EventKind::ToolCallWaiting { .. } => waiting.push(waiting_id(&ev)),
             // The sandbox call finished while every caller call is still unanswered.
@@ -1665,6 +1681,15 @@ async fn caller_calls_are_answered_in_any_order_beside_sandbox_calls() {
         }
     }
     assert_eq!(waiting, ["c1", "c2", "c3"]);
+    assert_eq!(first.waiting_call_ids(), waiting);
+    let wire = json!(first.response());
+    assert_eq!(wire["status"], "completed");
+    assert_eq!(wire["output"][0]["type"], "mcp_call");
+    assert_eq!(wire["output"][3]["call_id"], "c3");
+    let follow_up =
+        CreateResponseRequest::parse(br#"{"previous_response_id":"resp_one"}"#).unwrap();
+    let mut second = ResponseTranslator::new("resp_two", "fake", 2, &follow_up);
+
     r.engine
         .submit_tool_result("c3", json!("three"), false)
         .unwrap();
@@ -1674,7 +1699,13 @@ async fn caller_calls_are_answered_in_any_order_beside_sandbox_calls() {
     r.engine
         .submit_tool_result("c2", json!("gone"), true)
         .unwrap();
-    assert_eq!(r.finish().await.outcome, TurnOutcome::Done);
+    while !second.is_terminal() {
+        second.push(&r.next().await);
+    }
+    let wire = json!(second.response());
+    assert_eq!(wire["status"], "completed");
+    assert_eq!(wire["output"].as_array().unwrap().len(), 1);
+    assert_eq!(wire["output"][0]["content"][0]["text"], "ok");
     let finished: Vec<String> = r
         .names()
         .into_iter()
@@ -2285,4 +2316,21 @@ async fn an_unreported_sandbox_is_stopped_quietly() {
 async fn an_idle_stop_that_finds_the_sandbox_starting_tries_again() {
     an_unused_sandbox_is_stopped_quietly(IDLE * 3 / 2).await;
     an_unused_sandbox_is_stopped_quietly(IDLE * 7 / 2).await;
+}
+
+#[tokio::test]
+async fn continue_uses_the_existing_user_message() {
+    let llm = Arc::new(ScriptedLlm::new(vec![reply(vec![text("ok")], "end_turn")]));
+    let history = vec![
+        json!({"role":"user","content":"weather"}),
+        json!({"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"weather","input":{}}]}),
+        json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"sunny"}]}),
+    ];
+    let mut r = resumed(llm.clone(), history.clone());
+    r.engine.continue_turn().unwrap();
+    assert_eq!(r.finish().await.outcome, TurnOutcome::Done);
+    assert_eq!(llm.requests()[0], history);
+    r.engine.continue_turn().unwrap();
+    r.until(|e| matches!(e, EventKind::Error { .. })).await;
+    r.close().await;
 }
