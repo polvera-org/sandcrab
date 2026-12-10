@@ -425,7 +425,10 @@ async fn compaction_on_request() {
     assert_sendable(&history);
     let summary = history[0]["content"][0]["text"].as_str().unwrap();
     assert!(summary.starts_with(SUMMARY_OPEN), "{summary}");
-    assert!(summary.contains("<user_message>\nwhat is here?\n</user_message>"), "{summary}");
+    assert!(
+        summary.contains("<user_message>\nwhat is here?\n</user_message>"),
+        "{summary}"
+    );
     assert!(summary.contains("There are two."), "{summary}");
     assert_eq!(history[1]["content"], json!([text("Two files.")]));
     assert_eq!(r.turn("sure?").await, TurnOutcome::Done);
