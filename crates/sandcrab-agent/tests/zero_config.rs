@@ -182,6 +182,37 @@ fn config_saves_and_shows_the_defaults() {
     assert!(out.contains("backend   (not set)"), "{out}");
 }
 
+/// A saved `host_owned` that a start refuses is said with the way out, and that way out
+/// (`config unset host-owned`, or `config set host-owned` to a valid set) still works.
+#[test]
+fn config_repairs_a_refused_saved_host_owned() {
+    let dirs = Dirs::new();
+    for set in [&["unset", "host-owned"][..], &["set", "host-owned", "browser"]] {
+        dirs.save(
+            "settings.json",
+            r#"{"host_owned": ["isolation"], "backend": "docker"}"#,
+            0o600,
+        );
+        let (code, stderr, _) = dirs.run(&KEY, &["-p", "hi"]);
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(
+            stderr.contains("isolation is set only by")
+                && stderr.contains("config unset host-owned"),
+            "{stderr}"
+        );
+        let (code, _, _) = dirs.run(&[], &["config"]);
+        assert_eq!(code, Some(1));
+
+        let args: Vec<&str> = std::iter::once("config").chain(set.iter().copied()).collect();
+        let (code, stderr, _) = dirs.run(&[], &args);
+        assert_eq!(code, Some(0), "{args:?}: {stderr}");
+        let (code, stderr, out) = dirs.run(&[], &["config"]);
+        assert_eq!(code, Some(0), "{args:?}: {stderr}");
+        assert!(out.contains("backend   docker"), "{out}");
+        assert_eq!(out.contains("host-owned  browser"), set.len() == 3, "{out}");
+    }
+}
+
 #[test]
 fn saved_provider_model_and_key_come_after_flags_and_variables() {
     let dirs = Dirs::new();

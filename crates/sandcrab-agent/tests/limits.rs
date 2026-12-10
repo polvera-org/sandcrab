@@ -1107,6 +1107,7 @@ async fn host_compaction_keeps_history_and_returns_both_window_errors() {
     let mut cut = said("partial");
     cut.stop_reason = Some("model_context_window_exceeded".into());
     for result in [Ok(cut), Err(bad_request(TOO_LONG))] {
+        let provider_error = result.is_err();
         let llm = Arc::new(ScriptedLlm::with_results(vec![result]));
         let mut cfg = EngineConfig::new(llm.clone(), printing(2000), "sys", vec![]);
         let cap = cfg.context.result_cap(32000, 2000, 2);
@@ -1114,7 +1115,16 @@ async fn host_compaction_keeps_history_and_returns_both_window_errors() {
         assert_eq!(cfg.context.result_cap(32000, 2000, 2), cap);
         assert_eq!(cfg.context.compact_at(32000), None);
         let mut r = Rig::start(cfg);
-        assert!(matches!(r.turn("hello").await, TurnOutcome::ContextFull(_)));
+        let TurnOutcome::ContextFull(message) = r.turn("hello").await else {
+            panic!("the turn ends with ContextFull");
+        };
+        // The front ends that ignore `ContextFull` rely on the error event to say it.
+        assert_eq!(r.errors(), [message.clone()]);
+        assert!(
+            message.contains("compaction is owned by the host"),
+            "{message}"
+        );
+        assert_eq!(message.contains(TOO_LONG), provider_error, "{message}");
         let history = r.history().await;
         r.engine.compact().unwrap();
         r.until(|k|matches!(k,EventKind::Error {message} if message=="compaction is owned by the host")).await;
@@ -1123,4 +1133,39 @@ async fn host_compaction_keeps_history_and_returns_both_window_errors() {
         assert_eq!(llm.requests().len(), 1);
         r.close().await;
     }
+}
+
+/// A cut answer with a tool call, when compaction is owned by the host: the call is
+/// answered as not run before the turn ends, so the next prompt can still be sent.
+#[tokio::test]
+async fn host_compaction_answers_the_calls_of_a_cut_answer() {
+    let mut cut = call("t1", "ls");
+    cut.stop_reason = Some("model_context_window_exceeded".into());
+    let llm = Arc::new(ScriptedLlm::new(vec![cut, said("ok")]));
+    let mut cfg = EngineConfig::new(llm.clone(), printing(10), "sys", vec![]);
+    cfg.context.compaction_disabled = true;
+    let mut r = Rig::start(cfg);
+    assert!(matches!(r.turn("hello").await, TurnOutcome::ContextFull(_)));
+    assert_eq!(r.errors().len(), 1, "{:?}", r.errors());
+    let history = r.history().await;
+    assert_sendable(&history);
+    let answered = history.last().unwrap()["content"].as_array().unwrap();
+    assert_eq!(answered.len(), 1);
+    assert_eq!(answered[0]["type"], "tool_result");
+    assert_eq!(answered[0]["tool_use_id"], "t1");
+
+    assert_eq!(r.turn("again").await, TurnOutcome::Done);
+    let requests = llm.requests();
+    assert_eq!(requests.len(), 2);
+    let sent = &requests[1];
+    assert_sendable(sent);
+    assert!(
+        sent.iter()
+            .flat_map(|m| m["content"].as_array().into_iter().flatten())
+            .any(|b| b["type"] == "tool_result" && b["tool_use_id"] == "t1"),
+        "{sent:?}"
+    );
+    assert_eq!(sent.last().unwrap()["content"], "again");
+    assert!(r.compactions().is_empty());
+    r.close().await;
 }

@@ -80,17 +80,25 @@ impl SettingsStore {
         self.dir.join(CREDENTIALS_FILE)
     }
 
-    /// The defaults; none saved yet: all unset.
+    /// The defaults; none saved yet: all unset. A saved `host_owned` that does not parse
+    /// is an error naming the file and the command that removes it.
     pub fn load(&self) -> anyhow::Result<Settings> {
         let settings: Settings = read_json(&self.settings_path())?;
         crate::host_mode::HostOwned::parse_startup_names(settings.host_owned.iter().flatten())
-            .context("host_owned in settings.json")?;
+            .with_context(|| {
+                format!(
+                    "host_owned in {} (`sandcrab-agent config unset host-owned` removes it)",
+                    self.settings_path().display()
+                )
+            })?;
         Ok(settings)
     }
 
-    /// Change the defaults and save them; returns what was saved.
+    /// Change the defaults and save them; returns what was saved. The file is read as it
+    /// is, without [`Self::load`]'s checks, so `config set` and `config unset` can repair a
+    /// value that `load` refuses.
     pub fn update(&self, change: impl FnOnce(&mut Settings)) -> anyhow::Result<Settings> {
-        let mut s = self.load()?;
+        let mut s: Settings = read_json(&self.settings_path())?;
         change(&mut s);
         write_json(&self.settings_path(), &s)?;
         Ok(s)
@@ -236,6 +244,39 @@ mod tests {
         std::fs::write(store.settings_path(), r#"{"host_owned":["isolation"]}"#).unwrap();
         let error = format!("{:#}", store.load().unwrap_err());
         assert!(error.contains("isolation is set only by"));
+        assert!(error.contains("config unset host-owned"), "{error}");
+    }
+
+    #[test]
+    fn a_refused_saved_host_owned_can_still_be_unset_or_replaced() {
+        for saved in [r#"["isolation"]"#, r#"["no-such-feature"]"#] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = SettingsStore::new(dir.path());
+            std::fs::create_dir_all(store.settings_path().parent().unwrap()).unwrap();
+            std::fs::write(
+                store.settings_path(),
+                format!(r#"{{"host_owned":{saved},"backend":"docker"}}"#),
+            )
+            .unwrap();
+            assert!(store.load().is_err(), "{saved}");
+            assert!(store.saved().is_err(), "{saved}");
+
+            let s = store.update(|s| s.host_owned = None).unwrap();
+            assert_eq!(s.host_owned, None);
+            let s = store.load().unwrap();
+            assert_eq!(s.host_owned, None);
+            // The rest of the file is kept.
+            assert_eq!(s.backend.as_deref(), Some("docker"));
+
+            std::fs::write(store.settings_path(), format!(r#"{{"host_owned":{saved}}}"#)).unwrap();
+            store
+                .update(|s| s.host_owned = Some(vec!["browser".into()]))
+                .unwrap();
+            assert_eq!(
+                store.load().unwrap().host_owned,
+                Some(vec!["browser".to_owned()])
+            );
+        }
     }
 
     #[test]

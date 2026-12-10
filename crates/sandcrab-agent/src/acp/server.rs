@@ -881,7 +881,11 @@ impl Server {
         }
         let startup = self.shared.opts.startup;
         let mut wire = crate::host_mode::HostOwned::NONE;
-        if let Some(value) = params.pointer("/clientCapabilities/_meta/sandcrab/hostOwned") {
+        // Absent or `null`: the client owns nothing (wire rule 1 of host mode).
+        if let Some(value) = params
+            .pointer("/clientCapabilities/_meta/sandcrab/hostOwned")
+            .filter(|v| !v.is_null())
+        {
             let names = value
                 .as_array()
                 .ok_or_else(|| RpcError::invalid_params("hostOwned must be an array"))?

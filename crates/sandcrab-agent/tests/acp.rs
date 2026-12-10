@@ -2759,6 +2759,21 @@ fn host_ownership_is_validated_before_initialize_settles() {
     assert_eq!(agent.finish().0, 0);
 }
 
+/// `hostOwned: null` is the same as no `hostOwned` at all: the client owns nothing.
+#[test]
+fn a_null_host_ownership_is_not_sent() {
+    let dirs = Dirs::new();
+    let mut agent = Agent::spawn(&dirs, None, Some("test-key"), &[]);
+    let r = agent.ok(
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"sandcrab":{"hostOwned":null}}}}),
+    );
+    let caps = &r["agentCapabilities"];
+    assert_eq!(caps["_meta"]["sandcrab"]["hostOwned"], json!([]));
+    assert_eq!(caps["loadSession"], true);
+    assert_eq!(agent.finish().0, 0);
+}
+
 #[test]
 fn wire_compaction_respects_explicit_threshold_from_either_env_spelling() {
     for key in ["SANDCRAB_AGENT_COMPACT_AT", "CRABAGENT_COMPACT_AT"] {
