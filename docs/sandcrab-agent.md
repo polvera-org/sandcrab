@@ -907,6 +907,10 @@ project instructions: /work/kit/CLAUDE.md (truncated: first 32.0 KiB of 51.4 KiB
   starts in that run (after `/reset`).
 - Workspaces mounted by name (`-w`, `--mount`) are not searched.
 
+## Serve mode
+
+On this single-user local server, anyone with the bearer token or access to the Unix socket can list, read, resume, cancel and delete every stored session, including sessions created by the CLI.
+
 ## ACP mode
 
 `sandcrab-agent acp` is the same agent behind the [Agent Client Protocol](https://agentclientprotocol.com)
