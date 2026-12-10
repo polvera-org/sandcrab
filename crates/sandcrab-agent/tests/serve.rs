@@ -76,6 +76,8 @@ async fn routes(unix: bool) {
         released.await.unwrap();
     });
     let state = tempfile::tempdir().unwrap();
+    let mounts = tempfile::tempdir().unwrap();
+    let allowed = mounts.path().canonicalize().unwrap();
     let bin = env!("CARGO_BIN_EXE_sandcrab-agent");
     let start = || {
         let mut cmd = Command::new(bin);
@@ -92,6 +94,9 @@ async fn routes(unix: bool) {
             "--fake-executor",
             "--no-orphan-watch",
         ]);
+        if unix {
+            cmd.arg("--allowed-roots").arg(&allowed);
+        }
         if !unix {
             cmd.args(["--listen", "127.0.0.1:0", "--bearer-token", "test-token"]);
         }
@@ -153,10 +158,25 @@ async fn routes(unix: bool) {
             .status(),
         200
     );
+    let mount = |path: &std::path::Path| json!({"host":path,"guest":path,"read_only":true});
+    let mut create = json!({"input":"hi","metadata":{"tag":"a"}});
+    for bad in [state.path(), &state.path().join("agent/sessions")] {
+        let res = http
+            .post(format!("{url}/v1/responses"))
+            .bearer_auth("test-token")
+            .body(json!({"input":"bad","sandcrab":{"mounts":[mount(bad)]}}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400);
+    }
+    if unix {
+        create["sandcrab"] = json!({"mounts":[mount(&allowed)]});
+    }
     let res = http
         .post(format!("{url}/v1/responses"))
         .bearer_auth("test-token")
-        .body(json!({"input":"hi","metadata":{"tag":"a"}}).to_string())
+        .body(create.to_string())
         .send()
         .await
         .unwrap();
@@ -198,6 +218,25 @@ async fn routes(unix: bool) {
         "{background}"
     );
     entered.await.unwrap();
+    let live = get(format!(
+        "{url}/v1/responses/{}?stream=true",
+        background["id"].as_str().unwrap()
+    ))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(
+        live.headers()["content-type"],
+        "text/event-stream; charset=utf-8"
+    );
+    let busy = http
+        .post(format!("{url}/v1/responses"))
+        .bearer_auth("test-token")
+        .body(json!({"input":"concurrent","previous_response_id":id}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(busy.status(), 409);
     assert_eq!(
         http.patch(format!("{url}/v1/sessions/{sid}"))
             .bearer_auth("test-token")
@@ -227,6 +266,7 @@ async fn routes(unix: bool) {
         .unwrap();
         assert_eq!(result["status"], "cancelled", "{result}");
     }
+    assert!(live.text().await.unwrap().contains("response.incomplete"));
     release.send(()).unwrap();
     fake.await.unwrap();
     drop(daemon);
