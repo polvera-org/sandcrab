@@ -1275,7 +1275,9 @@ response body or a single event may be up to 8 MiB.
 
 #### Tool names
 
-A tool reaches the model as `mcp__<server>__<tool>`: `<server>` is the `name` of the
+Each session sends nine core tools plus `tool_search` and `tool_call`. Search by keyword or server to get full input schemas, then pass the chosen name and arguments to `tool_call`. An empty search lists the available servers and the built-in `processes` and `transfer` categories. Permission requests name the underlying tool.
+
+A discovered MCP tool is named `mcp__<server>__<tool>`: `<server>` is the `name` of the
 `mcpServers` entry, `<tool>` the name its server lists. Model APIs take `[a-zA-Z0-9_-]`
 and at most 64 characters (the OpenAI function name rule, which Anthropic takes too), MCP
 allows more, so both parts are reduced:

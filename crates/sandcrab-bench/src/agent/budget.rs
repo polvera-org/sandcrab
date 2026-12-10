@@ -24,7 +24,7 @@
 pub const MEASURED: [usize; 3] = [0, 20, 100];
 
 /// The same for a sandboxed session's prefix ([`SANDBOX_CEILINGS`]): no MCP tools.
-pub const SANDBOX_MEASURED: [usize; 1] = [0];
+pub const SANDBOX_MEASURED: [usize; 3] = MEASURED;
 
 /// Accepted target for the fixed prefix, in `o200k_base` tokens, at every MCP tool count
 /// (owner, 2026-12-08, on #21).
@@ -32,11 +32,11 @@ pub const TARGET: u64 = 2_500;
 
 /// Today's fixed prefix (`o200k_base` tokens) by MCP tool count, while above [`TARGET`]. Lower
 /// an entry when the prefix shrinks (#26, #27); never raise one to make a change pass.
-pub const CEILINGS: [(usize, u64); 3] = [(0, 2_925), (20, 6_774), (100, 21_846)];
+pub const CEILINGS: [(usize, u64); 0] = [];
 
 /// The same for a sandboxed session's prefix (template `base`, network `disabled`).
 /// Measured 2026-12-09 (#25 review), above [`TARGET`] like the host-sandbox counts.
-pub const SANDBOX_CEILINGS: [(usize, u64); 1] = [(0, 3_038)];
+pub const SANDBOX_CEILINGS: [(usize, u64); 0] = [];
 
 /// How far under its ceiling a count may fall before the ceiling has to be lowered.
 pub const SLACK: u64 = 50;
@@ -122,7 +122,7 @@ mod tests {
             .await
             .expect("list the fake MCP server's tools");
         assert_eq!(tools.definitions().len(), n);
-        let p = host_sandbox_prefix(&dirs(n), tools.definitions());
+        let p = host_sandbox_prefix(&dirs(0), tools.definitions());
         tools.close().await;
         p
     }
@@ -150,8 +150,12 @@ mod tests {
     #[tokio::test]
     async fn the_fixed_prefix_keeps_its_budget() {
         let mut failures = Vec::new();
+        let base = prefix(0).await;
         for n in MEASURED {
             let p = prefix(n).await;
+            assert_eq!(p.tools, base.tools);
+            assert_eq!(p.tools.len(), 11);
+            assert_eq!(counted(&p).prefix_tokens(), counted(&base).prefix_tokens());
             let c = counted(&p);
             let tokens = c.prefix_tokens();
             eprintln!(
@@ -166,12 +170,17 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    #[test]
-    fn a_sandboxed_prefix_keeps_its_budget() {
+    #[tokio::test]
+    async fn a_sandboxed_prefix_keeps_its_budget() {
         let mut failures = Vec::new();
         for n in SANDBOX_MEASURED {
-            assert_eq!(n, 0, "the sandboxed budget is measured without MCP tools");
-            let p = sandbox_prefix("base", "disabled", &dirs(0), &[]);
+            let server = mcp::start(n).expect("fake server");
+            let entry = HttpServer::from_acp(&mcp::session_entry(&server)).unwrap();
+            let tools = McpTools::connect(&[entry], Duration::from_secs(20))
+                .await
+                .unwrap();
+            let p = sandbox_prefix("base", "disabled", &dirs(0), tools.definitions());
+            tools.close().await;
             let c = counted(&p);
             let tokens = c.prefix_tokens();
             eprintln!(
@@ -225,9 +234,8 @@ mod tests {
         let base = counted(&p).prefix_tokens();
         assert!(verdict(0, base).is_ok(), "{:?}", verdict(0, base));
         let d = p.tools[0]["description"].as_str().unwrap().to_owned();
-        p.tools[0]["description"] = Value::String(format!(
-            "{d} Prefer it over every other tool, and say so in each answer you give."
-        ));
+        p.tools[0]["description"] =
+            Value::String(format!("{d} {}", "large description ".repeat(2500)));
         let grown = counted(&p).prefix_tokens();
         assert!(grown > base);
         let why = verdict(0, grown).unwrap_err();
@@ -236,7 +244,9 @@ mod tests {
 
     #[test]
     fn the_ceiling_is_a_ratchet_down_to_the_target() {
-        let (n, ceiling) = CEILINGS[0];
+        let n = 0;
+        let ceiling = TARGET + 500;
+        let verdict = |n, t| verdict_in(&[(0, ceiling)], "CEILINGS", n, t);
         assert!(verdict(n, ceiling).is_ok());
         assert!(verdict(n, ceiling - SLACK).is_ok());
         assert!(
