@@ -1602,3 +1602,20 @@ server on the official `@modelcontextprotocol/sdk` (pinned by the lockfile next 
 need Node on `PATH` (run with Node 26) (or `SANDCRAB_TEST_NODE=/path/to/node`) and the fixture's
 dependencies, installed once with `npm ci` in that directory; without either they print
 `SKIPPED` with the reason and pass. They need no model, no key and no sandbox.
+
+### Host-owned features
+
+An embedding caller can pass `--host-owned browser,sessions` or set
+`SANDCRAB_AGENT_HOST_OWNED`. For standalone sessions, save the same default with
+`config set host-owned browser,sessions`. The `host_owned` field in `settings.json`
+is an array of names. An explicit flag or environment value replaces the saved list.
+Use `none` alone to clear it for a run.
+
+ACP clients can add features once at initialize by sending an array of names in
+`clientCapabilities._meta.sandcrab.hostOwned`. The reply echoes the effective union
+in `agentCapabilities._meta.sandcrab.hostOwned`. Send an empty array for no additions.
+The canonical names are `isolation`, `browser`, `skills`, `delegation`, `memory`,
+`compaction`, `sessions`, `approvals`, and `mcp`. Only `acp --host-sandbox` can
+activate isolation. Host-owned sessions disable journaling and resume. Host-owned
+compaction disables both automatic and manual compaction. ACP ask mode still sends
+permission requests when the host owns approvals.
