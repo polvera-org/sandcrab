@@ -650,6 +650,7 @@ impl Mapper {
             // happened in `_meta` for a client that wants to say so.
             EventKind::Compacted {
                 reason,
+                method,
                 messages_before,
                 messages_after,
                 tokens_before,
@@ -662,6 +663,7 @@ impl Mapper {
                     "size": window,
                     "_meta": {"sandcrab": {"compaction": {
                         "reason": reason.as_str(),
+                        "method": method.as_str(),
                         "messagesBefore": messages_before,
                         "messagesAfter": messages_after,
                         "tokensBefore": tokens_before,
@@ -1211,6 +1213,7 @@ mod tests {
         let c = m.updates(
             &EventKind::Compacted {
                 reason: crate::engine::CompactReason::Auto,
+                method: crate::engine::CompactMethod::Stubbed,
                 messages_before: 80,
                 messages_after: 7,
                 tokens_before: 150_000,
@@ -1226,7 +1229,7 @@ mod tests {
         );
         assert_eq!(
             c[0]["_meta"]["sandcrab"]["compaction"],
-            json!({"reason": "auto", "messagesBefore": 80, "messagesAfter": 7,
+            json!({"reason": "auto", "method": "stubbed", "messagesBefore": 80, "messagesAfter": 7,
                    "tokensBefore": 150_000, "tokensAfter": 21_000})
         );
         assert!(c[0]["_meta"]["sandcrab"].get("usage").is_none());

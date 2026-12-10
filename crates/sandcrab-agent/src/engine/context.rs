@@ -20,7 +20,7 @@ pub const DEFAULT_RESERVE_OUTPUT: u64 = 20_000;
 /// Compact when the conversation takes this share of the window (after the reserve).
 /// Lower than the room tool results are sized to ([`ContextConfig::result_cap`]), so a
 /// conversation reaches it with results still well above the floor.
-pub const DEFAULT_COMPACT_AT_PCT: u8 = 70;
+pub const DEFAULT_COMPACT_AT_PCT: u8 = 40;
 /// How much of the compaction threshold the messages kept verbatim may take.
 pub const DEFAULT_KEEP_RECENT_PCT: u8 = 25;
 /// The most bytes one tool result may put into the conversation.
@@ -31,7 +31,7 @@ pub const MIN_WINDOW: u64 = 8_000;
 const IMAGE_TOKENS: u64 = 1_600;
 /// Bytes of text per token, on the low side (JSON and code are denser than prose), so the
 /// estimate errs towards "fuller".
-const BYTES_PER_TOKEN: u64 = 3;
+pub(super) const BYTES_PER_TOKEN: u64 = 3;
 
 /// The context window of `model` in tokens, for the model families this agent is run on.
 /// A vendor prefix (`anthropic/claude-...`) is ignored. `None`: not known.
@@ -231,8 +231,13 @@ impl Meter {
             Some((n, tokens)) if n <= messages.len() => {
                 tokens + messages[n..].iter().map(estimate_tokens).sum::<u64>()
             }
-            _ => self.fixed + messages.iter().map(estimate_tokens).sum::<u64>(),
+            _ => self.estimate(messages),
         }
+    }
+
+    /// Estimate a candidate history independently of the last provider count.
+    pub(crate) fn estimate(&self, messages: &[Value]) -> u64 {
+        self.fixed + messages.iter().map(estimate_tokens).sum::<u64>()
     }
 
     /// The window of `model`: the configured or known one, or the smaller one this session
@@ -289,7 +294,7 @@ fn largest_string(v: &mut Value) -> Option<&mut String> {
     }
 }
 
-fn floor_boundary(s: &str, mut i: usize) -> usize {
+pub(super) fn floor_boundary(s: &str, mut i: usize) -> usize {
     i = i.min(s.len());
     while !s.is_char_boundary(i) {
         i -= 1;
@@ -441,13 +446,13 @@ mod tests {
             ..ContextConfig::default()
         };
         assert_eq!(c.window_for("claude-sonnet-5-5"), 32_000);
-        // 70% of the window less the reserve (which takes at most half of a small
+        // 40% of the window less the reserve (which takes at most half of a small
         // window); a quarter of that is kept verbatim.
-        assert_eq!(c.compact_at(32_000), Some(11_200));
-        assert_eq!(c.keep_tokens(32_000), 2_800);
+        assert_eq!(c.compact_at(32_000), Some(6_400));
+        assert_eq!(c.keep_tokens(32_000), 1_600);
         let d = ContextConfig::default();
-        assert_eq!(d.compact_at(200_000), Some(126_000));
-        assert_eq!(d.keep_tokens(200_000), 31_500);
+        assert_eq!(d.compact_at(200_000), Some(72_000));
+        assert_eq!(d.keep_tokens(200_000), 18_000);
         let off = ContextConfig {
             compact_at_pct: 0,
             ..ContextConfig::default()

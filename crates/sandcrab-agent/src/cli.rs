@@ -729,7 +729,7 @@ pub struct Cli {
 
     /// Compact the conversation when it takes this percentage of the context window
     /// (after the reserve for the answer). 0: never automatically.
-    #[arg(long, env = "SANDCRAB_AGENT_COMPACT_AT", default_value_t = 70)]
+    #[arg(long, env = "SANDCRAB_AGENT_COMPACT_AT", default_value_t = crate::engine::context::DEFAULT_COMPACT_AT_PCT)]
     pub compact_at: u8,
 
     /// Tokens of the context window kept free for the model's answer.
@@ -977,6 +977,54 @@ mod tests {
     use sandcrab_sdk::WorkspaceRef;
 
     use super::*;
+
+    #[test]
+    fn compact_at_default_and_overrides_apply_to_cli_and_acp() {
+        const EXPECTED: &str = "SANDCRAB_TEST_COMPACT_AT_EXPECTED";
+        const SETTING: &str = "SANDCRAB_AGENT_COMPACT_AT";
+        if let Ok(expected) = std::env::var(EXPECTED) {
+            let expected: u8 = expected.parse().unwrap();
+            for acp in [false, true] {
+                let args = |flags: &[&'static str]| {
+                    let mut argv = vec!["sandcrab-agent"];
+                    argv.extend_from_slice(flags);
+                    if acp {
+                        argv.push("acp");
+                    }
+                    Cli::try_parse_from(argv)
+                        .unwrap()
+                        .limits()
+                        .context
+                        .compact_at_pct
+                };
+                assert_eq!(args(&[]), expected);
+                assert_eq!(args(&["--compact-at", "70"]), 70);
+                assert_eq!(args(&["--compact-at", "0"]), 0);
+            }
+            return;
+        }
+        for (setting, expected) in [(None, "40"), (Some("65"), "65")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "cli::tests::compact_at_default_and_overrides_apply_to_cli_and_acp",
+                ])
+                .env(EXPECTED, expected);
+            match setting {
+                Some(value) => child.env(SETTING, value),
+                None => child.env_remove(SETTING),
+            };
+            let output = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            // A filter that matches nothing also exits 0: the child must have run this test.
+            assert!(
+                output.status.success() && stdout.contains(" 1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 
     fn acp_of(argv: &[&str]) -> Result<(Cli, AcpArgs), clap::Error> {
         let mut cli = Cli::try_parse_from(argv)?;

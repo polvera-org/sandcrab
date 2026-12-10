@@ -1,10 +1,7 @@
-//! Compaction: replacing the older part of a conversation by a summary, so that a long
-//! session never reaches the end of the model's context window.
-//!
-//! This module is the part without a model call: where to cut ([`cut_index`]), what to ask
-//! the model for ([`COMPACT_PROMPT`], [`summary_request`]), and how the new history is put
-//! together ([`rebuild`]). The turn loop makes the call and swaps the history.
-//!
+//! Build compacted histories by stubbing tool results, replacing a prefix with a
+//! summary, or dropping a prefix as a last resort. The turn loop chooses which
+//! candidate to commit and makes any model call.
+
 //! The shape of a compacted history:
 //!
 //! ```text
@@ -24,11 +21,19 @@
 
 use serde_json::{Value, json};
 
-use super::context::{cut_middle, estimate_tokens};
+use super::context::{BYTES_PER_TOKEN, cut_middle, estimate_tokens, floor_boundary};
 use super::history::strip_thinking_from;
 
 /// How a summary block starts. Also how an earlier one is recognised.
 pub const SUMMARY_OPEN: &str = "<conversation_summary>";
+pub(crate) const STUB_OPEN: &str = "[tool result stubbed:";
+const STUB_MIN_BYTES: usize = 256;
+const DROPPED_OPEN: &str = "<dropped_history>";
+const DROP_CONTINUE_NOTE: &str = "<harness_note>\n\
+Earlier messages were dropped to fit the context window. The user's request is still in \
+progress. Continue the work using the remaining conversation and the files in the sandbox.\n\
+</harness_note>";
+
 /// How the project instruction block of the first message starts
 /// ([`crate::instructions`]).
 pub const INSTRUCTIONS_OPEN: &str = "<project_instructions>";
@@ -102,7 +107,7 @@ and reasoning that led nowhere. If the conversation starts with an earlier summa
 over everything from it that still matters.";
 
 /// Is this a user message that answers tool calls?
-fn is_tool_results(m: &Value) -> bool {
+pub(super) fn is_tool_results(m: &Value) -> bool {
     m["role"] == "user"
         && m["content"]
             .as_array()
@@ -112,8 +117,8 @@ fn is_tool_results(m: &Value) -> bool {
 /// Where to cut `messages` for a compaction: `messages[..k]` are summarised,
 /// `messages[k..]` are kept as they are. `None` when there is nothing worth summarising.
 ///
-/// `k` is the earliest point from which the kept messages fit `keep_tokens`, moved later
-/// until the kept part does not start with tool results (their `tool_use` would be gone).
+/// `k` is the earliest point at or after message two from which the kept messages fit
+/// `keep_tokens`, moved later until the kept part does not start with tool results (their `tool_use` would be gone).
 /// At the very end that rule always holds, so a single huge recent round is summarised
 /// with the rest instead of being kept.
 #[must_use]
@@ -128,11 +133,14 @@ pub fn cut_index(messages: &[Value], keep_tokens: u64) -> Option<usize> {
         }
         k -= 1;
     }
+    if len < 2 {
+        return None;
+    }
+    k = k.max(2);
     while k < len && is_tool_results(&messages[k]) {
         k += 1;
     }
-    // One message is no conversation to summarise (and the first one holds the prompt).
-    (k >= 2).then_some(k)
+    Some(k)
 }
 
 /// The text blocks of a user message that are the user's own: not tool results, not the
@@ -147,6 +155,7 @@ fn own_text(m: &Value) -> Option<String> {
                 .filter_map(|b| b["text"].as_str())
                 .filter(|t| {
                     !t.starts_with(SUMMARY_OPEN)
+                        && !t.starts_with(DROPPED_OPEN)
                         && !t.starts_with(INSTRUCTIONS_OPEN)
                         && !t.starts_with(NOTE_OPEN)
                         && *t != MAX_TOKENS_CONTINUE
@@ -156,15 +165,6 @@ fn own_text(m: &Value) -> Option<String> {
         }
         _ => None,
     }
-}
-
-/// The summary block of a message, if it has one.
-fn summary_block(m: &Value) -> Option<&str> {
-    m["content"]
-        .as_array()?
-        .iter()
-        .filter_map(|b| b["text"].as_str())
-        .find(|t| t.starts_with(SUMMARY_OPEN))
 }
 
 const USER_OPEN: &str = "<user_message>\n";
@@ -180,7 +180,13 @@ const USER_CLOSE: &str = "\n</user_message>";
 pub fn user_messages(messages: &[Value]) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
     for m in messages.iter().filter(|m| m["role"] == "user") {
-        if let Some(old) = summary_block(m) {
+        for old in m["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b["text"].as_str())
+            .filter(|t| t.starts_with(SUMMARY_OPEN) || t.starts_with(DROPPED_OPEN))
+        {
             let mut rest = old;
             while let Some(start) = rest.find(USER_OPEN) {
                 let body = &rest[start + USER_OPEN.len()..];
@@ -319,6 +325,11 @@ pub fn summary_message(users: &[String], summary: &str) -> String {
 #[must_use]
 pub fn rebuild(messages: &[Value], k: usize, summary: &str, mid_turn: bool) -> Vec<Value> {
     let users = user_messages(&messages[..k]);
+    let block = summary_message(&users, summary);
+    replace_prefix(messages, k, &block, mid_turn.then_some(CONTINUE_NOTE))
+}
+
+fn replace_prefix(messages: &[Value], k: usize, block: &str, note: Option<&str>) -> Vec<Value> {
     let mut head: Vec<Value> = messages
         .first()
         .and_then(|m| m["content"].as_array())
@@ -332,7 +343,7 @@ pub fn rebuild(messages: &[Value], k: usize, summary: &str, mid_turn: bool) -> V
         })
         .cloned()
         .collect();
-    head.push(json!({"type": "text", "text": summary_message(&users, summary)}));
+    head.push(json!({"type": "text", "text": block}));
 
     let mut kept = messages[k..].to_vec();
     strip_thinking_from(&mut kept, 0);
@@ -348,8 +359,8 @@ pub fn rebuild(messages: &[Value], k: usize, summary: &str, mid_turn: bool) -> V
     }
     out.push(json!({"role": "user", "content": head}));
     out.extend(rest);
-    if mid_turn {
-        let note = json!({"type": "text", "text": CONTINUE_NOTE});
+    if let Some(note) = note {
+        let note = json!({"type": "text", "text": note});
         match out.last_mut() {
             Some(last) if last["role"] == "user" => {
                 let mut blocks = match last["content"].take() {
@@ -357,6 +368,8 @@ pub fn rebuild(messages: &[Value], k: usize, summary: &str, mid_turn: bool) -> V
                     Value::Array(blocks) => blocks,
                     _ => Vec::new(),
                 };
+                // The new note supersedes any one on the same retained message.
+                blocks.retain(|b| !b["text"].as_str().is_some_and(|t| t.starts_with(NOTE_OPEN)));
                 blocks.push(note);
                 last["content"] = Value::Array(blocks);
             }
@@ -364,6 +377,148 @@ pub fn rebuild(messages: &[Value], k: usize, summary: &str, mid_turn: bool) -> V
         }
     }
     out
+}
+
+/// A history with old tool outputs replaced by stubs.
+pub(super) struct StubResult {
+    pub messages: Vec<Value>,
+}
+
+pub(super) fn stub_old_results(raw: &[Value], end: usize) -> Option<StubResult> {
+    let mut candidate = raw.to_vec();
+    let mut first_edited = None;
+    for (i, message) in candidate[..end].iter_mut().enumerate().skip(1) {
+        if !is_tool_results(message) {
+            continue;
+        }
+        let calls = raw[i - 1]["content"].as_array();
+        for block in message["content"].as_array_mut().into_iter().flatten() {
+            if block["type"] != "tool_result" {
+                continue;
+            }
+            let (bytes, images) = match &block["content"] {
+                Value::String(s) if s.len() > STUB_MIN_BYTES && !s.starts_with(STUB_OPEN) => {
+                    (s.len(), 0)
+                }
+                Value::Array(parts) => {
+                    let images = parts.iter().filter(|p| p["type"] == "image").count();
+                    let bytes = block["content"].to_string().len();
+                    if bytes <= STUB_MIN_BYTES && images == 0 {
+                        continue;
+                    }
+                    (bytes, images)
+                }
+                _ => continue,
+            };
+            let call = calls
+                .into_iter()
+                .flatten()
+                .find(|c| c["type"] == "tool_use" && c["id"] == block["tool_use_id"]);
+            let label = if let Some(call) = call {
+                let name = call["name"].as_str().unwrap_or("tool");
+                let detail = crate::tools::summarize_call(name, &call["input"]);
+                if detail.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{name}({})", super::history::short(&detail, 120))
+                }
+            } else {
+                "tool".to_owned()
+            };
+            let error = if block["is_error"] == true {
+                ", error"
+            } else {
+                ""
+            };
+            let images = if images == 0 {
+                String::new()
+            } else {
+                format!(", {images} image(s)")
+            };
+            block["content"] = json!(format!(
+                "{STUB_OPEN} {label}, {bytes} bytes omitted{images}{error}; original kept in session journal, re-run the tool if you need it]"
+            ));
+            first_edited.get_or_insert(i);
+        }
+    }
+    strip_thinking_from(&mut candidate, first_edited?);
+    Some(StubResult {
+        messages: candidate,
+    })
+}
+
+fn dropped_message(prefix: &[Value], user_bytes: usize) -> String {
+    let mut out = format!(
+        "{DROPPED_OPEN}\n{} older message(s) were dropped to fit the model's context window. The originals remain in the session journal.\n",
+        prefix.len()
+    );
+    let users = user_messages(prefix);
+    let mut carried = Vec::new();
+    let mut room = user_bytes;
+    // Keep the most recent prompts that fit and leave space for the original task.
+    let task_bytes = users
+        .first()
+        .map_or(0, |s| s.len() + USER_OPEN.len() + USER_CLOSE.len() + 1);
+    let reserved = task_bytes.min(room / 2);
+    room -= reserved;
+    for user in users.iter().skip(1).rev() {
+        let bytes = user.len() + USER_OPEN.len() + USER_CLOSE.len() + 1;
+        if bytes <= room {
+            room -= bytes;
+            carried.push(user.as_str());
+        }
+    }
+    room += reserved;
+    if let Some(task) = users.first() {
+        let room = room.saturating_sub(USER_OPEN.len() + USER_CLOSE.len() + 1);
+        let end = floor_boundary(task, room);
+        if end > 0 {
+            carried.push(&task[..end]);
+        }
+    }
+    if !carried.is_empty() {
+        out.push_str("<user_messages>\n");
+        for user in carried.into_iter().rev() {
+            out.push_str(USER_OPEN);
+            out.push_str(user);
+            out.push_str(USER_CLOSE);
+            out.push('\n');
+        }
+        out.push_str("</user_messages>\n");
+    }
+    out.push_str("</dropped_history>");
+    out
+}
+
+/// Discard only as much history as needed for headroom, preserving the active tail
+/// and keeping tool calls together with their results.
+pub(super) fn drop_oldest_rounds(
+    base: &[Value],
+    target: u64,
+    hard_limit: u64,
+    original: u64,
+    mid_turn: bool,
+    estimate: impl Fn(&[Value]) -> u64,
+) -> Option<Vec<Value>> {
+    let tail = if base.last().is_some_and(is_tool_results) {
+        2
+    } else {
+        1
+    };
+    let max_d = base.len().saturating_sub(tail);
+    let user_bytes = (target / 4 * BYTES_PER_TOKEN).min(USER_MESSAGES_BYTES as u64) as usize;
+    for d in 1..=max_d {
+        if is_tool_results(&base[d]) {
+            continue;
+        }
+        let block = dropped_message(&base[..d], user_bytes);
+        let candidate = replace_prefix(base, d, &block, mid_turn.then_some(DROP_CONTINUE_NOTE));
+        let tokens = estimate(&candidate);
+        if tokens < original && (tokens <= target || (d == max_d && tokens <= hard_limit)) {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -425,12 +580,142 @@ mod tests {
     }
 
     #[test]
+    fn stub_old_results_preserves_pairs_strips_thinking_after_first_edit_and_is_idempotent() {
+        let mut raw = turn("inspect", 4);
+        raw[2] = result("inspect-0", STUB_MIN_BYTES);
+        raw[3]["content"][1] = json!({
+            "type": "tool_use", "id": "inspect-1", "name": "file_read",
+            "input": {"path": "src/lib.rs"},
+        });
+        raw[4]["content"][0]["is_error"] = json!(true);
+        raw[6]["content"][0]["content"] = json!([
+            {"type": "image", "source": {"type": "base64", "data": "AAAA"}},
+        ]);
+        raw[7]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "redacted_thinking"}));
+        let stubbed = stub_old_results(&raw, 7).unwrap().messages;
+        assert_sendable(&stubbed);
+        assert_eq!(stubbed[..4], raw[..4]);
+        assert_eq!(stubbed[4]["content"][0]["is_error"], true);
+        let stub = stubbed[4]["content"][0]["content"].as_str().unwrap();
+        assert!(
+            stub.starts_with(STUB_OPEN)
+                && stub.contains("file_read(src/lib.rs), 3000 bytes omitted, error"),
+            "{stub}"
+        );
+        assert!(
+            stubbed[6]["content"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("1 image(s)")
+        );
+        assert_eq!(stubbed[5]["content"], json!([raw[5]["content"][1]]));
+        assert_eq!(stubbed[7]["content"], json!([raw[7]["content"][1]]));
+        assert_eq!(stubbed[8], raw[8]);
+        assert!(stub_old_results(&stubbed, 7).is_none());
+        assert_eq!(raw[4]["content"][0]["content"], "x".repeat(3_000));
+    }
+
+    #[test]
+    fn drop_oldest_rounds_never_splits_tool_pairs_and_bounds_user_messages() {
+        let mut raw = turn("original task", 2);
+        let instruction = json!({"type": "text", "text": "<project_instructions>use pnpm</project_instructions>"});
+        raw[0]["content"] = json!([instruction, {"type": "text", "text": "original task"}]);
+        raw.extend(turn(&"日".repeat(6_000), 2));
+        raw.extend(turn("recent prompt", 2));
+        raw.pop();
+        let estimate = |messages: &[Value]| messages.iter().map(estimate_tokens).sum::<u64>();
+        let original = estimate(&raw);
+        for target in [1_500, 2_400, 4_800, 6_500] {
+            let dropped =
+                drop_oldest_rounds(&raw, target, target, original, true, estimate).unwrap();
+            assert_sendable(&dropped);
+            assert!(estimate(&dropped) <= target);
+            assert_eq!(dropped[0]["content"][0], instruction);
+            assert_eq!(
+                dropped[dropped.len() - 2]["content"][0]["id"],
+                "recent prompt-1"
+            );
+            let wire = serde_json::to_string(&dropped).unwrap();
+            assert!(!wire.contains("\"type\":\"thinking\""));
+            assert_eq!(
+                wire.matches(DROP_CONTINUE_NOTE.lines().next().unwrap())
+                    .count(),
+                1
+            );
+            assert_eq!(user_messages(&dropped)[0], "original task");
+            let mut later = dropped;
+            later.push(said("done"));
+            later.extend(turn("follow-up", 3));
+            let repeated =
+                drop_oldest_rounds(&later, 1_400, 1_400, estimate(&later), false, estimate)
+                    .unwrap();
+            assert_sendable(&repeated);
+            let wire = serde_json::to_string(&repeated).unwrap();
+            assert_eq!(wire.matches(DROPPED_OPEN).count(), 1);
+            assert_eq!(
+                user_messages(&repeated)
+                    .iter()
+                    .filter(|s| *s == "original task")
+                    .count(),
+                1
+            );
+        }
+        assert!(drop_oldest_rounds(&raw, 10, 10, original, true, estimate).is_none());
+    }
+
+    #[test]
+    fn replayed_tool_use_inputs_have_deterministic_json_key_order() {
+        use crate::cost::UsageTotals;
+        use crate::store::{
+            self, Record, SessionHeader, SessionSpec, SessionWriter, StepRecord, now_ts,
+        };
+        use std::borrow::Cow;
+
+        let mut raw = turn("task", 1);
+        raw[1]["content"][1]["input"] =
+            serde_json::from_str(r#"{"z":0,"a":{"y":1,"b":2}}"#).unwrap();
+        let expected = r#"{"a":{"b":2,"y":1},"z":0}"#;
+        let stubbed = stub_old_results(&raw, raw.len()).unwrap().messages;
+        assert_eq!(raw[1]["content"][1]["input"].to_string(), expected);
+        assert_eq!(stubbed[1]["content"][1]["input"].to_string(), expected);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = store::journal_path(dir.path(), "order");
+        let mut journal = SessionWriter::create(
+            &path,
+            SessionHeader::new("order", "fake-model", "system", SessionSpec::default()),
+        );
+        for messages in [&raw, &stubbed] {
+            journal
+                .append(&Record::Step(StepRecord {
+                    ts: now_ts(),
+                    turn: 1,
+                    step: 1,
+                    model: "fake-model".into(),
+                    base: 0,
+                    messages: Cow::Borrowed(messages),
+                    totals: UsageTotals::default(),
+                    compaction: None,
+                }))
+                .unwrap();
+        }
+        let replayed = store::load(&path).unwrap();
+        assert_eq!(
+            replayed.messages[1]["content"][1]["input"].to_string(),
+            expected
+        );
+    }
+
+    #[test]
     fn the_cut_keeps_recent_messages_and_never_starts_with_tool_results() {
         let mut m = turn("first", 6);
         m.extend(turn("second", 6));
         assert_eq!(m.len(), 28);
-        // Everything fits: nothing older than the kept part.
-        assert_eq!(cut_index(&m, 1_000_000), None);
+        // A calibrated provider count can trigger compaction even if the keep estimate fits.
+        assert_eq!(cut_index(&m, 1_000_000), Some(3));
         // Room for about three rounds: the kept part starts at an assistant message.
         let k = cut_index(&m, 3_200).unwrap();
         assert!((20..27).contains(&k), "{k}");

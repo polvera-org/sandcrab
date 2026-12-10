@@ -81,10 +81,8 @@ pub enum Op {
     /// Reserved: input for the running turn, delivered with the next tool results.
     /// Not implemented: answered with an [`EventKind::Error`].
     Steer { content: String },
-    /// Compact the conversation now: the older messages are replaced by a summary the
-    /// model writes ([`compact`]). Answered with [`EventKind::Compacted`], or with an
-    /// [`EventKind::Error`] when there is nothing to compact or the summary could not be
-    /// made (the conversation is then unchanged). Rejected while a turn is running;
+    /// Compact the conversation now ([`compact`]). Answered with
+    /// [`EventKind::Compacted`] or [`EventKind::Error`]. Rejected while a turn is running;
     /// [`Op::Cancel`] stops it.
     Compact,
     /// The answer to a call of one of the caller's own tools
@@ -161,6 +159,27 @@ impl CompactReason {
             Self::Auto => "auto",
             Self::Manual => "manual",
             Self::Overflow => "overflow",
+        }
+    }
+}
+
+/// How the engine reduced the conversation at a compaction trigger.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactMethod {
+    Stubbed,
+    #[default]
+    Summary,
+    Dropped,
+}
+
+impl CompactMethod {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stubbed => "stubbed",
+            Self::Summary => "summary",
+            Self::Dropped => "dropped",
         }
     }
 }
@@ -301,10 +320,12 @@ pub enum EventKind {
         #[serde(with = "events::context_usage")]
         context: ContextUsage,
     },
-    /// The older part of the conversation was replaced by a summary. `tokens_*` is what
+    /// The conversation was compacted. `tokens_*` is what
     /// the conversation takes of the `window` before and after (partly estimated).
     Compacted {
         reason: CompactReason,
+        #[serde(default)]
+        method: CompactMethod,
         messages_before: usize,
         messages_after: usize,
         tokens_before: u64,

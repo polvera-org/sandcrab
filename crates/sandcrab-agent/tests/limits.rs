@@ -152,7 +152,15 @@ async fn a_conversation_near_the_window_is_compacted_and_resumes_compacted() {
         said("All built."),
         said("Yes."),
     ]));
-    let mut cfg = EngineConfig::new(llm.clone(), printing(6_000), "sys", Vec::new());
+    let exec = Arc::new(FakeExecutor::new().on("bash", |input| {
+        let size = if input["command"] == "make" {
+            100
+        } else {
+            6_000
+        };
+        Ok(json!({"stdout": "x".repeat(size)}))
+    }));
+    let mut cfg = EngineConfig::new(llm.clone(), exec, "sys", Vec::new());
     cfg.session_id = "s1".into();
     cfg.preamble = Some(INSTRUCTIONS.into());
     cfg.store = Some(SessionWriter::create(
@@ -290,7 +298,6 @@ async fn a_context_too_long_answer_compacts_and_retries_instead_of_rolling_back(
     let llm = Arc::new(ScriptedLlm::with_results(vec![
         Ok(call("t1", "make")),
         Err(bad_request(TOO_LONG)),
-        Ok(said("1. Task: build it. make passed.")),
         Ok(said("Built.")),
     ]));
     let exec = printing(2_000);
@@ -310,17 +317,17 @@ async fn a_context_too_long_answer_compacts_and_retries_instead_of_rolling_back(
     // The tool ran once; the request that was refused was sent again, compacted.
     assert_eq!(exec.calls().len(), 1);
     let reqs = llm.requests();
-    assert_eq!(reqs.len(), 4);
-    assert_eq!(reqs[2].last().unwrap()["content"], COMPACT_PROMPT);
-    assert_eq!(reqs[3].len(), 1);
-    let summary = reqs[3][0]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(methods(&r), ["stubbed"]);
+    assert_sendable(&reqs[2]);
+    assert_eq!(reqs[2][..2], reqs[1][..2]);
     assert!(
-        summary.contains("<user_message>\nbuild it\n</user_message>")
-            && summary.contains("make passed"),
-        "{summary}"
+        reqs[2][2]["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("[tool result stubbed: bash(make)")
     );
-    let history = r.history().await;
-    assert_eq!(history.len(), 2);
+    assert_eq!(r.history().await.len(), 4);
     r.close().await;
 }
 
@@ -328,8 +335,12 @@ async fn a_context_too_long_answer_compacts_and_retries_instead_of_rolling_back(
 /// the turn did is removed, and the session can still be used.
 #[tokio::test]
 async fn a_conversation_that_cannot_be_made_to_fit_ends_the_turn_and_keeps_everything() {
+    let mut first = call("t1", "make");
+    first
+        .content
+        .insert(0, text(&"assistant prose ".repeat(2_000)));
     let llm = Arc::new(ScriptedLlm::with_results(vec![
-        Ok(call("t1", "make")),
+        Ok(first),
         Err(bad_request(TOO_LONG)),
         // The request for the summary is too long as well, and so is its smaller form.
         Err(bad_request(TOO_LONG)),
@@ -378,10 +389,14 @@ async fn a_conversation_that_cannot_be_made_to_fit_ends_the_turn_and_keeps_every
 }
 
 /// H1: `Op::Compact` compacts on request, between turns, and the conversation goes on.
+/// Most of the old part is the model's own prose, which stubbing cannot shrink: the
+/// summary is the step that makes room.
 #[tokio::test]
 async fn compaction_on_request() {
+    let mut first = call("t1", "ls");
+    first.content.insert(0, text(&"looking ".repeat(2_000)));
     let llm = Arc::new(ScriptedLlm::new(vec![
-        call("t1", "ls"),
+        first,
         said("Two files."),
         said("1. Task: list the files. There are two."),
         said("Still two."),
@@ -397,6 +412,7 @@ async fn compaction_on_request() {
     r.engine.compact().unwrap();
     r.until(|k| matches!(k, EventKind::Compacted { .. })).await;
     assert_eq!(r.compactions(), [CompactReason::Manual]);
+    assert_eq!(methods(&r), ["summary"]);
     // Nothing is running: no note that would make the model act without being asked.
     assert!(
         !serde_json::to_string(&r.history().await)
@@ -407,17 +423,71 @@ async fn compaction_on_request() {
     let history = r.history().await;
     assert_eq!(history.len(), 2);
     assert_sendable(&history);
+    let summary = history[0]["content"][0]["text"].as_str().unwrap();
+    assert!(summary.starts_with(SUMMARY_OPEN), "{summary}");
     assert!(
-        history[0]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("<user_message>\nwhat is here?\n</user_message>")
+        summary.contains("<user_message>\nwhat is here?\n</user_message>"),
+        "{summary}"
     );
+    assert!(summary.contains("There are two."), "{summary}");
     assert_eq!(history[1]["content"], json!([text("Two files.")]));
     assert_eq!(r.turn("sure?").await, TurnOutcome::Done);
     let last = llm.requests().pop().unwrap();
     assert_eq!(last[..2], history[..]);
     assert_eq!(last[2]["content"], "sure?");
+    r.close().await;
+}
+
+/// `Op::Compact` on a conversation whose bulk is an old tool result: stubbing makes the
+/// room, no summary is asked for, and the conversation goes on. The provider counted far
+/// fewer tokens (120) than the estimate of the history; the limits of a manual compaction
+/// are taken in the same units as the candidates, so that low count does not make the
+/// stubbed conversation look too large.
+#[tokio::test]
+async fn compaction_on_request_stubs_an_old_tool_result_without_a_summary() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        call("t1", "ls"),
+        said("Two files."),
+        said("Still two."),
+    ]));
+    let mut r = Rig::start(EngineConfig::new(
+        llm.clone(),
+        printing(3_000),
+        "sys",
+        Vec::new(),
+    ));
+    assert_eq!(r.turn("what is here?").await, TurnOutcome::Done);
+    let raw = r.history().await;
+    assert_eq!(raw.len(), 4);
+    r.engine.compact().unwrap();
+    r.until(|k| matches!(k, EventKind::Compacted { .. })).await;
+    assert_eq!(r.compactions(), [CompactReason::Manual]);
+    assert_eq!(methods(&r), ["stubbed"]);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    // No request for a summary was made.
+    assert_eq!(llm.requests().len(), 2);
+    assert!(
+        llm.requests()
+            .iter()
+            .all(|req| req.last().unwrap()["content"] != COMPACT_PROMPT)
+    );
+    // Every message is still there; only the old result is a stub.
+    let history = r.history().await;
+    assert_eq!(history.len(), 4);
+    assert_sendable(&history);
+    assert_eq!(history[..2], raw[..2]);
+    assert_eq!(history[3], raw[3]);
+    assert_eq!(history[2]["content"][0]["tool_use_id"], "t1");
+    assert!(
+        history[2]["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("[tool result stubbed: bash(ls)")
+    );
+    assert_eq!(r.turn("sure?").await, TurnOutcome::Done);
+    let last = llm.requests().pop().unwrap();
+    assert_eq!(last[..4], history[..]);
+    assert_eq!(last[4]["content"], "sure?");
     r.close().await;
 }
 
@@ -497,6 +567,7 @@ async fn a_tool_result_is_cut_tighter_the_fuller_the_context() {
         }));
         let mut cfg = EngineConfig::new(llm.clone(), exec, "sys", Vec::new());
         cfg.context.window = Some(200_000);
+        cfg.context.compact_at_pct = 0;
         let mut r = Rig::start(cfg);
         assert_eq!(r.turn("read it").await, TurnOutcome::Done);
         let result = llm.requests()[1][2]["content"][0]["content"]
@@ -686,11 +757,13 @@ async fn a_prompt_stops_at_its_token_wall_time_and_retry_caps() {
 /// time a compaction takes is its own timing mark, not harness overhead.
 #[tokio::test]
 async fn a_mid_turn_compaction_tells_the_model_to_go_on_and_a_turn_boundary_one_does_not() {
-    let mut last = said("All twelve read.");
+    let mut first = call("t1", "cat file01.txt");
+    first.content.insert(0, text(&"working ".repeat(1_100)));
+    let mut last = said(&format!("All twelve read. {}", "details ".repeat(550)));
     // The provider's count after the first turn is past the threshold again.
     last.usage.input_tokens = 7_000;
     let llm = Arc::new(ScriptedLlm::new(vec![
-        call("t1", "cat file01.txt"),
+        first,
         call_after("t2", "cat file02.txt", 3_000),
         call_after("t3", "cat file03.txt", 5_800),
         said("6. Done so far: file01, file02. Remaining: file03 to file12. Next step: file03."),
@@ -781,4 +854,250 @@ async fn a_mid_turn_compaction_tells_the_model_to_go_on_and_a_turn_boundary_one_
     let summary = after[0]["content"][0]["text"].as_str().unwrap();
     assert_eq!(summary.matches("<user_message>").count(), 1, "{summary}");
     r.close().await;
+}
+
+#[derive(Debug, PartialEq, serde::Serialize)]
+struct RecordedRequest {
+    system: String,
+    tools: Vec<Value>,
+    messages: Vec<Value>,
+}
+
+struct CompactionModel {
+    summary: Option<String>,
+    requests: std::sync::Mutex<Vec<RecordedRequest>>,
+}
+
+impl CompactionModel {
+    fn new(summary: Option<String>) -> Arc<Self> {
+        Arc::new(Self {
+            summary,
+            requests: Default::default(),
+        })
+    }
+}
+
+impl LlmClient for CompactionModel {
+    fn model(&self) -> &str {
+        "fake-model"
+    }
+
+    fn send(&self, req: &Request<'_>) -> LlmStream {
+        let mut requests = self.requests.lock().unwrap();
+        requests.push(RecordedRequest {
+            system: req.system.into(),
+            tools: req.tools.into(),
+            messages: req.messages.into(),
+        });
+        let tail = &req.messages.last().unwrap()["content"];
+        let mut response = if tail == COMPACT_PROMPT {
+            self.summary
+                .as_deref()
+                .map(said)
+                .ok_or_else(|| bad_request("summary unavailable"))
+        } else if tail.as_str().is_some_and(|s| s.starts_with("read ")) {
+            Ok(call(&format!("read-{}", requests.len()), "cat example"))
+        } else {
+            Ok(said("done"))
+        };
+        if let Ok(response) = &mut response {
+            response.usage = Default::default();
+        }
+        LlmStream::spawn(|_tx| async move { response })
+    }
+}
+
+fn compaction_config(model: Arc<CompactionModel>) -> EngineConfig {
+    let mut cfg = EngineConfig::new(
+        model,
+        printing(7_000),
+        "system prompt",
+        vec![
+            json!({"name": "bash", "description": "Run a command", "input_schema": {"type": "object"}}),
+        ],
+    );
+    cfg.context.window = Some(50_000);
+    cfg.context.reserve_output = 5_000;
+    cfg.context.compact_at_pct = 40;
+    cfg
+}
+
+fn methods(r: &Rig) -> Vec<String> {
+    r.seen
+        .iter()
+        .filter(|e| matches!(e.kind, EventKind::Compacted { .. }))
+        .map(|e| {
+            serde_json::to_value(&e.kind).unwrap()["method"]
+                .as_str()
+                .unwrap_or("missing")
+                .to_owned()
+        })
+        .collect()
+}
+
+fn is_summary(req: &RecordedRequest) -> bool {
+    req.messages.last().unwrap()["content"] == COMPACT_PROMPT
+}
+
+#[tokio::test]
+async fn requests_between_compaction_triggers_share_an_identical_prefix() {
+    let model = CompactionModel::new(None);
+    let mut r = Rig::start(compaction_config(model.clone()));
+    for i in 0..21 {
+        assert_eq!(r.turn(&format!("read {i}")).await, TurnOutcome::Done);
+    }
+    assert_eq!(methods(&r), ["stubbed", "stubbed"]);
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 42);
+    let mut rewritten = 0;
+    for pair in requests.windows(2) {
+        let [prev, next] = pair else { unreachable!() };
+        assert_eq!(prev.system.as_bytes(), next.system.as_bytes());
+        assert_eq!(
+            serde_json::to_vec(&prev.tools).unwrap(),
+            serde_json::to_vec(&next.tools).unwrap()
+        );
+        assert!(prev.messages.len() < next.messages.len());
+        let prefix = &next.messages[..prev.messages.len()];
+        if serde_json::to_vec(&prev.messages).unwrap() != serde_json::to_vec(prefix).unwrap() {
+            rewritten += 1;
+            assert!(
+                serde_json::to_string(prefix)
+                    .unwrap()
+                    .contains("[tool result stubbed:")
+            );
+        }
+    }
+    assert_eq!(rewritten, 2);
+}
+
+#[tokio::test]
+async fn a_long_session_survives_when_every_summary_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store::journal_path(dir.path(), "stubbed");
+    let model = CompactionModel::new(None);
+    let mut cfg = compaction_config(model.clone());
+    cfg.session_id = "stubbed".into();
+    cfg.store = Some(SessionWriter::create(
+        &path,
+        SessionHeader::new(
+            "stubbed",
+            "fake-model",
+            "system prompt",
+            SessionSpec::default(),
+        ),
+    ));
+    let mut r = Rig::start(cfg);
+    for i in 0..12 {
+        assert_eq!(r.turn(&format!("read {i}")).await, TurnOutcome::Done);
+    }
+    for i in 0..14 {
+        assert_eq!(
+            r.turn(&format!("prose {i} {}", "p".repeat(7_000))).await,
+            TurnOutcome::Done
+        );
+    }
+    let methods = methods(&r);
+    assert_eq!(methods[0], "stubbed");
+    assert!(
+        methods.iter().any(|method| method == "dropped"),
+        "{methods:?}"
+    );
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    {
+        let requests = model.requests.lock().unwrap();
+        assert!(requests.iter().any(is_summary));
+        for req in requests.iter() {
+            assert_sendable(&req.messages);
+        }
+    }
+    let history = r.history().await;
+    r.close().await;
+    assert_eq!(store::load(&path).unwrap().messages, history);
+    let journal = std::fs::read_to_string(&path).unwrap();
+    assert!(journal.contains(&"x".repeat(6_000)));
+    assert!(journal.contains("[tool result stubbed:"));
+}
+
+#[tokio::test]
+async fn dropping_rounds_happens_only_when_stubbing_and_summary_are_not_enough() {
+    // `prose`: how many times each prompt repeats "prose " (0: a short prompt). With 1_500
+    // the stubbed conversation is still over the threshold; with 700 it fits under the
+    // threshold but not under the post-compaction target, so a summary is asked for.
+    for (prose, summary, expected, summary_calls) in [
+        (0, None, "stubbed", 0),
+        (1_500, Some("summary".into()), "summary", 1),
+        (1_500, None, "dropped", 1),
+        (1_500, Some("oversized ".repeat(12_000)), "dropped", 1),
+        (700, Some("oversized ".repeat(12_000)), "stubbed", 1),
+    ] {
+        let model = CompactionModel::new(summary);
+        let mut cfg = compaction_config(model.clone());
+        for i in 0..8 {
+            let id = format!("t{i}");
+            let prompt = if prose > 0 {
+                "prose ".repeat(prose)
+            } else {
+                "read".into()
+            };
+            cfg.history.extend([
+                json!({"role":"user","content":prompt}),
+                json!({"role":"assistant","content":[tool_use(&id, "bash", json!({"command":"ls"}))]}),
+                json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"x".repeat(7_500)}]}),
+                json!({"role":"assistant","content":[text("done")]}),
+            ]);
+        }
+        let mut r = Rig::start(cfg);
+        assert_eq!(r.turn("finish").await, TurnOutcome::Done);
+        assert_eq!(methods(&r), [expected]);
+        let history = r.history().await;
+        assert_sendable(&history);
+        if expected == "stubbed" && prose > 0 {
+            // Stubbing keeps every prompt verbatim.
+            let kept = "prose ".repeat(prose);
+            assert_eq!(history.iter().filter(|m| m["content"] == kept).count(), 8);
+        }
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(
+            requests.iter().filter(|r| is_summary(r)).count(),
+            summary_calls
+        );
+    }
+}
+
+#[tokio::test]
+async fn summary_request_uses_unmodified_pre_stub_history() {
+    let model = CompactionModel::new(Some("summary".into()));
+    let mut cfg = compaction_config(model.clone());
+    cfg.context.compact_at_pct = 0;
+    let mut r = Rig::start(cfg);
+    for i in 0..4 {
+        assert_eq!(
+            r.turn(&format!("read {i} {}", "p".repeat(15_000))).await,
+            TurnOutcome::Done
+        );
+    }
+    let raw = r.history().await;
+    r.engine.compact().unwrap();
+    r.until(|k| matches!(k, EventKind::Compacted { .. })).await;
+    let requests = model.requests.lock().unwrap();
+    let prior = &requests[requests.len() - 2];
+    let summary = requests.last().unwrap();
+    assert!(is_summary(summary));
+    let prefix = &summary.messages[..summary.messages.len() - 1];
+    assert_eq!(
+        serde_json::to_vec(prefix).unwrap(),
+        serde_json::to_vec(&raw[..prefix.len()]).unwrap()
+    );
+    assert!(prior.messages.starts_with(prefix));
+    assert!(
+        serde_json::to_string(prefix)
+            .unwrap()
+            .contains(&"x".repeat(1_500))
+    );
+    assert_eq!(prior.system, summary.system);
+    assert_eq!(
+        serde_json::to_vec(&prior.tools).unwrap(),
+        serde_json::to_vec(&summary.tools).unwrap()
+    );
 }

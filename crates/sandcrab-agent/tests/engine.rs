@@ -1211,6 +1211,7 @@ fn every_kind() -> Vec<EventKind> {
         },
         EventKind::Compacted {
             reason: CompactReason::Overflow,
+            method: engine::CompactMethod::Dropped,
             messages_before: 9,
             messages_after: 3,
             tokens_before: 900,
@@ -1353,6 +1354,19 @@ fn every_event_round_trips_through_json_in_a_flat_stable_shape() {
         json!({"used": 13, "window": 200_000})
     );
     assert_eq!(wire(kinds[11].clone())["reason"], "overflow");
+    let mut legacy = wire(kinds[11].clone());
+    assert_eq!(
+        legacy.as_object_mut().unwrap().remove("method"),
+        Some(json!("dropped"))
+    );
+    let event: Event = serde_json::from_value(legacy).unwrap();
+    assert!(matches!(
+        event.kind,
+        EventKind::Compacted {
+            method: engine::CompactMethod::Summary,
+            ..
+        }
+    ));
     // An attached image: its bytes stay out of the event, `output` still says what it is.
     let finished = wire(kinds[13].clone());
     assert_eq!(finished["type"], "tool_call_finished");
