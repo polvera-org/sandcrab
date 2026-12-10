@@ -119,7 +119,7 @@ impl LocalExecutor {
     /// read-only directories of `dirs` are kept, and `env_remove` names the variables that
     /// `bash` and `process_start` children do not inherit.
     #[must_use]
-    pub fn new(session: &str, dirs: &SessionDirs, env_remove: Vec<String>) -> Self {
+    pub fn new(session: &str, dirs: &SessionDirs, env_remove: Vec<std::ffi::OsString>) -> Self {
         let ctx = ToolContext::new(&dirs.cwd).with_env_remove(env_remove);
         let info = ExecutorInfo {
             id: format!("{HOST_BACKEND}-{session}"),

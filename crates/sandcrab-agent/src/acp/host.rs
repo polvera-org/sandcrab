@@ -42,7 +42,7 @@ pub struct SandboxHost {
     host_sandbox: bool,
     /// What `bash` and `process_start` do not inherit in host-sandbox mode: the model keys.
     #[cfg(feature = "host-sandbox")]
-    env_remove: Vec<String>,
+    env_remove: Vec<std::ffi::OsString>,
     /// Settled once, when the process starts. A sign-in problem is kept, not fatal: the
     /// client hears it as "authentication required" when it opens a session.
     provider: Result<ResolvedProvider, ResolveError>,
@@ -422,9 +422,9 @@ impl SandboxHost {
 /// A host can mark other providers' inherited values as scoped proxy tokens.
 /// The same OS user can still read the agent's process environment.
 #[cfg(feature = "host-sandbox")]
-fn model_key_vars(provider: Option<&ResolvedProvider>) -> Vec<String> {
+fn model_key_vars(provider: Option<&ResolvedProvider>) -> Vec<std::ffi::OsString> {
     let proxy_vars = std::env::var("SANDCRAB_HOST_PROXY_KEY_VARS").unwrap_or_default();
-    let mut out: Vec<String> = [
+    let mut out: Vec<std::ffi::OsString> = [
         provider::ANTHROPIC_KEY_ENV,
         provider::OPENAI_KEY_ENV,
         provider::OPENROUTER_KEY_ENV,
@@ -433,24 +433,25 @@ fn model_key_vars(provider: Option<&ResolvedProvider>) -> Vec<String> {
     .into_iter()
     .filter(|&name| {
         let Some(p) = provider else { return true };
-        if name == p.provider.default_key_env()
+        name == p.provider.default_key_env()
             || name == p.key_env
             || !proxy_vars.split(',').any(|var| var.trim() == name)
-        {
-            return true;
-        }
-        // A second provider variable can carry a copy of the actual model key.
-        p.key
-            .as_ref()
-            .is_some_and(|key| std::env::var(name).is_ok_and(|value| value == key.expose()))
     })
-    .map(str::to_owned)
+    .map(std::ffi::OsString::from)
     .collect();
     if let Some(p) = provider
         && !p.key_env.is_empty()
     {
         for name in crate::names::spellings(&p.key_env) {
+            let name = std::ffi::OsString::from(name);
             if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    if let Some(key) = provider.and_then(|p| p.key.as_ref()) {
+        for (name, value) in std::env::vars_os() {
+            if value == std::ffi::OsStr::new(key.expose()) && !out.contains(&name) {
                 out.push(name);
             }
         }
@@ -645,5 +646,19 @@ impl Host for SandboxHost {
         {
             tracing::warn!(session, "sandbox cleanup: {e}");
         }
+    }
+}
+
+#[cfg(all(test, feature = "host-sandbox"))]
+#[test]
+fn unresolved_provider_removes_all_standard_keys() {
+    let removed = model_key_vars(None);
+    for name in [
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OPENCODE_API_KEY",
+    ] {
+        assert!(removed.contains(&std::ffi::OsString::from(name)));
     }
 }
