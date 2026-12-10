@@ -441,6 +441,9 @@ pub struct EngineConfig {
     pub system: String,
     /// Tool definitions in API shape: fixed for the session.
     pub tools: Vec<Value>,
+    /// The session's deferred tools, behind `tool_search` / `tool_call` (which must then be
+    /// in `tools`). Front ends build it with [`crate::catalog::ToolCatalog::build`] and set
+    /// it themselves; [`EngineConfig::new`] leaves it `None` and `tools` as given.
     pub deferred: Option<Arc<crate::catalog::ToolCatalog>>,
     /// Model calls per user turn.
     pub max_turns: u32,
@@ -501,23 +504,13 @@ impl EngineConfig {
         system: impl Into<String>,
         tools: Vec<Value>,
     ) -> Self {
-        // Front ends with MCP metadata supply their own catalog. Plain engine
-        // sessions that expose sandbox definitions get the built-in catalog here.
-        let (deferred, tools) = if tools.iter().any(|t| t["name"] == "process_start")
-            && !tools.iter().any(|t| t["name"] == "tool_call")
-        {
-            let (catalog, direct) = crate::catalog::ToolCatalog::build(tools, &Default::default());
-            (Some(Arc::new(catalog)), direct)
-        } else {
-            (None, tools)
-        };
         Self {
             session_id: crate::store::new_session_id(),
             llm,
             exec,
             system: system.into(),
             tools,
-            deferred,
+            deferred: None,
             max_turns: 100,
             history: Vec::new(),
             usage: UsageTotals::default(),

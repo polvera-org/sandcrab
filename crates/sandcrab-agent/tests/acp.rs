@@ -72,6 +72,42 @@ fn tool_use(id: &str, name: &str, input: Value) -> Value {
     json!({"type": "tool_use", "id": id, "name": name, "input": input})
 }
 
+/// The result of the call `id` in a model request, as the model got it, parsed as JSON.
+fn tool_result_json(body: &Value, id: &str) -> Value {
+    let block = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["content"].as_array())
+        .flatten()
+        .find(|b| b["type"] == "tool_result" && b["tool_use_id"] == id)
+        .unwrap_or_else(|| panic!("no result for {id} in {}", body["messages"]));
+    let raw = block["content"]
+        .as_str()
+        .or_else(|| block["content"][0]["text"].as_str())
+        .unwrap();
+    serde_json::from_str(raw).unwrap_or_else(|e| panic!("{e}: {raw}"))
+}
+
+/// The names a `tool_search` result lists, each checked against the model API name rule.
+fn listed_names(result: &Value) -> Vec<String> {
+    let names: Vec<String> = result["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no tools in {result}"))
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    for n in &names {
+        assert!(
+            n.len() <= 64
+                && n.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "{n}"
+        );
+    }
+    names
+}
+
 fn event(v: &Value) -> String {
     format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap())
 }
@@ -1469,11 +1505,18 @@ fn a_host_session_with_the_sdk_mcp_server() {
     assert_ne!(dotted, "mcp__my_app__send_message");
     let model = Model::start(vec![
         Step::Reply(
-            vec![tool_use(
-                "find",
-                "tool_search",
-                json!({"server":"my app","query":"send"}),
-            )],
+            vec![
+                tool_use(
+                    "find",
+                    "tool_search",
+                    json!({"server":"my app","query":"send"}),
+                ),
+                tool_use(
+                    "list",
+                    "tool_search",
+                    json!({"server":"my app","limit":20}),
+                ),
+            ],
             "tool_use",
         ),
         Step::Reply(
@@ -1588,6 +1631,14 @@ fn a_host_session_with_the_sdk_mcp_server() {
     assert!(!bodies[0]["tools"].to_string().contains("mcp__"));
     let found = bodies[1]["messages"].to_string();
     assert!(found.contains(dotted) && found.contains("mcp__my_app__send_message"));
+    // What the catalog holds: every tool of the server, under names its API takes.
+    let listed = listed_names(&tool_result_json(&bodies[1], "list"));
+    assert_eq!(listed.len(), 16, "{listed:?}");
+    assert!(listed.iter().any(|n| n == dotted), "{listed:?}");
+    assert!(
+        listed.iter().any(|n| n == "mcp__my_app__send_message"),
+        "{listed:?}"
+    );
     assert!(bodies[2]["messages"].to_string().contains("sent to ada"));
 
     // 2. The server forgets the session; the next call still goes through.
@@ -1648,7 +1699,10 @@ fn mcp_tools_of_the_session_reach_the_model_and_the_token_stays_secret() {
     let mcp = Mcp::start(TOKEN);
     let model = Model::start(vec![
         Step::Reply(
-            vec![tool_use("search1", "tool_search", json!({"query":"echo"}))],
+            vec![
+                tool_use("search1", "tool_search", json!({"query":"echo"})),
+                tool_use("server1", "tool_search", json!({"server":"app","limit":20})),
+            ],
             "tool_use",
         ),
         Step::Reply(
@@ -1719,6 +1773,14 @@ fn mcp_tools_of_the_session_reach_the_model_and_the_token_stays_secret() {
     assert!(tools.contains(&"tool_search") && tools.contains(&"tool_call"));
     assert!(!tools.iter().any(|n| n.starts_with("mcp__")));
     assert!(bodies[1]["messages"].to_string().contains("mcp__app__echo"));
+    // A server-wide search lists the tools of both pages, the second one sanitized.
+    let listed = listed_names(&tool_result_json(&bodies[1], "server1"));
+    assert_eq!(listed.len(), 3, "echo and slow, then send.message: {listed:?}");
+    assert!(listed.iter().any(|n| n == "mcp__app__echo"), "{listed:?}");
+    assert!(
+        listed.iter().any(|n| n == "mcp__app__send_message"),
+        "second page, sanitized: {listed:?}"
+    );
     for body in &bodies[1..] {
         assert_eq!(body["system"], bodies[0]["system"]);
         assert_eq!(body["tools"], bodies[0]["tools"]);

@@ -166,7 +166,8 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
     }
     let _ = writeln!(
         s,
-        "- file_read or download of a PNG/JPEG/GIF/WebP image shows you the image itself (up \
+        "- file_read (or tool_call name=download) of a PNG/JPEG/GIF/WebP image shows you the \
+         image itself (up \
          to ~3.75 MB and {} px per side), so you can inspect screenshots and assets. Take \
          viewport-sized screenshots, not full-page ones. Other binary files, and images that \
          are too large or truncated, come back as a summary (size, sha256, type), never as \
@@ -190,9 +191,10 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
          context to be unique). Use file_write only for new files or full rewrites.\n\
          - Use bash for builds, tests, package managers and git. It has a timeout: never use it \
          for servers or watchers.\n\
-         - Long-running processes (dev servers, watchers): start them with process_start, then \
-         check their output with process_poll; stop them with process_kill. Leave a requested \
-         dev server running when you finish.\n\
+         - Long-running processes (dev servers, watchers): find the process tools with \
+         tool_search (category `processes`), start one with tool_call name=process_start, check \
+         its output with tool_call name=process_poll, stop it with tool_call \
+         name=process_kill. Leave a requested dev server running when you finish.\n\
          - Independent tool calls can be issued together in one turn; they run in parallel.\n\
          - Verify your work: build, run tests, poll the server, read back what you wrote. Fix \
          failures before you finish.\n\
@@ -272,6 +274,40 @@ mod tests {
         assert!(p.contains("stays up for 60s"), "{p}");
         assert!(p.contains("preinstalled (`require('playwright')`"), "{p}");
         assert!(!p.contains("No headless browser"));
+    }
+
+    #[test]
+    fn deferred_tools_are_named_only_through_tool_call() {
+        for host_sandbox in [false, true] {
+            let p = system_prompt(&PromptContext {
+                template: "render".into(),
+                tools: crate::catalog::CORE_TOOLS
+                    .iter()
+                    .map(|t| (*t).to_owned())
+                    .chain(["tool_search".into(), "tool_call".into()])
+                    .collect(),
+                host_sandbox,
+                ..PromptContext::default()
+            });
+            for name in [
+                "process_start",
+                "process_poll",
+                "process_stdin",
+                "process_kill",
+                "process_list",
+                "upload",
+                "download",
+            ] {
+                for (at, _) in p.match_indices(name) {
+                    assert!(
+                        p[..at].ends_with("tool_call name="),
+                        "{name} named without tool_call:\n{p}"
+                    );
+                }
+            }
+            assert!(p.contains("tool_call name=process_start"), "{p}");
+            assert!(p.contains("tool_call name=download"), "{p}");
+        }
     }
 
     #[test]

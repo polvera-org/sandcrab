@@ -2067,6 +2067,22 @@ async fn catalog_search_validation_and_host_dispatch_keep_a_lazy_sandbox_cold() 
     r.close().await;
 }
 
+/// The constructor never builds a catalog: a library caller's tool list is sent as given.
+#[tokio::test]
+async fn a_config_keeps_the_callers_tools_and_has_no_implicit_catalog() {
+    let defs = sandcrab_agent::tools::anthropic_tools(&sandcrab_sdk::tool_definitions());
+    assert!(defs.iter().any(|t| t["name"] == "process_start"));
+    let model = Arc::new(ScriptedLlm::new(vec![reply(vec![text("ok")], "end_turn")]));
+    let exec = Arc::new(FakeExecutor::new());
+    let cfg = EngineConfig::new(model.clone(), exec, "sys", defs.clone());
+    assert_eq!(cfg.tools, defs);
+    assert!(cfg.deferred.is_none());
+    let mut r = rig_with(cfg);
+    assert_eq!(r.turn("hi").await.outcome, TurnOutcome::Done);
+    assert_eq!(model.request_tools.lock().unwrap()[0], defs);
+    r.close().await;
+}
+
 /// Text, a caller tool and a host tool: none of them starts a sandbox.
 #[tokio::test]
 async fn a_lazy_session_starts_no_sandbox_for_text_caller_or_host_rounds() {

@@ -3,12 +3,14 @@
 //! [`session_prefix`] builds, `sandcrab-agent --context-report` prints it part by part
 //! ([`report`]), and the context budget test (`sandcrab-bench`, issue #25) counts it.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use sandcrab_sdk::ToolDefinition;
 use serde_json::Value;
 
 use super::server::SessionDirs;
+use crate::catalog::ToolCatalog;
 use crate::engine::context::estimate_tokens;
 use crate::prompt::{MountInfo, PromptContext, system_prompt};
 use crate::tools::anthropic_tools;
@@ -58,47 +60,54 @@ pub fn prompt_context(
     }
 }
 
-/// A session's prefix: the place's tools (`builtin`), the MCP tools' definitions (`mcp`,
-/// as [`crate::mcp::McpTools::definitions`] gives them) and the client's appended text.
-/// The same inputs give the same bytes (it is the cached prefix).
+/// A session's prefix: the place's tools (`builtin`), the names of the session's MCP servers
+/// (`mcp_servers`, as [`crate::mcp::McpTools::server_names`] gives them: the `mcpServers`
+/// names) and the client's appended text. MCP tool definitions are not part of it: they are
+/// in the catalog, behind `tool_search`. The same inputs give the same bytes (it is the
+/// cached prefix).
 #[must_use]
 pub fn session_prefix(
+    ctx: PromptContext,
+    builtin: &[ToolDefinition],
+    mcp_servers: &[String],
+    appended: Option<&str>,
+) -> Prefix {
+    session_setup(
+        ctx,
+        builtin,
+        &[],
+        &HashMap::new(),
+        mcp_servers.to_vec(),
+        appended,
+    )
+    .0
+}
+
+/// What `session/new` builds: [`session_prefix`] and the session's catalog, from the same
+/// inputs, plus the MCP tools (`mcp`, `origins`: [`crate::mcp::McpTools::definitions`] and
+/// [`crate::mcp::McpTools::origins`]) that go into the catalog.
+pub(crate) fn session_setup(
     mut ctx: PromptContext,
     builtin: &[ToolDefinition],
     mcp: &[Value],
+    origins: &HashMap<String, (String, String)>,
+    mcp_servers: Vec<String>,
     appended: Option<&str>,
-) -> Prefix {
-    let servers: std::collections::BTreeSet<_> = mcp
-        .iter()
-        .filter_map(|d| {
-            d["name"]
-                .as_str()?
-                .strip_prefix("mcp__")?
-                .split_once("__")
-                .map(|(server, _)| server.to_owned())
-        })
-        .collect();
-    if ctx.mcp_servers.is_empty() {
-        ctx.mcp_servers = servers.into_iter().collect();
-    }
-    let (_, tools) =
-        crate::catalog::ToolCatalog::build(anthropic_tools(builtin), &Default::default());
-    fixed_prefix(ctx, tools, appended)
-}
-
-pub(crate) fn fixed_prefix(
-    mut ctx: PromptContext,
-    tools: Vec<Value>,
-    appended: Option<&str>,
-) -> Prefix {
+) -> (Prefix, ToolCatalog) {
+    let mut all = anthropic_tools(builtin);
+    all.extend_from_slice(mcp);
+    let (mut catalog, tools) = ToolCatalog::build(all, origins);
+    catalog.set_servers(mcp_servers.clone());
+    ctx.mcp_servers = mcp_servers;
     ctx.tools = tools
         .iter()
         .filter_map(|d| d["name"].as_str().map(str::to_owned))
         .collect();
-    Prefix {
+    let prefix = Prefix {
         system: session_system_prompt(&ctx, appended),
         tools,
-    }
+    };
+    (prefix, catalog)
 }
 
 /// What the prefix of an `acp --host-sandbox` session is built from, besides its
@@ -124,30 +133,36 @@ pub fn host_place() -> HostPlace {
     }
 }
 
-/// The prefix of an `acp --host-sandbox` session in `dirs`, with these MCP tools and no
-/// appended text: what the context budget is measured on.
+/// The prefix of an `acp --host-sandbox` session in `dirs`, with these MCP servers
+/// ([`crate::mcp::McpTools::server_names`]) and no appended text: what the context budget is
+/// measured on.
 #[must_use]
-pub fn host_sandbox_prefix(dirs: &SessionDirs, mcp: &[Value]) -> Prefix {
+pub fn host_sandbox_prefix(dirs: &SessionDirs, mcp_servers: &[String]) -> Prefix {
     let place = host_place();
     session_prefix(
         prompt_context(place.template, place.network, place.host_sandbox, dirs),
         &place.tools,
-        mcp,
+        mcp_servers,
         None,
     )
 }
 
 /// The prefix of a sandboxed `acp` session (a Sandcrab sandbox on `template` with `network`,
-/// not `--host-sandbox`) in `dirs`, with these MCP tools and no appended text. Its system
+/// not `--host-sandbox`) in `dirs`, with these MCP servers and no appended text. Its system
 /// prompt carries the sandbox-only text a host-sandbox prefix leaves out, so the context budget
 /// measures it too. Command-line-only lines (published ports, one-shot, cache directory) are
 /// not in it.
 #[must_use]
-pub fn sandbox_prefix(template: &str, network: &str, dirs: &SessionDirs, mcp: &[Value]) -> Prefix {
+pub fn sandbox_prefix(
+    template: &str,
+    network: &str,
+    dirs: &SessionDirs,
+    mcp_servers: &[String],
+) -> Prefix {
     session_prefix(
         prompt_context(template, network, false, dirs),
         &sandcrab_sdk::tool_definitions(),
-        mcp,
+        mcp_servers,
         None,
     )
 }
@@ -335,11 +350,11 @@ mod tests {
     #[test]
     fn a_session_prefix_lists_the_builtin_tools_then_the_mcp_tools() {
         let builtin = sandcrab_sdk::tool_definitions();
-        let p = host_sandbox_prefix(&dirs(), &[mcp_tool("mcp__app__send")]);
+        let p = host_sandbox_prefix(&dirs(), &["app".into()]);
         assert_eq!(p.tools.len(), 11);
         assert_eq!(p.tools[0]["name"], builtin[0].name);
         assert!(p.system.contains("Host MCP servers: app"));
-        assert!(!p.system.contains("mcp__app__send"));
+        assert!(!p.system.contains("mcp__"));
         assert!(p.system.contains("Working directory: /srv/run/work"));
         assert!(p.system.contains(HOST_NETWORK));
         assert!(p.system.contains("the program that started you"));
@@ -354,9 +369,60 @@ mod tests {
         );
     }
 
+    /// `session/new` and the measured prefix are built by the same function: the raw
+    /// `mcpServers` names reach the prompt (not names cut out of sanitized tool names), and
+    /// the MCP tools go to the catalog, never to the prefix.
+    #[test]
+    fn the_session_setup_is_the_measured_prefix_with_the_raw_server_names() {
+        let servers = vec!["my app".to_owned(), "a__b".to_owned()];
+        let mcp = [
+            mcp_tool("mcp__my_app__send"),
+            mcp_tool("mcp__a__b__lookup"),
+        ];
+        let origins = HashMap::from([
+            (
+                "mcp__my_app__send".to_owned(),
+                ("my app".to_owned(), "send".to_owned()),
+            ),
+            (
+                "mcp__a__b__lookup".to_owned(),
+                ("a__b".to_owned(), "lookup".to_owned()),
+            ),
+        ]);
+        let place = host_place();
+        let ctx = || prompt_context(place.template, place.network, place.host_sandbox, &dirs());
+        let (setup, catalog) = session_setup(
+            ctx(),
+            &place.tools,
+            &mcp,
+            &origins,
+            servers.clone(),
+            Some("You are Ada."),
+        );
+        assert_eq!(
+            setup,
+            session_prefix(ctx(), &place.tools, &servers, Some("You are Ada."))
+        );
+        assert_eq!(
+            host_sandbox_prefix(&dirs(), &servers).tools,
+            setup.tools,
+            "the measured tools are the sent tools"
+        );
+        assert!(
+            setup.system.contains("Host MCP servers: my app, a__b."),
+            "{}",
+            setup.system
+        );
+        assert!(!setup.system.contains("mcp__"));
+        let found = catalog.search(&json!({"server": "my app"}));
+        assert_eq!(found["tools"][0]["name"], "mcp__my_app__send", "{found}");
+        let found = catalog.search(&json!({"server": "a__b"}));
+        assert_eq!(found["tools"][0]["name"], "mcp__a__b__lookup", "{found}");
+    }
+
     #[test]
     fn the_parts_add_up_to_the_prefix() {
-        let p = host_sandbox_prefix(&dirs(), &[mcp_tool("mcp__app__send")]);
+        let p = host_sandbox_prefix(&dirs(), &["app".into()]);
         let parts = p.parts();
         let system: String = parts
             .iter()

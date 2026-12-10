@@ -2,8 +2,9 @@
 //! prompt and tool definitions, resent with every model request) may not grow.
 //!
 //! The prefix is built in process by the agent's own code
-//! (`sandcrab_agent::acp::prefix::host_sandbox_prefix`, what `session/new` sends), with the
-//! MCP tools of this bench's fake server read through the agent's own MCP client, and counted
+//! (`sandcrab_agent::acp::prefix::host_sandbox_prefix`, built by the same function as what
+//! `session/new` sends), with this bench's fake MCP server connected through the agent's own
+//! MCP client (its tools go to the catalog; its server name reaches the prompt), and counted
 //! like the bench counts a request ([`super::tokens`], `o200k_base`). The session's directory
 //! is the one the bench uses on Linux, so the numbers are the report's
 //! (`docs/bench/agent-baseline.md`).
@@ -15,7 +16,7 @@
 //! unnoticed. Once a count is at or under the target, the target is its ceiling.
 //!
 //! A sandboxed session's prefix (`acp` on a Sandcrab sandbox, template `base`, network
-//! `disabled`: `sandbox_prefix`) is measured too, with no MCP tools, against
+//! `disabled`: `sandbox_prefix`) is measured too, at the same MCP tool counts, against
 //! [`SANDBOX_CEILINGS`]: its system prompt has sandbox-only text (the sandbox's opening line,
 //! the `/tmp` and `$HOME` notes, the template's browser) that a host-sandbox prefix leaves out.
 
@@ -122,7 +123,7 @@ mod tests {
             .await
             .expect("list the fake MCP server's tools");
         assert_eq!(tools.definitions().len(), n);
-        let p = host_sandbox_prefix(&dirs(0), tools.definitions());
+        let p = host_sandbox_prefix(&dirs(0), &tools.server_names());
         tools.close().await;
         p
     }
@@ -179,7 +180,8 @@ mod tests {
             let tools = McpTools::connect(&[entry], Duration::from_secs(20))
                 .await
                 .unwrap();
-            let p = sandbox_prefix("base", "disabled", &dirs(0), tools.definitions());
+            assert_eq!(tools.definitions().len(), n);
+            let p = sandbox_prefix("base", "disabled", &dirs(0), &tools.server_names());
             tools.close().await;
             let c = counted(&p);
             let tokens = c.prefix_tokens();

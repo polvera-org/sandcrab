@@ -30,19 +30,14 @@ fn check(
     if s == &Value::Bool(false) {
         return reject("value forbidden");
     }
-    if let Some(reference) = s["$ref"].as_str() {
-        let target = reference
-            .strip_prefix('#')
-            .filter(|p| p.starts_with("/$defs/") || p.starts_with("/definitions/"))
-            .and_then(|p| root.pointer(p));
-        check(
-            root,
-            target.ok_or_else(|| format!("{path}: unsupported reference"))?,
-            v,
-            path,
-            depth + 1,
-            remaining,
-        )?;
+    // Local JSON pointers (`#` and `#/...`) are followed; a reference that does
+    // not resolve here (remote, or a missing target) is left to the MCP server.
+    if let Some(target) = s["$ref"]
+        .as_str()
+        .and_then(|r| r.strip_prefix('#'))
+        .and_then(|p| root.pointer(p))
+    {
+        check(root, target, v, path, depth + 1, remaining)?;
     }
     let matches_type = |t: &str| match t {
         "object" => v.is_object(),
@@ -80,11 +75,14 @@ fn check(
                 return Err(format!("{path}.{key}: required"));
             }
         }
+        // `patternProperties` needs a regex engine this subset does not carry:
+        // keys outside `properties` are then left to the MCP server instead of
+        // being judged by `additionalProperties`.
+        let fallback = s
+            .get("additionalProperties")
+            .filter(|_| s.get("patternProperties").is_none());
         for (key, val) in o {
-            if let Some(sub) = s["properties"]
-                .get(key)
-                .or_else(|| s.get("additionalProperties"))
-            {
+            if let Some(sub) = s["properties"].get(key).or(fallback) {
                 check(
                     root,
                     sub,

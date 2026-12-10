@@ -92,10 +92,13 @@ below.
 `cargo test -p sandcrab-bench` (part of CI's `cargo test --workspace`) runs
 `agent::budget::tests::the_fixed_prefix_keeps_its_budget`
 ([`crates/sandcrab-bench/src/agent/budget.rs`](../../crates/sandcrab-bench/src/agent/budget.rs)).
-It builds the fixed prefix of an `acp --host-sandbox` session with the agent's own code (the
-function `session/new` uses), with 0, 20 and 100 of this bench's MCP tools read through the
-agent's own MCP client, in the same session directory as above, and counts it with the same
-`o200k_base` tokenizer. No binary, provider or network outside loopback is needed.
+It builds the fixed prefix of an `acp --host-sandbox` session with the agent's own code
+(`session_prefix`, built by the same function as the prefix `session/new` sends), with this
+bench's MCP server connected through the agent's own MCP client at 0, 20 and 100 tools, in
+the same session directory as above, and counts it with the same `o200k_base` tokenizer. As
+in a live session, the server's `mcpServers` name reaches the system prompt and its tools go
+to the catalog, behind `tool_search`. No binary, provider or network outside loopback is
+needed.
 
 The catalog prefix carries 11 tool definitions (1,595 tokens). The budget test uses the same directory at each MCP tool count.
 

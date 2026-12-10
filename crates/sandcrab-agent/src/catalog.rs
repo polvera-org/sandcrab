@@ -71,7 +71,11 @@ impl ToolCatalog {
     pub fn search(&self, input: &Value) -> Value {
         let q = input["query"].as_str().unwrap_or("").trim().to_lowercase();
         let server = input["server"].as_str();
-        let limit = match input.get("limit").map(Value::as_u64) {
+        let limit = match input
+            .get("limit")
+            .filter(|v| !v.is_null())
+            .map(Value::as_u64)
+        {
             None => 5,
             Some(Some(n @ 1..=20)) => n,
             _ => {
@@ -210,6 +214,37 @@ mod tests {
                 "invalid_arguments"
             );
         }
+        // An explicit null is a missing limit (default 5), like null query or server.
+        let tools = catalog.search(&json!({"server":"processes","limit":null}));
+        assert!(tools.get("error").is_none(), "{tools}");
+        assert_eq!(tools["tools"].as_array().unwrap().len(), 5);
+    }
+    #[test]
+    fn schema_passes_through_what_the_subset_cannot_judge() {
+        let validate = super::schema::validate;
+        // A local pointer outside `$defs`, as the Zod converter writes for reused sub-schemas.
+        let pointer = json!({"type":"object","properties":{
+            "home":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]},
+            "work":{"$ref":"#/properties/home"}}});
+        assert!(validate(&pointer, &json!({"home":{"city":"a"},"work":{"city":"b"}})).is_ok());
+        assert!(validate(&pointer, &json!({"work":{"city":1}})).is_err());
+        assert!(validate(&pointer, &json!({"work":{}})).is_err());
+        // A recursive tree through the root reference.
+        let tree = json!({"type":"object","required":["name"],"properties":{
+            "name":{"type":"string"},"children":{"type":"array","items":{"$ref":"#"}}}});
+        let valid = json!({"name":"a","children":[{"name":"b","children":[{"name":"c"}]}]});
+        assert!(validate(&tree, &valid).is_ok());
+        assert!(validate(&tree, &json!({"name":"a","children":[{"name":2}]})).is_err());
+        // References that cannot be resolved locally are left to the MCP server.
+        for reference in ["https://example.com/schema.json", "#/$defs/missing"] {
+            let remote = json!({"type":"object","properties":{"x":{"$ref":reference}}});
+            assert!(validate(&remote, &json!({"x":{"any":"thing"}})).is_ok());
+        }
+        // `patternProperties` keys are not judged by `additionalProperties`.
+        let patterned = json!({"type":"object","properties":{"id":{"type":"string"}},
+            "patternProperties":{"^x-":{"type":"string"}},"additionalProperties":false});
+        assert!(validate(&patterned, &json!({"id":"1","x-trace":"t"})).is_ok());
+        assert!(validate(&patterned, &json!({"id":1})).is_err());
     }
     #[test]
     fn schema_errors_include_path_and_contract() {
