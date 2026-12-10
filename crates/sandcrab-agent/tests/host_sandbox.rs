@@ -860,7 +860,7 @@ fn keys_are_kept_from_tools(provider_var: &str, key_env_var: &str, declare_proxy
             vec![tool_use(
                 "s1",
                 "process_start",
-                json!({"command": "env > started-env.tmp && mv started-env.tmp started-env.txt"}),
+                json!({"command": "env > started-env.pipe"}),
             )],
             "tool_use",
         ),
@@ -868,12 +868,17 @@ fn keys_are_kept_from_tools(provider_var: &str, key_env_var: &str, declare_proxy
             vec![tool_use(
                 "b2",
                 "bash",
-                json!({"command": "for i in $(seq 100); do [ -s started-env.txt ] && break; sleep 0.05; done; cat started-env.txt"}),
+                json!({"command": "cat started-env.pipe"}),
             )],
             "tool_use",
         ),
         (vec![text("Done.")], "end_turn"),
     ]);
+    assert!(Command::new("mkfifo")
+        .arg(dirs.root.join("work/started-env.pipe"))
+        .status()
+        .unwrap()
+        .success());
     // The opt-in case also resolves the custom variable from its legacy spelling.
     let (model_key_var, inherited_key_var) = if declare_proxy {
         ("SANDCRAB_AGENT_GATEWAY_TOKEN", "CRABAGENT_GATEWAY_TOKEN")
@@ -890,6 +895,7 @@ fn keys_are_kept_from_tools(provider_var: &str, key_env_var: &str, declare_proxy
         ("OPENAI_API_KEY", proxy_token),
         ("OPENROUTER_API_KEY", "sk-or-secret-9a2b"),
         ("OPENCODE_API_KEY", "gw-secret-5d1c"),
+        ("ARBITRARY_COPY", "gw-secret-5d1c"),
     ];
     let mut env: Vec<(&str, &str)> = vec![
         ("ANTHROPIC_BASE_URL", model.url.as_str()),
@@ -900,7 +906,7 @@ fn keys_are_kept_from_tools(provider_var: &str, key_env_var: &str, declare_proxy
     if declare_proxy {
         env.push((
             "SANDCRAB_HOST_PROXY_KEY_VARS",
-            "OPENAI_API_KEY, ANTHROPIC_API_KEY, SANDCRAB_AGENT_GATEWAY_TOKEN, OPENCODE_API_KEY",
+            "OPENAI_API_KEY, ANTHROPIC_API_KEY, SANDCRAB_AGENT_GATEWAY_TOKEN, OPENCODE_API_KEY, ARBITRARY_COPY",
         ));
     }
     env.extend_from_slice(&secrets);

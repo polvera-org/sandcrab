@@ -72,7 +72,7 @@ pub struct ToolContext {
     /// Variables of this process's environment that `bash` and `process_start` children do
     /// not inherit (a call's own `env` can still set them). Empty in `crabd`; `sandcrab-agent acp
     /// --host-sandbox` puts its model keys here.
-    pub env_remove: Vec<String>,
+    pub env_remove: Vec<std::ffi::OsString>,
 }
 
 impl ToolContext {
@@ -106,7 +106,7 @@ impl ToolContext {
     pub fn with_env_remove<I, S>(mut self, names: I) -> Self
     where
         I: IntoIterator<Item = S>,
-        S: Into<String>,
+        S: Into<std::ffi::OsString>,
     {
         self.env_remove.extend(names.into_iter().map(Into::into));
         self
