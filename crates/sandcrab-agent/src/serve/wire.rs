@@ -169,6 +169,14 @@ impl CreateResponseRequest {
                 ToolParam::Function {
                     name, parameters, ..
                 } => {
+                    if matches!(name.as_str(), "tool_search" | "tool_call") {
+                        return Err(ApiError::invalid(
+                            "tools",
+                            format!(
+                                "caller function {name} conflicts with a reserved catalog tool"
+                            ),
+                        ));
+                    }
                     if !function_name_ok(name)
                         || sandcrab_sdk::TOOL_NAMES.contains(&name.as_str())
                         || !functions.insert(name)
@@ -685,6 +693,21 @@ mod tests {
             let error = CreateResponseRequest::parse(body.to_string().as_bytes()).unwrap_err();
             assert_eq!(error.status, 400, "{body}");
             assert_eq!(json!(error.body)["error"]["type"], "invalid_request_error");
+        }
+    }
+
+    #[test]
+    fn rejects_reserved_catalog_names() {
+        for name in ["tool_search", "tool_call"] {
+            let body = json!({"tools":[{"type":"function","name":name}]});
+            let error = CreateResponseRequest::parse(body.to_string().as_bytes()).unwrap_err();
+            assert_eq!(error.status, 400);
+            assert!(
+                json!(error.body)["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(name)
+            );
         }
     }
 
