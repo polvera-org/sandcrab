@@ -90,6 +90,10 @@ pub enum Op {
     /// `output` is the tool's result (a string is sent to the model as it is); `is_error`
     /// marks it as a failed call. An answer no call waits for (an unknown id, one answered
     /// already, timed out, or of a turn that ended) is answered with an [`EventKind::Error`].
+    ToolResults {
+        answers: Vec<(String, Value, bool)>,
+        reply: oneshot::Sender<Result<(), Vec<String>>>,
+    },
     ToolResult {
         id: String,
         output: Value,
@@ -109,6 +113,7 @@ impl Op {
             Self::Close => "close",
             Self::Steer { .. } => "steer",
             Self::Compact => "compact",
+            Self::ToolResults { .. } => "tool_results",
             Self::ToolResult { .. } => "tool_result",
         }
     }
@@ -591,6 +596,16 @@ impl EngineHandle {
         self.send(Op::Close)
     }
 
+    /// Submit a batch atomically. Refusal names every unavailable call.
+    pub async fn submit_tool_results(
+        &self,
+        answers: Vec<(String, Value, bool)>,
+    ) -> Result<Result<(), Vec<String>>, EngineStopped> {
+        let (reply, result) = oneshot::channel();
+        self.send(Op::ToolResults { answers, reply })?;
+        result.await.map_err(|_| EngineStopped)
+    }
+
     /// Answer the caller tool call `id` ([`Op::ToolResult`]).
     pub fn submit_tool_result(
         &self,
@@ -773,6 +788,9 @@ async fn run(
                                 let writer = writer.as_ref().and_then(std::sync::Weak::upgrade);
                                 let _ = reply.send(Session::set_title(writer.as_deref(), &out, title.as_deref()));
                             }
+                            Some(Op::ToolResults { answers, reply }) => {
+                                let _ = reply.send(batch_result(&pending, answers));
+                            }
                             Some(Op::ToolResult { id, output, is_error }) => {
                                 tool_result(&out, &pending, id, output, is_error);
                             }
@@ -806,6 +824,9 @@ async fn run(
                 ));
             }
             op @ Op::Steer { .. } => unsupported(&out, &op),
+            Op::ToolResults { answers, reply } => {
+                let _ = reply.send(batch_result(&pending, answers));
+            }
             Op::ToolResult {
                 id,
                 output,
@@ -832,6 +853,18 @@ async fn run(
         sandbox,
         destroy_error,
     });
+}
+
+fn batch_result(
+    pending: &PendingCallerCalls,
+    answers: Vec<(String, Value, bool)>,
+) -> Result<(), Vec<String>> {
+    pending.answer_batch(
+        answers
+            .into_iter()
+            .map(|(id, output, is_error)| (id, CallerAnswer { output, is_error }))
+            .collect(),
+    )
 }
 
 fn tool_result(
