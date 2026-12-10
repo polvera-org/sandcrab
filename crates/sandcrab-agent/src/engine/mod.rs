@@ -50,7 +50,7 @@ pub use self::timing::{StepTimings, ToolTiming, TurnTimings};
 use self::turn::{Session, TurnStop};
 use crate::cost::UsageTotals;
 use crate::llm::{ErrorClass, LlmClient, Usage};
-use crate::store::{EventWriter, SessionWriter};
+use crate::store::{EventWriter, SessionSummary, SessionWriter, StoreError};
 use crate::tools::ToolOutcome;
 
 /// An operation a front end sends to the engine.
@@ -68,6 +68,11 @@ pub enum Op {
     Reset,
     /// A copy of the conversation as it would be sent to the model. Answered between turns.
     History(oneshot::Sender<Vec<Value>>),
+    /// Set or clear the stored title, even during a turn.
+    SetTitle {
+        title: Option<String>,
+        reply: oneshot::Sender<Result<SessionSummary, StoreError>>,
+    },
     /// End the session: cancel the running turn, destroy the sandbox, emit
     /// [`EventKind::Closed`]. Dropping every [`EngineHandle`] does the same.
     Close,
@@ -99,6 +104,7 @@ impl Op {
             Self::Cancel => "cancel",
             Self::Reset => "reset",
             Self::History(_) => "history",
+            Self::SetTitle { .. } => "set_title",
             Self::Close => "close",
             Self::Steer { .. } => "steer",
             Self::Compact => "compact",
@@ -499,6 +505,15 @@ impl EngineConfig {
 #[error("the session engine has stopped")]
 pub struct EngineStopped;
 
+/// A live session could not change its title.
+#[derive(Debug, thiserror::Error)]
+pub enum SetTitleError {
+    #[error(transparent)]
+    Stopped(#[from] EngineStopped),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
 /// Sends operations to one session. Cloneable; the session closes when the last one drops.
 #[derive(Debug, Clone)]
 pub struct EngineHandle {
@@ -560,6 +575,16 @@ impl EngineHandle {
             output,
             is_error,
         })
+    }
+
+    /// Set or clear this session's title without waiting for the turn to finish.
+    pub async fn set_title(&self, title: Option<&str>) -> Result<SessionSummary, SetTitleError> {
+        let (reply, result) = oneshot::channel();
+        self.send(Op::SetTitle {
+            title: title.map(str::to_owned),
+            reply,
+        })?;
+        Ok(result.await.map_err(|_| EngineStopped)??)
     }
 
     /// The conversation, once no turn is running.
@@ -685,6 +710,8 @@ async fn run(
                     cancel: cancel.token(),
                     force: force.token(),
                 };
+                // Do not keep the journal alive if a write failure disables saving.
+                let writer = s.writer().map(Arc::downgrade);
                 let work = async {
                     match op {
                         Op::Prompt { content } => s.run_turn(content, &stop).await,
@@ -713,6 +740,10 @@ async fn run(
                                 open = false;
                             }
                             Some(op @ Op::History(_)) => deferred.push_back(op),
+                            Some(Op::SetTitle { title, reply }) => {
+                                let writer = writer.as_ref().and_then(std::sync::Weak::upgrade);
+                                let _ = reply.send(Session::set_title(writer.as_deref(), &out, title.as_deref()));
+                            }
                             Some(Op::ToolResult { id, output, is_error }) => {
                                 tool_result(&out, &pending, id, output, is_error);
                             }
@@ -737,6 +768,13 @@ async fn run(
             }
             Op::History(reply) => {
                 let _ = reply.send(s.messages().to_vec());
+            }
+            Op::SetTitle { title, reply } => {
+                let _ = reply.send(Session::set_title(
+                    s.writer().map(Arc::as_ref),
+                    &out,
+                    title.as_deref(),
+                ));
             }
             op @ Op::Steer { .. } => unsupported(&out, &op),
             Op::ToolResult {

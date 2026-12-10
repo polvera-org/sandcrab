@@ -1003,7 +1003,7 @@ async fn events_are_stored_beside_the_journal_and_replay_from_any_seq() {
         store::read_events_id(&sessions, "../s1", 0),
         Err(store::StoreError::BadId(_))
     ));
-    // The listing reads journals only.
+    // The listing never reads the events file.
     let listed = store::list(&sessions).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, "s1");
@@ -1316,4 +1316,142 @@ async fn events_that_cannot_be_saved_are_reported_and_kept_in_memory() {
         stored,
         "nothing cut, nothing added"
     );
+}
+
+#[test]
+fn sessions_cli_lists_titles_clears_and_deletes() {
+    let state = tempfile::tempdir().unwrap();
+    let dir = store::sessions_dir(state.path());
+    let path = store::journal_path(&dir, "s1");
+    let mut writer = SessionWriter::create(&path, header("s1"));
+    writer
+        .append(&store::Record::Reset {
+            ts: store::now_ts(),
+        })
+        .unwrap();
+    let events = store::events_path(&dir, "s1");
+    std::fs::write(&events, b"event").unwrap();
+
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_sandcrab-agent"))
+            .env_clear()
+            .arg("--state-dir")
+            .arg(state.path())
+            .arg("sessions")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let good = |args: &[&str]| {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(good(&[]).contains("s1"));
+    assert_eq!(good(&[]), good(&["list"]));
+    for args in [
+        &["title", "s1"][..],
+        &["title", "s1", "conflict", "--clear"][..],
+    ] {
+        assert_eq!(run(args).status.code(), Some(2));
+    }
+    for args in [&["title", "s1", "locked"][..], &["delete", "s1"][..]] {
+        let out = run(args);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("in use"));
+    }
+    drop(writer);
+
+    good(&["title", "s1", "  A useful title  "]);
+    assert!(good(&["list"]).contains("A useful title"));
+    assert_eq!(
+        store::load(&path).unwrap().title.as_deref(),
+        Some("A useful title")
+    );
+    good(&["title", "s1", "--clear"]);
+    assert!(!good(&[]).contains("A useful title"));
+    assert!(good(&["delete", "s1"]).contains("deleted session s1"));
+    assert!(!path.exists());
+    assert!(!events.exists());
+    assert!(!store::meta_path(&dir, "s1").exists());
+    let missing = run(&["delete", "s1"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no stored session"));
+}
+
+#[tokio::test]
+async fn a_live_session_can_be_titled_while_a_tool_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store::journal_path(dir.path(), "live");
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(vec![tool_use("c1", "lookup", json!({}))], "tool_use"),
+        reply(vec![text("done")], "end_turn"),
+    ]));
+    let mut cfg = EngineConfig::new(llm, executor(), "sys", Vec::new());
+    cfg.session_id = "live".into();
+    cfg.store = Some(SessionWriter::create(&path, header("live")));
+    cfg.caller_tools.insert("lookup".into());
+    let mut rig = Rig::start(cfg);
+    let engine = rig.engine.clone();
+
+    let summary = engine.set_title(Some("Before the turn")).await.unwrap();
+    assert_eq!(summary.turns, 0);
+    assert_eq!(summary.title.as_deref(), Some("Before the turn"));
+    assert!(matches!(
+        store::delete(dir.path(), "live"),
+        Err(store::StoreError::Locked { .. })
+    ));
+    rig.engine.prompt("look it up").unwrap();
+    rig.until(|k| matches!(k, EventKind::ToolCallWaiting { .. }))
+        .await;
+
+    // The title request is queued before Steer. The latter's error proves the engine has
+    // processed the queue while the model still waits for our tool result.
+    let summary = tokio::select! {
+        biased;
+        title = engine.set_title(Some("During the turn")) => title.unwrap(),
+        () = async {
+            engine.send(engine::Op::Steer { content: String::new() }).unwrap();
+            while let Some(event) = rig.events.recv().await {
+                if matches!(event.kind, EventKind::Error { .. }) {
+                    break;
+                }
+            }
+        } => panic!("the running turn did not answer the title request"),
+    };
+    assert_eq!(summary.turns, 1);
+    assert_eq!(summary.title.as_deref(), Some("During the turn"));
+    assert_eq!(store::summarize_id(dir.path(), "live").unwrap(), summary);
+
+    rig.engine
+        .submit_tool_result("c1", json!("found"), false)
+        .unwrap();
+    rig.until(|k| matches!(k, EventKind::TurnFinished { .. }))
+        .await;
+    rig.close().await;
+    assert_eq!(store::load(&path).unwrap().title, summary.title);
+    store::delete(dir.path(), "live").unwrap();
+    assert!(store::list(dir.path()).unwrap().is_empty());
+}
+
+/// A running session without a journal is not "not found": it says it is not saved.
+#[tokio::test]
+async fn titling_a_live_session_that_is_not_saved_says_so() {
+    let llm = Arc::new(ScriptedLlm::new(Vec::new()));
+    let mut cfg = EngineConfig::new(llm, executor(), "sys", Vec::new());
+    cfg.session_id = "unsaved".into();
+    let mut rig = Rig::start(cfg);
+    rig.until(|k| matches!(k, EventKind::Ready { .. })).await;
+    let e = rig.engine.set_title(Some("A title")).await.unwrap_err();
+    let message = e.to_string();
+    assert_eq!(message, "session `unsaved` is not being saved");
+    let engine::SetTitleError::Store(store::StoreError::NotSaved(id)) = e else {
+        panic!("{message}");
+    };
+    assert_eq!(id, "unsaved");
+    rig.close().await;
 }

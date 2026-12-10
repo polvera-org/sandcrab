@@ -142,7 +142,9 @@ which stays.
 ### Sessions: `--continue`, `--resume`
 
 ```sh
-sandcrab-agent sessions                                   # stored sessions, newest first
+sandcrab-agent sessions                                   # stored sessions, newest first (also: sessions list)
+sandcrab-agent sessions title 20261202-101500-ab12cd "Fix the login form"   # or --clear
+sandcrab-agent sessions delete 20261202-101500-ab12cd     # journal, events and summary
 sandcrab-agent --backend libkrun --continue               # the last session started from this directory
 sandcrab-agent --backend libkrun --resume 20261202-101500-ab12cd
 ```
@@ -150,8 +152,10 @@ sandcrab-agent --backend libkrun --resume 20261202-101500-ab12cd
 A resume replays the stored conversation into a new sandbox with the mounts the session was
 started with (the model is told the sandbox is new). Mounts given on the command line that
 differ from the stored ones are refused unless `--override-mounts` is passed; a stored host
-directory that no longer exists is an error. Journals live in
-`<state root>/agent/sessions/<id>.jsonl`, owner-only. Format, crash behaviour and the rules
+directory that no longer exists is an error. A session in use by another `sandcrab-agent` is
+neither titled nor deleted. Journals live in `<state root>/agent/sessions/<id>.jsonl`, with a
+listing summary in `<id>.meta.json` beside each, owner-only. Builds before titles refuse to
+resume a titled session. Format, crash behaviour and the rules
 for instruction files: [docs/sandcrab-agent.md](../../docs/sandcrab-agent.md#sessions-and-resume).
 
 ### One-shot
