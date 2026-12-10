@@ -157,6 +157,7 @@ fn every_old_flag_variable_is_read() {
         ("CRABAGENT_SESSION_IDLE_TIMEOUT_SECS", "soon", &["serve"]),
     ];
     let shown = [
+        "CRABAGENT_HOST_OWNED",
         "CRABAGENT_MODEL",
         "CRABAGENT_SESSIONS_DIR",
         "CRABAGENT_ALLOWED_ROOTS",

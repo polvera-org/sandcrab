@@ -186,6 +186,68 @@ mod tests {
     }
 
     #[test]
+    fn host_ownership_adds_no_prefix_tokens() {
+        use sandcrab_agent::{
+            acp::prefix::host_owned_prefix,
+            host_mode::{HostFeature, HostOwned},
+        };
+        let dirs = dirs(0);
+        let host = host_sandbox_prefix(&dirs, &[]);
+        let all = host_owned_prefix(HostOwned::all(), &dirs, &[]);
+        assert_eq!(all, host);
+        let sandbox = sandbox_prefix("base", "disabled", &dirs, &[]);
+        let browser = host_owned_prefix(HostOwned::NONE.with(HostFeature::Browser), &dirs, &[]);
+        assert!(!browser.system.contains("No headless browser"));
+        assert!(browser.system.contains("PNG/JPEG"));
+        assert!(counted(&browser).prefix_tokens() < counted(&sandbox).prefix_tokens());
+    }
+
+    /// Zero leak, feature by feature: handing any one feature other than `isolation` to the
+    /// host never adds bytes or tokens to the prefix, from either starting point (a
+    /// sandboxed session, a host-sandbox one). Every feature the agent knows is checked,
+    /// so one added later is covered without editing this test.
+    #[test]
+    fn no_host_owned_feature_grows_the_prefix() {
+        use sandcrab_agent::{acp::prefix::host_owned_prefix, host_mode::HostOwned};
+        let dirs = dirs(0);
+        let features: Vec<&str> = HostOwned::all()
+            .names()
+            .into_iter()
+            .filter(|name| *name != "isolation")
+            .collect();
+        assert!(!features.is_empty());
+        let size = |owned: HostOwned| {
+            let p = host_owned_prefix(owned, &dirs, &[]);
+            (p.bytes(), counted(&p).prefix_tokens(), p)
+        };
+        let mut failures = Vec::new();
+        let mut check = |owned: HostOwned, against: HostOwned| {
+            let (bytes, tokens, p) = size(owned);
+            let (was_bytes, was_tokens, _) = size(against);
+            if bytes > was_bytes || tokens > was_tokens {
+                failures.push(format!(
+                    "{:?}: {bytes} bytes / {tokens} tokens, more than {was_bytes} bytes / \
+                     {was_tokens} tokens with {:?}\n{}",
+                    owned.names(),
+                    against.names(),
+                    breakdown(&p)
+                ));
+            }
+        };
+        for base in [HostOwned::NONE, HostOwned::HOST_SANDBOX] {
+            // Each feature alone, then the features added one at a time.
+            let mut so_far = base;
+            for name in &features {
+                let feature = HostOwned::parse_names([*name]).expect("a known feature");
+                check(base.union(feature), base);
+                check(so_far.union(feature), so_far);
+                so_far = so_far.union(feature);
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
     fn the_sandboxed_prefix_has_the_sandbox_only_text() {
         let host = host_sandbox_prefix(&dirs(0), &[]);
         let sandboxed = sandbox_prefix("base", "disabled", &dirs(0), &[]);

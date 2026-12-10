@@ -362,7 +362,7 @@ impl Agent {
             "initialize",
             json!({
                 "protocolVersion": 1,
-                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": true,"session":{"compaction":{}},"subagents":{}},
                 "clientInfo": {"name": "test-host", "version": "0"},
             }),
         )
@@ -488,6 +488,7 @@ fn a_host_run_from_initialize_to_the_prompt_result() {
     let init = a.initialize();
     assert_eq!(init["protocolVersion"], 1);
     let caps = &init["agentCapabilities"];
+    assert_eq!(caps["_meta"]["sandcrab"]["hostOwned"], json!([]));
     assert_eq!(caps["loadSession"], true);
     assert!(caps["sessionCapabilities"]["resume"].is_object());
     assert_eq!(caps["mcpCapabilities"]["http"], true);
@@ -2714,4 +2715,102 @@ fn a_provider_that_cannot_be_settled_ends_the_process_with_the_reason() {
         assert_eq!(code, 1, "{env:?}: {stderr}");
         assert!(stderr.contains(reason), "{env:?}: {stderr}");
     }
+}
+
+#[test]
+fn host_ownership_is_validated_before_initialize_settles() {
+    let dirs = Dirs::new();
+    let mut agent = Agent::spawn(&dirs, None, Some("test-key"), &[]);
+    let params = |names: Value| json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"sandcrab":{"hostOwned":names}}}});
+    for names in [
+        json!(false),
+        json!([1]),
+        json!(["none"]),
+        json!(["unknown"]),
+    ] {
+        let r = agent.call("initialize", params(names));
+        assert_eq!(r["error"]["code"], -32602);
+    }
+    let r = agent.call("initialize", params(json!(["isolation"])));
+    assert_eq!(r["error"]["data"]["kind"], "host_mode_violation");
+    let r = agent.ok("initialize", params(json!(["sessions", "compaction"])));
+    let caps = &r["agentCapabilities"];
+    assert_eq!(caps["loadSession"], false);
+    assert!(caps["sessionCapabilities"].get("resume").is_none());
+    assert_eq!(
+        caps["_meta"]["sandcrab"]["hostOwned"],
+        json!(["compaction", "sessions"])
+    );
+    assert!(
+        agent
+            .call("initialize", params(json!([])))
+            .get("error")
+            .is_some()
+    );
+    assert!(
+        agent
+            .call(
+                "session/resume",
+                json!({"sessionId":"absent","cwd":dirs.path("work")})
+            )
+            .get("error")
+            .is_some()
+    );
+    assert_eq!(agent.finish().0, 0);
+}
+
+/// `hostOwned: null` is the same as no `hostOwned` at all: the client owns nothing.
+#[test]
+fn a_null_host_ownership_is_not_sent() {
+    let dirs = Dirs::new();
+    let mut agent = Agent::spawn(&dirs, None, Some("test-key"), &[]);
+    let r = agent.ok(
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"sandcrab":{"hostOwned":null}}}}),
+    );
+    let caps = &r["agentCapabilities"];
+    assert_eq!(caps["_meta"]["sandcrab"]["hostOwned"], json!([]));
+    assert_eq!(caps["loadSession"], true);
+    assert_eq!(agent.finish().0, 0);
+}
+
+#[test]
+fn wire_compaction_respects_explicit_threshold_from_either_env_spelling() {
+    for key in ["SANDCRAB_AGENT_COMPACT_AT", "CRABAGENT_COMPACT_AT"] {
+        let dirs = Dirs::new();
+        let mut agent = Agent::spawn_env(
+            &dirs,
+            &[(key, "50"), ("ANTHROPIC_API_KEY", "test-key")],
+            &[],
+        );
+        let r=agent.call("initialize",json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"sandcrab":{"hostOwned":["compaction"]}}}}));
+        assert_eq!(r["error"]["data"]["kind"], "host_mode_conflict");
+        assert_eq!(agent.finish().0, 0);
+    }
+}
+
+#[test]
+fn wire_owned_sessions_write_no_journal_after_a_turn() {
+    let dirs = Dirs::new();
+    let model = Model::start(vec![Step::Reply(vec![text("Done.")], "end_turn")]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("test-key"), &[]);
+    a.ok("initialize",json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"sandcrab":{"hostOwned":["sessions"]}}}}));
+    let sid = a.new_session(&dirs);
+    a.ok(
+        "session/prompt",
+        json!({"sessionId":sid,"prompt":[{"type":"text","text":"hello"}]}),
+    );
+    a.ok("session/close", json!({"sessionId":sid}));
+    let resume = a.call(
+        "session/resume",
+        json!({"sessionId":sid,"cwd":dirs.path("work"),"mcpServers":[]}),
+    );
+    assert!(resume.get("error").is_some());
+    assert_eq!(a.finish().0, 0);
+    let journals = dirs.root.join("state/agent/sessions");
+    assert!(
+        journals
+            .read_dir()
+            .map_or(!journals.exists(), |mut entries| entries.next().is_none())
+    );
 }
