@@ -813,6 +813,12 @@ impl Session {
 
     /// [`Op::Compact`](super::Op::Compact): compact now, between turns.
     pub(crate) async fn run_compact(&mut self, stop: &TurnStop) {
+        if self.ctx.compaction_disabled {
+            self.emit(EventKind::Error {
+                message: "compaction is owned by the host".into(),
+            });
+            return;
+        }
         self.compact_us = 0;
         self.guard = TurnGuard::new();
         let message = match self.compact(CompactReason::Manual, stop, 0).await {
@@ -904,6 +910,15 @@ impl Session {
                 // The provider says the conversation is too long for the model: whatever
                 // the window was taken to be, it is smaller. Compact and send again, once.
                 Reply::Failed(e) if !compacted && e.class() == ErrorClass::ContextTooLong => {
+                    if self.ctx.compaction_disabled {
+                        self.failure = Some(ErrorClass::ContextTooLong);
+                        return (
+                            Some(TurnOutcome::ContextFull(
+                                "the conversation exceeds the model context window".into(),
+                            )),
+                            None,
+                        );
+                    }
                     compacted = true;
                     let used = self.meter.used(self.history.as_slice());
                     self.meter.learn_overflow(&self.ctx, &model, used);
@@ -993,6 +1008,15 @@ impl Session {
         if stop_reason == "model_context_window_exceeded" {
             // The answer was cut where the window ended: handled like a cut at
             // `max_tokens`, after making room.
+            if self.ctx.compaction_disabled {
+                self.failure = Some(ErrorClass::ContextTooLong);
+                return (
+                    Some(TurnOutcome::ContextFull(
+                        "the conversation exceeds the model context window".into(),
+                    )),
+                    None,
+                );
+            }
             self.force_compact = true;
             stop_reason = "max_tokens";
         }

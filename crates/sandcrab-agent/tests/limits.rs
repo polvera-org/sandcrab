@@ -1101,3 +1101,26 @@ async fn summary_request_uses_unmodified_pre_stub_history() {
         serde_json::to_vec(&summary.tools).unwrap()
     );
 }
+
+#[tokio::test]
+async fn host_compaction_keeps_history_and_returns_both_window_errors() {
+    let mut cut = said("partial");
+    cut.stop_reason = Some("model_context_window_exceeded".into());
+    for result in [Ok(cut), Err(bad_request(TOO_LONG))] {
+        let llm = Arc::new(ScriptedLlm::with_results(vec![result]));
+        let mut cfg = EngineConfig::new(llm.clone(), printing(2000), "sys", vec![]);
+        let cap = cfg.context.result_cap(32000, 2000, 2);
+        cfg.context.compaction_disabled = true;
+        assert_eq!(cfg.context.result_cap(32000, 2000, 2), cap);
+        assert_eq!(cfg.context.compact_at(32000), None);
+        let mut r = Rig::start(cfg);
+        assert!(matches!(r.turn("hello").await, TurnOutcome::ContextFull(_)));
+        let history = r.history().await;
+        r.engine.compact().unwrap();
+        r.until(|k|matches!(k,EventKind::Error {message} if message=="compaction is owned by the host")).await;
+        assert_eq!(r.history().await, history);
+        assert!(r.compactions().is_empty());
+        assert_eq!(llm.requests().len(), 1);
+        r.close().await;
+    }
+}
