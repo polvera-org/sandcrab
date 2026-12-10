@@ -91,6 +91,7 @@ const ABANDONED: &str = "the user interrupted this tool call; it did not stop in
 
 /// The state one session task owns.
 pub(crate) struct Session {
+    compaction: Arc<tokio::sync::RwLock<()>>,
     llm: Arc<dyn LlmClient>,
     exec: Arc<dyn ToolExecutor>,
     system: String,
@@ -178,7 +179,11 @@ enum CompactFail {
 }
 
 impl Session {
-    pub(crate) fn new(cfg: EngineConfig, out: Arc<Emitter>) -> Self {
+    pub(crate) fn new(
+        cfg: EngineConfig,
+        out: Arc<Emitter>,
+        compaction: Arc<tokio::sync::RwLock<()>>,
+    ) -> Self {
         // A resumed conversation is what the store holds already.
         let mut history = History::stored(cfg.history);
         // A journal that stops inside a round of tool calls (the process died there): the
@@ -202,6 +207,7 @@ impl Session {
             history.push(json!({"role": "user", "content": blocks}));
         }
         Self {
+            compaction,
             meter: Meter::new(&cfg.system, &cfg.tools),
             ctx: cfg.context,
             budget: cfg.budget,
@@ -646,6 +652,7 @@ impl Session {
         step: u32,
     ) -> Result<(), CompactFail> {
         let began = Instant::now();
+        let _exclusive = self.compaction.clone().write_owned().await;
         let res = self.compact_inner(reason, stop, step).await;
         // A compaction that failed took its time too.
         self.compact_us += super::timing::us(began.elapsed());
@@ -1594,7 +1601,7 @@ mod tests {
             "sys",
             Vec::new(),
         );
-        let mut s = Session::new(cfg, out);
+        let mut s = Session::new(cfg, out, Arc::default());
         let mut edits = 0;
         for i in 0..20 {
             s.history.push(assistant_with_thinking(&format!("t{i}")));

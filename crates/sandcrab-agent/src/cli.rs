@@ -382,6 +382,8 @@ pub const DEFAULT_TEMPLATE: &str = "ts-dev";
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Command {
+    /// Serve the Responses API over a local HTTP listener.
+    Serve(ServeArgs),
     /// List, title, or delete stored sessions.
     Sessions(SessionsArgs),
     /// Serve the Agent Client Protocol (v1) on stdin / stdout for a host program: one
@@ -396,6 +398,42 @@ pub enum Command {
     /// Show the saved defaults of the command line (backend, provider, model per provider,
     /// the providers with a saved key), or change one. `sandcrab-agent acp` does not use them.
     Config(ConfigArgs),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct ServeArgs {
+    #[arg(long, env = "SANDCRAB_AGENT_SERVE_SOCKET", conflicts_with = "listen")]
+    pub socket: Option<PathBuf>,
+    #[arg(long, env = "SANDCRAB_AGENT_SERVE_LISTEN")]
+    pub listen: Option<std::net::SocketAddr>,
+    #[arg(long, env = "SANDCRAB_AGENT_SERVE_TOKEN", hide_env_values = true, value_parser = parse_serve_token, conflicts_with = "bearer_token_file")]
+    pub bearer_token: Option<provider::Secret>,
+    #[arg(long)]
+    pub bearer_token_file: Option<PathBuf>,
+    #[arg(long, env = "SANDCRAB_AGENT_ALLOWED_ROOTS", value_delimiter = ':')]
+    pub allowed_roots: Vec<PathBuf>,
+    #[arg(long, env = "SANDCRAB_AGENT_SESSIONS_DIR")]
+    pub sessions_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "SANDCRAB_AGENT_SANDBOX_IDLE_TIMEOUT_SECS",
+        default_value_t = 300
+    )]
+    pub sandbox_idle_timeout: u64,
+    #[arg(
+        long,
+        env = "SANDCRAB_AGENT_CALLER_TOOL_TIMEOUT_SECS",
+        default_value_t = 300
+    )]
+    pub caller_tool_timeout: u64,
+    #[arg(long, hide = true)]
+    pub fake_executor: bool,
+    #[arg(long, hide = true)]
+    pub no_orphan_watch: bool,
+}
+
+fn parse_serve_token(value: &str) -> Result<provider::Secret, String> {
+    Ok(provider::Secret::new(value))
 }
 
 /// Flags of `sandcrab-agent sessions`.

@@ -1874,6 +1874,16 @@ pub async fn ready_sandcrab(
     backend: crate::cli::BackendArg,
     source: crate::cli::BackendSource,
 ) -> anyhow::Result<Sandcrab> {
+    ready_sandcrab_with(cli, backend, source, None, None).await
+}
+
+pub(crate) async fn ready_sandcrab_with(
+    cli: &Cli,
+    backend: crate::cli::BackendArg,
+    source: crate::cli::BackendSource,
+    policy: Option<sandcrab_sdk::MountPolicy>,
+    stop_grace: Option<Duration>,
+) -> anyhow::Result<Sandcrab> {
     let name = backend.name();
     let not_ready = |why: String| {
         anyhow::anyhow!(
@@ -1887,7 +1897,8 @@ pub async fn ready_sandcrab(
     let mut cli = cli.clone();
     cli.backend = Some(backend);
     // The cause only: the context of `build_sandcrab` repeats what `not_ready` says.
-    let sc = build_sandcrab(&cli).map_err(|e| not_ready(e.root_cause().to_string()))?;
+    let sc = build_sandcrab_with(&cli, policy, stop_grace)
+        .map_err(|e| not_ready(e.root_cause().to_string()))?;
     #[cfg(feature = "docker")]
     if let Some(d) = sc.docker_backend() {
         match tokio::time::timeout(DOCKER_PING_TIMEOUT, d.ping()).await {
@@ -2017,7 +2028,7 @@ pub fn backend_line(kind: &str, caps: BackendCapabilities, disk_enforced: bool) 
 
 /// Does the backend enforce the template's `disk_mb`? (Docker reports it; the microVM
 /// backends size their disks from it.) Same rule as the `sandcrab` CLI.
-fn enforces_disk_limit(sc: &Sandcrab) -> bool {
+pub(crate) fn enforces_disk_limit(sc: &Sandcrab) -> bool {
     #[cfg(feature = "docker")]
     if let Some(d) = sc.docker_backend() {
         return d.enforces_disk_limit();
@@ -2065,6 +2076,9 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
         );
         print!("{}", context_report()?);
         return Ok(0);
+    }
+    if let Some(Command::Serve(args)) = &cli.command {
+        return crate::serve::http::run(&cli, args).await;
     }
     if let Some(Command::Acp(args)) = &cli.command {
         let args = args.clone();

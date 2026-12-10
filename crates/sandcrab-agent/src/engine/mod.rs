@@ -85,15 +85,16 @@ pub enum Op {
     /// [`EventKind::Compacted`] or [`EventKind::Error`]. Rejected while a turn is running;
     /// [`Op::Cancel`] stops it.
     Compact,
+    /// Atomically submit the answers of a caller-tool continuation.
+    ToolResults {
+        answers: Vec<(String, Value, bool)>,
+        reply: oneshot::Sender<Result<(), Vec<String>>>,
+    },
     /// The answer to a call of one of the caller's own tools
     /// ([`EngineConfig::caller_tools`]) that waits for it ([`EventKind::ToolCallWaiting`]).
     /// `output` is the tool's result (a string is sent to the model as it is); `is_error`
     /// marks it as a failed call. An answer no call waits for (an unknown id, one answered
     /// already, timed out, or of a turn that ended) is answered with an [`EventKind::Error`].
-    ToolResults {
-        answers: Vec<(String, Value, bool)>,
-        reply: oneshot::Sender<Result<(), Vec<String>>>,
-    },
     ToolResult {
         id: String,
         output: Value,
@@ -546,6 +547,7 @@ pub enum SetTitleError {
 /// Sends operations to one session. Cloneable; the session closes when the last one drops.
 #[derive(Debug, Clone)]
 pub struct EngineHandle {
+    compaction: Arc<tokio::sync::RwLock<()>>,
     session: Arc<str>,
     ops: mpsc::UnboundedSender<Op>,
     log: Arc<EventLog>,
@@ -602,6 +604,7 @@ impl EngineHandle {
         answers: Vec<(String, Value, bool)>,
     ) -> Result<Result<(), Vec<String>>, EngineStopped> {
         let (reply, result) = oneshot::channel();
+        let _ready = self.compaction.read().await;
         self.send(Op::ToolResults { answers, reply })?;
         result.await.map_err(|_| EngineStopped)
     }
@@ -669,9 +672,11 @@ pub fn start(cfg: EngineConfig) -> (EngineHandle, Events) {
         log: log.clone(),
     });
     let events = Events::new(log.clone(), last);
-    tokio::spawn(run(cfg, ops_rx, out, unsaved));
+    let compaction = Arc::default();
+    tokio::spawn(run(cfg, ops_rx, out, unsaved, Arc::clone(&compaction)));
     (
         EngineHandle {
+            compaction,
             session,
             ops: ops_tx,
             log,
@@ -685,11 +690,12 @@ async fn run(
     mut ops: mpsc::UnboundedReceiver<Op>,
     out: Arc<Emitter>,
     unsaved: Option<String>,
+    compaction: Arc<tokio::sync::RwLock<()>>,
 ) {
     let startup = cfg.process_start.map(|t| t.elapsed());
     let exec = cfg.exec.clone();
     let idle_timeout = cfg.sandbox_idle_timeout;
-    let mut s = Session::new(cfg, out.clone());
+    let mut s = Session::new(cfg, out.clone(), compaction);
     let pending = s.caller_calls();
     out.emit(EventKind::Ready { startup });
     if let Some(e) = unsaved {
