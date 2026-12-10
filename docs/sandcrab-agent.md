@@ -942,6 +942,12 @@ interactive use.
   again 100 ms later. SIGTERM or SIGINT closes every live session (and its sandbox) before
   the process exits.
 
+The server is single-user. A client that passes its checks (on the Unix socket: the same
+user as the server, plus the bearer token when one is set; on the loopback TCP listener,
+which always needs a token: the bearer token) can list, read, resume, cancel and delete
+every stored session in the server's sessions directory. With the default directory, that
+includes sessions created by the CLI.
+
 **Host mounts.** `--allowed-roots` (`SANDCRAB_AGENT_ALLOWED_ROOTS`, `:`-separated) lists the
 directories that requests may mount from. Each must be an existing absolute directory. With
 none, no request may mount anything, and a request that asks gets `400`. A mount (`sandcrab.mounts`:
