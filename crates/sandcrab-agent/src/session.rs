@@ -252,6 +252,7 @@ pub const RESUME_NOTE: &str = "[This session was resumed in a new sandbox. Proce
 /// Everything a session needs besides the backend and the model.
 #[derive(Debug, Clone, Default)]
 pub struct SessionOptions {
+    pub host_owned: crate::host_mode::HostOwned,
     pub workspace: Option<String>,
     /// Empty: [`DEFAULT_TEMPLATE`], or the stored session's on a resume.
     pub template: String,
@@ -300,6 +301,7 @@ impl SessionOptions {
             bail!("--override-mounts only applies to --resume / --continue");
         }
         Ok(Self {
+            host_owned: cli.startup_owned(None)?,
             workspace: cli.workspace.clone(),
             template: cli.template.clone().unwrap_or_default(),
             mounts: cli.mounts.clone(),
@@ -1536,17 +1538,23 @@ async fn drive(
 
     let one_shot = opts.prompt.is_some();
     let defs = sandcrab_sdk::tool_definitions();
+    let (catalog, direct) =
+        crate::catalog::ToolCatalog::build(anthropic_tools(&defs), &Default::default());
     let system = system_prompt(&PromptContext {
         template: opts.template.clone(),
         cwd: cwd.clone(),
         mounts: front.infos.clone(),
         network: front.network.clone(),
         ports: ports.clone(),
-        tools: defs.iter().map(|d| d.name.to_owned()).collect(),
+        mcp_servers: Vec::new(),
+        tools: direct
+            .iter()
+            .filter_map(|d| d["name"].as_str().map(str::to_owned))
+            .collect(),
         one_shot,
         keep_alive_secs: opts.keep_alive_secs,
         cache_dir,
-        host_sandbox: false,
+        host_owned: opts.host_owned,
     });
     // The session store: the journal of the session being resumed, or a new one (its file
     // appears with the first finished turn).
@@ -1563,26 +1571,29 @@ async fn drive(
                     front.ui.line(&format!("warning: {e}"));
                 }
             }
-            (loaded.header.id.clone(), writer, Some(loaded))
+            (loaded.header.id.clone(), Some(writer), Some(loaded))
         }
+        None if opts.host_owned.sessions => (store::new_session_id(), None, None),
         None => {
             let id = store::new_session_id();
             let provider = llm.provider();
             let header = SessionHeader::new(&id, llm.model(), &system, spec)
                 .with_provider(&provider.name, &provider.base_url);
             let writer = SessionWriter::create(&store::journal_path(&sessions, &id), header);
-            (id, writer, None)
+            (id, Some(writer), None)
         }
     };
     front.session.clone_from(&session);
-    front.journal = Some(writer.path().to_path_buf());
+    front.journal = writer.as_ref().map(|w| w.path().to_path_buf());
 
-    let mut cfg = EngineConfig::new(llm, exec, system, anthropic_tools(&defs));
+    let mut cfg = EngineConfig::new(llm, exec, system, direct);
+    cfg.deferred = Some(Arc::new(catalog));
     cfg.session_id = session;
     cfg.max_turns = opts.max_turns.max(1);
     cfg.context = opts.limits.context.clone();
     cfg.budget = opts.limits.budget.clone();
-    cfg.store = Some(writer);
+    cfg.store = writer;
+    cfg.context.compaction_disabled = opts.host_owned.compaction;
     cfg.preamble = preamble;
     cfg.process_start = opts.process_start;
     if let Some(loaded) = seed {
@@ -1874,6 +1885,16 @@ pub async fn ready_sandcrab(
     backend: crate::cli::BackendArg,
     source: crate::cli::BackendSource,
 ) -> anyhow::Result<Sandcrab> {
+    ready_sandcrab_with(cli, backend, source, None, None).await
+}
+
+pub(crate) async fn ready_sandcrab_with(
+    cli: &Cli,
+    backend: crate::cli::BackendArg,
+    source: crate::cli::BackendSource,
+    policy: Option<sandcrab_sdk::MountPolicy>,
+    stop_grace: Option<Duration>,
+) -> anyhow::Result<Sandcrab> {
     let name = backend.name();
     let not_ready = |why: String| {
         anyhow::anyhow!(
@@ -1887,7 +1908,8 @@ pub async fn ready_sandcrab(
     let mut cli = cli.clone();
     cli.backend = Some(backend);
     // The cause only: the context of `build_sandcrab` repeats what `not_ready` says.
-    let sc = build_sandcrab(&cli).map_err(|e| not_ready(e.root_cause().to_string()))?;
+    let sc = build_sandcrab_with(&cli, policy, stop_grace)
+        .map_err(|e| not_ready(e.root_cause().to_string()))?;
     #[cfg(feature = "docker")]
     if let Some(d) = sc.docker_backend() {
         match tokio::time::timeout(DOCKER_PING_TIMEOUT, d.ping()).await {
@@ -1941,14 +1963,24 @@ pub fn config_command(
             store.update(|s| s.provider = Some(p.name().to_owned()))?;
             return Ok(format!("default provider: {}\n", p.name()));
         }
+        Some(ConfigAction::Set {
+            key: ConfigKey::HostOwned,
+            value,
+        }) => {
+            let names = crate::host_mode::HostOwned::parse_startup_names(value.split(','))?.names();
+            store.update(|s| s.host_owned = Some(names.iter().map(|n| n.to_string()).collect()))?;
+            return Ok(format!("host-owned: {}\n", names.join(",")));
+        }
         Some(ConfigAction::Unset { key }) => {
             store.update(|s| match key {
+                ConfigKey::HostOwned => s.host_owned = None,
                 ConfigKey::Backend => s.backend = None,
                 ConfigKey::Provider => s.provider = None,
             })?;
             return Ok(format!(
                 "default {} removed\n",
                 match key {
+                    ConfigKey::HostOwned => "host-owned",
                     ConfigKey::Backend => "backend",
                     ConfigKey::Provider => "provider",
                 }
@@ -1967,6 +1999,9 @@ pub fn config_command(
         "  provider  {}\n",
         s.provider.as_deref().unwrap_or(unset)
     ));
+    if let Some(names) = s.host_owned {
+        out.push_str(&format!("  host-owned  {}\n", names.join(",")));
+    }
     for (p, m) in &s.models {
         out.push_str(&format!("  model     {m} ({p})\n"));
     }
@@ -2017,7 +2052,7 @@ pub fn backend_line(kind: &str, caps: BackendCapabilities, disk_enforced: bool) 
 
 /// Does the backend enforce the template's `disk_mb`? (Docker reports it; the microVM
 /// backends size their disks from it.) Same rule as the `sandcrab` CLI.
-fn enforces_disk_limit(sc: &Sandcrab) -> bool {
+pub(crate) fn enforces_disk_limit(sc: &Sandcrab) -> bool {
     #[cfg(feature = "docker")]
     if let Some(d) = sc.docker_backend() {
         return d.enforces_disk_limit();
@@ -2045,11 +2080,15 @@ pub const EXIT_CLEANUP_BOUND: Duration = Duration::from_secs(8);
 
 /// `--context-report`: the fixed prefix of an `acp --host-sandbox` session in the current
 /// directory.
-fn context_report() -> anyhow::Result<String> {
+fn context_report(owned: crate::host_mode::HostOwned) -> anyhow::Result<String> {
     let cwd = std::env::current_dir().context("the current directory")?;
     let dirs = crate::acp::server::plan_dirs(&cwd.to_string_lossy(), &[], &[])
         .map_err(|e| anyhow::anyhow!("the current directory: {}", e.message))?;
-    let prefix = crate::acp::prefix::host_sandbox_prefix(&dirs, &[]);
+    let prefix = crate::acp::prefix::host_owned_prefix(
+        owned.union(crate::host_mode::HostOwned::HOST_SANDBOX),
+        &dirs,
+        &[],
+    );
     Ok(crate::acp::prefix::report(
         &prefix,
         &dirs.cwd.display().to_string(),
@@ -2057,14 +2096,17 @@ fn context_report() -> anyhow::Result<String> {
 }
 
 /// The `sandcrab-agent` command. `started` is when the process began (for the start-up marks).
-pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
+pub async fn main(mut cli: Cli, started: Instant) -> anyhow::Result<u8> {
     if cli.context_report {
         anyhow::ensure!(
             cli.command.is_none(),
             "--context-report takes no subcommand: it prints the report and exits"
         );
-        print!("{}", context_report()?);
+        print!("{}", context_report(cli.startup_owned(None)?)?);
         return Ok(0);
+    }
+    if let Some(Command::Serve(args)) = &cli.command {
+        return crate::serve::http::run(&cli, args).await;
     }
     if let Some(Command::Acp(args)) = &cli.command {
         let args = args.clone();
@@ -2122,7 +2164,10 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
             provider::Saved::default()
         }
     };
-    let backend_saved = store.load()?.backend;
+    let settings = store.load()?;
+    cli.host_owned = cli.host_owned.or(settings.host_owned);
+    cli.startup_owned(None)?;
+    let backend_saved = settings.backend;
     let settings_file = store.settings_path();
     let catalog: Arc<dyn login::Catalog> = Arc::new(login::HttpCatalog::new()?);
     let interactive = cli.prompt.is_none()

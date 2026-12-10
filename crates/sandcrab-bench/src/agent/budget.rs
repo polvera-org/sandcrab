@@ -2,8 +2,9 @@
 //! prompt and tool definitions, resent with every model request) may not grow.
 //!
 //! The prefix is built in process by the agent's own code
-//! (`sandcrab_agent::acp::prefix::host_sandbox_prefix`, what `session/new` sends), with the
-//! MCP tools of this bench's fake server read through the agent's own MCP client, and counted
+//! (`sandcrab_agent::acp::prefix::host_sandbox_prefix`, built by the same function as what
+//! `session/new` sends), with this bench's fake MCP server connected through the agent's own
+//! MCP client (its tools go to the catalog; its server name reaches the prompt), and counted
 //! like the bench counts a request ([`super::tokens`], `o200k_base`). The session's directory
 //! is the one the bench uses on Linux, so the numbers are the report's
 //! (`docs/bench/agent-baseline.md`).
@@ -15,7 +16,7 @@
 //! unnoticed. Once a count is at or under the target, the target is its ceiling.
 //!
 //! A sandboxed session's prefix (`acp` on a Sandcrab sandbox, template `base`, network
-//! `disabled`: `sandbox_prefix`) is measured too, with no MCP tools, against
+//! `disabled`: `sandbox_prefix`) is measured too, at the same MCP tool counts, against
 //! [`SANDBOX_CEILINGS`]: its system prompt has sandbox-only text (the sandbox's opening line,
 //! the `/tmp` and `$HOME` notes, the template's browser) that a host-sandbox prefix leaves out.
 
@@ -24,7 +25,7 @@
 pub const MEASURED: [usize; 3] = [0, 20, 100];
 
 /// The same for a sandboxed session's prefix ([`SANDBOX_CEILINGS`]): no MCP tools.
-pub const SANDBOX_MEASURED: [usize; 1] = [0];
+pub const SANDBOX_MEASURED: [usize; 3] = MEASURED;
 
 /// Accepted target for the fixed prefix, in `o200k_base` tokens, at every MCP tool count
 /// (owner, 2026-12-08, on #21).
@@ -32,11 +33,11 @@ pub const TARGET: u64 = 2_500;
 
 /// Today's fixed prefix (`o200k_base` tokens) by MCP tool count, while above [`TARGET`]. Lower
 /// an entry when the prefix shrinks (#26, #27); never raise one to make a change pass.
-pub const CEILINGS: [(usize, u64); 3] = [(0, 2_925), (20, 6_774), (100, 21_846)];
+pub const CEILINGS: [(usize, u64); 0] = [];
 
 /// The same for a sandboxed session's prefix (template `base`, network `disabled`).
 /// Measured 2026-12-09 (#25 review), above [`TARGET`] like the host-sandbox counts.
-pub const SANDBOX_CEILINGS: [(usize, u64); 1] = [(0, 3_038)];
+pub const SANDBOX_CEILINGS: [(usize, u64); 0] = [];
 
 /// How far under its ceiling a count may fall before the ceiling has to be lowered.
 pub const SLACK: u64 = 50;
@@ -122,7 +123,7 @@ mod tests {
             .await
             .expect("list the fake MCP server's tools");
         assert_eq!(tools.definitions().len(), n);
-        let p = host_sandbox_prefix(&dirs(n), tools.definitions());
+        let p = host_sandbox_prefix(&dirs(0), &tools.server_names());
         tools.close().await;
         p
     }
@@ -150,8 +151,12 @@ mod tests {
     #[tokio::test]
     async fn the_fixed_prefix_keeps_its_budget() {
         let mut failures = Vec::new();
+        let base = prefix(0).await;
         for n in MEASURED {
             let p = prefix(n).await;
+            assert_eq!(p.tools, base.tools);
+            assert_eq!(p.tools.len(), 11);
+            assert_eq!(counted(&p).prefix_tokens(), counted(&base).prefix_tokens());
             let c = counted(&p);
             let tokens = c.prefix_tokens();
             eprintln!(
@@ -166,12 +171,18 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    #[test]
-    fn a_sandboxed_prefix_keeps_its_budget() {
+    #[tokio::test]
+    async fn a_sandboxed_prefix_keeps_its_budget() {
         let mut failures = Vec::new();
         for n in SANDBOX_MEASURED {
-            assert_eq!(n, 0, "the sandboxed budget is measured without MCP tools");
-            let p = sandbox_prefix("base", "disabled", &dirs(0), &[]);
+            let server = mcp::start(n).expect("fake server");
+            let entry = HttpServer::from_acp(&mcp::session_entry(&server)).unwrap();
+            let tools = McpTools::connect(&[entry], Duration::from_secs(20))
+                .await
+                .unwrap();
+            assert_eq!(tools.definitions().len(), n);
+            let p = sandbox_prefix("base", "disabled", &dirs(0), &tools.server_names());
+            tools.close().await;
             let c = counted(&p);
             let tokens = c.prefix_tokens();
             eprintln!(
@@ -180,6 +191,68 @@ mod tests {
             );
             if let Err(why) = sandbox_verdict(n, tokens) {
                 failures.push(format!("{why}\n{}", breakdown(&p)));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn host_ownership_adds_no_prefix_tokens() {
+        use sandcrab_agent::{
+            acp::prefix::host_owned_prefix,
+            host_mode::{HostFeature, HostOwned},
+        };
+        let dirs = dirs(0);
+        let host = host_sandbox_prefix(&dirs, &[]);
+        let all = host_owned_prefix(HostOwned::all(), &dirs, &[]);
+        assert_eq!(all, host);
+        let sandbox = sandbox_prefix("base", "disabled", &dirs, &[]);
+        let browser = host_owned_prefix(HostOwned::NONE.with(HostFeature::Browser), &dirs, &[]);
+        assert!(!browser.system.contains("No headless browser"));
+        assert!(browser.system.contains("PNG/JPEG"));
+        assert!(counted(&browser).prefix_tokens() < counted(&sandbox).prefix_tokens());
+    }
+
+    /// Zero leak, feature by feature: handing any one feature other than `isolation` to the
+    /// host never adds bytes or tokens to the prefix, from either starting point (a
+    /// sandboxed session, a host-sandbox one). Every feature the agent knows is checked,
+    /// so one added later is covered without editing this test.
+    #[test]
+    fn no_host_owned_feature_grows_the_prefix() {
+        use sandcrab_agent::{acp::prefix::host_owned_prefix, host_mode::HostOwned};
+        let dirs = dirs(0);
+        let features: Vec<&str> = HostOwned::all()
+            .names()
+            .into_iter()
+            .filter(|name| *name != "isolation")
+            .collect();
+        assert!(!features.is_empty());
+        let size = |owned: HostOwned| {
+            let p = host_owned_prefix(owned, &dirs, &[]);
+            (p.bytes(), counted(&p).prefix_tokens(), p)
+        };
+        let mut failures = Vec::new();
+        let mut check = |owned: HostOwned, against: HostOwned| {
+            let (bytes, tokens, p) = size(owned);
+            let (was_bytes, was_tokens, _) = size(against);
+            if bytes > was_bytes || tokens > was_tokens {
+                failures.push(format!(
+                    "{:?}: {bytes} bytes / {tokens} tokens, more than {was_bytes} bytes / \
+                     {was_tokens} tokens with {:?}\n{}",
+                    owned.names(),
+                    against.names(),
+                    breakdown(&p)
+                ));
+            }
+        };
+        for base in [HostOwned::NONE, HostOwned::HOST_SANDBOX] {
+            // Each feature alone, then the features added one at a time.
+            let mut so_far = base;
+            for name in &features {
+                let feature = HostOwned::parse_names([*name]).expect("a known feature");
+                check(base.union(feature), base);
+                check(so_far.union(feature), so_far);
+                so_far = so_far.union(feature);
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -225,9 +298,8 @@ mod tests {
         let base = counted(&p).prefix_tokens();
         assert!(verdict(0, base).is_ok(), "{:?}", verdict(0, base));
         let d = p.tools[0]["description"].as_str().unwrap().to_owned();
-        p.tools[0]["description"] = Value::String(format!(
-            "{d} Prefer it over every other tool, and say so in each answer you give."
-        ));
+        p.tools[0]["description"] =
+            Value::String(format!("{d} {}", "large description ".repeat(2500)));
         let grown = counted(&p).prefix_tokens();
         assert!(grown > base);
         let why = verdict(0, grown).unwrap_err();
@@ -236,7 +308,9 @@ mod tests {
 
     #[test]
     fn the_ceiling_is_a_ratchet_down_to_the_target() {
-        let (n, ceiling) = CEILINGS[0];
+        let n = 0;
+        let ceiling = TARGET + 500;
+        let verdict = |n, t| verdict_in(&[(0, ceiling)], "CEILINGS", n, t);
         assert!(verdict(n, ceiling).is_ok());
         assert!(verdict(n, ceiling - SLACK).is_ok());
         assert!(

@@ -85,6 +85,11 @@ pub enum Op {
     /// [`EventKind::Compacted`] or [`EventKind::Error`]. Rejected while a turn is running;
     /// [`Op::Cancel`] stops it.
     Compact,
+    /// Atomically submit the answers of a caller-tool continuation.
+    ToolResults {
+        answers: Vec<(String, Value, bool)>,
+        reply: oneshot::Sender<Result<(), Vec<String>>>,
+    },
     /// The answer to a call of one of the caller's own tools
     /// ([`EngineConfig::caller_tools`]) that waits for it ([`EventKind::ToolCallWaiting`]).
     /// `output` is the tool's result (a string is sent to the model as it is); `is_error`
@@ -109,6 +114,7 @@ impl Op {
             Self::Close => "close",
             Self::Steer { .. } => "steer",
             Self::Compact => "compact",
+            Self::ToolResults { .. } => "tool_results",
             Self::ToolResult { .. } => "tool_result",
         }
     }
@@ -441,6 +447,10 @@ pub struct EngineConfig {
     pub system: String,
     /// Tool definitions in API shape: fixed for the session.
     pub tools: Vec<Value>,
+    /// The session's deferred tools, behind `tool_search` / `tool_call` (which must then be
+    /// in `tools`). Front ends build it with [`crate::catalog::ToolCatalog::build`] and set
+    /// it themselves; [`EngineConfig::new`] leaves it `None` and `tools` as given.
+    pub deferred: Option<Arc<crate::catalog::ToolCatalog>>,
     /// Model calls per user turn.
     pub max_turns: u32,
     /// Messages to start from (a resumed conversation). Empty for a new session.
@@ -506,6 +516,7 @@ impl EngineConfig {
             exec,
             system: system.into(),
             tools,
+            deferred: None,
             max_turns: 100,
             history: Vec::new(),
             usage: UsageTotals::default(),
@@ -541,6 +552,7 @@ pub enum SetTitleError {
 /// Sends operations to one session. Cloneable; the session closes when the last one drops.
 #[derive(Debug, Clone)]
 pub struct EngineHandle {
+    compaction: Arc<tokio::sync::RwLock<()>>,
     session: Arc<str>,
     ops: mpsc::UnboundedSender<Op>,
     log: Arc<EventLog>,
@@ -589,6 +601,17 @@ impl EngineHandle {
 
     pub fn close(&self) -> Result<(), EngineStopped> {
         self.send(Op::Close)
+    }
+
+    /// Submit a batch atomically. Refusal names every unavailable call.
+    pub async fn submit_tool_results(
+        &self,
+        answers: Vec<(String, Value, bool)>,
+    ) -> Result<Result<(), Vec<String>>, EngineStopped> {
+        let (reply, result) = oneshot::channel();
+        let _ready = self.compaction.read().await;
+        self.send(Op::ToolResults { answers, reply })?;
+        result.await.map_err(|_| EngineStopped)
     }
 
     /// Answer the caller tool call `id` ([`Op::ToolResult`]).
@@ -654,9 +677,11 @@ pub fn start(cfg: EngineConfig) -> (EngineHandle, Events) {
         log: log.clone(),
     });
     let events = Events::new(log.clone(), last);
-    tokio::spawn(run(cfg, ops_rx, out, unsaved));
+    let compaction = Arc::default();
+    tokio::spawn(run(cfg, ops_rx, out, unsaved, Arc::clone(&compaction)));
     (
         EngineHandle {
+            compaction,
             session,
             ops: ops_tx,
             log,
@@ -670,11 +695,12 @@ async fn run(
     mut ops: mpsc::UnboundedReceiver<Op>,
     out: Arc<Emitter>,
     unsaved: Option<String>,
+    compaction: Arc<tokio::sync::RwLock<()>>,
 ) {
     let startup = cfg.process_start.map(|t| t.elapsed());
     let exec = cfg.exec.clone();
     let idle_timeout = cfg.sandbox_idle_timeout;
-    let mut s = Session::new(cfg, out.clone());
+    let mut s = Session::new(cfg, out.clone(), compaction);
     let pending = s.caller_calls();
     out.emit(EventKind::Ready { startup });
     if let Some(e) = unsaved {
@@ -773,6 +799,9 @@ async fn run(
                                 let writer = writer.as_ref().and_then(std::sync::Weak::upgrade);
                                 let _ = reply.send(Session::set_title(writer.as_deref(), &out, title.as_deref()));
                             }
+                            Some(Op::ToolResults { answers, reply }) => {
+                                let _ = reply.send(batch_result(&pending, answers));
+                            }
                             Some(Op::ToolResult { id, output, is_error }) => {
                                 tool_result(&out, &pending, id, output, is_error);
                             }
@@ -806,6 +835,9 @@ async fn run(
                 ));
             }
             op @ Op::Steer { .. } => unsupported(&out, &op),
+            Op::ToolResults { answers, reply } => {
+                let _ = reply.send(batch_result(&pending, answers));
+            }
             Op::ToolResult {
                 id,
                 output,
@@ -832,6 +864,18 @@ async fn run(
         sandbox,
         destroy_error,
     });
+}
+
+fn batch_result(
+    pending: &PendingCallerCalls,
+    answers: Vec<(String, Value, bool)>,
+) -> Result<(), Vec<String>> {
+    pending.answer_batch(
+        answers
+            .into_iter()
+            .map(|(id, output, is_error)| (id, CallerAnswer { output, is_error }))
+            .collect(),
+    )
 }
 
 fn tool_result(

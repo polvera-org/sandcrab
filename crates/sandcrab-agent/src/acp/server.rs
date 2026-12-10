@@ -22,7 +22,7 @@ use super::conn::Conn;
 use super::llm::SwitchLlm;
 use super::map::{self, Mapper, McpNames, Mode};
 use super::permission::{Gate, ModeCell, PermissionExecutor};
-use super::prefix::{Prefix, prompt_context, session_prefix};
+use super::prefix::{Prefix, prompt_context, session_setup};
 use super::rpc::{self, Incoming, RpcError};
 use crate::cost::UsageTotals;
 use crate::engine::{self, EngineConfig, EngineHandle, EventKind, Events, ToolExecutor};
@@ -189,6 +189,9 @@ pub trait Host: Send + Sync + 'static {
 /// Settings of the agent that do not depend on the host.
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
+    pub startup: crate::host_mode::HostOwned,
+    pub sessions_dir_explicit: bool,
+    pub compact_at_explicit: bool,
     /// The mode a session starts in.
     pub default_mode: Mode,
     /// How long the client has to answer a permission request.
@@ -214,6 +217,9 @@ impl Default for ServerOptions {
             default_mode: Mode::Ask,
             permission_timeout: Duration::from_secs(600),
             max_turns: 100,
+            startup: crate::host_mode::HostOwned::NONE,
+            sessions_dir_explicit: false,
+            compact_at_explicit: false,
             limits: engine::Limits::default(),
             mcp_connect_timeout: mcp::CONNECT_TIMEOUT,
             mcp_call_timeout: mcp::CALL_TIMEOUT,
@@ -454,6 +460,7 @@ struct Sessions {
 
 /// What the read loop and the tasks that open and close sessions share.
 struct Shared {
+    effective: std::sync::OnceLock<crate::host_mode::HostOwned>,
     conn: Conn,
     host: Arc<dyn Host>,
     opts: ServerOptions,
@@ -522,7 +529,8 @@ impl Shared {
         // File system work, off the runtime: the directories, the stored session (a journal
         // can hold megabytes of images) and the project's instruction files.
         // The stored session first: a wrong id must not cost a sandbox.
-        let sessions_dir = self.host.sessions_dir();
+        let owned = *self.effective.get().expect("initialized");
+        let sessions_dir = self.host.sessions_dir().filter(|_| !owned.sessions);
         let (cwd, dir) = (cwd.to_owned(), sessions_dir.clone());
         let files = tokio::task::spawn_blocking(move || {
             let dirs = plan_dirs(&cwd, &additional, &read_only)?;
@@ -593,20 +601,17 @@ impl Shared {
                 return Err(e);
             }
         };
-        let mcp_names = McpNames::new(mcp.origins());
-
+        let origins = mcp.origins();
         let cwd = dirs.cwd.display().to_string();
-        let Prefix { system, tools } = session_prefix(
-            prompt_context(
-                &opened.template,
-                &opened.network,
-                opened.host_sandbox,
-                &dirs,
-            ),
+        let (Prefix { system, tools }, catalog) = session_setup(
+            prompt_context(&opened.template, &opened.network, owned, &dirs),
             &opened.tools,
             mcp.definitions(),
+            &origins,
+            mcp.server_names(),
             appended.as_deref(),
         );
+        let mcp_names = McpNames::new(origins);
         let spec = SessionSpec {
             dir: dirs.cwd.clone(),
             template: opened.template.clone(),
@@ -649,9 +654,11 @@ impl Shared {
         let exec = Arc::new(PermissionExecutor::new(routed, gate.clone()));
 
         let mut cfg = EngineConfig::new(llm.clone(), exec, system.clone(), tools);
+        cfg.deferred = Some(Arc::new(catalog));
         cfg.session_id.clone_from(&id);
         cfg.max_turns = self.opts.max_turns.max(1);
         cfg.context = self.opts.limits.context.clone();
+        cfg.context.compaction_disabled = owned.compaction;
         cfg.budget = self.opts.limits.budget.clone();
         cfg.preamble = found.render();
         cfg.process_start = self.opts.process_start;
@@ -872,8 +879,59 @@ impl Server {
                 "`protocolVersion` must be an integer",
             ));
         }
+        if self.initialized {
+            return Err(RpcError::invalid_request("already initialized"));
+        }
+        let startup = self.shared.opts.startup;
+        let mut wire = crate::host_mode::HostOwned::NONE;
+        // Absent or `null`: the client owns nothing (wire rule 1 of host mode).
+        if let Some(value) = params
+            .pointer("/clientCapabilities/_meta/sandcrab/hostOwned")
+            .filter(|v| !v.is_null())
+        {
+            let names = value
+                .as_array()
+                .ok_or_else(|| RpcError::invalid_params("hostOwned must be an array"))?
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .filter(|s| s.trim() != "none")
+                        .ok_or_else(|| RpcError::invalid_params("hostOwned requires feature names"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            wire = crate::host_mode::HostOwned::parse_names(names)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+        }
+        let conflict = if wire.isolation && !startup.isolation {
+            Some((
+                "host_mode_violation",
+                "isolation requires acp --host-sandbox",
+            ))
+        } else if wire.sessions && self.shared.opts.sessions_dir_explicit {
+            Some((
+                "host_mode_conflict",
+                "sessions conflicts with --sessions-dir",
+            ))
+        } else if wire.compaction && self.shared.opts.compact_at_explicit {
+            Some((
+                "host_mode_conflict",
+                "compaction conflicts with --compact-at",
+            ))
+        } else {
+            None
+        };
+        if let Some((kind, message)) = conflict {
+            let mut err = RpcError::invalid_params(message);
+            err.data = Some(json!({"kind":kind}));
+            return Err(err);
+        }
+        let effective = startup.union(wire);
+        self.shared
+            .effective
+            .set(effective)
+            .expect("first initialize");
         self.initialized = true;
-        let stored = self.shared.host.sessions_dir().is_some();
+        let stored = !effective.sessions && self.shared.host.sessions_dir().is_some();
         let mut session_caps = json!({
             "close": {},
             "additionalDirectories": {},
@@ -886,6 +944,7 @@ impl Server {
         Ok(json!({
             "protocolVersion": PROTOCOL_VERSION,
             "agentCapabilities": {
+                "_meta":{"sandcrab":{"hostOwned":effective.names()}},
                 "loadSession": stored,
                 "promptCapabilities": {"image": false, "audio": false, "embeddedContext": true},
                 "mcpCapabilities": {"http": true, "sse": false},
@@ -1190,6 +1249,7 @@ where
     let (opened_tx, mut opened_rx) = mpsc::unbounded_channel();
     let mut server = Server {
         shared: Arc::new(Shared {
+            effective: Default::default(),
             conn: conn.clone(),
             host,
             opts,

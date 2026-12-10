@@ -22,6 +22,7 @@ pub struct PromptContext {
     /// `(guest port, host address)`.
     pub ports: Vec<(u16, String)>,
     pub tools: Vec<String>,
+    pub mcp_servers: Vec<String>,
     /// One-shot (`-p`) session: the sandbox is destroyed when the task ends.
     pub one_shot: bool,
     /// `--keep-alive` seconds the sandbox is held after a one-shot task (0 = none).
@@ -33,13 +34,13 @@ pub struct PromptContext {
     /// environment the caller isolates, not in a Sandcrab sandbox. `template` and the
     /// sandbox's promises (ephemeral `$HOME`, `noexec` `/tmp`, the template's browser) do
     /// not apply.
-    pub host_sandbox: bool,
+    pub host_owned: crate::host_mode::HostOwned,
 }
 
 #[must_use]
 pub fn system_prompt(ctx: &PromptContext) -> String {
     let mut s = String::new();
-    if ctx.host_sandbox {
+    if ctx.host_owned.isolation {
         s.push_str(
             "You are sandcrab-agent, a coding agent. You act only through the tools listed below. \
              They run directly in the environment of the program that started you, which \
@@ -66,7 +67,7 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
             "- No workspace is mounted: everything you write is discarded when the session ends.\n",
         );
     } else {
-        s.push_str(if ctx.host_sandbox {
+        s.push_str(if ctx.host_owned.isolation {
             "- Directories of this session:\n"
         } else {
             "- Mounts:\n"
@@ -76,7 +77,7 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
                 s,
                 "  - {}  {}  ({})",
                 m.guest_path,
-                match (m.read_only, ctx.host_sandbox) {
+                match (m.read_only, ctx.host_owned.isolation) {
                     (true, _) => "READ-ONLY: never write here; copy what you need elsewhere",
                     (false, false) => "read-write, persists after this session",
                     (false, true) => "read-write",
@@ -84,7 +85,7 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
                 m.description
             );
         }
-        if !ctx.host_sandbox {
+        if !ctx.host_owned.isolation {
             s.push_str("- Everything outside the read-write mounts is ephemeral.\n");
         }
     }
@@ -126,7 +127,7 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
             );
         }
     }
-    if ctx.host_sandbox {
+    if ctx.host_owned.isolation {
         s.push_str(
             "- What is installed (compilers, package managers, browsers) is whatever this \
              environment provides: check before you rely on a tool.\n",
@@ -147,7 +148,7 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
              it out of git (.gitignore) and out of build output."
         );
     }
-    if ctx.host_sandbox {
+    if ctx.host_owned.isolation || ctx.host_owned.browser {
         // No template, so nothing to say about one.
     } else if ctx.template == "render" {
         s.push_str(
@@ -165,7 +166,8 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
     }
     let _ = writeln!(
         s,
-        "- file_read or download of a PNG/JPEG/GIF/WebP image shows you the image itself (up \
+        "- file_read (or tool_call name=download) of a PNG/JPEG/GIF/WebP image shows you the \
+         image itself (up \
          to ~3.75 MB and {} px per side), so you can inspect screenshots and assets. Take \
          viewport-sized screenshots, not full-page ones. Other binary files, and images that \
          are too large or truncated, come back as a summary (size, sha256, type), never as \
@@ -174,6 +176,14 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
         crate::media::MAX_IMAGE_SIDE
     );
     let _ = writeln!(s, "\n# Tools\n{}", ctx.tools.join(", "));
+    s.push_str("\n# On-demand tools\nSearch processes, transfer, or host tools with tool_search, then run a match with tool_call.\n");
+    let mut servers = ctx.mcp_servers.join(", ");
+    servers.truncate(crate::engine::context::floor_boundary(&servers, 512));
+    let _ = writeln!(
+        s,
+        "Host MCP servers: {}. Their tools run on the host and cannot see sandbox files.",
+        if servers.is_empty() { "none" } else { &servers }
+    );
     s.push_str(
         "\n# How to work\n\
          - Look before you change things: list_dir, glob, grep and file_read are cheap.\n\
@@ -181,9 +191,10 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
          context to be unique). Use file_write only for new files or full rewrites.\n\
          - Use bash for builds, tests, package managers and git. It has a timeout: never use it \
          for servers or watchers.\n\
-         - Long-running processes (dev servers, watchers): start them with process_start, then \
-         check their output with process_poll; stop them with process_kill. Leave a requested \
-         dev server running when you finish.\n\
+         - Long-running processes (dev servers, watchers): find the process tools with \
+         tool_search (category `processes`), start one with tool_call name=process_start, check \
+         its output with tool_call name=process_poll, stop it with tool_call \
+         name=process_kill. Leave a requested dev server running when you finish.\n\
          - Independent tool calls can be issued together in one turn; they run in parallel.\n\
          - Verify your work: build, run tests, poll the server, read back what you wrote. Fix \
          failures before you finish.\n\
@@ -217,11 +228,12 @@ mod tests {
             ],
             network: "unrestricted".into(),
             ports: vec![(5173, "127.0.0.1:40001".into())],
+            mcp_servers: Vec::new(),
             tools: vec!["bash".into(), "file_edit".into(), "process_start".into()],
             one_shot: true,
             keep_alive_secs: 0,
             cache_dir: Some("/workspace/.cache".into()),
-            host_sandbox: false,
+            host_owned: crate::host_mode::HostOwned::NONE,
         });
         for needle in [
             "ts-dev",
@@ -265,6 +277,43 @@ mod tests {
     }
 
     #[test]
+    fn deferred_tools_are_named_only_through_tool_call() {
+        for host_owned in [
+            crate::host_mode::HostOwned::NONE,
+            crate::host_mode::HostOwned::HOST_SANDBOX,
+        ] {
+            let p = system_prompt(&PromptContext {
+                template: "render".into(),
+                tools: crate::catalog::CORE_TOOLS
+                    .iter()
+                    .map(|t| (*t).to_owned())
+                    .chain(["tool_search".into(), "tool_call".into()])
+                    .collect(),
+                host_owned,
+                ..PromptContext::default()
+            });
+            for name in [
+                "process_start",
+                "process_poll",
+                "process_stdin",
+                "process_kill",
+                "process_list",
+                "upload",
+                "download",
+            ] {
+                for (at, _) in p.match_indices(name) {
+                    assert!(
+                        p[..at].ends_with("tool_call name="),
+                        "{name} named without tool_call:\n{p}"
+                    );
+                }
+            }
+            assert!(p.contains("tool_call name=process_start"), "{p}");
+            assert!(p.contains("tool_call name=download"), "{p}");
+        }
+    }
+
+    #[test]
     fn host_sandbox_describes_the_callers_environment() {
         let ctx = PromptContext {
             template: "host".into(),
@@ -282,8 +331,9 @@ mod tests {
                 },
             ],
             network: "whatever the caller's environment allows".into(),
+            mcp_servers: Vec::new(),
             tools: vec!["bash".into(), "file_edit".into()],
-            host_sandbox: true,
+            host_owned: crate::host_mode::HostOwned::HOST_SANDBOX,
             ..PromptContext::default()
         };
         let p = system_prompt(&ctx);

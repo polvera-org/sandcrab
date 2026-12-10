@@ -23,10 +23,12 @@
 //! - [`mcp`]: the client for the MCP servers a session brings (streamable HTTP).
 
 pub mod acp;
+pub mod catalog;
 pub mod cli;
 pub mod cost;
 pub mod engine;
 pub mod entry;
+pub mod host_mode;
 pub mod instructions;
 pub mod interrupt;
 pub mod llm;

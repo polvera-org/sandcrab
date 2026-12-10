@@ -118,7 +118,7 @@ The command line keeps two files under the state root (`$SANDCRAB_HOME`, else `~
 
 | File | Holds | Written by |
 | --- | --- | --- |
-| `agent/settings.json` | default backend, default provider, default model of each provider | `sandcrab-agent config set`, `/login` (the provider), `/model` |
+| `agent/settings.json` | default backend, default provider, default model of each provider, default host-owned features (`host_owned`) | `sandcrab-agent config set`, `/login` (the provider), `/model` |
 | `agent/credentials.json` | saved API keys, by provider | `/login`, `/logout` |
 
 Both are written whole (a temporary file, then a rename) with mode 0600 in a 0700
@@ -144,8 +144,12 @@ REPL commands:
   A running session keeps the key it holds until it ends.
 
 `sandcrab-agent config` prints the saved defaults and the providers with a saved key;
-`sandcrab-agent config set backend|provider <value>` and `sandcrab-agent config unset backend|provider`
-change them. Models are saved by `/model`, keys by `/login`.
+`sandcrab-agent config set backend|provider|host-owned <value>` and
+`sandcrab-agent config unset backend|provider|host-owned` change them (`host-owned` takes
+comma-separated names: [Host-owned features](#host-owned-features)). Models are saved by
+`/model`, keys by `/login`. A saved `host_owned` that is not valid (`isolation`, an unknown
+name) stops every start and `sandcrab-agent config` with an error naming the file;
+`config unset host-owned` and `config set host-owned` still work, and repair it.
 
 Only pasted keys. None of these providers offers a sign-in that a third-party client may use
 here, and reusing the Codex CLI's stored ChatGPT sign-in is not allowed by OpenAI's terms
@@ -520,7 +524,8 @@ sandcrab-agent -w landing --port 5173 --network unrestricted --backend docker \
 | `--max-turn-cost <usd>` | no cap | US dollars one user turn may cost, where the cost is known. Also `SANDCRAB_AGENT_MAX_TURN_COST` |
 | `--loop-limit <n>` | `8` | Stop a turn when the same tool calls returned the same results this many rounds in a row; `0`: never. Also `SANDCRAB_AGENT_LOOP_LIMIT` |
 | `--context-window <tokens>` | per model family, else `128000` | The model's context window. Also `SANDCRAB_AGENT_CONTEXT_WINDOW` |
-| `--compact-at <percent>` | `40` | Compact when the conversation takes this share of the window after the reserve; `0`: never automatically. Also `SANDCRAB_AGENT_COMPACT_AT` |
+| `--compact-at <percent>` | `40` | Compact when the conversation takes this share of the window after the reserve; `0`: never automatically. Also `SANDCRAB_AGENT_COMPACT_AT`. A value above `0` given here conflicts with host-owned `compaction` |
+| `--host-owned <names>` | the saved default, else none | Features the embedding host provides, comma-separated (`browser,sessions`; `none` alone: none). `isolation` is refused. Also `SANDCRAB_AGENT_HOST_OWNED`. See [Host-owned features](#host-owned-features) |
 | `--context-reserve <tokens>` | `20000` | Part of the window kept free for the answer. Also `SANDCRAB_AGENT_CONTEXT_RESERVE` |
 | `--max-result-bytes <n>` | `98304` | The most bytes one tool result may put into the conversation. Also `SANDCRAB_AGENT_MAX_RESULT_BYTES` |
 | `--no-fallback` | off | Do not send the server-side refusal fallback (`anthropic` only) |
@@ -644,6 +649,10 @@ on the first run.
 
 Every session is saved to a journal, `<state root>/agent/sessions/<session id>.jsonl`
 (directory `0700`, files `0600`). The banner and the last line of a run print the id.
+
+When the host owns sessions (`--host-owned sessions`: [Host-owned
+features](#host-owned-features)), no journal is written, and `--resume` and `--continue`
+are refused at start.
 
 ```sh
 sandcrab-agent sessions                                  # id, title, last activity, turns, template, directory, mounts
@@ -849,6 +858,16 @@ exit 1; ACP: error `-32603` with `data.kind: "context_limit"`). Nothing is rolle
 what the turn did stays in the conversation and in the journal, and the session can be
 used (`/compact`, `/reset`, a smaller request).
 
+**When the host owns compaction** (`--host-owned compaction`, or `compaction` in ACP's
+`hostOwned`: [Host-owned features](#host-owned-features)), the agent never compacts: there is
+no automatic compaction, `/compact` is refused with `compaction is owned by the host`, and
+a "context too long" answer, or an answer the provider cut where the window ended
+(`model_context_window_exceeded`), ends the turn at once with the outcome above (CLI: an
+error line saying compaction is owned by the host, exit 1; ACP: `data.kind:
+"context_limit"`). Tool calls in a cut answer are not run and are answered as such, so the
+next prompt can be sent. Nothing is removed. Result caps and the meter stay as they are. An
+explicit `--compact-at` above `0` cannot be combined with it.
+
 ## Limits of one prompt
 
 | Limit | Default | When it is reached |
@@ -906,6 +925,107 @@ project instructions: /work/kit/CLAUDE.md (truncated: first 32.0 KiB of 51.4 KiB
   stored message, and the files as they are now are used only for a conversation that
   starts in that run (after `/reset`).
 - Workspaces mounted by name (`-w`, `--mount`) are not searched.
+
+## Serve mode
+
+`sandcrab-agent serve` is the same agent behind a local HTTP server that speaks the OpenAI
+Responses API. It is the third front end, next to the command line and `sandcrab-agent acp`.
+One process serves any number of sessions. Each session has its own engine and a lazy
+sandbox, started by the first tool call that needs one.
+
+```sh
+sandcrab-agent serve                                     # Unix socket at <state root>/agent/serve.sock
+sandcrab-agent serve --allowed-roots ~/src:/data         # requests may mount host directories below these
+sandcrab-agent serve --listen 127.0.0.1:8080 --bearer-token-file ~/.config/sandcrab/token
+```
+
+**Backend.** `serve` picks its backend once at start, with the same rule as the command line:
+`--backend` or `SANDCRAB_BACKEND`, then the saved default, then the platform default
+(libkrun on Apple Silicon macOS, Docker elsewhere). It prints the choice and its
+capabilities at start and stops when the backend is not ready. It never falls back, and a
+request cannot choose a backend. The provider and model are settled at start too (flags,
+then variables, then saved settings). `--provider codex` is refused because it needs
+interactive use.
+
+**Listeners.**
+
+- By default, a Unix socket at `<state root>/agent/serve.sock` (`--socket`,
+  `SANDCRAB_AGENT_SERVE_SOCKET`). Its directory is created with mode `0700` and the socket
+  has mode `0600`. Only peers with the daemon's own uid are served. A stale socket of a
+  dead daemon is replaced; a live one makes `serve` stop.
+- `--listen ADDR` (`SANDCRAB_AGENT_SERVE_LISTEN`) uses TCP instead. The address must be
+  loopback, and a bearer token is required: `--bearer-token` (`SANDCRAB_AGENT_SERVE_TOKEN`)
+  or `--bearer-token-file`. Every request must then carry `Authorization: Bearer <token>`
+  or gets `401`. On the Unix socket a token is optional, and checked when one is set.
+- A failed accept (for example out of file descriptors) is logged, and the listener tries
+  again 100 ms later. SIGTERM or SIGINT closes every live session (and its sandbox) before
+  the process exits.
+
+The server is single-user. A client that passes its checks (on the Unix socket: the same
+user as the server, plus the bearer token when one is set; on the loopback TCP listener,
+which always needs a token: the bearer token) can list, read, resume, cancel and delete
+every stored session in the server's sessions directory. With the default directory, that
+includes sessions created by the CLI.
+
+**Host mounts.** `--allowed-roots` (`SANDCRAB_AGENT_ALLOWED_ROOTS`, `:`-separated) lists the
+directories that requests may mount from. Each must be an existing absolute directory. With
+none, no request may mount anything, and a request that asks gets `400`. A mount (`sandcrab.mounts`:
+`host`, `guest`, `read_only`) must lie below an allowed root, outside the state root and the
+sessions directory. Its guest path must be normalized and must not cover a system directory
+of the guest (`/usr`, `/etc`, `/run`, `/var/run`, `/var/lock`, ...).
+
+**Timeouts.**
+
+| Flag | Variable | Default | Meaning |
+| :--- | :--- | :--- | :--- |
+| `--sandbox-idle-timeout` | `SANDCRAB_AGENT_SANDBOX_IDLE_TIMEOUT_SECS` | `300` | Stop a session's sandbox after this many seconds without a turn. The next tool call starts a new one. `0`: never. |
+| `--session-idle-timeout` | `SANDCRAB_AGENT_SESSION_IDLE_TIMEOUT_SECS` | `300` | Close a live session (engine, sandbox, journal lock) after this many seconds without a turn. Its next request resumes it from its journal. `0`: never. |
+| `--caller-tool-timeout` | `SANDCRAB_AGENT_CALLER_TOOL_TIMEOUT_SECS` | `300` | How long a call of one of the caller's own tools waits for its output. Past that, the model is told it timed out and the turn goes on. |
+
+`--sessions-dir` (`SANDCRAB_AGENT_SESSIONS_DIR`) moves the session store. It must be private
+to the daemon's user.
+
+### Routes
+
+| Route | What it does |
+| :--- | :--- |
+| `POST /v1/responses` | Run a turn. `stream: true` answers with server-sent events, and `background: true` answers at once with a `queued` response. |
+| `GET /v1/responses/{id}` | The response as it stands. With `?stream=true[&starting_after=N]`, its events after `N`, then live ones until it ends. A finished response is replayed from the session's stored events, after a restart too. |
+| `POST /v1/responses/{id}/cancel` | Cancel a running response. Cancelling it again answers the same. A response that already finished gets `400`. |
+| `GET /v1/models` | `sandcrab-agent` (an alias of the configured model), the configured model, and the known Anthropic models when the provider speaks the Anthropic API. |
+| `GET /v1/sessions`, `GET /v1/sessions/{id}` | Stored sessions, with `active` (live in this daemon) and `last_response_id`. |
+| `PATCH /v1/sessions/{id}` | `{"title": string or null}`. It works on a live session, mid-turn too. |
+| `DELETE /v1/sessions/{id}` | Close the session (and destroy its sandbox) if live, then delete it from the store. |
+
+Every response carries `X-Sandcrab-Session-Id`, and the request's `metadata` is left as it
+is.
+
+### Sessions
+
+A request continues a session by `previous_response_id`, by `sandcrab.session_id`, or by
+outputs for calls of the caller's own tools (`function_call_output`) that a live session
+waits for. Anything else starts a new session. A session that is not live (after a restart,
+or closed while idle) is resumed from its journal. A continued session keeps the sandbox it
+was made with: a request that leaves out `sandcrab.template`, `sandcrab.cwd` or
+`sandcrab.mounts` gets the session's, and one that sends a different value gets `409`. It
+keeps its model, too.
+
+A request that ends in tool outputs, with no call waiting for them and no
+`previous_response_id` or `session_id`, starts a new session from that explicit history.
+That covers outputs that come after a timeout, a restart, or from calls another server made.
+Outputs alone, with no history, then get `409`.
+
+`409` answers:
+
+- a request for a session that has a running response, a turn still running (after a
+  caller-tool timeout), or calls waiting for the caller's outputs;
+- outputs for calls that are not waiting, that belong to different sessions, or whose call
+  ID is ambiguous without `previous_response_id`;
+- a request whose `template`, `cwd` or `mounts` differ from the session's;
+- a session whose journal another process holds.
+
+Requests for one session are handled one at a time. Different sessions never wait for each
+other, even while one is closing its sandbox or compacting.
 
 ## ACP mode
 
@@ -1122,6 +1242,13 @@ complete last line that this version cannot read fails the open and is left alon
 on the provider it ran on (a history is not portable between wire APIs): opening it from a
 process on another provider fails with `-32602`, `data.kind` = `provider_mismatch`.
 
+When the host owns sessions (`--host-owned sessions` at start, or `sessions` in
+`initialize`'s `hostOwned`: [Host-owned features](#host-owned-features)), nothing is
+journaled: `initialize` answers `loadSession: false` without
+`sessionCapabilities.resume`, and `session/load` and `session/resume` fail (sessions are
+not saved on this host). With `sessions` at start, the state root's session directory is
+not checked; `--sessions-dir` cannot be combined with it.
+
 ### Modes and permissions
 
 | Mode | Behaviour |
@@ -1275,7 +1402,22 @@ response body or a single event may be up to 8 MiB.
 
 #### Tool names
 
-A tool reaches the model as `mcp__<server>__<tool>`: `<server>` is the `name` of the
+Each session sends nine core tools plus `tool_search` and `tool_call`. Search by keyword or server to get full input schemas, then pass the chosen name and arguments to `tool_call`. An empty search lists the available servers and the built-in `processes` and `transfer` categories. Permission requests name the underlying tool.
+
+| Tool | Arguments | Answer |
+| :--- | :--- | :--- |
+| `tool_search` | `query` (string, optional), `server` (string, optional: a `mcpServers` name or `processes` / `transfer`, any case), `limit` (integer 1..20, default 5; `null` counts as missing) | `tools`: the matching definitions with their full input schemas. No `query` and no `server`: `categories`, each server and category with its tool count. No match: a `hint` and the `categories`. Runs in the agent, never asks for approval, never starts a sandbox |
+| `tool_call` | `name` (string, a name `tool_search` returned), `arguments` (object; missing or `null` is `{}`, a JSON string holding an object is taken as that object) | What the tool returns. The call is checked before any approval or sandbox start |
+
+Errors of these two tools come back as `{"error": {"code": ...}}`:
+
+| Code | When |
+| :--- | :--- |
+| `unknown_tool` | `tool_call` names no tool of the catalog; `suggestions` lists up to 3 close names |
+| `use_direct_tool` | `tool_call` names one of the nine core tools: call it directly |
+| `invalid_arguments` | `limit` of `tool_search` outside 1..20, or `tool_call` arguments that fail the local check: `message` is the reason with its path (`$.items[0]: ...`), `input_schema` the tool's schema |
+
+A discovered MCP tool is named `mcp__<server>__<tool>`: `<server>` is the `name` of the
 `mcpServers` entry, `<tool>` the name its server lists. Model APIs take `[a-zA-Z0-9_-]`
 and at most 64 characters (the OpenAI function name rule, which Anthropic takes too), MCP
 allows more, so both parts are reduced:
@@ -1309,10 +1451,23 @@ without which a provider refuses the whole request:
 - `$schema` is removed.
 
 Everything below the top level is untouched. A provider that is stricter than that about
-nested keywords can still refuse a tool; the input is validated by the MCP server, not here.
+nested keywords can still refuse a tool.
 
-**Limits.** Tool definitions are sent with every model request, so what a server can put
-there is bounded. Every cut is marked in the tool's description.
+**Input check.** `tool_call` checks the arguments against the tool's schema in the agent
+before the call goes anywhere, so the model gets `invalid_arguments` with the schema at
+once. The check knows `type`, `required`, `properties`, `additionalProperties`, `items`,
+`enum`, `const`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minLength`,
+`maxLength`, `minItems`, `maxItems`, `anyOf`, `oneOf`, `allOf`, `not` and `$ref` to a
+pointer in the same schema (`#`, `#/$defs/...`, `#/properties/...`, any `#/...`), nested
+at most 16 deep. It never refuses what it does not understand: a `$ref` it cannot resolve
+there (another document, a missing target) and any other keyword (`pattern`, `format`,
+`uniqueItems`, ...) are not checked, and with `patternProperties` the keys outside
+`properties` are not held to `additionalProperties`. The MCP server still validates every
+call; the local check only catches a mistake sooner.
+
+**Limits.** Tool definitions reach the model in `tool_search` results (which hold full
+schemas), not in every request; what a server can put there is still bounded. Every cut is
+marked in the tool's description.
 
 | What | Limit | Past it |
 | :--- | :--- | :--- |
@@ -1491,6 +1646,60 @@ Limits of the sweep:
   are matched by pid alone.
 - Firecracker and libkrun remove the leftovers of dead owners themselves when the backend is
   built, that is at the first `session/new`.
+
+## Host-owned features
+
+An embedding host that already provides some features tells the agent which ones, and the
+agent leaves them to it ([design](design/host-mode.md)). The names are `isolation`,
+`browser`, `skills`, `delegation`, `memory`, `compaction`, `sessions`, `approvals` and
+`mcp`.
+
+| Feature | What changes |
+| --- | --- |
+| `isolation` | The sandbox tools run in the agent process: only `acp --host-sandbox` sets it ([Host-sandbox mode](#host-sandbox-mode---host-sandbox)) |
+| `browser` | The system prompt leaves out the template's headless-browser lines (image vision through `file_read` and `download` stays) |
+| `compaction` | No automatic compaction, no compaction after a "context too long" answer, and `/compact` is refused ([Context window and compaction](#context-window-and-compaction)) |
+| `sessions` | No journal is written; `--resume` and `--continue` are refused, and over ACP `loadSession` is `false`, `sessionCapabilities.resume` is absent and `session/load` / `session/resume` fail ([Sessions and resume](#sessions-and-resume)) |
+| `approvals` | ACP `ask` mode still sends permission requests, and the system prompt keeps its `# Approvals` section, so it does not change with `session/set_mode` |
+| `skills`, `delegation`, `memory`, `mcp` | Accepted and echoed; this version has no feature of its own for them, so they change nothing yet |
+
+No host-owned feature adds anything to the fixed prefix (system prompt and tool
+definitions); a test of the context budget checks every one.
+
+**At start.** `--host-owned <names>` (comma-separated), or `SANDCRAB_AGENT_HOST_OWNED`, on
+the command line and on `sandcrab-agent acp`. The command line also takes a saved default:
+`sandcrab-agent config set host-owned browser,sessions`, stored as the array `host_owned` in
+`settings.json` and removed with `sandcrab-agent config unset host-owned`. A flag or a
+variable replaces the saved list; `none`, alone, clears it for one run. `sandcrab-agent acp`
+never reads `settings.json`.
+
+A start is refused (exit 1, with the reason) when:
+
+- `isolation` is named in `--host-owned`, `SANDCRAB_AGENT_HOST_OWNED` or `settings.json`
+  (``isolation is set only by `acp --host-sandbox` ``). A saved one is refused at every start
+  and by `sandcrab-agent config`; `config unset host-owned` (or `config set host-owned` with
+  valid names) repairs the file;
+- `--host-sandbox` is given with `--host-owned none` (`--host-sandbox conflicts with
+  --host-owned none`);
+- `sessions` is host-owned and `--sessions-dir`, `--resume` or `--continue` is given;
+- `compaction` is host-owned and `--compact-at` (or `SANDCRAB_AGENT_COMPACT_AT`) is set to a
+  value above `0`. The default and an explicit `0` do not conflict;
+- a name is unknown, or `none` is combined with another name.
+
+**Over ACP.** A client adds features once, at `initialize`, with an array of names in
+`clientCapabilities._meta.sandcrab.hostOwned`. Absent or `null` adds none, like `[]`. The
+answer always echoes the effective set (the start's features and the client's) in
+`agentCapabilities._meta.sandcrab.hostOwned`; it holds for every session of the
+connection. `initialize` fails with `-32602` when:
+
+- `hostOwned` is not an array of strings, holds `none`, or holds an unknown name;
+- it names `isolation` and the process was not started with `--host-sandbox`
+  (`data.kind` = `host_mode_violation`);
+- it names `sessions` and the process was started with `--sessions-dir`, or `compaction` and
+  an explicit `--compact-at` (`data.kind` = `host_mode_conflict`).
+
+Standard ACP capabilities (`fs`, `terminal`, `session.compaction`, `subagents`) are never
+read as host ownership.
 
 ## How it works
 

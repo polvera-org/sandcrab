@@ -71,6 +71,7 @@ pub struct ContextConfig {
     /// Compact automatically when the conversation reaches this percentage of the window
     /// minus the reserve. `0`: never automatically (a "context too long" answer still
     /// compacts once).
+    pub compaction_disabled: bool,
     pub compact_at_pct: u8,
     /// The most recent messages kept verbatim by a compaction may take this percentage of
     /// the compaction threshold.
@@ -84,6 +85,7 @@ impl Default for ContextConfig {
         Self {
             window: None,
             reserve_output: DEFAULT_RESERVE_OUTPUT,
+            compaction_disabled: false,
             compact_at_pct: DEFAULT_COMPACT_AT_PCT,
             keep_recent_pct: DEFAULT_KEEP_RECENT_PCT,
             max_result_bytes: DEFAULT_MAX_RESULT_BYTES,
@@ -111,7 +113,7 @@ impl ContextConfig {
     /// Tokens at which the conversation is compacted automatically; `None` when that is off.
     #[must_use]
     pub fn compact_at(&self, window: u64) -> Option<u64> {
-        (self.compact_at_pct > 0)
+        (!self.compaction_disabled && self.compact_at_pct > 0)
             .then(|| self.usable(window) * u64::from(self.compact_at_pct.min(100)) / 100)
     }
 
@@ -294,7 +296,7 @@ fn largest_string(v: &mut Value) -> Option<&mut String> {
     }
 }
 
-pub(super) fn floor_boundary(s: &str, mut i: usize) -> usize {
+pub(crate) fn floor_boundary(s: &str, mut i: usize) -> usize {
     i = i.min(s.len());
     while !s.is_char_boundary(i) {
         i -= 1;

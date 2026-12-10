@@ -691,7 +691,9 @@ fn m4_an_mcp_servers_schemas_descriptions_and_errors_are_bounded() {
     });
     let model = Server::start(|_, n| {
         if n == 0 {
-            tool_use("t1", "mcp__app__boom", &json!({}))
+            tool_use("search", "tool_search", &json!({"server":"app"}))
+        } else if n == 1 {
+            tool_use("t1", "tool_call", &json!({"name":"mcp__app__boom"}))
         } else {
             done("ok")
         }
@@ -713,7 +715,7 @@ fn m4_an_mcp_servers_schemas_descriptions_and_errors_are_bounded() {
     assert_eq!(r["result"]["stopReason"], "end_turn", "{r}\n{}", a.stderr());
 
     let requests = model.requests();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     for (i, r) in requests.iter().enumerate() {
         assert!(
             r.body.len() < 200 * 1024,
@@ -721,7 +723,14 @@ fn m4_an_mcp_servers_schemas_descriptions_and_errors_are_bounded() {
             r.body.len()
         );
     }
-    let first = requests[0].json();
+    assert!(!requests[0].json()["tools"].to_string().contains("mcp__"));
+    let request = requests[1].json();
+    let result = &request["messages"].as_array().unwrap().last().unwrap()["content"][0]["content"];
+    let raw = result
+        .as_str()
+        .or_else(|| result[0]["text"].as_str())
+        .unwrap();
+    let first: Value = serde_json::from_str(raw).unwrap();
     let tool = |name: &str| {
         first["tools"]
             .as_array()
@@ -766,7 +775,7 @@ fn m4_an_mcp_servers_schemas_descriptions_and_errors_are_bounded() {
         .count();
     assert_eq!(mcp_tools, 3);
     // The error of the call, as the model got it back.
-    let second = requests[1].json().to_string();
+    let second = requests[2].json().to_string();
     assert!(second.contains("it failed: yyy") && second.contains("[truncated"));
 }
 
@@ -787,7 +796,11 @@ fn l11_a_refused_tools_call_is_not_sent_again() {
     );
     let model = Server::start(|_, n| {
         if n == 0 {
-            tool_use("t1", "mcp__app__send_message", &json!({"to": "ada"}))
+            tool_use(
+                "t1",
+                "tool_call",
+                &json!({"name":"mcp__app__send_message","arguments":{"to":"ada"}}),
+            )
         } else {
             done("ok")
         }

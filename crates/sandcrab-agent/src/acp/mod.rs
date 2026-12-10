@@ -95,6 +95,9 @@ async fn terminated(got: Arc<AtomicI32>) {
 pub async fn main(cli: Cli, args: AcpArgs, started: Instant) -> anyhow::Result<u8> {
     let ending = Arc::new(tokio::sync::Notify::new());
     let opts = ServerOptions {
+        startup: cli.startup_owned(Some(&args))?,
+        sessions_dir_explicit: args.sessions_dir.is_some(),
+        compact_at_explicit: cli.compact_at_explicit,
         default_mode: Mode::parse(&args.mode).unwrap_or(Mode::Ask),
         permission_timeout: Duration::from_secs(args.permission_timeout_secs.max(1)),
         mcp_connect_timeout: Duration::from_secs(args.mcp_connect_timeout_secs.max(1)),
