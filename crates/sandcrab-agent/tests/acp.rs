@@ -2500,6 +2500,16 @@ fn an_openai_compatible_provider_is_selected_by_the_environment() {
         assert_eq!(u["_meta"]["sandcrab"]["model"], SECOND);
     }
     assert_eq!(usage[0]["used"], 107);
+    assert_eq!(
+        usage[0]["_meta"]["sandcrab"]["usage"],
+        json!({"inputTokens": 40, "outputTokens": 7, "cachedReadTokens": 60,
+               "cachedWriteTokens": 0, "totalTokens": 107})
+    );
+    assert_eq!(
+        usage[1]["_meta"]["sandcrab"]["usage"],
+        json!({"inputTokens": 150, "outputTokens": 3, "cachedReadTokens": 0,
+               "cachedWriteTokens": 0, "totalTokens": 153})
+    );
 
     // Back to the first model, whose server reports what it charged. The session's total
     // stays unknown, because the other model's share is.
