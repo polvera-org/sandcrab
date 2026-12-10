@@ -909,7 +909,11 @@ project instructions: /work/kit/CLAUDE.md (truncated: first 32.0 KiB of 51.4 KiB
 
 ## Serve mode
 
-On this single-user local server, anyone with the bearer token or access to the Unix socket can list, read, resume, cancel and delete every stored session, including sessions created by the CLI.
+The server is single-user. A client that passes its checks (on the Unix socket: the same
+user as the server, plus the bearer token when one is set; on the loopback TCP listener,
+which always needs a token: the bearer token) can list, read, resume, cancel and delete
+every stored session in the server's sessions directory. With the default directory, that
+includes sessions created by the CLI.
 
 ## ACP mode
 
