@@ -1119,7 +1119,7 @@ async fn host_compaction_keeps_history_and_returns_both_window_errors() {
             panic!("the turn ends with ContextFull");
         };
         // The front ends that ignore `ContextFull` rely on the error event to say it.
-        assert_eq!(r.errors(), [message.clone()]);
+        assert_eq!(r.errors(), std::slice::from_ref(&message));
         assert!(
             message.contains("compaction is owned by the host"),
             "{message}"
@@ -1127,7 +1127,8 @@ async fn host_compaction_keeps_history_and_returns_both_window_errors() {
         assert_eq!(message.contains(TOO_LONG), provider_error, "{message}");
         let history = r.history().await;
         r.engine.compact().unwrap();
-        r.until(|k|matches!(k,EventKind::Error {message} if message=="compaction is owned by the host")).await;
+        let owned = "compaction is owned by the host";
+        r.until(|k| matches!(k, EventKind::Error { message } if message == owned)).await;
         assert_eq!(r.history().await, history);
         assert!(r.compactions().is_empty());
         assert_eq!(llm.requests().len(), 1);

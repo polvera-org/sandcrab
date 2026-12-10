@@ -203,7 +203,9 @@ fn config_repairs_a_refused_saved_host_owned() {
         let (code, _, _) = dirs.run(&[], &["config"]);
         assert_eq!(code, Some(1));
 
-        let args: Vec<&str> = std::iter::once("config").chain(set.iter().copied()).collect();
+        let args: Vec<&str> = std::iter::once("config")
+            .chain(set.iter().copied())
+            .collect();
         let (code, stderr, _) = dirs.run(&[], &args);
         assert_eq!(code, Some(0), "{args:?}: {stderr}");
         let (code, stderr, out) = dirs.run(&[], &["config"]);
