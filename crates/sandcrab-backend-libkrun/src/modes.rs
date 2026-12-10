@@ -22,11 +22,12 @@ fn parse_override_mode(value: &[u8]) -> Option<u32> {
     }
     u32::from_str_radix(mode, 8).ok().filter(|m| *m <= 0o177777)
 }
+/// Restored modes keep owner bits only: never group or other, whatever the guest set.
 fn target_file_mode(mode: u32) -> Option<u32> {
-    (mode & 0o170000 == 0o100000).then_some(mode & 0o755)
+    (mode & 0o170000 == 0o100000).then_some(if mode & 0o111 != 0 { 0o700 } else { 0o600 })
 }
 fn target_dir_mode(mode: u32) -> Option<u32> {
-    (mode & 0o170000 == 0o040000).then_some(mode & 0o755)
+    (mode & 0o170000 == 0o040000).then_some(0o700)
 }
 
 type Identity = (u64, u64);
@@ -291,21 +292,25 @@ mod tests {
             assert_eq!(parse_override_mode(value.as_bytes()), expected);
         }
         for (guest, host) in [
-            (0o755, 0o755),
-            (0o644, 0o644),
+            (0o755, 0o700),
+            (0o644, 0o600),
             (0o600, 0o600),
             (0o700, 0o700),
-            (0o777, 0o755),
-            (0o666, 0o644),
-            (0o4755, 0o755),
-            (0o444, 0o444),
+            (0o777, 0o700),
+            (0o666, 0o600),
+            (0o4755, 0o700),
+            (0o444, 0o600),
+            (0o010, 0o700),
+            (0o001, 0o700),
+            (0o000, 0o600),
         ] {
             assert_eq!(target_file_mode(0o100000 | guest), Some(host));
         }
         for kind in [0o010000, 0o020000, 0o060000, 0o140000] {
             assert_eq!(target_file_mode(kind | 0o755), None);
         }
-        assert_eq!(target_dir_mode(0o40777), Some(0o755));
+        assert_eq!(target_dir_mode(0o40777), Some(0o700));
+        assert_eq!(target_dir_mode(0o40555), Some(0o700));
     }
 
     use crate::helper_proto::HostIdentity;
@@ -383,17 +388,17 @@ mod tests {
             ))
         });
         for (name, expected) in [
-            ("exec", 0o755),
-            ("readonly/plain", 0o644),
-            ("wide", 0o755),
-            ("write", 0o644),
-            ("suid", 0o755),
+            ("exec", 0o700),
+            ("readonly/plain", 0o600),
+            ("wide", 0o700),
+            ("write", 0o600),
+            ("suid", 0o700),
             ("secret", 0o600),
             ("fifo", 0o600),
             ("char", 0o600),
-            ("replace", 0o755),
-            ("readonly", 0o555),
-            ("dir", 0o755),
+            ("replace", 0o700),
+            ("readonly", 0o700),
+            ("dir", 0o700),
             ("host", 0o600),
             ("ordinary", 0o644),
             ("renamed", 0o600),
@@ -408,6 +413,48 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect()
+    }
+    #[test]
+    fn restored_modes_are_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path();
+        let chmod = |name: &str, mode| {
+            host::set_permissions(path.join(name), host::Permissions::from_mode(mode)).unwrap()
+        };
+        let mode = |name: &str| host::metadata(path.join(name)).unwrap().mode() & 0o7777;
+        // A private file that existed before the session: never touched.
+        host::write(path.join(".env"), "secret").unwrap();
+        chmod(".env", 0o600);
+        // Keep the replaced inode allocated so the new files cannot reuse its number.
+        let _original = host::File::open(path.join(".env")).unwrap();
+        let tracker = ShareModeTracker::capture(&[share(path)]);
+        // Atomic edit after `chmod 644`: a new inode that the guest says is 0644.
+        host::write(path.join(".env.new"), "edited").unwrap();
+        host::rename(path.join(".env.new"), path.join(".env")).unwrap();
+        // Created on the host mid-session at 0600, then chmod'ed by the guest.
+        for name in ["script", "doc", "deploy_key"] {
+            host::write(path.join(name), "x").unwrap();
+            chmod(name, 0o600);
+        }
+        chmod(".env", 0o600);
+        let guest = |fd: &OwnedFd| {
+            let ino = identity(&fs::fstat(fd)?).1;
+            let of = |n: &str| host::metadata(path.join(n)).unwrap().ino();
+            Ok(Some(match ino {
+                i if i == of("script") => 0o100755,
+                i if i == of("doc") => 0o100644,
+                _ => 0o100666,
+            }))
+        };
+        tracker.reconcile_with(guest);
+        for (name, expected) in [
+            ("script", 0o700),
+            ("doc", 0o600),
+            (".env", 0o600),
+            ("deploy_key", 0o600),
+        ] {
+            assert_eq!(mode(name), expected, "{name}");
+        }
     }
     #[test]
     fn vanished_entries_do_not_stop_walks() {
@@ -456,7 +503,7 @@ mod tests {
         assert!(!path.join(&order[1]).exists());
         for (i, name) in order.iter().enumerate() {
             if i != 1 {
-                assert_eq!(mode(name), 0o644, "{name}");
+                assert_eq!(mode(name), 0o600, "{name}");
             }
         }
     }
@@ -492,8 +539,8 @@ mod tests {
         chmod("sealed", 0o000);
         tracker.reconcile_with(|_| Ok(Some(0o100755)));
         for (name, expected) in [
-            ("a", 0o755),
-            ("z", 0o755),
+            ("a", 0o700),
+            ("z", 0o700),
             ("locked", 0o000),
             ("sealed", 0o000),
         ] {
@@ -513,7 +560,7 @@ mod tests {
         let value = b"x:x:0100755";
         fs::fsetxattr(&file, OVERRIDE_STAT_XATTR, value, fs::XattrFlags::empty()).unwrap();
         tracker.reconcile();
-        assert_eq!(file.metadata().unwrap().mode() & 0o7777, 0o755);
+        assert_eq!(file.metadata().unwrap().mode() & 0o7777, 0o700);
         let mut buf = [0; 64];
         let n = fs::fgetxattr(&file, OVERRIDE_STAT_XATTR, &mut buf[..]).unwrap();
         assert_eq!(&buf[..n], value);

@@ -695,8 +695,9 @@ other users (mode `0700` on the workspace root or a parent).
 **macOS host permissions.** With LinuxComplete semantics, new files appear on the Mac as `0600`
 and new directories as `0700` while the sandbox runs (`doctor` notes this as
 `lk:virtiofs_modes`). At destroy, after the helper stops, the backend copies permissions from
-`user.containers.override_stat` on new regular files and directories in writable shares. It
-strips special bits and group/other write, preserves the attribute, and skips pre-existing
+`user.containers.override_stat` on new regular files and directories in writable shares. Restored modes
+are owner-only: executables (any `x` bit in the guest mode) become `0700`, other files `0600`,
+directories `0700`, never group or other bits and no special bits. It preserves the attribute, and skips pre-existing
 inodes, including renamed files. Atomic replacements (`file_write`, `file_edit`) have new
 inodes, so they get their mode back. An entry that vanishes during the walk, or a directory
 the host user cannot enter, is skipped; a share that exceeds the walk cap (250 000 entries or

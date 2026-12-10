@@ -2783,16 +2783,16 @@ async fn macos_share_modes_after_destroy() {
     assert_eq!(result.stdout.trim(), "complete");
     sb.destroy().await.unwrap();
     for (name, expected) in [
-        ("script", 0o755),
-        ("plain", 0o644),
+        ("script", 0o700),
+        ("plain", 0o600),
         ("secret", 0o600),
-        ("suid", 0o755),
+        ("suid", 0o700),
         ("fifo", 0o600),
-        ("folder", 0o755),
+        ("folder", 0o700),
         ("private", 0o600),
         ("ordinary", 0o644),
-        ("notes.txt", 0o644),
-        ("run.sh", 0o755),
+        ("notes.txt", 0o600),
+        ("run.sh", 0o700),
         ("creds", 0o600),
     ] {
         assert_eq!(

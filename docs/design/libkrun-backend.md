@@ -357,7 +357,7 @@ Mechanics:
   directories as `0700` while the sandbox runs. At spawn the backend records the `(dev, ino)` of every entry on each
   writable share. At destroy, after the helper stops and before cleanup, it copies permissions from
   `user.containers.override_stat` onto new regular files and directories (post-order, `O_NOFOLLOW`, same device). It
-  strips special bits and group/other write, preserves the attribute, and skips pre-existing inodes, including renamed
+  keeps owner bits only (executables `0700`, other files `0600`, directories `0700`; never group or other, no special bits), preserves the attribute, and skips pre-existing inodes, including renamed
   files. Atomic replacements (`file_write`, `file_edit`) have new inodes, so they get their mode back. A vanished entry,
   or a directory the host user cannot enter, is skipped in both walks; any other error at destroy skips only that
   entry. Only a share over the walk cap at spawn (or another walk error there) loses its baseline and is skipped whole.
