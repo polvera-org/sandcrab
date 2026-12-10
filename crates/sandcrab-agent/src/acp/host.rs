@@ -649,12 +649,16 @@ impl Host for SandboxHost {
     }
 }
 
-
 #[cfg(all(test, feature = "host-sandbox"))]
 #[test]
 fn unresolved_provider_removes_all_standard_keys() {
     let removed = model_key_vars(None);
-    for name in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "OPENCODE_API_KEY"] {
+    for name in [
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OPENCODE_API_KEY",
+    ] {
         assert!(removed.contains(&std::ffi::OsString::from(name)));
     }
 }

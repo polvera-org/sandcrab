@@ -874,11 +874,13 @@ fn keys_are_kept_from_tools(provider_var: &str, key_env_var: &str, declare_proxy
         ),
         (vec![text("Done.")], "end_turn"),
     ]);
-    assert!(Command::new("mkfifo")
-        .arg(dirs.root.join("work/started-env.pipe"))
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        Command::new("mkfifo")
+            .arg(dirs.root.join("work/started-env.pipe"))
+            .status()
+            .unwrap()
+            .success()
+    );
     // The opt-in case also resolves the custom variable from its legacy spelling.
     let (model_key_var, inherited_key_var) = if declare_proxy {
         ("SANDCRAB_AGENT_GATEWAY_TOKEN", "CRABAGENT_GATEWAY_TOKEN")
