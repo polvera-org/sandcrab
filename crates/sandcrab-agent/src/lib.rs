@@ -27,6 +27,7 @@ pub mod cli;
 pub mod cost;
 pub mod engine;
 pub mod entry;
+pub mod host_mode;
 pub mod instructions;
 pub mod interrupt;
 pub mod llm;
