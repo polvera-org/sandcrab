@@ -94,6 +94,10 @@ fn validate_guest_destination(target: &Path) -> Result<PathBuf> {
         "/usr",
         "/etc",
         "/run",
+        // Debian links both into /run, and Docker resolves a bind destination inside the
+        // container root: a mount here would land on the guest daemon's directory.
+        "/var/run",
+        "/var/lock",
         "/boot",
         "/mnt/scratch",
         "/opt/sandcrab",
@@ -474,6 +478,10 @@ mod tests {
             "/opt",
             "/opt/sandcrab",
             "/run/sandcrab/socket",
+            "/var/run",
+            "/var/run/sandcrab",
+            "/var/lock",
+            "/var/lock/sandcrab",
         ] {
             let mut m = HostMount::new(env.base.join("rw/a"), RO);
             m.guest_path = Some(guest.into());

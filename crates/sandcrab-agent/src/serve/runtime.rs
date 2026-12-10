@@ -139,6 +139,9 @@ pub trait ServeHost: Send + Sync {
         req: &CreateResponseRequest,
         model: &str,
     ) -> Result<(EngineConfig, store::SessionSpec), ApiError>;
+    /// How long a live session may go without a turn before it is closed; its next request
+    /// resumes it from its journal. `None`: it stays live until deleted or shut down.
+    fn session_idle_timeout(&self) -> Option<Duration>;
 }
 
 pub(super) fn internal(e: impl std::fmt::Display) -> ApiError {
@@ -239,15 +242,42 @@ impl ServeHost for SandboxServeHost {
         cfg.caller_tool_timeout = Duration::from_secs(self.args.caller_tool_timeout);
         Ok((cfg, spec))
     }
+    fn session_idle_timeout(&self) -> Option<Duration> {
+        (self.args.session_idle_timeout > 0)
+            .then(|| Duration::from_secs(self.args.session_idle_timeout))
+    }
 }
 
+/// Live state of every session. Held only briefly and never across a slow await: work on
+/// one session that takes time (spawning or closing its engine, waiting for compaction,
+/// reading its journal) holds that session's gate instead.
 #[derive(Default)]
 struct Index {
     sessions: HashMap<String, Live>,
     responses: HashMap<String, Arc<Reply>>,
     waiting: HashMap<String, HashSet<String>>,
+    /// One per session that is live or has a request or a close in flight. A request, a
+    /// delete or an idle close holds it while it changes the session outside the index.
+    gates: HashMap<String, Arc<Mutex<()>>>,
 }
 impl Index {
+    fn waits(&self, session: &str) -> bool {
+        self.waiting.values().any(|owners| owners.contains(session))
+    }
+    fn gate(&mut self, session: &str) -> Arc<Mutex<()>> {
+        self.gates.entry(session.to_owned()).or_default().clone()
+    }
+    /// Forget the gate of a session that is not live once nobody holds or awaits it.
+    fn release_gate(&mut self, session: &str) {
+        if !self.sessions.contains_key(session)
+            && self
+                .gates
+                .get(session)
+                .is_some_and(|gate| Arc::strong_count(gate) == 1)
+        {
+            self.gates.remove(session);
+        }
+    }
     fn forget_waits(&mut self, session: &str) {
         self.waiting.retain(|_, owners| {
             owners.remove(session);
@@ -267,8 +297,24 @@ impl Index {
 struct Live {
     engine: EngineHandle,
     last: String,
+    /// The current response is not terminal yet.
+    running: bool,
+    /// The engine runs a turn: from the operation that starts or resumes it until its
+    /// `TurnFinished`. A caller-tool pause ends the response while the turn goes on, and a
+    /// caller-tool timeout resumes it with no response open.
+    turn_active: bool,
+    seq: u64,
+    /// The model the engine was started with.
+    model: String,
+    spec: store::SessionSpec,
+}
+
+/// What a request found of a live session.
+struct Current {
+    engine: EngineHandle,
     running: bool,
     seq: u64,
+    model: String,
     spec: store::SessionSpec,
 }
 pub(super) struct Reply {
@@ -388,10 +434,20 @@ impl ServeCore {
         })
     }
     pub async fn shutdown(&self) {
-        let sessions = std::mem::take(&mut self.index.lock().await.sessions);
+        let closing: Vec<_> = {
+            let mut index = self.index.lock().await;
+            let sessions = std::mem::take(&mut index.sessions);
+            sessions
+                .into_values()
+                .map(|live| {
+                    let reply = index.responses.get(&live.last).cloned();
+                    (live, reply)
+                })
+                .collect()
+        };
         let mut tasks = tokio::task::JoinSet::new();
-        for (_, live) in sessions {
-            tasks.spawn(close(live.engine));
+        for (live, reply) in closing {
+            tasks.spawn(close(live.engine, live.seq, reply));
         }
         let _ = tokio::time::timeout(Duration::from_secs(10), async {
             while tasks.join_next().await.is_some() {}
@@ -399,14 +455,100 @@ impl ServeCore {
         .await;
     }
 }
-async fn close(engine: EngineHandle) {
-    let mut events = engine.subscribe(0);
+
+/// Close an engine and wait for its `Closed`. The events after `after` go to `reply`, the
+/// response that was open, so that a client following it sees how it ended.
+async fn close(engine: EngineHandle, after: u64, reply: Option<Arc<Reply>>) {
+    let mut events = engine.subscribe(after);
     let _ = engine.close();
-    while let Some(e) = events.recv().await {
-        if matches!(e.kind, engine::EventKind::Closed { .. }) {
+    while let Some(event) = events.recv().await {
+        if let Some(reply) = &reply {
+            {
+                let mut d = reply.data.lock().unwrap();
+                d.translator.push(&event);
+                let frames = d.translator.take_events();
+                d.frames.extend(frames);
+            }
+            reply.changed.send_modify(|v| *v += 1);
+        }
+        if matches!(event.kind, engine::EventKind::Closed { .. }) {
             break;
         }
     }
+}
+
+fn summary(index: &Index, s: store::SessionSummary) -> Value {
+    let live = index.sessions.get(&s.id);
+    let mut v = value!(s);
+    v["active"] = value!(live.is_some());
+    v["last_response_id"] = value!(live.map(|l| &l.last));
+    v
+}
+
+/// A continued session keeps the sandbox it was made with: what a request leaves out comes
+/// from the session, and what it sends must match it ([`same_sandbox`]).
+fn inherit(
+    req: &CreateResponseRequest,
+    spec: &store::SessionSpec,
+) -> Result<CreateResponseRequest, ApiError> {
+    let mut req = req.clone();
+    let param = req.sandcrab.get_or_insert_with(|| SandcrabParam {
+        session_id: None,
+        template: None,
+        cwd: None,
+        mounts: Vec::new(),
+    });
+    if param.template.is_none() {
+        param.template = Some(spec.template.clone());
+    }
+    if param.cwd.is_none() {
+        param.cwd.clone_from(&spec.cwd);
+    }
+    if param.mounts.is_empty() {
+        param.mounts = spec
+            .mounts
+            .iter()
+            .map(|m| match &m.source {
+                store::MountSource::Host { host } => Ok(MountParam {
+                    host: host.display().to_string(),
+                    guest: m.guest.display().to_string(),
+                    read_only: m.read_only,
+                }),
+                _ => Err(conflict(format!("session mount {m} cannot be served"))),
+            })
+            .collect::<Result<_, _>>()?;
+    }
+    Ok(req)
+}
+
+/// Refuse a request whose sandbox differs from the session's.
+fn same_sandbox(
+    session: &store::SessionSpec,
+    requested: &store::SessionSpec,
+) -> Result<(), ApiError> {
+    let differs = if session.template != requested.template {
+        "template"
+    } else if session.cwd != requested.cwd {
+        "cwd"
+    } else if !store::same_mounts(&session.mounts, &requested.mounts) {
+        "mounts"
+    } else {
+        return Ok(());
+    };
+    Err(conflict(format!("session {differs} differs from the request")))
+}
+
+async fn submit(engine: &EngineHandle, answers: &[(String, Value)]) -> Result<(), ApiError> {
+    engine
+        .submit_tool_results(
+            answers
+                .iter()
+                .map(|(id, v)| (id.clone(), v.clone(), false))
+                .collect(),
+        )
+        .await
+        .map_err(internal)?
+        .map_err(|ids| conflict(format!("calls no longer waiting: {}", ids.join(", "))))
 }
 
 impl ServeCore {
@@ -433,28 +575,31 @@ impl ServeCore {
         }
         if let Some(rest) = path.strip_prefix("/v1/responses/") {
             let id = rest.strip_suffix("/cancel").unwrap_or(rest);
-            let index = self.index.lock().await;
-            let reply = match index.responses.get(id) {
-                Some(reply) => reply.clone(),
+            // A stored response is read from disk without the index lock.
+            let known = self.index.lock().await.responses.get(id).cloned();
+            let reply = match known {
+                Some(reply) => reply,
                 None => super::replay::load(&self.dir, id)?,
             };
             if head.method == Method::POST && rest != id {
                 let status = reply.data.lock().unwrap().translator.response().status;
                 match status {
                     ResponseStatus::Cancelled => (),
-                    ResponseStatus::Queued | ResponseStatus::InProgress => index
-                        .sessions
-                        .get(&reply.session)
-                        .ok_or_else(missing)?
-                        .engine
-                        .cancel()
-                        .map_err(internal)?,
+                    ResponseStatus::Queued | ResponseStatus::InProgress => {
+                        let engine = self
+                            .index
+                            .lock()
+                            .await
+                            .sessions
+                            .get(&reply.session)
+                            .map(|live| live.engine.clone())
+                            .ok_or_else(missing)?;
+                        engine.cancel().map_err(internal)?;
+                    }
                     _ => return Err(ApiError::invalid("id", "response already finished")),
                 }
-                drop(index);
                 return reply.answer(false, false, None).await;
             }
-            drop(index);
             if head.method != Method::GET || rest != id {
                 return Err(missing());
             }
@@ -480,18 +625,12 @@ impl ServeCore {
             }
             return reply.answer(stream, true, after).await;
         }
-        let mut index = self.index.lock().await;
-        let summary = |s: store::SessionSummary| {
-            let live = index.sessions.get(&s.id);
-            let mut v = value!(s);
-            v["active"] = value!(live.is_some());
-            v["last_response_id"] = value!(live.map(|l| &l.last));
-            v
-        };
         if path == "/v1/sessions" && head.method == Method::GET {
+            let list = store::list(&self.dir).map_err(stored)?;
+            let index = self.index.lock().await;
             return Ok(json(
                 200,
-                value!({"object":"list","data":store::list(&self.dir).map_err(stored)?.into_iter().map(summary).collect::<Vec<_>>() }),
+                value!({"object":"list","data":list.into_iter().map(|s| summary(&index, s)).collect::<Vec<_>>() }),
             ));
         }
         let id = path.strip_prefix("/v1/sessions/").ok_or_else(missing)?;
@@ -499,10 +638,10 @@ impl ServeCore {
             return Err(ApiError::invalid("session_id", "invalid session id"));
         }
         match head.method {
-            Method::GET => Ok(json(
-                200,
-                summary(store::summarize_id(&self.dir, id).map_err(stored)?),
-            )),
+            Method::GET => {
+                let s = store::summarize_id(&self.dir, id).map_err(stored)?;
+                Ok(json(200, summary(&*self.index.lock().await, s)))
+            }
             Method::PATCH => {
                 let data = body.collect().await.map_err(internal)?.to_bytes();
                 let v: Value = serde_json::from_slice(&data)
@@ -513,40 +652,59 @@ impl ServeCore {
                     .filter(|_| v.as_object().is_some_and(|o| o.len() == 1))
                     .ok_or_else(|| ApiError::invalid("title", "expected a title string or null"))?
                     .as_str();
-                let s = if let Some(live) = index.sessions.get(id) {
-                    live.engine.set_title(title).await.map_err(|e| match e {
-                        engine::SetTitleError::Store(e) => stored(e),
-                        other => internal(other),
-                    })?
-                } else {
-                    store::set_title(&self.dir, id, title).map_err(stored)?
+                let engine = self
+                    .index
+                    .lock()
+                    .await
+                    .sessions
+                    .get(id)
+                    .map(|live| live.engine.clone());
+                let s = match engine {
+                    Some(engine) => match engine.set_title(title).await {
+                        Ok(s) => s,
+                        Err(engine::SetTitleError::Store(e)) => return Err(stored(e)),
+                        // Closed meanwhile (deleted or idle): its journal is free again.
+                        Err(engine::SetTitleError::Stopped(_)) => {
+                            store::set_title(&self.dir, id, title).map_err(stored)?
+                        }
+                    },
+                    None => store::set_title(&self.dir, id, title).map_err(stored)?,
                 };
-                Ok(json(200, summary(s)))
+                Ok(json(200, summary(&*self.index.lock().await, s)))
             }
             Method::DELETE => {
-                if let Some(live) = index.sessions.remove(id) {
-                    let mut events = live.engine.subscribe(live.seq);
-                    live.engine.close().map_err(internal)?;
-                    while let Some(event) = events.recv().await {
-                        if let Some(reply) = index.responses.get(&live.last) {
-                            let mut d = reply.data.lock().unwrap();
-                            d.translator.push(&event);
-                            let frames = d.translator.take_events();
-                            d.frames.extend(frames);
-                            reply.changed.send_modify(|v| *v += 1);
-                        }
-                        if matches!(event.kind, engine::EventKind::Closed { .. }) {
-                            break;
-                        }
-                    }
+                // Wait for a request or an idle close that is changing this session.
+                let gate = self.index.lock().await.gate(id);
+                let held = gate.lock_owned().await;
+                let closing = {
+                    let mut index = self.index.lock().await;
+                    let live = index.sessions.remove(id);
+                    let reply = live
+                        .as_ref()
+                        .and_then(|l| index.responses.get(&l.last).cloned());
+                    live.map(|live| (live, reply))
+                };
+                // Destroying the sandbox takes time: the other sessions go on meanwhile.
+                if let Some((live, reply)) = closing {
+                    close(live.engine, live.seq, reply).await;
                 }
-                store::delete(&self.dir, id).map_err(stored)?;
-                let receipts = self.dir.join(format!("{id}.responses"));
-                if receipts.is_dir() {
-                    std::fs::remove_dir_all(receipts).map_err(internal)?;
+                let deleted = store::delete(&self.dir, id)
+                    .map_err(stored)
+                    .and_then(|()| {
+                        let receipts = self.dir.join(format!("{id}.responses"));
+                        if receipts.is_dir() {
+                            std::fs::remove_dir_all(receipts).map_err(internal)?;
+                        }
+                        Ok(())
+                    });
+                drop(held);
+                {
+                    let mut index = self.index.lock().await;
+                    index.responses.retain(|_, r| r.session != id);
+                    index.forget_waits(id);
+                    index.release_gate(id);
                 }
-                index.responses.retain(|_, r| r.session != id);
-                index.forget_waits(id);
+                deleted?;
                 Ok(json(200, value!({"id":id,"deleted":true})))
             }
             _ => Err(missing()),
@@ -562,237 +720,393 @@ impl ServeCore {
             .input
             .as_ref()
             .ok_or_else(|| ApiError::invalid("input", "missing input"))?;
-        let answers = translate::trailing_tool_answers(input)?;
-        let mut index = self.index.lock().await;
+        let mut answers = translate::trailing_tool_answers(input)?;
         let mut sid = req.sandcrab.as_ref().and_then(|p| p.session_id.clone());
         if let Some(previous) = &req.previous_response_id {
-            let previous = match index.responses.get(previous) {
-                Some(reply) => reply.session.clone(),
+            let known = self
+                .index
+                .lock()
+                .await
+                .responses
+                .get(previous)
+                .map(|reply| reply.session.clone());
+            // A stored response is read from disk without the index lock.
+            let previous = match known {
+                Some(session) => session,
                 None => super::replay::load(&self.dir, previous)?.session.clone(),
             };
             if sid.as_ref().is_some_and(|s| *s != previous) {
                 return Err(conflict("response belongs to another session"));
             }
-            sid = Some(previous.clone());
+            sid = Some(previous);
         }
-        for (id, _) in &answers {
-            let owner = index
-                .waiting
-                .get(id)
-                .ok_or_else(|| conflict(format!("call {id} is not waiting")))?;
-            match &sid {
-                Some(s) if !owner.contains(s) => {
-                    return Err(conflict("caller outputs belong to different sessions"));
-                }
-                None if owner.len() != 1 => {
-                    return Err(conflict("ambiguous call id: supply previous_response_id"));
-                }
-                None => sid = owner.iter().next().cloned(),
-                _ => (),
+        let (sid, resume, gate) = {
+            let mut index = self.index.lock().await;
+            let answers_only = matches!(
+                input,
+                ResponseInput::Items(items) if items.len() == answers.len()
+            );
+            if sid.is_none()
+                && !answers_only
+                && answers
+                    .iter()
+                    .all(|(id, _)| !index.waiting.contains_key(id))
+            {
+                // No live turn owns these outputs: it timed out, the daemon restarted or
+                // closed the session, or another server made the calls. The explicit
+                // history they end starts a new session instead.
+                answers.clear();
             }
+            for (id, _) in &answers {
+                let owner = index
+                    .waiting
+                    .get(id)
+                    .ok_or_else(|| conflict(format!("call {id} is not waiting")))?;
+                match &sid {
+                    Some(s) if !owner.contains(s) => {
+                        return Err(conflict("caller outputs belong to different sessions"));
+                    }
+                    None if owner.len() != 1 => {
+                        return Err(conflict("ambiguous call id: supply previous_response_id"));
+                    }
+                    None => sid = owner.iter().next().cloned(),
+                    _ => (),
+                }
+            }
+            let resume = sid.is_some();
+            let sid = sid.unwrap_or_else(store::new_session_id);
+            if !store::valid_session_id(&sid) {
+                return Err(ApiError::invalid("session_id", "invalid session id"));
+            }
+            let gate = index.gate(&sid);
+            (sid, resume, gate)
+        };
+        // Requests for one session take turns; other sessions are not held up.
+        let held = gate.lock_owned().await;
+        let result = self
+            .start_gated(&req, raw, input, &answers, &sid, resume)
+            .await;
+        drop(held);
+        self.index.lock().await.release_gate(&sid);
+        result
+    }
+
+    /// The rest of [`Self::start`], holding the session's gate. The index lock is taken
+    /// only to read and update it: never across spawning, compaction or journal reads.
+    async fn start_gated(
+        self: &Arc<Self>,
+        req: &CreateResponseRequest,
+        raw: Value,
+        input: &ResponseInput,
+        answers: &[(String, Value)],
+        sid: &str,
+        resume: bool,
+    ) -> Result<Arc<Reply>, ApiError> {
+        let current = {
+            let index = self.index.lock().await;
+            match index.sessions.get(sid) {
+                Some(live) => {
+                    if answers.is_empty() {
+                        if live.running {
+                            return Err(conflict("session already has a running response"));
+                        }
+                        if index.waits(sid) {
+                            return Err(conflict("session waits for caller tools"));
+                        }
+                        // A caller-tool timeout resumed the turn after its response ended.
+                        if live.turn_active {
+                            return Err(conflict("session is still finishing a turn"));
+                        }
+                    }
+                    Some(Current {
+                        engine: live.engine.clone(),
+                        running: live.running,
+                        seq: live.seq,
+                        model: live.model.clone(),
+                        spec: live.spec.clone(),
+                    })
+                }
+                None => None,
+            }
+        };
+        let mut resumed = None;
+        let base = match &current {
+            Some(current) => Some(current.spec.clone()),
+            None if resume => {
+                let path = store::journal_path(&self.dir, sid);
+                let (loaded, writer) =
+                    store::SessionWriter::resume_locked(&path).map_err(stored)?;
+                let spec = loaded.spec.clone();
+                resumed = Some((loaded, writer));
+                Some(spec)
+            }
+            None => None,
+        };
+        let effective = match &base {
+            Some(spec) => inherit(req, spec)?,
+            None => req.clone(),
+        };
+        let model = match &current {
+            // The engine keeps the model it was started with.
+            Some(current) => current.model.clone(),
+            None => req
+                .model
+                .as_deref()
+                .filter(|m| *m != DEFAULT_MODEL_ALIAS)
+                .unwrap_or(self.host.model())
+                .to_owned(),
+        };
+        let (mut cfg, spec) = self.host.configure(&effective, &model)?;
+        if let Some(base) = &base {
+            same_sandbox(base, &spec)?;
         }
-        let resume = sid.is_some();
-        let sid = sid.unwrap_or_else(store::new_session_id);
-        if !store::valid_session_id(&sid) {
-            return Err(ApiError::invalid("session_id", "invalid session id"));
-        }
-        let model = req
-            .model
-            .as_deref()
-            .filter(|m| *m != DEFAULT_MODEL_ALIAS)
-            .unwrap_or(self.host.model());
-        let (mut cfg, spec) = self.host.configure(&req, model)?;
         let translated = if answers.is_empty() {
             Some(translate::translate_input(input)?)
         } else {
             None
         };
-        if let Some(live) = index.sessions.get(&sid) {
-            if live.running && answers.is_empty() {
-                return Err(conflict("session already has a running response"));
-            }
-            if answers.is_empty() && index.waiting.values().any(|s| s.contains(&sid)) {
-                return Err(conflict("session waits for caller tools"));
-            }
-            if req.sandcrab.as_ref().is_some_and(|s| !s.mounts.is_empty())
-                && !store::same_mounts(&spec.mounts, &live.spec.mounts)
-            {
-                return Err(conflict("session mounts differ"));
-            }
-        } else {
-            cfg.session_id = sid.clone();
-            let path = store::journal_path(&self.dir, &sid);
-            let mut seq = 0;
-            let mut writer = if resume {
-                let (loaded, writer) =
-                    store::SessionWriter::resume_locked(&path).map_err(stored)?;
-                if !store::same_mounts(&loaded.spec.mounts, &spec.mounts) {
-                    return Err(conflict("stored session mounts differ"));
-                }
-                seq = store::read_events_id(&self.dir, &sid, 0)
-                    .map_err(stored)?
-                    .last()
-                    .map_or(0, |e| e.seq);
-                cfg.history = loaded.messages;
-                cfg.turns = loaded.turns;
-                cfg.usage = loaded.totals;
-                writer
-            } else {
-                if let Some(t) = &translated {
-                    cfg.history = t.history.clone();
-                    for i in &t.instructions {
-                        cfg.system.push('\n');
-                        cfg.system.push_str(i);
+        let running = current.as_ref().is_some_and(|c| c.running);
+        let (engine, seq, fresh) = match current {
+            Some(current) => (current.engine, current.seq, None),
+            None => {
+                cfg.session_id = sid.to_owned();
+                let path = store::journal_path(&self.dir, sid);
+                let (writer, seq) = match resumed {
+                    Some((loaded, writer)) => {
+                        let seq = store::read_events_id(&self.dir, sid, 0)
+                            .map_err(stored)?
+                            .last()
+                            .map_or(0, |e| e.seq);
+                        cfg.history = loaded.messages;
+                        cfg.turns = loaded.turns;
+                        cfg.usage = loaded.totals;
+                        (writer, seq)
                     }
+                    None => {
+                        if let Some(t) = &translated {
+                            cfg.history = t.history.clone();
+                            for i in &t.instructions {
+                                cfg.system.push('\n');
+                                cfg.system.push_str(i);
+                            }
+                        }
+                        let mut writer = store::SessionWriter::create(
+                            &path,
+                            store::SessionHeader::new(sid, &model, &cfg.system, spec.clone()),
+                        );
+                        writer
+                            .append(&store::Record::Step(store::StepRecord {
+                                ts: store::now_ts(),
+                                turn: 0,
+                                step: 0,
+                                model: model.clone(),
+                                base: 0,
+                                messages: std::borrow::Cow::Borrowed(&cfg.history),
+                                totals: Default::default(),
+                                compaction: None,
+                            }))
+                            .map_err(stored)?;
+                        (writer, 0)
+                    }
+                };
+                cfg.store = Some(writer);
+                let (engine, _) = engine::start(cfg);
+                (engine, seq, Some(spec))
+            }
+        };
+        if running {
+            // The answers resume the response that is still open.
+            submit(&engine, answers).await?;
+            let (last, reply) = {
+                let mut index = self.index.lock().await;
+                for (id, _) in answers {
+                    index.forget_call(id, sid);
                 }
-                store::SessionWriter::create(
-                    &path,
-                    store::SessionHeader::new(&sid, model, &cfg.system, spec.clone()),
-                )
+                let last = index
+                    .sessions
+                    .get(sid)
+                    .map(|live| live.last.clone())
+                    .ok_or_else(missing)?;
+                let reply = index.responses.get(&last).cloned();
+                (last, reply)
             };
-            if !resume {
-                writer
-                    .append(&store::Record::Step(store::StepRecord {
-                        ts: store::now_ts(),
-                        turn: 0,
-                        step: 0,
-                        model: model.into(),
-                        base: 0,
-                        messages: std::borrow::Cow::Borrowed(&cfg.history),
-                        totals: Default::default(),
-                        compaction: None,
-                    }))
-                    .map_err(stored)?;
-            }
-            cfg.store = Some(writer);
-            let (engine, _) = engine::start(cfg);
-            index.sessions.insert(
-                sid.clone(),
-                Live {
-                    engine,
-                    last: String::new(),
-                    running: false,
-                    seq,
-                    spec,
-                },
-            );
+            return match reply {
+                Some(reply) => Ok(reply),
+                None => super::replay::load(&self.dir, &last),
+            };
         }
-        if let Some(live) = index.sessions.get(&sid).filter(|live| live.running) {
-            live.engine
-                .submit_tool_results(
-                    answers
-                        .iter()
-                        .map(|(id, v)| (id.clone(), v.clone(), false))
-                        .collect(),
-                )
-                .await
-                .map_err(internal)?
-                .map_err(|ids| conflict(format!("calls no longer waiting: {}", ids.join(", "))))?;
-            let reply = index.responses[&live.last].clone();
-            for (id, _) in answers {
-                index.forget_call(&id, &sid);
-            }
-            return Ok(reply);
-        }
-        let live = index.sessions.get_mut(&sid).unwrap();
-        let mut events = live.engine.subscribe(live.seq);
         let id = format!("resp_{}.{}", sid, uuid::Uuid::new_v4().simple());
         let created = chrono::Utc::now().timestamp() as u64;
         super::replay::save(
             &self.dir,
             &id,
             &super::replay::Receipt {
-                session: sid.clone(),
-                model: model.into(),
+                session: sid.to_owned(),
+                model: model.clone(),
                 created,
-                after: live.seq,
+                after: seq,
                 request: raw,
             },
         )
         .map_err(internal)?;
-        if let Some(t) = translated {
-            match t.action {
-                InputAction::Continue => live.engine.continue_turn(),
-                InputAction::Prompt(s) => live.engine.prompt(s),
-                InputAction::AnswerWaiting => return Err(conflict("no waiting tool")),
-            }
-            .map_err(internal)?;
-        } else {
-            live.engine
-                .submit_tool_results(
-                    answers
-                        .iter()
-                        .map(|(id, v)| (id.clone(), v.clone(), false))
-                        .collect(),
-                )
-                .await
-                .map_err(internal)?
-                .map_err(|ids| conflict(format!("calls no longer waiting: {}", ids.join(", "))))?;
+        if !answers.is_empty() {
+            // This waits for a compaction in progress: without the index lock.
+            submit(&engine, answers).await?;
         }
-
-        let mut translator = ResponseTranslator::new(&id, model, created, &req);
-        let frames = translator.take_events();
-        let reply = Arc::new(Reply {
-            session: sid.clone(),
-            data: std::sync::Mutex::new(ReplyData { translator, frames }),
-            changed: watch::channel(0).0,
-        });
-        live.running = true;
-        live.last = id.clone();
-        for (key, _) in answers {
-            index.forget_call(&key, &sid);
-        }
-        index.responses.insert(id.clone(), reply.clone());
-        let core = self.clone();
-        let current = reply.clone();
-        tokio::spawn(async move {
-            while let Some(event) = events.recv().await {
-                let mut index = core.index.lock().await;
-                let Some(live) = index.sessions.get_mut(&sid) else {
-                    break;
-                };
-                if live.last != id {
-                    break;
+        let events = engine.subscribe(seq);
+        let reply = {
+            let mut index = self.index.lock().await;
+            if let Some(t) = translated {
+                match t.action {
+                    InputAction::Continue => engine.continue_turn(),
+                    InputAction::Prompt(s) => engine.prompt(s),
+                    InputAction::AnswerWaiting => return Err(conflict("no waiting tool")),
                 }
-                live.seq = event.seq;
-                if current.data.lock().unwrap().translator.is_terminal() {
-                    if let engine::EventKind::ToolCallFinished { outcome, .. } = &event.kind {
-                        index.forget_call(&outcome.id, &sid);
-                    }
-                    if matches!(
-                        event.kind,
-                        engine::EventKind::TurnFinished { .. } | engine::EventKind::Closed { .. }
-                    ) {
-                        index.forget_waits(&sid);
-                        break;
-                    }
-                    continue;
-                }
-                let mut d = current.data.lock().unwrap();
-                d.translator.push(&event);
-                let frames = d.translator.take_events();
-                d.frames.extend(frames);
-                let ended = d.translator.is_terminal();
-                if ended {
-                    live.running = false;
-                    for id in d.translator.waiting_call_ids() {
-                        index
-                            .waiting
-                            .entry(id.clone())
-                            .or_default()
-                            .insert(sid.clone());
-                    }
-                }
-                if ended && super::replay::finish(&core.dir, &id, event.seq).is_ok() {
-                    index.responses.remove(&id);
-                }
-                current.changed.send_modify(|v| *v += 1);
-                if ended && d.translator.waiting_call_ids().is_empty() {
-                    break;
-                }
+                .map_err(internal)?;
             }
-        });
+            let mut translator = ResponseTranslator::new(&id, &model, created, req);
+            let frames = translator.take_events();
+            let reply = Arc::new(Reply {
+                session: sid.to_owned(),
+                data: std::sync::Mutex::new(ReplyData { translator, frames }),
+                changed: watch::channel(0).0,
+            });
+            let live = index.sessions.entry(sid.to_owned()).or_insert_with(|| Live {
+                engine: engine.clone(),
+                last: String::new(),
+                running: false,
+                turn_active: false,
+                seq,
+                model: model.clone(),
+                spec: fresh.unwrap_or_default(),
+            });
+            live.running = true;
+            live.turn_active = true;
+            live.last = id.clone();
+            for (call, _) in answers {
+                index.forget_call(call, sid);
+            }
+            index.responses.insert(id.clone(), reply.clone());
+            reply
+        };
+        tokio::spawn(
+            self.clone()
+                .forward(sid.to_owned(), id, reply.clone(), events),
+        );
         Ok(reply)
+    }
+
+    /// Feed one response from its session's events and keep the index in step with the
+    /// engine, until the turn is over or a later response takes the session. Then close
+    /// the session once it has stayed idle.
+    async fn forward(
+        self: Arc<Self>,
+        sid: String,
+        id: String,
+        current: Arc<Reply>,
+        mut events: engine::Events,
+    ) {
+        let mut turn_over = false;
+        while let Some(event) = events.recv().await {
+            turn_over = matches!(
+                event.kind,
+                engine::EventKind::TurnFinished { .. } | engine::EventKind::Closed { .. }
+            );
+            let mut guard = self.index.lock().await;
+            let index = &mut *guard;
+            match index.sessions.get_mut(&sid) {
+                Some(live) if live.last == id => {
+                    live.seq = event.seq;
+                    if turn_over {
+                        live.turn_active = false;
+                    }
+                }
+                // Gone, or a later response follows the session now.
+                _ => {
+                    turn_over = false;
+                    break;
+                }
+            }
+            // The engine decides when a call stops waiting, whatever response is open: a
+            // cancel or a timeout can end a call that this response never announced.
+            if let engine::EventKind::ToolCallFinished { outcome, .. } = &event.kind {
+                index.forget_call(&outcome.id, &sid);
+            }
+            if turn_over {
+                index.forget_waits(&sid);
+            }
+            let changed = {
+                let mut d = current.data.lock().unwrap();
+                if d.translator.is_terminal() {
+                    false
+                } else {
+                    d.translator.push(&event);
+                    let frames = d.translator.take_events();
+                    d.frames.extend(frames);
+                    if d.translator.is_terminal() {
+                        if let Some(live) = index.sessions.get_mut(&sid) {
+                            live.running = false;
+                        }
+                        for call in d.translator.waiting_call_ids() {
+                            index
+                                .waiting
+                                .entry(call.clone())
+                                .or_default()
+                                .insert(sid.clone());
+                        }
+                        if super::replay::finish(&self.dir, &id, event.seq).is_ok() {
+                            index.responses.remove(&id);
+                        }
+                    }
+                    true
+                }
+            };
+            drop(guard);
+            if changed {
+                current.changed.send_modify(|v| *v += 1);
+            }
+            if turn_over {
+                break;
+            }
+        }
+        if turn_over && let Some(after) = self.host.session_idle_timeout() {
+            self.evict_when_idle(&sid, &id, after).await;
+        }
+    }
+
+    /// Close a session that has had no turn for `after`, so that the daemon holds only the
+    /// sessions in use. Its next request resumes it from its journal.
+    async fn evict_when_idle(&self, sid: &str, id: &str, after: Duration) {
+        loop {
+            tokio::time::sleep(after).await;
+            let Some(gate) = self.index.lock().await.gates.get(sid).cloned() else {
+                return;
+            };
+            // A request is changing the session: look again later.
+            let Ok(held) = gate.try_lock_owned() else {
+                continue;
+            };
+            let closing = {
+                let mut index = self.index.lock().await;
+                let idle = index
+                    .sessions
+                    .get(sid)
+                    .filter(|live| live.last == id)
+                    .map(|live| !live.running && !live.turn_active);
+                match idle {
+                    Some(true) if !index.waits(sid) => index.sessions.remove(sid),
+                    Some(_) => continue,
+                    // Gone, or a later response closes it in turn.
+                    None => None,
+                }
+            };
+            if let Some(live) = closing {
+                close(live.engine, live.seq, None).await;
+            }
+            drop(held);
+            self.index.lock().await.release_gate(sid);
+            return;
+        }
     }
 }
 
@@ -863,7 +1177,25 @@ mod session_tests {
     use super::*;
     use crate::llm::fake::{ScriptedLlm, reply, text, tool_use};
 
-    struct Host(Arc<ScriptedLlm>, Arc<FakeExecutor>);
+    struct Host {
+        llm: Arc<ScriptedLlm>,
+        exec: Arc<FakeExecutor>,
+        caller_tool_timeout: Option<Duration>,
+        idle: Option<Duration>,
+        /// The sandbox of every configured request, in order.
+        specs: std::sync::Mutex<Vec<store::SessionSpec>>,
+    }
+    impl Host {
+        fn new(llm: Arc<ScriptedLlm>, exec: Arc<FakeExecutor>) -> Self {
+            Self {
+                llm,
+                exec,
+                caller_tool_timeout: None,
+                idle: None,
+                specs: Default::default(),
+            }
+        }
+    }
     impl ServeHost for Host {
         fn model(&self) -> &str {
             "script"
@@ -880,22 +1212,43 @@ mod session_tests {
             tools.extend(crate::tools::anthropic_tools(
                 &sandcrab_sdk::tool_definitions(),
             ));
-            let mut cfg = EngineConfig::new(self.0.clone(), self.1.clone(), "test", tools);
+            let mut cfg = EngineConfig::new(self.llm.clone(), self.exec.clone(), "test", tools);
             cfg.caller_tools = names;
-            Ok((cfg, Default::default()))
+            if let Some(timeout) = self.caller_tool_timeout {
+                cfg.caller_tool_timeout = timeout;
+            }
+            let param = req.sandcrab.as_ref();
+            let spec = store::SessionSpec {
+                template: param.and_then(|p| p.template.clone()).unwrap_or_default(),
+                cwd: param.and_then(|p| p.cwd.clone()),
+                mounts: param
+                    .map_or(&[][..], |p| p.mounts.as_slice())
+                    .iter()
+                    .map(|m| store::MountSpec {
+                        source: store::MountSource::Host {
+                            host: m.host.clone().into(),
+                        },
+                        guest: m.guest.clone().into(),
+                        read_only: m.read_only,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            self.specs.lock().unwrap().push(spec.clone());
+            Ok((cfg, spec))
+        }
+        fn session_idle_timeout(&self) -> Option<Duration> {
+            self.idle
         }
     }
-    fn core(dir: &Path, host: Host) -> Arc<ServeCore> {
+    fn core(dir: &Path, host: Arc<Host>) -> Arc<ServeCore> {
         Arc::new(ServeCore {
-            host: Arc::new(host),
+            host,
             dir: dir.to_owned(),
             index: Default::default(),
         })
     }
-    async fn response(core: &Arc<ServeCore>, req: Value) -> Result<Value, ApiError> {
-        let reply = core
-            .start(serde_json::from_value(req.clone()).unwrap(), req)
-            .await?;
+    async fn body(reply: Arc<Reply>) -> Result<Value, ApiError> {
         let bytes = reply
             .answer(false, false, None)
             .await?
@@ -905,6 +1258,25 @@ mod session_tests {
             .unwrap()
             .to_bytes();
         Ok(serde_json::from_slice(&bytes).unwrap())
+    }
+    async fn response(core: &Arc<ServeCore>, req: Value) -> Result<Value, ApiError> {
+        let reply = core
+            .start(serde_json::from_value(req.clone()).unwrap(), req)
+            .await?;
+        body(reply).await
+    }
+    /// Wait until the index satisfies `done`.
+    async fn until(core: &Arc<ServeCore>, done: impl Fn(&Index) -> bool) {
+        for _ in 0..500 {
+            if done(&*core.index.lock().await) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the session index never reached the expected state");
+    }
+    fn caller_tools() -> Value {
+        value!([{"type":"function","name":"ask"}])
     }
     #[tokio::test]
     async fn parallel_caller_outputs_resume_the_mixed_round() {
@@ -922,7 +1294,7 @@ mod session_tests {
                 reply(vec![text("done")], "end_turn"),
             ]));
             let exec = Arc::new(FakeExecutor::lazy());
-            let core = core(tmp.path(), Host(llm.clone(), exec.clone()));
+            let core = core(tmp.path(), Arc::new(Host::new(llm.clone(), exec.clone())));
             let tools = value!([{"type":"function","name":"ask"}]);
             let first = response(&core, value!({"input":"go","tools":tools}))
                 .await
@@ -959,7 +1331,7 @@ mod session_tests {
                 "tool_use",
             )
         };
-        let host = Host(
+        let host = Host::new(
             Arc::new(ScriptedLlm::new(vec![
                 call("a"),
                 call("b"),
@@ -967,7 +1339,7 @@ mod session_tests {
             ])),
             exec.clone(),
         );
-        let core = core(tmp.path(), host);
+        let core = core(tmp.path(), Arc::new(host));
         let first = response(&core, value!({"input":"go"})).await.unwrap();
         assert_eq!(first["status"], "failed");
         assert_eq!(first["error"]["code"], "server_error");
@@ -980,6 +1352,248 @@ mod session_tests {
         .unwrap();
         assert_eq!(next["status"], "completed", "{next}");
         assert_eq!(exec.calls().len(), 1);
+        core.shutdown().await;
+    }
+    #[tokio::test]
+    async fn a_cancelled_partial_answer_leaves_no_call_waiting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            reply(
+                vec![
+                    tool_use("c1", "ask", value!({})),
+                    tool_use("c2", "ask", value!({})),
+                ],
+                "tool_use",
+            ),
+            reply(vec![text("fresh")], "end_turn"),
+        ]));
+        let host = Host::new(llm, Arc::new(FakeExecutor::lazy()));
+        let core = core(tmp.path(), Arc::new(host));
+        let first = response(&core, value!({"input":"go","tools":caller_tools()}))
+            .await
+            .unwrap();
+        assert_eq!(first["status"], "completed", "{first}");
+        let partial = value!({
+            "input":[{"type":"function_call_output","call_id":"c1","output":"yes"}],
+            "tools":caller_tools(),
+            "previous_response_id":first["id"]
+        });
+        let second = core
+            .start(serde_json::from_value(partial.clone()).unwrap(), partial)
+            .await
+            .unwrap();
+        let engine = core.index.lock().await.sessions[&second.session]
+            .engine
+            .clone();
+        engine.cancel().unwrap();
+        let second = body(second).await.unwrap();
+        assert_eq!(second["status"], "cancelled", "{second}");
+        // The cancel ended c2 too, although this response never announced it.
+        assert!(core.index.lock().await.waiting.is_empty());
+        let next = response(
+            &core,
+            value!({"input":"again","previous_response_id":second["id"]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(next["status"], "completed", "{next}");
+        core.shutdown().await;
+    }
+    #[tokio::test]
+    async fn a_prompt_waits_for_the_turn_a_caller_timeout_resumed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let llm = Arc::new(
+            ScriptedLlm::new(vec![
+                reply(vec![tool_use("c1", "ask", value!({}))], "tool_use"),
+                reply(vec![text("after the timeout")], "end_turn"),
+                reply(vec![text("second")], "end_turn"),
+            ])
+            .with_delay(Duration::from_millis(300)),
+        );
+        let mut host = Host::new(llm.clone(), Arc::new(FakeExecutor::lazy()));
+        host.caller_tool_timeout = Some(Duration::from_millis(50));
+        let core = core(tmp.path(), Arc::new(host));
+        let first = response(&core, value!({"input":"go","tools":caller_tools()}))
+            .await
+            .unwrap();
+        assert_eq!(first["status"], "completed", "{first}");
+        // The call times out and the engine sends that to the model: the turn goes on
+        // with no response open.
+        until(&core, |index| index.waiting.is_empty()).await;
+        let next = value!({"input":"next","previous_response_id":first["id"]});
+        assert_eq!(
+            response(&core, next.clone()).await.unwrap_err().status,
+            409
+        );
+        until(&core, |index| {
+            index.sessions.values().all(|live| !live.turn_active)
+        })
+        .await;
+        let second = response(&core, next).await.unwrap();
+        assert_eq!(second["status"], "completed", "{second}");
+        assert_eq!(
+            second["output"][0]["content"][0]["text"], "second",
+            "{second}"
+        );
+        assert_eq!(llm.requests().len(), 3);
+        core.shutdown().await;
+    }
+    #[tokio::test]
+    async fn an_idle_session_closes_and_resumes_from_its_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            reply(vec![text("one")], "end_turn"),
+            reply(vec![text("two")], "end_turn"),
+        ]));
+        let mut host = Host::new(llm.clone(), Arc::new(FakeExecutor::lazy()));
+        host.idle = Some(Duration::from_millis(50));
+        let core = core(tmp.path(), Arc::new(host));
+        let first = response(&core, value!({"input":"go"})).await.unwrap();
+        assert_eq!(first["status"], "completed", "{first}");
+        until(&core, |index| {
+            index.sessions.is_empty() && index.gates.is_empty()
+        })
+        .await;
+        let next = response(
+            &core,
+            value!({"input":"again","previous_response_id":first["id"]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(next["status"], "completed", "{next}");
+        // The resumed engine goes on from the stored conversation.
+        let requests = llm.requests();
+        assert_eq!(requests[1].len(), 3, "{:?}", requests[1]);
+        core.shutdown().await;
+    }
+    #[tokio::test]
+    async fn a_busy_session_does_not_hold_up_the_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            reply(vec![text("one")], "end_turn"),
+            reply(vec![text("two")], "end_turn"),
+            reply(vec![text("three")], "end_turn"),
+        ]));
+        let core = core(
+            tmp.path(),
+            Arc::new(Host::new(llm, Arc::new(FakeExecutor::lazy()))),
+        );
+        let first = response(&core, value!({"input":"go"})).await.unwrap();
+        let sid = core
+            .index
+            .lock()
+            .await
+            .sessions
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        // Hold the session the way a slow sandbox teardown or a compaction does.
+        let gate = core.index.lock().await.gate(&sid);
+        let held = gate.lock_owned().await;
+        let queued = tokio::spawn({
+            let core = core.clone();
+            let req = value!({"input":"next","previous_response_id":first["id"]});
+            async move { response(&core, req).await }
+        });
+        let other = tokio::time::timeout(
+            Duration::from_secs(5),
+            response(&core, value!({"input":"elsewhere"})),
+        )
+        .await
+        .expect("another session is not held up")
+        .unwrap();
+        assert_eq!(other["status"], "completed", "{other}");
+        assert!(!queued.is_finished());
+        drop(held);
+        let next = queued.await.unwrap().unwrap();
+        assert_eq!(next["status"], "completed", "{next}");
+        core.shutdown().await;
+    }
+    #[tokio::test]
+    async fn a_continued_session_keeps_its_sandbox_across_restarts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            reply(vec![text("one")], "end_turn"),
+            reply(vec![text("two")], "end_turn"),
+        ]));
+        let host = Arc::new(Host::new(llm, Arc::new(FakeExecutor::lazy())));
+        let sandbox = value!({
+            "template":"python",
+            "cwd":"/work",
+            "mounts":[{"host":"/srv/data","guest":"/data","read_only":true}]
+        });
+        let before = core(tmp.path(), host.clone());
+        let first = response(&before, value!({"input":"go","sandcrab":sandbox}))
+            .await
+            .unwrap();
+        assert_eq!(first["status"], "completed", "{first}");
+        let other = value!({
+            "input":"next",
+            "previous_response_id":first["id"],
+            "sandcrab":{"template":"node"}
+        });
+        assert_eq!(
+            response(&before, other.clone()).await.unwrap_err().status,
+            409
+        );
+        before.shutdown().await;
+        // A restarted daemon resumes the session from its journal.
+        let after = core(tmp.path(), host.clone());
+        assert_eq!(response(&after, other).await.unwrap_err().status, 409);
+        let next = response(
+            &after,
+            value!({"input":"next","previous_response_id":first["id"]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(next["status"], "completed", "{next}");
+        let spec = host.specs.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(spec.template, "python");
+        assert_eq!(spec.cwd.as_deref(), Some("/work"));
+        assert_eq!(spec.mounts.len(), 1);
+        assert_eq!(spec.mounts[0].guest, Path::new("/data"));
+        assert!(spec.mounts[0].read_only);
+        after.shutdown().await;
+    }
+    #[tokio::test]
+    async fn explicit_history_after_a_caller_timeout_starts_a_new_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            reply(vec![tool_use("c1", "ask", value!({}))], "tool_use"),
+            reply(vec![text("gave up")], "end_turn"),
+            reply(vec![text("thanks")], "end_turn"),
+        ]));
+        let mut host = Host::new(llm.clone(), Arc::new(FakeExecutor::lazy()));
+        host.caller_tool_timeout = Some(Duration::from_millis(50));
+        let core = core(tmp.path(), Arc::new(host));
+        let first = response(&core, value!({"input":"go","tools":caller_tools()}))
+            .await
+            .unwrap();
+        let call = first["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .cloned()
+            .unwrap();
+        until(&core, |index| {
+            index.waiting.is_empty() && index.sessions.values().all(|live| !live.turn_active)
+        })
+        .await;
+        let answer = value!({"type":"function_call_output","call_id":"c1","output":"late"});
+        // Answers alone still need a call that waits for them.
+        let alone = value!({"input":[answer.clone()],"tools":caller_tools()});
+        assert_eq!(response(&core, alone).await.unwrap_err().status, 409);
+        let history = value!({
+            "input":[{"role":"user","content":"go"}, call, answer],
+            "tools":caller_tools()
+        });
+        let next = response(&core, history).await.unwrap();
+        assert_eq!(next["status"], "completed", "{next}");
+        assert_eq!(core.index.lock().await.sessions.len(), 2);
+        let sent = serde_json::to_string(llm.requests().last().unwrap()).unwrap();
+        assert!(sent.contains("late"), "{sent}");
         core.shutdown().await;
     }
 }

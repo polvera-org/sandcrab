@@ -426,6 +426,14 @@ pub struct ServeArgs {
         default_value_t = 300
     )]
     pub caller_tool_timeout: u64,
+    /// Close a live session after this many seconds without a turn (`0`: never). The
+    /// next request for it resumes it from its journal.
+    #[arg(
+        long,
+        env = "SANDCRAB_AGENT_SESSION_IDLE_TIMEOUT_SECS",
+        default_value_t = 300
+    )]
+    pub session_idle_timeout: u64,
     #[arg(long, hide = true)]
     pub fake_executor: bool,
     #[arg(long, hide = true)]

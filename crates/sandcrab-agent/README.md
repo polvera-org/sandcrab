@@ -309,4 +309,9 @@ cargo test -p sandcrab-agent --test libkrun_e2e -- --ignored  # fake LLM in a li
 modes, permission requests, MCP servers over HTTP):
 [docs/sandcrab-agent.md](../../docs/sandcrab-agent.md#acp-mode).
 
+`sandcrab-agent serve` serves the OpenAI Responses API on a private Unix socket, or on a
+loopback TCP port behind a bearer token. It has one session per conversation, host mounts
+only below `--allowed-roots`, and session routes:
+[docs/sandcrab-agent.md](../../docs/sandcrab-agent.md#serve-mode).
+
 Full guide (mounts, ports, caches, images, live-check findings): [docs/sandcrab-agent.md](../../docs/sandcrab-agent.md).

@@ -110,15 +110,16 @@ pub async fn run(cli: &Cli, args: &ServeArgs) -> anyhow::Result<u8> {
     let stop = async {
         tokio::select! { _ = term.recv()=>(), _ = tokio::signal::ctrl_c()=>() }
     };
-    tokio::pin!(stop);
     if let Some(addr) = args.listen {
         let listener = TcpListener::bind(addr).await?;
         eprintln!("listening on {}", listener.local_addr()?);
-        loop {
-            tokio::select! { _ = &mut stop => break, conn = listener.accept() => {
-                serve_conn(conn?.0,core.clone(),token.clone());
-            }}
-        }
+        let listener = &listener;
+        accept_loop(
+            || async move { listener.accept().await.map(|(io, _)| io) },
+            stop,
+            |io: tokio::net::TcpStream| serve_conn(io, core.clone(), token.clone()),
+        )
+        .await;
     } else {
         let path = args
             .socket
@@ -126,18 +127,52 @@ pub async fn run(cli: &Cli, args: &ServeArgs) -> anyhow::Result<u8> {
             .unwrap_or(crate::session::state_root(cli)?.join("agent/serve.sock"));
         let (listener, _guard) = unix(&path).await?;
         eprintln!("listening on {}", path.display());
-        loop {
-            tokio::select! { _ = &mut stop => break, conn = listener.accept() => {
-                let conn = conn?.0;
-                if conn.peer_cred().is_ok_and(|c| c.uid()==rustix::process::geteuid().as_raw()) {
-                    serve_conn(conn,core.clone(),token.clone());
+        let listener = &listener;
+        accept_loop(
+            || async move { listener.accept().await.map(|(io, _)| io) },
+            stop,
+            |conn: tokio::net::UnixStream| {
+                if conn
+                    .peer_cred()
+                    .is_ok_and(|c| c.uid() == rustix::process::geteuid().as_raw())
+                {
+                    serve_conn(conn, core.clone(), token.clone());
                 }
-            }}
-        }
+            },
+        )
+        .await;
     }
     core.shutdown().await;
     Ok(0)
 }
+
+/// Serve accepted connections until `stop`. A failed accept is logged and retried after a
+/// pause: errors such as `EMFILE` or `ECONNABORTED` pass, and the daemon must stay up to
+/// shut its live sandboxes down. The pause keeps an error that repeats from spinning.
+async fn accept_loop<C, F, A>(
+    mut accept: A,
+    stop: impl Future<Output = ()>,
+    mut serve: impl FnMut(C),
+) where
+    A: FnMut() -> F,
+    F: Future<Output = std::io::Result<C>>,
+{
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            () = &mut stop => break,
+            conn = accept() => match conn {
+                Ok(conn) => serve(conn),
+                Err(e) => {
+                    eprintln!("accept: {e}");
+                    tokio::time::sleep(ACCEPT_RETRY).await;
+                }
+            },
+        }
+    }
+}
+
+const ACCEPT_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 
 fn serve_conn(
     io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -177,4 +212,44 @@ fn serve_conn(
             .serve_connection(TokioIo::new(io), service)
             .await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn accept_errors_do_not_stop_the_listener() {
+        // Popped from the back: a connection, a failed accept, another connection.
+        let mut accepts = vec![
+            Ok(2),
+            Err(std::io::Error::other("too many open files")),
+            Ok(1),
+        ];
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let mut stop = Some(stop);
+        let mut served = Vec::new();
+        accept_loop(
+            || {
+                let next = accepts.pop();
+                async move {
+                    match next {
+                        Some(result) => result,
+                        None => std::future::pending::<std::io::Result<u32>>().await,
+                    }
+                }
+            },
+            async {
+                let _ = stopped.await;
+            },
+            |conn| {
+                served.push(conn);
+                if served.len() == 2 {
+                    stop.take().unwrap().send(()).unwrap();
+                }
+            },
+        )
+        .await;
+        assert_eq!(served, [1, 2]);
+    }
 }
