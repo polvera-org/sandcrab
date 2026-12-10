@@ -529,6 +529,7 @@ pub enum OutputItem {
     Reasoning {
         id: String,
         summary: Vec<SummaryPart>,
+        status: ItemStatus,
     },
     FunctionCall {
         id: String,

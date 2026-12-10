@@ -87,6 +87,11 @@ pub fn translate_input(input: &ResponseInput) -> Result<TranslatedInput, ApiErro
                     }
                 }
                 MessageRole::Assistant => {
+                    // An incomplete message is output a retry voided or a cancel cut
+                    // short. The engine kept none of it, so neither does the history.
+                    if matches!(message.status, Some(ItemStatus::Incomplete)) {
+                        continue;
+                    }
                     // Model providers refuse images in assistant turns.
                     if blocks.iter().any(|block| block["type"] != "text") {
                         return Err(ApiError::invalid("input", ASSISTANT_TEXT_ONLY));
@@ -324,38 +329,26 @@ struct CallerCall {
     input: Value,
 }
 
+/// The text and reasoning items of the current model attempt. Their deltas are sent
+/// as they arrive; the items stay open until the attempt is committed (completed) or
+/// voided by a retry, a cancel or a failure (incomplete).
 #[derive(Default)]
 struct Attempt {
-    blocks: Vec<DeltaBlock>,
+    items: Vec<StreamedItem>,
+    /// Whether the last item still takes deltas (no block boundary since it began).
     open: bool,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum DeltaKind {
     Text,
     Reasoning,
 }
 
-struct DeltaBlock {
+struct StreamedItem {
     kind: DeltaKind,
+    index: usize,
     chunks: Vec<String>,
-}
-
-impl Attempt {
-    fn delta(&mut self, kind: DeltaKind, text: &str) {
-        if !self.open || self.blocks.last().is_none_or(|block| block.kind != kind) {
-            self.blocks.push(DeltaBlock {
-                kind,
-                chunks: Vec::new(),
-            });
-            self.open = true;
-        }
-        self.blocks
-            .last_mut()
-            .expect("delta block")
-            .chunks
-            .push(text.into());
-    }
 }
 
 impl ResponseTranslator {
@@ -466,11 +459,11 @@ impl ResponseTranslator {
             }
             EventKind::TextDelta { text } => {
                 self.model_output();
-                self.attempt.delta(DeltaKind::Text, text);
+                self.delta(DeltaKind::Text, text);
             }
             EventKind::ThinkingDelta { text } => {
                 self.model_output();
-                self.attempt.delta(DeltaKind::Reasoning, text);
+                self.delta(DeltaKind::Reasoning, text);
             }
             EventKind::BlockFinished { kind } => {
                 self.model_output();
@@ -480,7 +473,9 @@ impl ResponseTranslator {
                 }
             }
             EventKind::Retry { .. } => {
-                self.attempt = Attempt::default();
+                // SSE has no rollback: the voided attempt's items end as incomplete and
+                // the next attempt's deltas start new items.
+                self.settle_model_output(ItemStatus::Incomplete);
                 self.round = Round::default();
             }
             EventKind::Usage { usage, .. } => {
@@ -533,25 +528,67 @@ impl ResponseTranslator {
         }
     }
 
-    // A retry voids the attempt's deltas. SSE has no rollback event, so keep those
-    // deltas until the engine commits the model step (Usage, before tool dispatch).
+    /// The engine commits a model step on Usage, before tool dispatch.
     fn commit_model_output(&mut self) {
         self.begin();
-        for block in std::mem::take(&mut self.attempt.blocks) {
-            self.emit_block(block, ItemStatus::Completed);
-        }
-        self.attempt.open = false;
+        self.settle_model_output(ItemStatus::Completed);
         self.round.committed = true;
     }
 
-    fn emit_block(&mut self, block: DeltaBlock, status: ItemStatus) {
-        match block.kind {
-            DeltaKind::Text => self.emit_text(block.chunks, status),
-            DeltaKind::Reasoning => self.emit_reasoning(block.chunks),
+    /// Close every item of the current attempt with `status`.
+    fn settle_model_output(&mut self, status: ItemStatus) {
+        for item in std::mem::take(&mut self.attempt.items) {
+            match item.kind {
+                DeltaKind::Text => self.close_text(item, status),
+                DeltaKind::Reasoning => self.close_reasoning(item, status),
+            }
+        }
+        self.attempt.open = false;
+    }
+
+    /// Send one delta now, opening a new item at a block boundary or a change of kind.
+    fn delta(&mut self, kind: DeltaKind, text: &str) {
+        if !self.attempt.open
+            || self
+                .attempt
+                .items
+                .last()
+                .is_none_or(|item| item.kind != kind)
+        {
+            let index = match kind {
+                DeltaKind::Text => self.open_text(),
+                DeltaKind::Reasoning => self.open_reasoning(),
+            };
+            self.attempt.items.push(StreamedItem {
+                kind,
+                index,
+                chunks: Vec::new(),
+            });
+            self.attempt.open = true;
+        }
+        let item = self.attempt.items.last_mut().expect("streamed item");
+        item.chunks.push(text.to_owned());
+        let index = item.index;
+        match kind {
+            DeltaKind::Text => {
+                let id = self.item_id("msg", index);
+                self.emit("response.output_text.delta", json!({
+                    "item_id": id, "output_index": index, "content_index": 0, "delta": text, "logprobs": [],
+                }));
+            }
+            DeltaKind::Reasoning => {
+                let id = self.item_id("rs", index);
+                self.emit(
+                    "response.reasoning_summary_text.delta",
+                    json!({
+                        "item_id": id, "output_index": index, "summary_index": 0, "delta": text,
+                    }),
+                );
+            }
         }
     }
 
-    fn emit_text(&mut self, chunks: Vec<String>, status: ItemStatus) {
+    fn open_text(&mut self) -> usize {
         let index = self.response.output.len();
         let id = self.item_id("msg", index);
         self.add_item(OutputItem::Message {
@@ -563,12 +600,13 @@ impl ResponseTranslator {
         self.emit("response.content_part.added", json!({
             "item_id": id, "output_index": index, "content_index": 0, "part": OutputText::new(String::new()),
         }));
-        for delta in &chunks {
-            self.emit("response.output_text.delta", json!({
-                "item_id": id, "output_index": index, "content_index": 0, "delta": delta, "logprobs": [],
-            }));
-        }
-        let part = OutputText::new(chunks.concat());
+        index
+    }
+
+    fn close_text(&mut self, item: StreamedItem, status: ItemStatus) {
+        let index = item.index;
+        let id = self.item_id("msg", index);
+        let part = OutputText::new(item.chunks.concat());
         self.emit("response.output_text.done", json!({
             "item_id": id, "output_index": index, "content_index": 0, "text": part.text, "logprobs": [],
         }));
@@ -589,12 +627,13 @@ impl ResponseTranslator {
         );
     }
 
-    fn emit_reasoning(&mut self, chunks: Vec<String>) {
+    fn open_reasoning(&mut self) -> usize {
         let index = self.response.output.len();
         let id = self.item_id("rs", index);
         self.add_item(OutputItem::Reasoning {
             id: id.clone(),
             summary: Vec::new(),
+            status: ItemStatus::InProgress,
         });
         self.emit(
             "response.reasoning_summary_part.added",
@@ -603,15 +642,13 @@ impl ResponseTranslator {
                 "part": SummaryPart::SummaryText { text: String::new() },
             }),
         );
-        for delta in &chunks {
-            self.emit(
-                "response.reasoning_summary_text.delta",
-                json!({
-                    "item_id": id, "output_index": index, "summary_index": 0, "delta": delta,
-                }),
-            );
-        }
-        let text = chunks.concat();
+        index
+    }
+
+    fn close_reasoning(&mut self, item: StreamedItem, status: ItemStatus) {
+        let index = item.index;
+        let id = self.item_id("rs", index);
+        let text = item.chunks.concat();
         self.emit(
             "response.reasoning_summary_text.done",
             json!({
@@ -630,6 +667,7 @@ impl ResponseTranslator {
             OutputItem::Reasoning {
                 id,
                 summary: vec![part],
+                status,
             },
         );
     }
@@ -808,15 +846,14 @@ impl ResponseTranslator {
     }
 
     fn finish_turn(&mut self, outcome: &TurnOutcome) {
-        if matches!(outcome, TurnOutcome::Interrupted) {
-            for block in std::mem::take(&mut self.attempt.blocks) {
-                self.emit_block(block, ItemStatus::Incomplete);
-            }
-        } else if matches!(
+        if matches!(
             outcome,
             TurnOutcome::Done | TurnOutcome::MaxTurns | TurnOutcome::Refused
         ) {
             self.commit_model_output();
+        } else {
+            // A cancel or a failure keeps none of the uncommitted attempt.
+            self.settle_model_output(ItemStatus::Incomplete);
         }
         self.round.waiting.clear();
         if let Some(message) = self.sandbox_failure.take() {
@@ -1057,7 +1094,7 @@ mod tests {
     }
 
     #[test]
-    fn retried_deltas_disappear_and_sdk_events_keep_their_part_indices() {
+    fn deltas_stream_live_and_a_retry_closes_the_voided_item_as_incomplete() {
         let request = CreateResponseRequest {
             background: true,
             ..Default::default()
@@ -1081,10 +1118,47 @@ mod tests {
             },
             turn_finished(TurnOutcome::Done),
         ];
+        let mut stream = translation.take_events();
+        let mut per_event = Vec::new();
         for (i, kind) in events.into_iter().enumerate() {
             translation.push(&engine_event(i, kind));
+            let batch = translation.take_events();
+            per_event.push(batch.iter().map(SseEvent::event_type).collect::<Vec<_>>());
+            stream.extend(batch);
         }
-        let stream = translation.take_events();
+        // Each delta is sent by the push that carries it, not at the step's end.
+        assert_eq!(
+            per_event[1],
+            [
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+            ]
+        );
+        assert_eq!(
+            per_event[2],
+            [
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+            ]
+        );
+        assert_eq!(
+            per_event[3],
+            [
+                "response.output_item.added",
+                "response.reasoning_summary_part.added",
+                "response.reasoning_summary_text.delta",
+            ]
+        );
+        assert_eq!(
+            per_event[4],
+            [
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+            ]
+        );
         let types: Vec<_> = stream.iter().map(SseEvent::event_type).collect();
         assert_eq!(
             types,
@@ -1093,27 +1167,98 @@ mod tests {
                 "response.queued",
                 "response.in_progress",
                 "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.output_item.added",
                 "response.reasoning_summary_part.added",
                 "response.reasoning_summary_text.delta",
-                "response.reasoning_summary_text.done",
-                "response.reasoning_summary_part.done",
-                "response.output_item.done",
                 "response.output_item.added",
                 "response.content_part.added",
                 "response.output_text.delta",
+                "response.reasoning_summary_text.done",
+                "response.reasoning_summary_part.done",
+                "response.output_item.done",
                 "response.output_text.done",
                 "response.content_part.done",
                 "response.output_item.done",
                 "response.completed",
             ],
         );
+        assert!(stream.iter().enumerate().all(|(i, event)| {
+            event.sequence_number == i as u64
+        }));
         assert_eq!(stream[0].payload["response"]["status"], "queued");
-        assert_eq!(stream[5].payload["summary_index"], 0);
-        assert_eq!(stream[11].payload["content_index"], 0);
-        assert!(!serde_json::to_string(&stream).unwrap().contains("discard"));
+        assert_eq!(stream[5].payload["delta"], "discard");
+        assert_eq!(stream[8].payload["item"]["id"], "msg_resp_1_0");
+        assert_eq!(stream[8].payload["item"]["status"], "incomplete");
+        assert_eq!(stream[11].payload["summary_index"], 0);
+        assert_eq!(stream[11].payload["item_id"], "rs_resp_1_1");
+        assert_eq!(stream[14].payload["content_index"], 0);
+        assert_eq!(stream[14].payload["item_id"], "msg_resp_1_2");
+        assert_eq!(stream[17].payload["item"]["status"], "completed");
+        assert_eq!(stream[20].payload["item"]["status"], "completed");
+        let output = json!(translation.response())["output"].clone();
+        assert_eq!(output[0]["status"], "incomplete");
+        assert_eq!(output[0]["content"][0]["text"], "discard");
+        assert_eq!(output[1]["type"], "reasoning");
+        assert_eq!(output[1]["status"], "completed");
+        assert_eq!(output[1]["summary"][0]["text"], "reason");
+        assert_eq!(output[2]["status"], "completed");
+        assert_eq!(output[2]["content"][0]["text"], "keep");
+    }
+
+    #[test]
+    fn a_failed_turn_closes_the_streamed_item_as_incomplete() {
+        let request = CreateResponseRequest::default();
+        let mut translation = ResponseTranslator::new("resp_1", "model", 1, &request);
+        for (i, kind) in [
+            EventKind::ThinkingDelta {
+                text: "half".into(),
+            },
+            turn_finished(TurnOutcome::Failed("model down".into())),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            translation.push(&engine_event(i, kind));
+        }
+        let stream = translation.take_events();
+        let types: Vec<_> = stream.iter().map(SseEvent::event_type).collect();
         assert_eq!(
-            json!(translation.response())["output"][1]["content"][0]["text"],
-            "keep"
+            types[types.len() - 2..],
+            ["response.output_item.done", "response.failed"]
+        );
+        let response = json!(translation.response());
+        assert_eq!(response["status"], "failed");
+        assert_eq!(response["output"][0]["type"], "reasoning");
+        assert_eq!(response["output"][0]["status"], "incomplete");
+        assert_eq!(response["output"][0]["summary"][0]["text"], "half");
+    }
+
+    #[test]
+    fn echoed_incomplete_assistant_messages_stay_out_of_the_history() {
+        let request = CreateResponseRequest::parse(
+            br#"{"input":[
+            {"role":"user","content":"hi"},
+            {"type":"message","role":"assistant","status":"incomplete",
+             "content":[{"type":"output_text","text":"discard"}]},
+            {"type":"message","role":"assistant","status":"completed",
+             "content":[{"type":"output_text","text":"keep"}]},
+            {"role":"user","content":"again"}
+        ]}"#,
+        )
+        .unwrap();
+        let input = translate_input(request.input.as_ref().unwrap()).unwrap();
+        assert_eq!(input.action, InputAction::Prompt("again".into()));
+        assert_eq!(
+            input.history,
+            vec![
+                json!({"role":"user","content":[{"type":"text","text":"hi"}]}),
+                json!({"role":"assistant","content":[{"type":"text","text":"keep"}]}),
+            ]
         );
     }
 
