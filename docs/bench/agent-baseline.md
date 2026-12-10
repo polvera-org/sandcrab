@@ -92,36 +92,21 @@ below.
 `cargo test -p sandcrab-bench` (part of CI's `cargo test --workspace`) runs
 `agent::budget::tests::the_fixed_prefix_keeps_its_budget`
 ([`crates/sandcrab-bench/src/agent/budget.rs`](../../crates/sandcrab-bench/src/agent/budget.rs)).
-It builds the fixed prefix of an `acp --host-sandbox` session with the agent's own code (the
-function `session/new` uses), with 0, 20 and 100 of this bench's MCP tools read through the
-agent's own MCP client, in the same session directory as above, and counts it with the same
-`o200k_base` tokenizer. No binary, provider or network outside loopback is needed.
+It builds the fixed prefix of an `acp --host-sandbox` session with the agent's own code
+(`session_prefix`, built by the same function as the prefix `session/new` sends), with this
+bench's MCP server connected through the agent's own MCP client at 0, 20 and 100 tools, in
+the same session directory as above, and counts it with the same `o200k_base` tokenizer. As
+in a live session, the server's `mcpServers` name reaches the system prompt and its tools go
+to the catalog, behind `tool_search`. No binary, provider or network outside loopback is
+needed.
 
-The prefix is above the 2,500-token target today, so each count has a **ceiling**: the count
-measured on `main` when the test was added (after the rename to `sandcrab-agent`, #23):
+The catalog prefix carries 11 tool definitions (1,595 tokens). The budget test uses the same directory at each MCP tool count.
 
-| MCP tools | Measured on `main`, 2026-12-09 | Ceiling | Target | Gap to target |
-|---:|---:|---:|---:|---:|
-| 0 | 2,925 tok (system 585, tools 2,340) | 2,925 | 2,500 | 425 |
-| 20 | 6,774 tok (system 1,020, tools 5,754) | 6,774 | 2,500 | 4,274 |
-| 100 | 21,846 tok (system 2,556, tools 19,290) | 21,846 | 2,500 | 19,346 |
-
-A **sandboxed** session's prefix is measured too (`sandbox_prefix`: an `acp` session on a
-Sandcrab sandbox, template `base`, network `disabled`, no MCP tools). Its system prompt carries
-the text a host-sandbox prefix leaves out: the sandbox's opening line, the `/tmp` and `$HOME`
-notes and the template's browser. The tools are the same. Lines only a command-line session
-writes (published ports, one-shot, cache directory) are not in it.
-
-| Session | Measured, 2026-12-09 | Ceiling (`SANDBOX_CEILINGS`) | Target | Gap to target |
-|---|---:|---:|---:|---:|
-| sandboxed, `base`, 0 MCP tools | 3,038 tok (system 698, tools 2,340) | 3,038 | 2,500 | 538 |
-
-The test fails when a count goes over its ceiling, and names the parts of the prefix with their
-token counts. It also fails when a count falls more than 50 tokens under its ceiling, and says
-what to lower the ceiling to: the ceiling only moves down. Once a count is at or under 2,500, the
-target is its ceiling. Cutting the prefix is the work of #26 (`tool_search` / `tool_call`) and #27.
-The tool definitions are unchanged since v0.3.0; the 58 tokens of difference with the table above
-are all in the system prompt.
+| MCP tools | Host sandbox | Sandboxed, base template | Ceiling |
+|---:|---:|---:|---:|
+| 0 | 2,208 | 2,321 | 2,500 |
+| 20 | 2,208 | 2,321 | 2,500 |
+| 100 | 2,208 | 2,321 | 2,500 |
 
 `sandcrab-agent --context-report` prints the same prefix for a session in the current
 directory, part by part, with bytes and the agent's own token estimate (about 3 bytes per token,

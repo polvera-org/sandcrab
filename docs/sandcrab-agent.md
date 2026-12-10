@@ -1402,7 +1402,22 @@ response body or a single event may be up to 8 MiB.
 
 #### Tool names
 
-A tool reaches the model as `mcp__<server>__<tool>`: `<server>` is the `name` of the
+Each session sends nine core tools plus `tool_search` and `tool_call`. Search by keyword or server to get full input schemas, then pass the chosen name and arguments to `tool_call`. An empty search lists the available servers and the built-in `processes` and `transfer` categories. Permission requests name the underlying tool.
+
+| Tool | Arguments | Answer |
+| :--- | :--- | :--- |
+| `tool_search` | `query` (string, optional), `server` (string, optional: a `mcpServers` name or `processes` / `transfer`, any case), `limit` (integer 1..20, default 5; `null` counts as missing) | `tools`: the matching definitions with their full input schemas. No `query` and no `server`: `categories`, each server and category with its tool count. No match: a `hint` and the `categories`. Runs in the agent, never asks for approval, never starts a sandbox |
+| `tool_call` | `name` (string, a name `tool_search` returned), `arguments` (object; missing or `null` is `{}`, a JSON string holding an object is taken as that object) | What the tool returns. The call is checked before any approval or sandbox start |
+
+Errors of these two tools come back as `{"error": {"code": ...}}`:
+
+| Code | When |
+| :--- | :--- |
+| `unknown_tool` | `tool_call` names no tool of the catalog; `suggestions` lists up to 3 close names |
+| `use_direct_tool` | `tool_call` names one of the nine core tools: call it directly |
+| `invalid_arguments` | `limit` of `tool_search` outside 1..20, or `tool_call` arguments that fail the local check: `message` is the reason with its path (`$.items[0]: ...`), `input_schema` the tool's schema |
+
+A discovered MCP tool is named `mcp__<server>__<tool>`: `<server>` is the `name` of the
 `mcpServers` entry, `<tool>` the name its server lists. Model APIs take `[a-zA-Z0-9_-]`
 and at most 64 characters (the OpenAI function name rule, which Anthropic takes too), MCP
 allows more, so both parts are reduced:
@@ -1436,10 +1451,23 @@ without which a provider refuses the whole request:
 - `$schema` is removed.
 
 Everything below the top level is untouched. A provider that is stricter than that about
-nested keywords can still refuse a tool; the input is validated by the MCP server, not here.
+nested keywords can still refuse a tool.
 
-**Limits.** Tool definitions are sent with every model request, so what a server can put
-there is bounded. Every cut is marked in the tool's description.
+**Input check.** `tool_call` checks the arguments against the tool's schema in the agent
+before the call goes anywhere, so the model gets `invalid_arguments` with the schema at
+once. The check knows `type`, `required`, `properties`, `additionalProperties`, `items`,
+`enum`, `const`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minLength`,
+`maxLength`, `minItems`, `maxItems`, `anyOf`, `oneOf`, `allOf`, `not` and `$ref` to a
+pointer in the same schema (`#`, `#/$defs/...`, `#/properties/...`, any `#/...`), nested
+at most 16 deep. It never refuses what it does not understand: a `$ref` it cannot resolve
+there (another document, a missing target) and any other keyword (`pattern`, `format`,
+`uniqueItems`, ...) are not checked, and with `patternProperties` the keys outside
+`properties` are not held to `additionalProperties`. The MCP server still validates every
+call; the local check only catches a mistake sooner.
+
+**Limits.** Tool definitions reach the model in `tool_search` results (which hold full
+schemas), not in every request; what a server can put there is still bounded. Every cut is
+marked in the tool's description.
 
 | What | Limit | Past it |
 | :--- | :--- | :--- |

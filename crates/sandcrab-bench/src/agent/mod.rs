@@ -257,6 +257,7 @@ fn measure(a: &AgentArgs, bin: &Path, root: &Path) -> anyhow::Result<AgentResult
         counts.sort_unstable();
         counts.dedup();
         let mut builtin = None;
+        let mut catalog_prefix = None;
         for n in counts {
             eprintln!("  prefix with {n} MCP tools");
             let (p, body) = measure_prefix(bin, &root.join(format!("prefix-{n}")), n)?;
@@ -264,6 +265,17 @@ fn measure(a: &AgentArgs, bin: &Path, root: &Path) -> anyhow::Result<AgentResult
             if n == 0 {
                 builtin_tools = tools.iter().map(cost_of).collect();
                 model_name = body["model"].as_str().unwrap_or_default().to_owned();
+            }
+            // Older binaries expose MCP definitions directly. Catalog sessions
+            // advertise the same definitions at every MCP tool count.
+            if tools.iter().any(|t| t["name"] == "tool_search") {
+                if tools.len() != 11
+                    || catalog_prefix.get_or_insert_with(|| tools.clone()) != &tools
+                {
+                    bail!("catalog definitions changed at {n} MCP tools");
+                }
+                prefix.push(p);
+                continue;
             }
             let base = *builtin.get_or_insert(p.tools - n as u64);
             if p.tools != base + n as u64 {
@@ -655,13 +667,9 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let r = measure(&a, &bin, &root).unwrap();
         let (p0, p20) = (&r.prefix[0], &r.prefix[1]);
-        assert_eq!(p20.tools, p0.tools + 20);
-        assert!(
-            p20.tokens > p0.tokens + 20 * 100,
-            "{} vs {}",
-            p20.tokens,
-            p0.tokens
-        );
+        assert_eq!(p0.tools, 11);
+        assert_eq!(p20.tools, p0.tools);
+        assert_eq!(p20.tokens, p0.tokens);
         assert_eq!(r.builtin_tools.len() as u64, p0.tools);
         let task = |n: &str| r.tasks.iter().find(|t| t.name == n).unwrap();
         assert_eq!(task("typical").requests, 6);

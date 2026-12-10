@@ -296,7 +296,7 @@ fn largest_string(v: &mut Value) -> Option<&mut String> {
     }
 }
 
-pub(super) fn floor_boundary(s: &str, mut i: usize) -> usize {
+pub(crate) fn floor_boundary(s: &str, mut i: usize) -> usize {
     i = i.min(s.len());
     while !s.is_char_boundary(i) {
         i -= 1;

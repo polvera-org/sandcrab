@@ -447,6 +447,10 @@ pub struct EngineConfig {
     pub system: String,
     /// Tool definitions in API shape: fixed for the session.
     pub tools: Vec<Value>,
+    /// The session's deferred tools, behind `tool_search` / `tool_call` (which must then be
+    /// in `tools`). Front ends build it with [`crate::catalog::ToolCatalog::build`] and set
+    /// it themselves; [`EngineConfig::new`] leaves it `None` and `tools` as given.
+    pub deferred: Option<Arc<crate::catalog::ToolCatalog>>,
     /// Model calls per user turn.
     pub max_turns: u32,
     /// Messages to start from (a resumed conversation). Empty for a new session.
@@ -512,6 +516,7 @@ impl EngineConfig {
             exec,
             system: system.into(),
             tools,
+            deferred: None,
             max_turns: 100,
             history: Vec::new(),
             usage: UsageTotals::default(),

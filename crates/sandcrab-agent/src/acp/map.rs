@@ -71,7 +71,8 @@ impl Mode {
 }
 
 /// Sandbox tools that change nothing: they never ask.
-const READ_ONLY_TOOLS: [&str; 7] = [
+const READ_ONLY_TOOLS: [&str; 8] = [
+    "tool_search",
     "file_read",
     "list_dir",
     "glob",
@@ -132,7 +133,7 @@ pub fn tool_kind(tool: &str) -> &'static str {
         "file_write" | "file_edit" | "upload" => "edit",
         "file_delete" => "delete",
         "file_move" => "move",
-        "glob" | "grep" => "search",
+        "tool_search" | "glob" | "grep" => "search",
         _ => "other",
     }
 }
@@ -751,10 +752,11 @@ pub fn replay(
                     Some("tool_use") => {
                         let call = b["id"].as_str().unwrap_or("").to_owned();
                         let name = b["name"].as_str().unwrap_or("").to_owned();
-                        let mut f = tool_call_fields(&call, &name, &b["input"], cwd, names);
+                        let (name, input) = crate::catalog::unwrap_tool_call(&name, &b["input"]);
+                        let mut f = tool_call_fields(&call, &name, &input, cwd, names);
                         f.insert("status".into(), json!("pending"));
                         out.push(update("tool_call", f));
-                        calls.insert(call, (name, b["input"].clone()));
+                        calls.insert(call, (name, input));
                     }
                     _ => {}
                 }
