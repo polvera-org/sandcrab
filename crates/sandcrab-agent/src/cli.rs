@@ -382,6 +382,8 @@ pub const DEFAULT_TEMPLATE: &str = "ts-dev";
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Command {
+    /// Serve the Responses API over a local HTTP listener.
+    Serve(ServeArgs),
     /// List, title, or delete stored sessions.
     Sessions(SessionsArgs),
     /// Serve the Agent Client Protocol (v1) on stdin / stdout for a host program: one
@@ -396,6 +398,50 @@ pub enum Command {
     /// Show the saved defaults of the command line (backend, provider, model per provider,
     /// the providers with a saved key), or change one. `sandcrab-agent acp` does not use them.
     Config(ConfigArgs),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct ServeArgs {
+    #[arg(long, env = "SANDCRAB_AGENT_SERVE_SOCKET", conflicts_with = "listen")]
+    pub socket: Option<PathBuf>,
+    #[arg(long, env = "SANDCRAB_AGENT_SERVE_LISTEN")]
+    pub listen: Option<std::net::SocketAddr>,
+    #[arg(long, env = "SANDCRAB_AGENT_SERVE_TOKEN", hide_env_values = true, value_parser = parse_serve_token, conflicts_with = "bearer_token_file")]
+    pub bearer_token: Option<provider::Secret>,
+    #[arg(long)]
+    pub bearer_token_file: Option<PathBuf>,
+    #[arg(long, env = "SANDCRAB_AGENT_ALLOWED_ROOTS", value_delimiter = ':')]
+    pub allowed_roots: Vec<PathBuf>,
+    #[arg(long, env = "SANDCRAB_AGENT_SESSIONS_DIR")]
+    pub sessions_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "SANDCRAB_AGENT_SANDBOX_IDLE_TIMEOUT_SECS",
+        default_value_t = 300
+    )]
+    pub sandbox_idle_timeout: u64,
+    #[arg(
+        long,
+        env = "SANDCRAB_AGENT_CALLER_TOOL_TIMEOUT_SECS",
+        default_value_t = 300
+    )]
+    pub caller_tool_timeout: u64,
+    /// Close a live session after this many seconds without a turn (`0`: never). The
+    /// next request for it resumes it from its journal.
+    #[arg(
+        long,
+        env = "SANDCRAB_AGENT_SESSION_IDLE_TIMEOUT_SECS",
+        default_value_t = 300
+    )]
+    pub session_idle_timeout: u64,
+    #[arg(long, hide = true)]
+    pub fake_executor: bool,
+    #[arg(long, hide = true)]
+    pub no_orphan_watch: bool,
+}
+
+fn parse_serve_token(value: &str) -> Result<provider::Secret, String> {
+    Ok(provider::Secret::new(value))
 }
 
 /// Flags of `sandcrab-agent sessions`.
@@ -440,6 +486,7 @@ pub enum ConfigAction {
 /// What `sandcrab-agent config set` can save (models: `/model`; keys: `/login`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum ConfigKey {
+    HostOwned,
     Backend,
     Provider,
 }
@@ -727,6 +774,17 @@ pub struct Cli {
     #[arg(long, env = "SANDCRAB_AGENT_CONTEXT_WINDOW")]
     pub context_window: Option<u64>,
 
+    /// Comma-separated features provided by the embedding host.
+    #[arg(
+        long,
+        global = true,
+        env = "SANDCRAB_AGENT_HOST_OWNED",
+        value_delimiter = ','
+    )]
+    pub host_owned: Option<Vec<String>>,
+    #[arg(skip)]
+    pub compact_at_explicit: bool,
+
     /// Compact the conversation when it takes this percentage of the context window
     /// (after the reserve for the answer). 0: never automatically.
     #[arg(long, env = "SANDCRAB_AGENT_COMPACT_AT", default_value_t = crate::engine::context::DEFAULT_COMPACT_AT_PCT)]
@@ -889,11 +947,46 @@ impl Cli {
     /// as `Parser::parse` does.
     #[must_use]
     pub fn parse_as(name: &'static str) -> Self {
-        use clap::{CommandFactory as _, FromArgMatches as _};
+        use clap::CommandFactory as _;
         let set = |k: &str| crate::names::is_set(std::env::var(k).ok().as_deref());
         let cmd = with_old_env(Self::command().name(name), &set);
-        let mut matches = cmd.get_matches();
-        Self::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit())
+        Self::parse_matches(cmd.get_matches()).unwrap_or_else(|e| e.exit())
+    }
+
+    pub fn parse_matches(mut matches: clap::ArgMatches) -> Result<Self, clap::Error> {
+        use clap::FromArgMatches as _;
+        let explicit =
+            matches.value_source("compact_at") != Some(clap::parser::ValueSource::DefaultValue);
+        let mut cli = Self::from_arg_matches_mut(&mut matches)?;
+        cli.compact_at_explicit = explicit && cli.compact_at > 0;
+        Ok(cli)
+    }
+
+    pub fn startup_owned(
+        &self,
+        acp: Option<&AcpArgs>,
+    ) -> anyhow::Result<crate::host_mode::HostOwned> {
+        let names = self.host_owned.as_deref().unwrap_or_default();
+        let mut owned = crate::host_mode::HostOwned::parse_startup_names(names)?;
+        if acp.is_some_and(|a| a.host_sandbox) {
+            anyhow::ensure!(
+                !names.iter().any(|n| n.trim() == "none"),
+                "--host-sandbox conflicts with --host-owned none"
+            );
+            owned = owned.union(crate::host_mode::HostOwned::HOST_SANDBOX);
+        }
+        anyhow::ensure!(
+            !(owned.sessions
+                && (self.resume.is_some()
+                    || self.continue_last
+                    || acp.is_some_and(|a| a.sessions_dir.is_some()))),
+            "host-owned sessions conflicts with --sessions-dir, --resume or --continue"
+        );
+        anyhow::ensure!(
+            !(owned.compaction && self.compact_at_explicit),
+            "host-owned compaction conflicts with explicit --compact-at"
+        );
+        Ok(owned)
     }
 }
 
@@ -1114,6 +1207,31 @@ mod tests {
         );
         // Not an agent variable: untouched.
         assert_eq!(env_of("sandcrab-agent state_dir"), "SANDCRAB_HOME");
+    }
+
+    #[test]
+    fn startup_host_feature_conflicts() {
+        use clap::CommandFactory as _;
+        for (args, accepted) in [
+            ("--host-owned isolation", false),
+            ("--host-owned none acp --host-sandbox", false),
+            ("--host-owned browser acp --host-sandbox", true),
+            ("--host-owned sessions --resume abc", false),
+            ("--host-owned sessions --continue", false),
+            ("--host-owned sessions acp --sessions-dir sessions", false),
+            ("--host-owned compaction", true),
+            ("--host-owned compaction --compact-at 0", true),
+            ("--host-owned compaction --compact-at 40", false),
+        ] {
+            let args_iter = std::iter::once("sandcrab-agent").chain(args.split_whitespace());
+            let cli = Cli::parse_matches(Cli::command().try_get_matches_from(args_iter).unwrap())
+                .unwrap();
+            let acp = match &cli.command {
+                Some(Command::Acp(args)) => Some(args),
+                _ => None,
+            };
+            assert_eq!(cli.startup_owned(acp).is_ok(), accepted, "{args}");
+        }
     }
 
     #[test]

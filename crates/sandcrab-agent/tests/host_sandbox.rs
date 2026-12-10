@@ -537,8 +537,9 @@ fn tools_run_here_and_ask_mode_asks_before_changes() {
             "tool_use",
         ),
         (vec![text("Done.")], "end_turn"),
+        (vec![text("Again.")], "end_turn"),
     ]);
-    let mut a = Agent::host(&dirs, &model, &[], &[]);
+    let mut a = Agent::host(&dirs, &model, &[], &["--host-owned", "approvals"]);
     let init = a.initialize();
     assert_eq!(init["agentCapabilities"]["loadSession"], true, "{init}");
     let new = a.ok("session/new", session_in(&dirs));
@@ -593,7 +594,18 @@ fn tools_run_here_and_ask_mode_asks_before_changes() {
     );
     assert!(model.tool_result("e1").contains("permission_denied"));
     // The system prompt tells the model where its tools run.
-    let system = model.bodies()[0]["system"].to_string();
+    a.ok("session/set_mode", json!({"sessionId":sid,"modeId":"auto"}));
+    a.ok(
+        "session/prompt",
+        json!({"sessionId":sid,"prompt":[{"type":"text","text":"again"}]}),
+    );
+    let bodies = model.bodies();
+    assert_eq!(
+        bodies.first().unwrap()["system"],
+        bodies.last().unwrap()["system"]
+    );
+    let system = bodies[0]["system"].to_string();
+    assert!(system.contains("# Approvals"));
     assert!(system.contains("caller"), "{system}");
     assert!(!system.contains("Sandcrab template"), "{system}");
     assert!(!system.contains("--template render"), "{system}");
@@ -938,4 +950,63 @@ fn keys_are_kept_from_tools(provider_var: &str, key_env_var: &str, declare_proxy
     // Provider resolution succeeded and the model received both tool environments.
     assert_eq!(model.bodies().len(), 4);
     assert_eq!(a.finish().0, 0);
+}
+
+#[test]
+fn initialize_combines_startup_isolation_with_client_features() {
+    let dirs = Dirs::new();
+    let mut agent = Agent::spawn(
+        &dirs,
+        &[("ANTHROPIC_API_KEY", "test-key")],
+        &["acp", "--host-sandbox"],
+    );
+    let r=agent.ok("initialize",json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"sandcrab":{"hostOwned":["browser","memory","delegation"]}}}}));
+    assert_eq!(
+        r["agentCapabilities"]["_meta"]["sandcrab"]["hostOwned"],
+        json!(["isolation", "browser", "delegation", "memory"])
+    );
+    assert_eq!(agent.finish().0, 0);
+}
+
+#[test]
+fn startup_sessions_skips_an_unusable_state_root() {
+    let dirs = Dirs::new();
+    let state = dirs.file("work/state-file");
+    std::fs::write(&state, "file").unwrap();
+    let mut agent = Agent::spawn(
+        &dirs,
+        &[
+            ("ANTHROPIC_API_KEY", "k"),
+            ("SANDCRAB_HOME", state.to_str().unwrap()),
+        ],
+        &["acp", "--host-sandbox", "--host-owned", "sessions"],
+    );
+    assert_eq!(
+        agent.initialize()["agentCapabilities"]["loadSession"],
+        false
+    );
+    assert_eq!(agent.finish().0, 0);
+}
+
+#[test]
+fn only_the_host_sandbox_flag_can_enable_isolation() {
+    let dirs = Dirs::new();
+    for (env, args) in [
+        (
+            vec![("SANDCRAB_AGENT_HOST_OWNED", "isolation")],
+            vec!["acp"],
+        ),
+        (vec![("CRABAGENT_HOST_OWNED", "isolation")], vec!["acp"]),
+        (vec![], vec!["config", "set", "host-owned", "isolation"]),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_sandcrab-agent"))
+            .env_clear()
+            .env("SANDCRAB_HOME", dirs.file("state"))
+            .envs(env)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("isolation is set only by"));
+    }
 }

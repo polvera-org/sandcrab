@@ -34,7 +34,7 @@ pub struct Prefix {
 pub fn prompt_context(
     template: &str,
     network: &str,
-    host_sandbox: bool,
+    host_owned: crate::host_mode::HostOwned,
     dirs: &SessionDirs,
 ) -> PromptContext {
     PromptContext {
@@ -56,7 +56,7 @@ pub fn prompt_context(
         one_shot: false,
         keep_alive_secs: 0,
         cache_dir: None,
-        host_sandbox,
+        host_owned,
     }
 }
 
@@ -119,7 +119,7 @@ pub struct HostPlace {
     pub template: &'static str,
     pub network: &'static str,
     pub tools: Vec<ToolDefinition>,
-    pub host_sandbox: bool,
+    pub host_owned: crate::host_mode::HostOwned,
 }
 
 /// The one [`HostPlace`] of a host-sandbox session.
@@ -129,7 +129,7 @@ pub fn host_place() -> HostPlace {
         template: HOST_TEMPLATE,
         network: HOST_NETWORK,
         tools: sandcrab_sdk::tool_definitions(),
-        host_sandbox: true,
+        host_owned: crate::host_mode::HostOwned::HOST_SANDBOX,
     }
 }
 
@@ -138,9 +138,24 @@ pub fn host_place() -> HostPlace {
 /// measured on.
 #[must_use]
 pub fn host_sandbox_prefix(dirs: &SessionDirs, mcp_servers: &[String]) -> Prefix {
+    host_owned_prefix(crate::host_mode::HostOwned::HOST_SANDBOX, dirs, mcp_servers)
+}
+
+/// The prefix of a host-mode session that owns `owned`, with these MCP servers and no appended text.
+#[must_use]
+pub fn host_owned_prefix(
+    owned: crate::host_mode::HostOwned,
+    dirs: &SessionDirs,
+    mcp_servers: &[String],
+) -> Prefix {
     let place = host_place();
+    let (template, network) = if owned.isolation {
+        (place.template, place.network)
+    } else {
+        ("base", "disabled")
+    };
     session_prefix(
-        prompt_context(place.template, place.network, place.host_sandbox, dirs),
+        prompt_context(template, network, owned, dirs),
         &place.tools,
         mcp_servers,
         None,
@@ -160,7 +175,7 @@ pub fn sandbox_prefix(
     mcp_servers: &[String],
 ) -> Prefix {
     session_prefix(
-        prompt_context(template, network, false, dirs),
+        prompt_context(template, network, crate::host_mode::HostOwned::NONE, dirs),
         &sandcrab_sdk::tool_definitions(),
         mcp_servers,
         None,
@@ -387,7 +402,7 @@ mod tests {
             ),
         ]);
         let place = host_place();
-        let ctx = || prompt_context(place.template, place.network, place.host_sandbox, &dirs());
+        let ctx = || prompt_context(place.template, place.network, place.host_owned, &dirs());
         let (setup, catalog) = session_setup(
             ctx(),
             &place.tools,

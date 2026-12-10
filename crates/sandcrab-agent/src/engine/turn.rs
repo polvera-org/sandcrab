@@ -57,6 +57,10 @@ const MAX_TOKENS_TOOL: &str = "Your response hit the max_tokens limit while writ
     call, so it was not run. Split the work into smaller steps (for example, write a large file \
     in several parts using file_write with append: true).";
 
+/// What a turn that overflows the window says when compaction is owned by the host.
+const HOST_COMPACTION_FULL: &str = "the conversation does not fit the model's context window, \
+    and compaction is owned by the host. Nothing was removed: what this turn did is kept.";
+
 /// `(id, name, input)` of a `tool_use` block.
 type Call = (String, String, Value);
 
@@ -91,6 +95,7 @@ const ABANDONED: &str = "the user interrupted this tool call; it did not stop in
 
 /// The state one session task owns.
 pub(crate) struct Session {
+    compaction: Arc<tokio::sync::RwLock<()>>,
     llm: Arc<dyn LlmClient>,
     exec: Arc<dyn ToolExecutor>,
     system: String,
@@ -179,7 +184,11 @@ enum CompactFail {
 }
 
 impl Session {
-    pub(crate) fn new(cfg: EngineConfig, out: Arc<Emitter>) -> Self {
+    pub(crate) fn new(
+        cfg: EngineConfig,
+        out: Arc<Emitter>,
+        compaction: Arc<tokio::sync::RwLock<()>>,
+    ) -> Self {
         // A resumed conversation is what the store holds already.
         let mut history = History::stored(cfg.history);
         // A journal that stops inside a round of tool calls (the process died there): the
@@ -203,6 +212,7 @@ impl Session {
             history.push(json!({"role": "user", "content": blocks}));
         }
         Self {
+            compaction,
             meter: Meter::new(&cfg.system, &cfg.tools),
             ctx: cfg.context,
             budget: cfg.budget,
@@ -648,6 +658,7 @@ impl Session {
         step: u32,
     ) -> Result<(), CompactFail> {
         let began = Instant::now();
+        let _exclusive = self.compaction.clone().write_owned().await;
         let res = self.compact_inner(reason, stop, step).await;
         // A compaction that failed took its time too.
         self.compact_us += super::timing::us(began.elapsed());
@@ -815,6 +826,12 @@ impl Session {
 
     /// [`Op::Compact`](super::Op::Compact): compact now, between turns.
     pub(crate) async fn run_compact(&mut self, stop: &TurnStop) {
+        if self.ctx.compaction_disabled {
+            self.emit(EventKind::Error {
+                message: "compaction is owned by the host".into(),
+            });
+            return;
+        }
         self.compact_us = 0;
         self.guard = TurnGuard::new();
         let message = match self.compact(CompactReason::Manual, stop, 0).await {
@@ -906,6 +923,14 @@ impl Session {
                 // The provider says the conversation is too long for the model: whatever
                 // the window was taken to be, it is smaller. Compact and send again, once.
                 Reply::Failed(e) if !compacted && e.class() == ErrorClass::ContextTooLong => {
+                    if self.ctx.compaction_disabled {
+                        self.failure = Some(ErrorClass::ContextTooLong);
+                        let msg = format!("{HOST_COMPACTION_FULL} The provider said: {e}");
+                        self.emit(EventKind::Error {
+                            message: msg.clone(),
+                        });
+                        return (Some(TurnOutcome::ContextFull(msg)), None);
+                    }
                     compacted = true;
                     let used = self.meter.used(self.history.as_slice());
                     self.meter.learn_overflow(&self.ctx, &model, used);
@@ -995,6 +1020,21 @@ impl Session {
         if stop_reason == "model_context_window_exceeded" {
             // The answer was cut where the window ended: handled like a cut at
             // `max_tokens`, after making room.
+            // With compaction owned by the host there is no room to make: the turn ends
+            // here, and calls in the cut answer are answered as not run (like a cut at
+            // `max_tokens`), so the next prompt follows a sendable history.
+            if self.ctx.compaction_disabled {
+                if !calls.is_empty() {
+                    let results = self.not_run(&calls, "max_tokens", MAX_TOKENS_TOOL);
+                    self.push_results(&results);
+                }
+                self.failure = Some(ErrorClass::ContextTooLong);
+                let msg = HOST_COMPACTION_FULL.to_owned();
+                self.emit(EventKind::Error {
+                    message: msg.clone(),
+                });
+                return (Some(TurnOutcome::ContextFull(msg)), None);
+            }
             self.force_compact = true;
             stop_reason = "max_tokens";
         }
@@ -1640,7 +1680,7 @@ mod tests {
             "sys",
             Vec::new(),
         );
-        let mut s = Session::new(cfg, out);
+        let mut s = Session::new(cfg, out, Arc::default());
         let mut edits = 0;
         for i in 0..20 {
             s.history.push(assistant_with_thinking(&format!("t{i}")));

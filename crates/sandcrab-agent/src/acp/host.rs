@@ -201,10 +201,12 @@ impl SandboxHost {
             Some(d) => Some(d.clone()),
             None => sandcrab_sdk::core::default_state_root().ok(),
         };
+        let owned = cli.startup_owned(Some(args))?;
         let sessions_dir = args
             .sessions_dir
             .clone()
-            .or_else(|| state_root.as_deref().map(crate::store::sessions_dir));
+            .or_else(|| state_root.as_deref().map(crate::store::sessions_dir))
+            .filter(|_| !owned.sessions);
         if let Some(dir) = &sessions_dir {
             check_sessions_dir(dir)?;
         }
@@ -413,7 +415,7 @@ impl SandboxHost {
             backend: HOST_BACKEND.into(),
             network: place.network.into(),
             tools: place.tools,
-            host_sandbox: place.host_sandbox,
+            host_sandbox: place.host_owned.isolation,
         }
     }
 }

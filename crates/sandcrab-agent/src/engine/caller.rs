@@ -72,6 +72,30 @@ impl PendingCallerCalls {
         tx.send(answer).map_err(|_| NotWaiting)
     }
 
+    /// Validate and deliver under the same lock used by timeout and drop.
+    pub(crate) fn answer_batch(
+        &self,
+        answers: Vec<(String, CallerAnswer)>,
+    ) -> Result<(), Vec<String>> {
+        let mut calls = self.calls.lock().expect("lock");
+        let mut seen = std::collections::HashSet::new();
+        let mut invalid = Vec::new();
+        for (id, _) in &answers {
+            if !seen.insert(id) || calls.get(id).is_none_or(|(_, tx)| tx.is_closed()) {
+                invalid.push(id.clone());
+            }
+        }
+        if !invalid.is_empty() {
+            return Err(invalid);
+        }
+        for (id, answer) in answers {
+            let (_, tx) = calls.remove(&id).expect("validated waiting call");
+            tx.send(answer)
+                .expect("receiver closes under the calls lock");
+        }
+        Ok(())
+    }
+
     /// The answer the dropped call `id` took and never read, if any.
     pub(crate) fn take_left(&self, id: &str) -> Option<CallerAnswer> {
         self.left.lock().expect("lock").remove(id)
@@ -167,6 +191,7 @@ async fn answer_of_with(
     // stops waiting. Closing the receiver makes any later one refused (the caller gets an
     // error); one already in was reported taken, so it is the result.
     let got = got.or_else(|e| {
+        let _calls = waiting.pending.calls.lock().expect("lock");
         waiting.rx.close();
         waiting.rx.try_recv().map_err(|_| e)
     });
@@ -287,6 +312,23 @@ mod tests {
                 assert_eq!(o.output["error"]["code"], code);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn expired_batch_leaves_other_answers_waiting() {
+        let p = Arc::new(PendingCallerCalls::default());
+        let expired = p.wait("c1").unwrap();
+        let mut live = p.wait("live").unwrap();
+        let cancel = super::super::exec::CancelSource::new();
+        let batch = vec![
+            ("live".into(), answer(json!(1))),
+            ("c1".into(), answer(json!(2))),
+        ];
+        let outcome = answer_of(expired, cancel.token(), Duration::ZERO, call()).await;
+        assert_eq!(outcome.output["error"]["code"], TIMEOUT_CODE);
+        assert_eq!(p.answer_batch(batch), Err(vec!["c1".to_string()]));
+        p.answer("live", answer(json!("retry"))).unwrap();
+        assert_eq!(live.rx.try_recv().unwrap().output, json!("retry"));
     }
 
     #[tokio::test]

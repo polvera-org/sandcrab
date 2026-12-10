@@ -1,4 +1,4 @@
-//! Ad-hoc host mounts: a host directory mounted at the **same** path in the sandbox, allowed
+//! Ad-hoc host mounts: a host directory mounted at a validated guest path in the sandbox, allowed
 //! only beneath configured roots (design §6.1, §6.2).
 //!
 //! These coexist with registered workspaces ([`crate::WorkspaceRegistry`]) and share none of
@@ -34,11 +34,14 @@ pub const MAX_SANDBOX_MOUNTS: usize = 16;
 /// `(st_dev, st_ino)` of a directory.
 type Ident = (u64, u64);
 
-/// A host directory to mount at the same absolute path in the sandbox.
+/// A host directory to mount at an absolute path in the sandbox.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HostMount {
-    /// Absolute, symlink-free host path; also the guest path.
+    /// Absolute, symlink-free host source.
     pub path: PathBuf,
+    /// Defaults to the host path when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_path: Option<PathBuf>,
     pub mode: MountMode,
     /// `Live` unless asked otherwise. A backend that cannot share a host directory refuses
     /// a `Live` mount; it never turns it into a copy.
@@ -55,6 +58,7 @@ impl HostMount {
     pub fn new(path: impl Into<PathBuf>, mode: MountMode) -> Self {
         Self {
             path: path.into(),
+            guest_path: None,
             mode,
             delivery: MountDelivery::Live,
             sync: None,
@@ -66,11 +70,51 @@ impl HostMount {
     pub fn synced(path: impl Into<PathBuf>, mode: MountMode, sync: SyncSpec) -> Self {
         Self {
             path: path.into(),
+            guest_path: None,
             mode,
             delivery: MountDelivery::Synced,
             sync: Some(sync),
         }
     }
+}
+
+/// Explicit destinations may not cover system files or the guest daemon.
+fn validate_guest_destination(target: &Path) -> Result<PathBuf> {
+    let guest = validate_mount_target(target)?;
+    if guest.as_os_str() != target.as_os_str() {
+        return Err(refused(target, "guest destination must be normalized"));
+    }
+    let trees = [
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib32",
+        "/lib64",
+        "/libx32",
+        "/usr",
+        "/etc",
+        "/run",
+        // Debian links both into /run, and Docker resolves a bind destination inside the
+        // container root: a mount here would land on the guest daemon's directory.
+        "/var/run",
+        "/var/lock",
+        "/boot",
+        "/mnt/scratch",
+        "/opt/sandcrab",
+    ];
+    if trees
+        .iter()
+        .any(|tree| guest.starts_with(tree) || Path::new(tree).starts_with(&guest))
+        || ["/tmp", "/root", "/var"]
+            .iter()
+            .any(|p| guest == Path::new(p))
+    {
+        return Err(refused(
+            target,
+            "guest destination shadows a system directory",
+        ));
+    }
+    Ok(guest)
 }
 
 /// An allowed root for host mounts and the highest mode a mount beneath it may have.
@@ -192,13 +236,17 @@ impl MountPolicy {
         let protected = self.protected_chains();
         let mut out: Vec<ResolvedMount> = Vec::with_capacity(mounts.len());
         for m in mounts {
-            let path = validate_mount_target(&m.path)?;
+            let path = crate::normalize_guest_path(&m.path)?;
+            let guest = match &m.guest_path {
+                None => validate_mount_target(&path)?,
+                Some(target) => validate_guest_destination(target)?,
+            };
             let others = taken
                 .iter()
                 .copied()
                 .chain(out.iter().map(|r| r.guest_path.as_path()));
             for other in others {
-                if path.starts_with(other) || other.starts_with(&path) {
+                if guest.starts_with(other) || other.starts_with(&guest) {
                     return Err(refused(
                         &path,
                         format!(
@@ -223,7 +271,7 @@ impl MountPolicy {
                 workspace_name: path.display().to_string(),
                 backing: WorkspaceBacking::HostDir(path.clone()),
                 host_path: path.clone(),
-                guest_path: path,
+                guest_path: guest,
                 mode: m.mode,
                 generation: 0,
                 root_identity: Some(RootIdentity {
@@ -386,6 +434,58 @@ mod tests {
         match r {
             Err(SandboxError::MountNotAllowed { reason, .. }) => reason,
             other => panic!("expected MountNotAllowed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn guest_destination_preserves_source_policy() {
+        let env = env();
+        let policy = policy(&env, &["rw/state"]);
+        let mount = |src: &str| {
+            let mut m = HostMount::new(env.base.join(src), RW);
+            m.guest_path = Some("/workspace".into());
+            m
+        };
+        let resolved = policy.resolve(&[mount("rw/a")], &[]).unwrap();
+        assert_eq!(resolved[0].host_path, env.base.join("rw/a"));
+        assert_eq!(resolved[0].guest_path, Path::new("/workspace"));
+        for denied in ["outside", "rw/state", "ro/x"] {
+            assert!(policy.resolve(&[mount(denied)], &[]).is_err(), "{denied}");
+        }
+        assert!(
+            policy
+                .resolve(&[mount("rw/a"), mount("rw/c")], &[])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn guest_destination_is_normalized_and_cannot_shadow_guest_files() {
+        let env = env();
+        let policy = policy(&env, &[]);
+        for guest in [
+            "relative",
+            "/a/../b",
+            "/a//b",
+            "/a/./b",
+            "/",
+            "/proc",
+            "/sys/kernel",
+            "/dev",
+            "/etc",
+            "/usr/bin",
+            "/run",
+            "/opt",
+            "/opt/sandcrab",
+            "/run/sandcrab/socket",
+            "/var/run",
+            "/var/run/sandcrab",
+            "/var/lock",
+            "/var/lock/sandcrab",
+        ] {
+            let mut m = HostMount::new(env.base.join("rw/a"), RO);
+            m.guest_path = Some(guest.into());
+            assert!(policy.resolve(&[m], &[]).is_err(), "{guest}");
         }
     }
 

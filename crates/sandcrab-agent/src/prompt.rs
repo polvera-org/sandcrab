@@ -34,13 +34,13 @@ pub struct PromptContext {
     /// environment the caller isolates, not in a Sandcrab sandbox. `template` and the
     /// sandbox's promises (ephemeral `$HOME`, `noexec` `/tmp`, the template's browser) do
     /// not apply.
-    pub host_sandbox: bool,
+    pub host_owned: crate::host_mode::HostOwned,
 }
 
 #[must_use]
 pub fn system_prompt(ctx: &PromptContext) -> String {
     let mut s = String::new();
-    if ctx.host_sandbox {
+    if ctx.host_owned.isolation {
         s.push_str(
             "You are sandcrab-agent, a coding agent. You act only through the tools listed below. \
              They run directly in the environment of the program that started you, which \
@@ -67,7 +67,7 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
             "- No workspace is mounted: everything you write is discarded when the session ends.\n",
         );
     } else {
-        s.push_str(if ctx.host_sandbox {
+        s.push_str(if ctx.host_owned.isolation {
             "- Directories of this session:\n"
         } else {
             "- Mounts:\n"
@@ -77,7 +77,7 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
                 s,
                 "  - {}  {}  ({})",
                 m.guest_path,
-                match (m.read_only, ctx.host_sandbox) {
+                match (m.read_only, ctx.host_owned.isolation) {
                     (true, _) => "READ-ONLY: never write here; copy what you need elsewhere",
                     (false, false) => "read-write, persists after this session",
                     (false, true) => "read-write",
@@ -85,7 +85,7 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
                 m.description
             );
         }
-        if !ctx.host_sandbox {
+        if !ctx.host_owned.isolation {
             s.push_str("- Everything outside the read-write mounts is ephemeral.\n");
         }
     }
@@ -127,7 +127,7 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
             );
         }
     }
-    if ctx.host_sandbox {
+    if ctx.host_owned.isolation {
         s.push_str(
             "- What is installed (compilers, package managers, browsers) is whatever this \
              environment provides: check before you rely on a tool.\n",
@@ -148,7 +148,7 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
              it out of git (.gitignore) and out of build output."
         );
     }
-    if ctx.host_sandbox {
+    if ctx.host_owned.isolation || ctx.host_owned.browser {
         // No template, so nothing to say about one.
     } else if ctx.template == "render" {
         s.push_str(
@@ -233,7 +233,7 @@ mod tests {
             one_shot: true,
             keep_alive_secs: 0,
             cache_dir: Some("/workspace/.cache".into()),
-            host_sandbox: false,
+            host_owned: crate::host_mode::HostOwned::NONE,
         });
         for needle in [
             "ts-dev",
@@ -278,7 +278,10 @@ mod tests {
 
     #[test]
     fn deferred_tools_are_named_only_through_tool_call() {
-        for host_sandbox in [false, true] {
+        for host_owned in [
+            crate::host_mode::HostOwned::NONE,
+            crate::host_mode::HostOwned::HOST_SANDBOX,
+        ] {
             let p = system_prompt(&PromptContext {
                 template: "render".into(),
                 tools: crate::catalog::CORE_TOOLS
@@ -286,7 +289,7 @@ mod tests {
                     .map(|t| (*t).to_owned())
                     .chain(["tool_search".into(), "tool_call".into()])
                     .collect(),
-                host_sandbox,
+                host_owned,
                 ..PromptContext::default()
             });
             for name in [
@@ -330,7 +333,7 @@ mod tests {
             network: "whatever the caller's environment allows".into(),
             mcp_servers: Vec::new(),
             tools: vec!["bash".into(), "file_edit".into()],
-            host_sandbox: true,
+            host_owned: crate::host_mode::HostOwned::HOST_SANDBOX,
             ..PromptContext::default()
         };
         let p = system_prompt(&ctx);
