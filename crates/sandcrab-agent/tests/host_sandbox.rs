@@ -825,19 +825,31 @@ fn a_session_is_resumed_by_a_new_process() {
 
 #[test]
 fn model_keys_are_not_in_the_tools_environment() {
-    keys_are_kept_from_tools("SANDCRAB_AGENT_PROVIDER", "SANDCRAB_AGENT_API_KEY_ENV");
+    keys_are_kept_from_tools(
+        "SANDCRAB_AGENT_PROVIDER",
+        "SANDCRAB_AGENT_API_KEY_ENV",
+        false,
+    );
 }
 
 /// The key variable named by the old spelling (`CRABAGENT_API_KEY_ENV`, kept during 0.4.x)
 /// is kept from the tools just the same (#23).
 #[test]
 fn a_key_variable_named_by_the_old_spelling_is_not_in_the_tools_environment() {
-    keys_are_kept_from_tools("CRABAGENT_PROVIDER", "CRABAGENT_API_KEY_ENV");
+    keys_are_kept_from_tools("CRABAGENT_PROVIDER", "CRABAGENT_API_KEY_ENV", false);
 }
 
-/// A host-sandbox session whose model key is `GATEWAY_TOKEN`, named with `key_env_var`:
-/// neither it nor a standard key variable reaches `bash` or `process_start`.
-fn keys_are_kept_from_tools(provider_var: &str, key_env_var: &str) {
+#[test]
+fn host_declared_proxy_keys_reach_tools() {
+    keys_are_kept_from_tools(
+        "SANDCRAB_AGENT_PROVIDER",
+        "SANDCRAB_AGENT_API_KEY_ENV",
+        true,
+    );
+}
+
+/// Exercise the inherited environment of both `bash` and `process_start`.
+fn keys_are_kept_from_tools(provider_var: &str, key_env_var: &str, declare_proxy: bool) {
     let dirs = Dirs::new();
     let model = Model::start(vec![
         (
@@ -848,7 +860,7 @@ fn keys_are_kept_from_tools(provider_var: &str, key_env_var: &str) {
             vec![tool_use(
                 "s1",
                 "process_start",
-                json!({"command": "env > started-env.txt"}),
+                json!({"command": "env > started-env.tmp && mv started-env.tmp started-env.txt"}),
             )],
             "tool_use",
         ),
@@ -862,19 +874,35 @@ fn keys_are_kept_from_tools(provider_var: &str, key_env_var: &str) {
         ),
         (vec![text("Done.")], "end_turn"),
     ]);
+    // The opt-in case also resolves the custom variable from its legacy spelling.
+    let (model_key_var, inherited_key_var) = if declare_proxy {
+        ("SANDCRAB_AGENT_GATEWAY_TOKEN", "CRABAGENT_GATEWAY_TOKEN")
+    } else {
+        ("GATEWAY_TOKEN", "GATEWAY_TOKEN")
+    };
+    let proxy_token = concat!(
+        "polvo-cred-",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    );
     let secrets = [
-        ("GATEWAY_TOKEN", "gw-secret-5d1c"),
+        (inherited_key_var, "gw-secret-5d1c"),
         ("ANTHROPIC_API_KEY", "sk-ant-secret-77ab"),
-        ("OPENAI_API_KEY", "sk-openai-secret-0e4f"),
+        ("OPENAI_API_KEY", proxy_token),
         ("OPENROUTER_API_KEY", "sk-or-secret-9a2b"),
-        ("OPENCODE_API_KEY", "oc-secret-31cd"),
+        ("OPENCODE_API_KEY", "gw-secret-5d1c"),
     ];
     let mut env: Vec<(&str, &str)> = vec![
         ("ANTHROPIC_BASE_URL", model.url.as_str()),
         (provider_var, "anthropic"),
-        (key_env_var, "GATEWAY_TOKEN"),
+        (key_env_var, model_key_var),
         ("CANARY", "inherited-1"),
     ];
+    if declare_proxy {
+        env.push((
+            "SANDCRAB_HOST_PROXY_KEY_VARS",
+            "OPENAI_API_KEY, ANTHROPIC_API_KEY, SANDCRAB_AGENT_GATEWAY_TOKEN, OPENCODE_API_KEY",
+        ));
+    }
     env.extend_from_slice(&secrets);
     let mut a = Agent::spawn(&dirs, &env, &["acp", "--host-sandbox", "--mode", "auto"]);
     a.initialize();
@@ -885,6 +913,13 @@ fn keys_are_kept_from_tools(provider_var: &str, key_env_var: &str) {
         let out = model.tool_result(id);
         assert!(out.contains("CANARY=inherited-1"), "{id}: {out}");
         for (name, value) in secrets {
+            if declare_proxy && name == "OPENAI_API_KEY" {
+                assert!(
+                    out.contains(&format!("{name}={value}")),
+                    "{id}: declared proxy key missing"
+                );
+                continue;
+            }
             assert!(!out.contains(value), "{id}: {name} reached a tool: {out}");
             assert!(
                 !out.contains(&format!("{name}=")),
@@ -892,7 +927,7 @@ fn keys_are_kept_from_tools(provider_var: &str, key_env_var: &str) {
             );
         }
     }
-    // The model request itself used the resolved key.
+    // Provider resolution succeeded and the model received both tool environments.
     assert_eq!(model.bodies().len(), 4);
     assert_eq!(a.finish().0, 0);
 }

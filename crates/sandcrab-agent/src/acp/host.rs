@@ -418,11 +418,12 @@ impl SandboxHost {
     }
 }
 
-/// The variables that hold a model key: the one the provider was settled with, and the
-/// standard ones of every provider. Kept from the commands a host-sandbox session runs.
-/// Hygiene, not a wall: the same user can read this process's environment.
+/// Scrub the resolved model key and the standard provider variables from tool children.
+/// A host can mark other providers' inherited values as scoped proxy tokens.
+/// The same OS user can still read the agent's process environment.
 #[cfg(feature = "host-sandbox")]
 fn model_key_vars(provider: Option<&ResolvedProvider>) -> Vec<String> {
+    let proxy_vars = std::env::var("SANDCRAB_HOST_PROXY_KEY_VARS").unwrap_or_default();
     let mut out: Vec<String> = [
         provider::ANTHROPIC_KEY_ENV,
         provider::OPENAI_KEY_ENV,
@@ -430,13 +431,29 @@ fn model_key_vars(provider: Option<&ResolvedProvider>) -> Vec<String> {
         provider::OPENCODE_KEY_ENV,
     ]
     .into_iter()
+    .filter(|&name| {
+        let Some(p) = provider else { return true };
+        if name == p.provider.default_key_env()
+            || name == p.key_env
+            || !proxy_vars.split(',').any(|var| var.trim() == name)
+        {
+            return true;
+        }
+        // A second provider variable can carry a copy of the actual model key.
+        p.key
+            .as_ref()
+            .is_some_and(|key| std::env::var(name).is_ok_and(|value| value == key.expose()))
+    })
     .map(str::to_owned)
     .collect();
     if let Some(p) = provider
         && !p.key_env.is_empty()
-        && !out.contains(&p.key_env)
     {
-        out.push(p.key_env.clone());
+        for name in crate::names::spellings(&p.key_env) {
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
     }
     out
 }
