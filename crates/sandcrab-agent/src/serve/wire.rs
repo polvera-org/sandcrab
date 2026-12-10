@@ -169,7 +169,7 @@ impl CreateResponseRequest {
                 ToolParam::Function {
                     name, parameters, ..
                 } => {
-                    if name.is_empty()
+                    if !function_name_ok(name)
                         || sandcrab_sdk::TOOL_NAMES.contains(&name.as_str())
                         || !functions.insert(name)
                     {
@@ -178,10 +178,14 @@ impl CreateResponseRequest {
                             format!("invalid or duplicate function name: {name}"),
                         ));
                     }
-                    if parameters.as_ref().is_some_and(|value| !value.is_object()) {
+                    // Model providers take the schema as an object schema only.
+                    if parameters
+                        .as_ref()
+                        .is_some_and(|value| value["type"] != "object")
+                    {
                         return Err(ApiError::invalid(
                             "tools",
-                            "function parameters must be an object",
+                            "function parameters must be a JSON schema with type object",
                         ));
                     }
                 }
@@ -349,12 +353,16 @@ impl InputItem {
 
     fn validate(&self) -> Result<(), ApiError> {
         if let Some(InputMessage {
+            role,
             content: MessageContent::Parts(parts),
             ..
         }) = self.message()
         {
             for part in parts {
                 if let MessagePart::InputImage { image_url, .. } = part {
+                    if *role == MessageRole::Assistant {
+                        return Err(ApiError::invalid("input", ASSISTANT_TEXT_ONLY));
+                    }
                     image_data(image_url)?;
                 }
             }
@@ -383,6 +391,18 @@ impl InputItem {
         }
     }
 }
+
+/// The name rule model providers share (`^[A-Za-z0-9_-]{1,64}$`), without the `mcp__`
+/// prefix of the host's MCP tools (`mcp__<server>__<tool>`).
+fn function_name_ok(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        && !name.starts_with("mcp__")
+}
+
+pub(crate) const ASSISTANT_TEXT_ONLY: &str = "assistant messages can contain only text";
 
 pub(crate) fn arguments_object(arguments: &str) -> Result<Value, ApiError> {
     match serde_json::from_str::<Value>(arguments) {
@@ -649,6 +669,15 @@ mod tests {
             json!({"tools": [{"type":"mcp","server_label":"other","require_approval":"never"}]}),
             json!({"tools": [{"type":"mcp","server_label":"sandcrab"}]}),
             json!({"tools": [{"type":"function","name":"bash"}]}),
+            json!({"tools": [{"type":"function","name":"my tool"}]}),
+            json!({"tools": [{"type":"function","name":"a.b"}]}),
+            json!({"tools": [{"type":"function","name":"a".repeat(65)}]}),
+            json!({"tools": [{"type":"function","name":"mcp__host__tool"}]}),
+            json!({"tools": [{"type":"function","name":"f","parameters":{}}]}),
+            json!({"tools": [{"type":"function","name":"f","parameters":{"type":"string"}}]}),
+            json!({"input": [{"role":"assistant","content":[
+                {"type":"input_image","image_url":"data:image/png;base64,b2s="}
+            ]}]}),
             json!({"input": [{"type":"unknown"}]}),
             json!({"input": [{"type":"mcp_call","id":"mcp_1","name":"bash","arguments":"{}","server_label":"other"}]}),
         ] {
@@ -656,6 +685,17 @@ mod tests {
             assert_eq!(error.status, 400, "{body}");
             assert_eq!(json!(error.body)["error"]["type"], "invalid_request_error");
         }
+    }
+
+    #[test]
+    fn accepts_provider_valid_function_tools() {
+        let body = json!({"tools": [
+            {"type":"function","name":"get_weather-2"},
+            {"type":"function","name":"a".repeat(64),"parameters":{"type":"object"}},
+            {"type":"function","name":"mcp_tool","parameters":
+                {"type":"object","properties":{"city":{"type":"string"}}}},
+        ]});
+        assert!(CreateResponseRequest::parse(body.to_string().as_bytes()).is_ok());
     }
 
     #[test]

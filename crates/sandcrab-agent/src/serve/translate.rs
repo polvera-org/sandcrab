@@ -87,6 +87,10 @@ pub fn translate_input(input: &ResponseInput) -> Result<TranslatedInput, ApiErro
                     }
                 }
                 MessageRole::Assistant => {
+                    // Model providers refuse images in assistant turns.
+                    if blocks.iter().any(|block| block["type"] != "text") {
+                        return Err(ApiError::invalid("input", ASSISTANT_TEXT_ONLY));
+                    }
                     history.finish_answered_round()?;
                     history.assistant.extend(blocks);
                 }
@@ -688,7 +692,9 @@ impl ResponseTranslator {
     }
 
     fn tool_finished(&mut self, outcome: &ToolOutcome, dispatched: bool) {
-        self.round.ending |= outcome.fatal || outcome.cancelled();
+        // Only a cancel stops the engine's caller waits. After a fatal sandbox result
+        // it still waits for the caller's answers, so they must be announced.
+        self.round.ending |= outcome.cancelled();
         let waiting = self
             .round
             .waiting
@@ -1190,6 +1196,72 @@ mod tests {
         assert_eq!(
             cancelled.take_events().last().unwrap().event_type(),
             "response.incomplete"
+        );
+    }
+
+    #[test]
+    fn assistant_images_are_refused_even_without_wire_validation() {
+        let input: ResponseInput = serde_json::from_value(json!([
+            {"role":"user","content":"look"},
+            {"role":"assistant","content":[
+                {"type":"output_text","text":"here"},
+                {"type":"input_image","image_url":"data:image/png;base64,b2s="}
+            ]},
+            {"role":"user","content":"again"}
+        ]))
+        .unwrap();
+        let error = translate_input(&input).unwrap_err();
+        assert_eq!(error.status, 400);
+        assert_eq!(error.body.error.param.as_deref(), Some("input"));
+    }
+
+    #[test]
+    fn a_lost_sandbox_in_a_mixed_round_still_announces_the_caller_calls() {
+        let request =
+            CreateResponseRequest::parse(br#"{"tools":[{"type":"function","name":"first"}]}"#)
+                .unwrap();
+        let mut lost = ToolOutcome::harness_error(
+            "bash1",
+            "bash",
+            json!({"command":"echo ok"}),
+            "sandbox_unavailable",
+            "sandbox gone",
+        );
+        lost.fatal = true;
+        let events = [
+            tool_block(),
+            tool_block(),
+            EventKind::ToolCallStarted {
+                id: "bash1".into(),
+                name: "bash".into(),
+                input: json!({"command":"echo ok"}),
+            },
+            EventKind::ToolCallWaiting {
+                id: "call1".into(),
+                name: "first".into(),
+                input: json!({}),
+            },
+            EventKind::ToolCallFinished {
+                outcome: std::sync::Arc::new(lost),
+                timing: None,
+            },
+        ];
+        let mut translation = ResponseTranslator::new("resp_1", "model", 1, &request);
+        for (i, kind) in events.into_iter().enumerate() {
+            translation.push(&engine_event(i, kind));
+        }
+        assert!(translation.is_terminal());
+        assert_eq!(translation.waiting_call_ids(), ["call1"]);
+        let response = json!(translation.response());
+        assert_eq!(response["status"], "completed");
+        assert_eq!(response["output"][0]["type"], "mcp_call");
+        assert_eq!(response["output"][0]["status"], "failed");
+        assert_eq!(response["output"][0]["error"], "sandbox gone");
+        assert_eq!(response["output"][1]["type"], "function_call");
+        assert_eq!(response["output"][1]["call_id"], "call1");
+        assert_eq!(
+            translation.take_events().last().unwrap().event_type(),
+            "response.completed"
         );
     }
 
