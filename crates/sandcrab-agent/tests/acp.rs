@@ -1511,11 +1511,7 @@ fn a_host_session_with_the_sdk_mcp_server() {
                     "tool_search",
                     json!({"server":"my app","query":"send"}),
                 ),
-                tool_use(
-                    "list",
-                    "tool_search",
-                    json!({"server":"my app","limit":20}),
-                ),
+                tool_use("list", "tool_search", json!({"server":"my app","limit":20})),
             ],
             "tool_use",
         ),
@@ -1775,7 +1771,11 @@ fn mcp_tools_of_the_session_reach_the_model_and_the_token_stays_secret() {
     assert!(bodies[1]["messages"].to_string().contains("mcp__app__echo"));
     // A server-wide search lists the tools of both pages, the second one sanitized.
     let listed = listed_names(&tool_result_json(&bodies[1], "server1"));
-    assert_eq!(listed.len(), 3, "echo and slow, then send.message: {listed:?}");
+    assert_eq!(
+        listed.len(),
+        3,
+        "echo and slow, then send.message: {listed:?}"
+    );
     assert!(listed.iter().any(|n| n == "mcp__app__echo"), "{listed:?}");
     assert!(
         listed.iter().any(|n| n == "mcp__app__send_message"),

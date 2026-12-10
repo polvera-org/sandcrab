@@ -375,10 +375,7 @@ mod tests {
     #[test]
     fn the_session_setup_is_the_measured_prefix_with_the_raw_server_names() {
         let servers = vec!["my app".to_owned(), "a__b".to_owned()];
-        let mcp = [
-            mcp_tool("mcp__my_app__send"),
-            mcp_tool("mcp__a__b__lookup"),
-        ];
+        let mcp = [mcp_tool("mcp__my_app__send"), mcp_tool("mcp__a__b__lookup")];
         let origins = HashMap::from([
             (
                 "mcp__my_app__send".to_owned(),
