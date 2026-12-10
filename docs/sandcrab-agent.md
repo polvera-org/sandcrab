@@ -951,7 +951,7 @@ secret on the command line needs only `sandcrab-agent acp`:
 | `SANDCRAB_HOME` | State root (template pins, artifacts, journals). Default `~/.sandcrab` |
 | `SANDCRAB_AGENT_SESSIONS_DIR` | Where session journals go, when they should not live under the state root (a per-run directory, say). Default `<state root>/agent/sessions` |
 | `SANDCRAB_AGENT_ALLOWED_ROOTS` | Directories a session may work in, separated by `:` (absolute, existing). Set: a `cwd` or additional directory that is not one of them or inside one is refused. Unset: the client decides. See [Sessions and their directories](#sessions-and-their-directories) |
-| `SANDCRAB_HOST_PROXY_KEY_VARS` | `--host-sandbox` only: a comma-separated list of the standard key variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `OPENCODE_API_KEY`) of **other** providers that hold scoped proxy tokens and may reach `bash` and `process_start`. The resolved key variable, the active provider's standard variable and any variable carrying the model key's value are still removed. Read at start. See [Host-sandbox mode](#host-sandbox-mode---host-sandbox) |
+| `SANDCRAB_HOST_PROXY_KEY_VARS` | `--host-sandbox` only: a comma-separated list of the standard key variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `OPENCODE_API_KEY`) of **other** providers that hold scoped proxy tokens and may reach `bash` and `process_start`. The resolved key variable, the active provider's standard variable and any variable carrying the model key's value are still removed. Listing a real secret hands it to the model's commands. Read at start. See [Host-sandbox mode](#host-sandbox-mode---host-sandbox) |
 | `SANDCRAB_AGENT_ACP_MODE` | The mode a session starts in: `ask` (default) or `auto` |
 | `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | The proxy for requests to the model API (see [Redirects and proxies](#precedence)). Never used for MCP servers |
 | `SANDCRAB_AGENT_PERMISSION_TIMEOUT_SECS` | How long the client has to answer a permission request (default 600) |
@@ -1013,19 +1013,21 @@ process, see what it sees and reach what it reaches on the network; nothing here
 them. The model key sits in the same process as the tools: it is left out of the
 environment of `bash` and `process_start` programs. By default, the agent removes the
 resolved key variable and the four standard variables `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
-`OPENROUTER_API_KEY`, and `OPENCODE_API_KEY`.
+`OPENROUTER_API_KEY`, and `OPENCODE_API_KEY`, and any other variable whose value equals the
+resolved model key, whatever its name.
 
 An embedding host can set `SANDCRAB_HOST_PROXY_KEY_VARS` to a comma-separated list of
 standard variables whose inherited values the host has verified are scoped proxy tokens.
 Only variables for other providers are eligible. The resolved key variable, the active
-provider's standard key variable, and any variable carrying the same
-value as the resolved model key are still stripped. Listing another provider’s real secret hands it to the model’s commands. The list is read at process startup.
+provider's standard key variable, and any variable carrying the same value as the resolved
+model key are still stripped. Listing another provider's real secret hands it to the
+model's commands. The list is read at process startup.
 
 A program running as the same user can still read the agent's environment from
 `/proc/<pid>/environ`. **Hand this process scoped proxy tokens only.**
 
-Every other variable of the `sandcrab-agent` process (MCP tokens, cloud credentials) is inherited
-by `bash` and `process_start` programs. A key saved by `/login` under `<state root>/agent/`
+Every other variable of the `sandcrab-agent` process not carrying the model key's value (MCP
+tokens, cloud credentials) is inherited by `bash` and `process_start` programs. A key saved by `/login` under `<state root>/agent/`
 (mode 0600) is readable by `file_read` as the same user, even though ACP mode does not use
 it. So start `sandcrab-agent` in this mode with no saved keys in its state root and only scoped
 proxy tokens in its environment.
