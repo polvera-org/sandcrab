@@ -457,6 +457,8 @@ pub struct SessionWriter {
     /// Written before the first record of a new session.
     header: Option<SessionHeader>,
     summary: SessionSummary,
+    /// A failed write may have left a partial line that only locked resume can repair.
+    write_failed: bool,
     /// See [`Self::sync_file`].
     dup: Option<Arc<File>>,
 }
@@ -539,6 +541,7 @@ impl SessionWriter {
             path: path.to_owned(),
             file: None,
             summary: SessionSummary::from_header(&header),
+            write_failed: false,
             header: Some(header),
             dup: None,
         }
@@ -595,6 +598,7 @@ impl SessionWriter {
             file: Some(file),
             header: None,
             summary,
+            write_failed: false,
             dup: None,
         };
         if read_summary(&meta_path_for_journal(path), &writer.summary.id).is_none() {
@@ -657,6 +661,12 @@ impl SessionWriter {
     }
 
     fn write(&mut self, record: &Record<'_>, sync: bool) -> Result<(), StoreError> {
+        if self.write_failed {
+            return Err(StoreError::io(
+                &self.path,
+                io::Error::other("an earlier write failed; resume the journal before appending"),
+            ));
+        }
         let mut buf = Vec::new();
         let mut line = |r: &Record<'_>| -> Result<(), StoreError> {
             serde_json::to_writer(&mut buf, r)
@@ -685,8 +695,10 @@ impl SessionWriter {
             }
         }
         let file = &mut self.file.as_mut().expect("opened above").0;
-        file.write_all(&buf)
-            .map_err(|e| StoreError::io(&self.path, e))?;
+        if let Err(e) = file.write_all(&buf) {
+            self.write_failed = true;
+            return Err(StoreError::io(&self.path, e));
+        }
         self.header = None;
         self.summary.apply(record);
         if sync {
@@ -1809,6 +1821,28 @@ mod tests {
         SessionWriter::resume(&path, s.valid_len).unwrap();
         // Stopping twice, and requesting after a stop, are harmless.
         sync.stop().await;
+    }
+
+    #[test]
+    fn a_failed_title_write_requires_resuming_before_another_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = journal_path(dir.path(), "s1");
+        let mut writer = SessionWriter::create(&path, header("s1"));
+        writer.append(&turn(1, 0, vec![user("one")])).unwrap();
+
+        // Make the next write fail, then give the same writer a usable fd. It must
+        // still refuse to append, since a failed write can leave an incomplete line.
+        writer.file = Some(FileLock(File::open(&path).unwrap()));
+        assert!(writer.set_title(Some("failed")).is_err());
+        writer.file = Some(lock_existing(&path, true).unwrap());
+        assert!(writer.append(&turn(2, 0, vec![user("two")])).is_err());
+        drop(writer);
+
+        let (loaded, mut writer) = SessionWriter::resume_locked(&path).unwrap();
+        assert_eq!(loaded.turns, 1);
+        assert_eq!(loaded.title, None);
+        writer.set_title(Some("Recovered")).unwrap();
+        assert_eq!(load(&path).unwrap().title.as_deref(), Some("Recovered"));
     }
 
     #[test]
