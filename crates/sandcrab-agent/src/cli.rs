@@ -440,6 +440,7 @@ pub enum ConfigAction {
 /// What `sandcrab-agent config set` can save (models: `/model`; keys: `/login`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum ConfigKey {
+    HostOwned,
     Backend,
     Provider,
 }
@@ -727,6 +728,17 @@ pub struct Cli {
     #[arg(long, env = "SANDCRAB_AGENT_CONTEXT_WINDOW")]
     pub context_window: Option<u64>,
 
+    /// Comma-separated features provided by the embedding host.
+    #[arg(
+        long,
+        global = true,
+        env = "SANDCRAB_AGENT_HOST_OWNED",
+        value_delimiter = ','
+    )]
+    pub host_owned: Option<Vec<String>>,
+    #[arg(skip)]
+    pub compact_at_explicit: bool,
+
     /// Compact the conversation when it takes this percentage of the context window
     /// (after the reserve for the answer). 0: never automatically.
     #[arg(long, env = "SANDCRAB_AGENT_COMPACT_AT", default_value_t = crate::engine::context::DEFAULT_COMPACT_AT_PCT)]
@@ -889,11 +901,46 @@ impl Cli {
     /// as `Parser::parse` does.
     #[must_use]
     pub fn parse_as(name: &'static str) -> Self {
-        use clap::{CommandFactory as _, FromArgMatches as _};
+        use clap::CommandFactory as _;
         let set = |k: &str| crate::names::is_set(std::env::var(k).ok().as_deref());
         let cmd = with_old_env(Self::command().name(name), &set);
-        let mut matches = cmd.get_matches();
-        Self::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit())
+        Self::parse_matches(cmd.get_matches()).unwrap_or_else(|e| e.exit())
+    }
+
+    pub fn parse_matches(mut matches: clap::ArgMatches) -> Result<Self, clap::Error> {
+        use clap::FromArgMatches as _;
+        let explicit =
+            matches.value_source("compact_at") != Some(clap::parser::ValueSource::DefaultValue);
+        let mut cli = Self::from_arg_matches_mut(&mut matches)?;
+        cli.compact_at_explicit = explicit && cli.compact_at > 0;
+        Ok(cli)
+    }
+
+    pub fn startup_owned(
+        &self,
+        acp: Option<&AcpArgs>,
+    ) -> anyhow::Result<crate::host_mode::HostOwned> {
+        let names = self.host_owned.as_deref().unwrap_or_default();
+        let mut owned = crate::host_mode::HostOwned::parse_startup_names(names)?;
+        if acp.is_some_and(|a| a.host_sandbox) {
+            anyhow::ensure!(
+                !names.iter().any(|n| n.trim() == "none"),
+                "--host-sandbox conflicts with --host-owned none"
+            );
+            owned = owned.union(crate::host_mode::HostOwned::HOST_SANDBOX);
+        }
+        anyhow::ensure!(
+            !(owned.sessions
+                && (self.resume.is_some()
+                    || self.continue_last
+                    || acp.is_some_and(|a| a.sessions_dir.is_some()))),
+            "host-owned sessions conflicts with --sessions-dir, --resume or --continue"
+        );
+        anyhow::ensure!(
+            !(owned.compaction && self.compact_at_explicit),
+            "host-owned compaction conflicts with explicit --compact-at"
+        );
+        Ok(owned)
     }
 }
 
@@ -1114,6 +1161,31 @@ mod tests {
         );
         // Not an agent variable: untouched.
         assert_eq!(env_of("sandcrab-agent state_dir"), "SANDCRAB_HOME");
+    }
+
+    #[test]
+    fn startup_host_feature_conflicts() {
+        use clap::CommandFactory as _;
+        for (args, accepted) in [
+            ("--host-owned isolation", false),
+            ("--host-owned none acp --host-sandbox", false),
+            ("--host-owned browser acp --host-sandbox", true),
+            ("--host-owned sessions --resume abc", false),
+            ("--host-owned sessions --continue", false),
+            ("--host-owned sessions acp --sessions-dir sessions", false),
+            ("--host-owned compaction", true),
+            ("--host-owned compaction --compact-at 0", true),
+            ("--host-owned compaction --compact-at 40", false),
+        ] {
+            let args_iter = std::iter::once("sandcrab-agent").chain(args.split_whitespace());
+            let cli = Cli::parse_matches(Cli::command().try_get_matches_from(args_iter).unwrap())
+                .unwrap();
+            let acp = match &cli.command {
+                Some(Command::Acp(args)) => Some(args),
+                _ => None,
+            };
+            assert_eq!(cli.startup_owned(acp).is_ok(), accepted, "{args}");
+        }
     }
 
     #[test]

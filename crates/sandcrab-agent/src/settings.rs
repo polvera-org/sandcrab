@@ -27,6 +27,8 @@ pub const CREDENTIALS_FILE: &str = "credentials.json";
 /// file is next written).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_owned: Option<Vec<String>>,
     /// The default `--backend`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
@@ -80,7 +82,10 @@ impl SettingsStore {
 
     /// The defaults; none saved yet: all unset.
     pub fn load(&self) -> anyhow::Result<Settings> {
-        read_json(&self.settings_path())
+        let settings: Settings = read_json(&self.settings_path())?;
+        crate::host_mode::HostOwned::parse_startup_names(settings.host_owned.iter().flatten())
+            .context("host_owned in settings.json")?;
+        Ok(settings)
     }
 
     /// Change the defaults and save them; returns what was saved.
@@ -222,6 +227,16 @@ fn check_private(path: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_isolation_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path());
+        std::fs::create_dir_all(store.settings_path().parent().unwrap()).unwrap();
+        std::fs::write(store.settings_path(), r#"{"host_owned":["isolation"]}"#).unwrap();
+        let error = format!("{:#}", store.load().unwrap_err());
+        assert!(error.contains("isolation is set only by"));
+    }
 
     #[test]
     fn keys_are_saved_privately_and_removed() {

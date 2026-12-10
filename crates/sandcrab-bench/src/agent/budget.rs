@@ -186,6 +186,23 @@ mod tests {
     }
 
     #[test]
+    fn host_ownership_adds_no_prefix_tokens() {
+        use sandcrab_agent::{
+            acp::prefix::host_owned_prefix,
+            host_mode::{HostFeature, HostOwned},
+        };
+        let dirs = dirs(0);
+        let host = host_sandbox_prefix(&dirs, &[]);
+        let all = host_owned_prefix(HostOwned::all(), &dirs, &[]);
+        assert_eq!(all, host);
+        let sandbox = sandbox_prefix("base", "disabled", &dirs, &[]);
+        let browser = host_owned_prefix(HostOwned::NONE.with(HostFeature::Browser), &dirs, &[]);
+        assert!(!browser.system.contains("No headless browser"));
+        assert!(browser.system.contains("PNG/JPEG"));
+        assert!(counted(&browser).prefix_tokens() < counted(&sandbox).prefix_tokens());
+    }
+
+    #[test]
     fn the_sandboxed_prefix_has_the_sandbox_only_text() {
         let host = host_sandbox_prefix(&dirs(0), &[]);
         let sandboxed = sandbox_prefix("base", "disabled", &dirs(0), &[]);
