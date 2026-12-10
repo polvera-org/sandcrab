@@ -187,7 +187,10 @@ fn config_saves_and_shows_the_defaults() {
 #[test]
 fn config_repairs_a_refused_saved_host_owned() {
     let dirs = Dirs::new();
-    for set in [&["unset", "host-owned"][..], &["set", "host-owned", "browser"]] {
+    for set in [
+        &["unset", "host-owned"][..],
+        &["set", "host-owned", "browser"],
+    ] {
         dirs.save(
             "settings.json",
             r#"{"host_owned": ["isolation"], "backend": "docker"}"#,
