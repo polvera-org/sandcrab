@@ -382,8 +382,8 @@ pub const DEFAULT_TEMPLATE: &str = "ts-dev";
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Command {
-    /// List stored sessions (id, last activity, turns, directory, mounts), newest first.
-    Sessions,
+    /// List, title, or delete stored sessions.
+    Sessions(SessionsArgs),
     /// Serve the Agent Client Protocol (v1) on stdin / stdout for a host program: one
     /// sandbox per session, mounts from the session's directories. Backend, template, model
     /// and state root come from the top-level flags or their environment variables.
@@ -396,6 +396,29 @@ pub enum Command {
     /// Show the saved defaults of the command line (backend, provider, model per provider,
     /// the providers with a saved key), or change one. `sandcrab-agent acp` does not use them.
     Config(ConfigArgs),
+}
+
+/// Flags of `sandcrab-agent sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct SessionsArgs {
+    #[command(subcommand)]
+    pub action: Option<SessionsAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum SessionsAction {
+    /// List stored sessions, newest first.
+    List,
+    /// Set or clear a stored session's title.
+    Title {
+        id: String,
+        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+        title: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Delete a stored session and its events.
+    Delete { id: String },
 }
 
 /// Flags of `sandcrab-agent config`.
@@ -1304,7 +1327,10 @@ mod tests {
         }
         // The subcommands are still subcommands.
         let c = Cli::try_parse_from(["sandcrab-agent", "sessions"]).unwrap();
-        assert_eq!((c.command, c.dir), (Some(Command::Sessions), None));
+        assert_eq!(
+            (c.command, c.dir),
+            (Some(Command::Sessions(SessionsArgs { action: None })), None)
+        );
         assert!(Cli::try_parse_from(["sandcrab-agent", ".", "..", "x"]).is_err());
     }
 
@@ -1541,7 +1567,10 @@ mod tests {
         assert!(Cli::try_parse_from(["sandcrab-agent", "--continue", "--resume", "x"]).is_err());
 
         let c = Cli::try_parse_from(["sandcrab-agent", "sessions"]).unwrap();
-        assert_eq!(c.command, Some(Command::Sessions));
+        assert_eq!(
+            c.command,
+            Some(Command::Sessions(SessionsArgs { action: None }))
+        );
         let c = Cli::try_parse_from(["sandcrab-agent", "sessions", "--state-dir", "/s"]).unwrap();
         assert_eq!(c.state_dir, Some(PathBuf::from("/s")));
         // A task that happens to be the word is still a task.

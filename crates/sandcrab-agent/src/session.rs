@@ -18,7 +18,9 @@ use sandcrab_sdk::{
     WorkspaceClient, WorkspaceMount, WorkspaceRef,
 };
 
-use crate::cli::{Cli, Command, DEFAULT_TEMPLATE, HostMount, host_workspace_name, truthy};
+use crate::cli::{
+    Cli, Command, DEFAULT_TEMPLATE, HostMount, SessionsAction, host_workspace_name, truthy,
+};
 use crate::cost::UsageTotals;
 use crate::engine::timing::{human_us, us};
 use crate::engine::{
@@ -659,13 +661,18 @@ pub fn format_sessions(all: &[SessionSummary]) -> String {
             },
         );
         out.push_str(&format!(
-            "{}  {when}  {} turn{}  {}  {}\n",
+            "{}  {when}  {} turn{}  {}  {}",
             s.id,
             s.turns,
             if s.turns == 1 { "" } else { "s" },
             s.spec.template,
             s.spec.dir.display()
         ));
+        if let Some(title) = &s.title {
+            out.push_str("  ");
+            out.push_str(title);
+        }
+        out.push('\n');
         for m in &s.spec.mounts {
             out.push_str(&format!("    {m}\n"));
         }
@@ -2071,16 +2078,31 @@ pub async fn main(cli: Cli, started: Instant) -> anyhow::Result<u8> {
     }
     let state = state_root(&cli)?;
     let store = crate::settings::SettingsStore::new(&state);
-    if matches!(cli.command, Some(Command::Sessions | Command::Config(_))) {
+    if matches!(cli.command, Some(Command::Sessions(_) | Command::Config(_))) {
         say_old_names(None);
     }
-    if cli.command == Some(Command::Sessions) {
+    if let Some(Command::Sessions(args)) = &cli.command {
         let dir = store::sessions_dir(&state);
-        let all = store::list(&dir)?;
-        if all.is_empty() {
-            println!("no stored sessions in {}", dir.display());
-        } else {
-            print!("{}", format_sessions(&all));
+        match &args.action {
+            None | Some(SessionsAction::List) => {
+                let all = store::list(&dir)?;
+                if all.is_empty() {
+                    println!("no stored sessions in {}", dir.display());
+                } else {
+                    print!("{}", format_sessions(&all));
+                }
+            }
+            Some(SessionsAction::Title { id, title, .. }) => {
+                let summary = store::set_title(&dir, id, title.as_deref())?;
+                match summary.title {
+                    Some(title) => println!("set title for session {id}: {title}"),
+                    None => println!("cleared title for session {id}"),
+                }
+            }
+            Some(SessionsAction::Delete { id }) => {
+                store::delete(&dir, id)?;
+                println!("deleted session {id}");
+            }
         }
         return Ok(0);
     }

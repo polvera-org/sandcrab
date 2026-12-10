@@ -19,6 +19,7 @@
 //! - `reset`: the conversation was forgotten.
 //! - `spec`: the session was resumed with another [`SessionSpec`] (other mounts, another
 //!   template); the last one is the session's.
+//! - `title`: an explicit title was set or cleared.
 //! - `end`: the session was closed (a resumed session has one per run).
 //!
 //! A record counts once its newline is in the file. A crash can only leave an incomplete
@@ -27,12 +28,15 @@
 //! the tool rounds that completed, and a round that was running is answered as interrupted
 //! by the engine that resumes it.
 //!
-//! How durable a record is: `turn`, `reset`, `spec` and `end` records are followed by
+//! How durable a record is: `turn`, `reset`, `spec`, `title` and `end` records are followed by
 //! `fdatasync` before the engine goes on. A `step` record is one `write`, which is what
 //! survives the death of the process (the common case: a kill, a crash), and its
 //! `fdatasync` runs off the engine's task ([`BackgroundSync`]): at once when the last one
 //! is [`SYNC_INTERVAL`] old, else that long after it. So a power cut can cost the last
 //! step or two, and the turn loop never waits for a disk.
+//!
+//! Listings use a bounded summary sidecar (`<id>.meta.json`, mode `0600`). The journal
+//! remains authoritative. A missing or unreadable summary falls back to the journal.
 //!
 //! The session's events ([`crate::engine::Event`]) are kept beside the journal, in
 //! `<id>.events` (`0600`): one JSON line per event, in `seq` order, a resumed session's
@@ -48,7 +52,7 @@
 
 use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,6 +70,8 @@ pub const FORMAT_VERSION: u32 = 2;
 
 /// The oldest format version [`load`] reads.
 pub const OLDEST_FORMAT_VERSION: u32 = 1;
+pub const MAX_META_BYTES: u64 = 16 * 1024;
+pub const MAX_TITLE_CHARS: usize = 200;
 
 /// `<state root>/agent/sessions`.
 #[must_use]
@@ -77,6 +83,18 @@ pub fn sessions_dir(state_root: &Path) -> PathBuf {
 #[must_use]
 pub fn journal_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.jsonl"))
+}
+
+/// `<dir>/<id>.meta.json`.
+#[must_use]
+pub fn meta_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.meta.json"))
+}
+
+/// The summary file beside a journal.
+#[must_use]
+pub fn meta_path_for_journal(journal: &Path) -> PathBuf {
+    journal.with_extension("meta.json")
 }
 
 /// `<dir>/<id>.events`: the session's events. Not a `.jsonl` file, so [`list`] passes it.
@@ -307,6 +325,11 @@ pub enum Record<'a> {
         ts: String,
         spec: SessionSpec,
     },
+    Title {
+        ts: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
     End {
         ts: String,
         turns: u64,
@@ -320,6 +343,8 @@ pub enum StoreError {
     NotFound(String),
     #[error("`{0}` is not a session id (letters, digits, `-` and `_`)")]
     BadId(String),
+    #[error("invalid session title: {0}")]
+    BadTitle(String),
     #[error("session journal {}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
     #[error("session journal {}: line {line}: {message}", path.display())]
@@ -344,6 +369,28 @@ impl StoreError {
             source,
         }
     }
+}
+
+/// Trim surrounding whitespace and validate a stored title.
+pub fn normalize_title(raw: &str) -> Result<String, StoreError> {
+    let title = raw.trim();
+    if raw
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err(StoreError::BadTitle(
+            "control characters are not allowed".into(),
+        ));
+    }
+    if title.is_empty() {
+        return Err(StoreError::BadTitle("a title cannot be empty".into()));
+    }
+    if title.chars().count() > MAX_TITLE_CHARS {
+        return Err(StoreError::BadTitle(format!(
+            "a title cannot exceed {MAX_TITLE_CHARS} characters"
+        )));
+    }
+    Ok(title.to_owned())
 }
 
 pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
@@ -382,7 +429,7 @@ fn open_append(path: &Path) -> Result<FileLock, StoreError> {
         create_private_dir(dir).map_err(|e| StoreError::io(path, e))?;
     }
     let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
+    opts.create_new(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -409,6 +456,7 @@ pub struct SessionWriter {
     file: Option<FileLock>,
     /// Written before the first record of a new session.
     header: Option<SessionHeader>,
+    summary: SessionSummary,
     /// See [`Self::sync_file`].
     dup: Option<Arc<File>>,
 }
@@ -490,6 +538,7 @@ impl SessionWriter {
         Self {
             path: path.to_owned(),
             file: None,
+            summary: SessionSummary::from_header(&header),
             header: Some(header),
             dup: None,
         }
@@ -518,18 +567,7 @@ impl SessionWriter {
     /// one write that ends with its newline): it is a record of a newer version, or damage,
     /// and the session is refused rather than cut.
     pub fn resume_locked(path: &Path) -> Result<(LoadedSession, Self), StoreError> {
-        let mut opts = OpenOptions::new();
-        opts.append(true);
-        let file = opts.open(path).map_err(|e| StoreError::io(path, e))?;
-        let file = match file.try_lock() {
-            // Held from here, also when reading or cutting the journal fails below.
-            Ok(()) | Err(fs::TryLockError::Error(_)) => FileLock(file),
-            Err(fs::TryLockError::WouldBlock) => {
-                return Err(StoreError::Locked {
-                    path: path.to_owned(),
-                });
-            }
-        };
+        let file = lock_existing(path, false)?;
         let loaded = load(path)?;
         let len = file
             .0
@@ -551,15 +589,18 @@ impl SessionWriter {
                 .set_len(loaded.valid_len)
                 .map_err(|e| StoreError::io(path, e))?;
         }
-        Ok((
-            loaded,
-            Self {
-                path: path.to_owned(),
-                file: Some(file),
-                header: None,
-                dup: None,
-            },
-        ))
+        let summary = SessionSummary::from_loaded(&loaded);
+        let writer = Self {
+            path: path.to_owned(),
+            file: Some(file),
+            header: None,
+            summary,
+            dup: None,
+        };
+        if read_summary(&meta_path_for_journal(path), &writer.summary.id).is_none() {
+            writer.publish_summary();
+        }
+        Ok((loaded, writer))
     }
 
     #[must_use]
@@ -595,6 +636,26 @@ impl SessionWriter {
         self.dup.clone()
     }
 
+    /// Append a durable title change and return the updated summary.
+    pub fn set_title(&mut self, title: Option<&str>) -> Result<SessionSummary, StoreError> {
+        self.write_title(title.map(normalize_title).transpose()?)
+    }
+
+    fn write_title(&mut self, title: Option<String>) -> Result<SessionSummary, StoreError> {
+        self.append(&Record::Title {
+            ts: now_ts(),
+            title,
+        })?;
+        Ok(self.summary.clone())
+    }
+
+    fn publish_summary(&self) {
+        let path = meta_path_for_journal(&self.path);
+        if let Err(e) = write_summary(&path, &self.summary) {
+            tracing::warn!("could not write session summary {}: {e}", path.display());
+        }
+    }
+
     fn write(&mut self, record: &Record<'_>, sync: bool) -> Result<(), StoreError> {
         let mut buf = Vec::new();
         let mut line = |r: &Record<'_>| -> Result<(), StoreError> {
@@ -610,11 +671,31 @@ impl SessionWriter {
         if self.file.is_none() {
             self.file = Some(open_append(&self.path)?);
         }
+        let first = self.header.is_some();
+        let refresh = first || !matches!(record, Record::Step(_) | Record::Session(_));
+        if refresh {
+            // Invalidate before writing so a crash between the journal and the atomic rename
+            // leaves a cache miss instead of an indefinitely stale summary.
+            let meta = meta_path_for_journal(&self.path);
+            match fs::symlink_metadata(&meta) {
+                Ok(metadata) if metadata.is_file() => remove_if_present(&meta)?,
+                Ok(_) => {} // The listing already ignores a non-file sidecar.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StoreError::io(&meta, e)),
+            }
+        }
         let file = &mut self.file.as_mut().expect("opened above").0;
         file.write_all(&buf)
-            .and_then(|()| if sync { file.sync_data() } else { Ok(()) })
             .map_err(|e| StoreError::io(&self.path, e))?;
         self.header = None;
+        self.summary.apply(record);
+        if sync {
+            file.sync_data()
+                .map_err(|e| StoreError::io(&self.path, e))?;
+        }
+        if refresh {
+            self.publish_summary();
+        }
         Ok(())
     }
 }
@@ -874,6 +955,8 @@ pub(crate) fn read_events_between(
         let read = reader
             .read_until(b'\n', &mut line)
             .map_err(|e| StoreError::io(path, e))?;
+        #[cfg(test)]
+        EVENT_BYTES_READ.with(|c| c.set(c.get() + read));
         if read == 0 || line.last() != Some(&b'\n') {
             break;
         }
@@ -931,6 +1014,7 @@ pub struct LoadedSession {
     pub model: String,
     /// Time of the last record.
     pub last_ts: String,
+    pub title: Option<String>,
     /// The turn the journal stops in the middle of: its steps are there, its `turn` record
     /// is not (the process died in it). `messages` then ends where that turn got to.
     pub cut_turn: Option<u64>,
@@ -962,7 +1046,7 @@ fn complete_lines(bytes: &[u8]) -> (Vec<Line<'_>>, bool) {
 /// Read and replay a journal. An incomplete last line is tolerated; anything else that
 /// does not parse is an error.
 pub fn load(path: &Path) -> Result<LoadedSession, StoreError> {
-    let bytes = fs::read(path).map_err(|e| StoreError::io(path, e))?;
+    let bytes = read_journal(path)?;
     let (lines, mut truncated) = complete_lines(&bytes);
     let corrupt = |line: usize, message: String| StoreError::Corrupt {
         path: path.to_owned(),
@@ -974,6 +1058,7 @@ pub fn load(path: &Path) -> Result<LoadedSession, StoreError> {
     let mut messages: Vec<Value> = Vec::new();
     let (mut turns, mut totals, mut model) = (0, UsageTotals::default(), String::new());
     let mut last_ts = String::new();
+    let mut title = None;
     let mut cut_turn = None;
     let mut valid_len = 0;
     let (mut records, mut unparsed_tail) = (0, false);
@@ -1042,6 +1127,10 @@ pub fn load(path: &Path) -> Result<LoadedSession, StoreError> {
                 spec = Some(s);
                 last_ts = ts;
             }
+            Record::Title { ts, title: value } => {
+                title = value;
+                last_ts = ts;
+            }
             Record::End { ts, .. } => last_ts = ts,
         }
         valid_len = (start + line.len() + 1) as u64;
@@ -1059,6 +1148,7 @@ pub fn load(path: &Path) -> Result<LoadedSession, StoreError> {
         totals,
         model,
         last_ts,
+        title,
         cut_turn,
         truncated,
         valid_len,
@@ -1087,16 +1177,120 @@ pub fn load_id(dir: &Path, id: &str) -> Result<LoadedSession, StoreError> {
 }
 
 /// A stored session, for listings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub id: String,
     pub created: String,
-    /// Time of the last record.
+    /// Last activity recorded in the summary. Subsequent unsynced steps may be newer.
     pub last_active: String,
     pub turns: u64,
     pub model: String,
     /// The current spec (see [`LoadedSession::spec`]).
     pub spec: SessionSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+impl SessionSummary {
+    fn from_header(header: &SessionHeader) -> Self {
+        Self {
+            id: header.id.clone(),
+            created: header.ts.clone(),
+            last_active: header.ts.clone(),
+            turns: 0,
+            model: header.model.clone(),
+            spec: header.spec.clone(),
+            title: None,
+        }
+    }
+
+    fn from_loaded(loaded: &LoadedSession) -> Self {
+        Self {
+            last_active: loaded.last_ts.clone(),
+            turns: loaded.turns,
+            model: loaded.model.clone(),
+            spec: loaded.spec.clone(),
+            title: loaded.title.clone(),
+            ..Self::from_header(&loaded.header)
+        }
+    }
+
+    fn apply(&mut self, record: &Record<'_>) {
+        let ts = match record {
+            Record::Step(step) => {
+                self.turns = self.turns.max(step.turn);
+                self.model.clone_from(&step.model);
+                &step.ts
+            }
+            Record::Turn(turn) => {
+                self.turns = self.turns.max(turn.turn);
+                self.model.clone_from(&turn.model);
+                &turn.ts
+            }
+            Record::Spec { ts, spec } => {
+                self.spec.clone_from(spec);
+                ts
+            }
+            Record::Title { ts, title } => {
+                self.title.clone_from(title);
+                ts
+            }
+            Record::Reset { ts } | Record::End { ts, .. } => ts,
+            Record::Session(_) => return,
+        };
+        self.last_active.clone_from(ts);
+    }
+}
+
+fn write_summary(path: &Path, summary: &SessionSummary) -> io::Result<()> {
+    let bytes = serde_json::to_vec(summary)?;
+    if bytes.len() as u64 > MAX_META_BYTES {
+        // The journal still supports specs that are too large to cache.
+        return Err(io::Error::other("summary exceeds the metadata size limit"));
+    }
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    let result = file.write_all(&bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn read_summary(path: &Path, id: &str) -> Option<SessionSummary> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_META_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_META_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    #[cfg(test)]
+    META_BYTES_READ.with(|c| c.set(c.get() + bytes.len()));
+    if bytes.len() as u64 > MAX_META_BYTES {
+        return None;
+    }
+    let summary: SessionSummary = serde_json::from_slice(&bytes).ok()?;
+    (summary.id == id).then_some(summary)
+}
+
+#[cfg(test)]
+thread_local! {
+    static META_BYTES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static JOURNAL_BYTES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EVENT_BYTES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// What a listing reads of a record: the message payload is skipped, not parsed.
@@ -1107,11 +1301,13 @@ struct Slim {
     ts: String,
     #[serde(default)]
     turn: u64,
+    model: Option<String>,
+    title: Option<String>,
 }
 
 /// Summarise one journal without replaying its messages.
 pub fn summarize(path: &Path) -> Result<SessionSummary, StoreError> {
-    let bytes = fs::read(path).map_err(|e| StoreError::io(path, e))?;
+    let bytes = read_journal(path)?;
     let (lines, _) = complete_lines(&bytes);
     let corrupt = |line: usize, message: String| StoreError::Corrupt {
         path: path.to_owned(),
@@ -1124,33 +1320,127 @@ pub fn summarize(path: &Path) -> Result<SessionSummary, StoreError> {
         Some(Err(e)) => return Err(corrupt(1, e.to_string())),
         _ => return Err(corrupt(1, "no session header".into())),
     };
-    let mut turns = 0;
-    let mut last_active = header.ts.clone();
-    let mut spec = header.spec;
+    let mut summary = SessionSummary::from_header(&header);
     for (_, _, line) in lines {
         // A broken line ends the listing of this file; `load` says what is wrong with it.
         let Ok(r) = serde_json::from_slice::<Slim>(line) else {
             break;
         };
         match r.kind.as_str() {
-            "turn" | "step" => turns = turns.max(r.turn),
+            "turn" | "step" => {
+                summary.turns = summary.turns.max(r.turn);
+                if let Some(model) = r.model {
+                    summary.model = model;
+                }
+            }
+            "title" => summary.title = r.title,
             "spec" => {
                 if let Ok(Record::Spec { spec: s, .. }) = serde_json::from_slice(line) {
-                    spec = s;
+                    summary.spec = s;
                 }
             }
             _ => {}
         }
-        last_active = r.ts;
+        summary.last_active = r.ts;
     }
-    Ok(SessionSummary {
-        id: header.id,
-        created: header.ts,
-        last_active,
-        turns,
-        model: header.model,
-        spec,
-    })
+    Ok(summary)
+}
+
+fn read_journal(path: &Path) -> Result<Vec<u8>, StoreError> {
+    let bytes = fs::read(path).map_err(|e| StoreError::io(path, e))?;
+    #[cfg(test)]
+    JOURNAL_BYTES_READ.with(|c| c.set(c.get() + bytes.len()));
+    Ok(bytes)
+}
+
+/// Read a session summary by id, falling back to its journal when needed.
+pub fn summarize_id(dir: &Path, id: &str) -> Result<SessionSummary, StoreError> {
+    let path = existing_journal(dir, id)?;
+    let summary = read_summary(&meta_path(dir, id), id).map_or_else(|| summarize(&path), Ok);
+    summary.map_err(|e| missing_id(e, id))
+}
+
+fn existing_journal(dir: &Path, id: &str) -> Result<PathBuf, StoreError> {
+    if !valid_session_id(id) {
+        return Err(StoreError::BadId(id.to_owned()));
+    }
+    let path = journal_path(dir, id);
+    match fs::metadata(&path) {
+        Ok(m) if m.is_file() => Ok(path),
+        Ok(_) => Err(StoreError::NotFound(id.to_owned())),
+        Err(e) => Err(missing_id(StoreError::io(&path, e), id)),
+    }
+}
+
+fn missing_id(error: StoreError, id: &str) -> StoreError {
+    match error {
+        StoreError::Io { ref source, .. } if source.kind() == io::ErrorKind::NotFound => {
+            StoreError::NotFound(id.to_owned())
+        }
+        error => error,
+    }
+}
+
+fn lock_existing(path: &Path, strict: bool) -> Result<FileLock, StoreError> {
+    let file = OpenOptions::new()
+        .append(true)
+        .open(path)
+        .map_err(|e| StoreError::io(path, e))?;
+    let lock = match file.try_lock() {
+        Ok(()) => FileLock(file),
+        Err(fs::TryLockError::WouldBlock) => {
+            return Err(StoreError::Locked {
+                path: path.to_owned(),
+            });
+        }
+        // Preserve resume on filesystems without locks. Deletion requires the lock.
+        Err(fs::TryLockError::Error(e)) if strict => return Err(StoreError::io(path, e)),
+        Err(fs::TryLockError::Error(_)) => FileLock(file),
+    };
+    let current = fs::metadata(path).map_err(|e| StoreError::io(path, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = lock.0.metadata().map_err(|e| StoreError::io(path, e))?;
+        if (opened.dev(), opened.ino()) != (current.dev(), current.ino()) {
+            return Err(StoreError::Changed {
+                path: path.to_owned(),
+            });
+        }
+    }
+    if !current.is_file() {
+        return Err(StoreError::Changed {
+            path: path.to_owned(),
+        });
+    }
+    Ok(lock)
+}
+
+fn remove_if_present(path: &Path) -> Result<(), StoreError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(StoreError::io(path, e)),
+    }
+}
+
+/// Set or clear the title of a stored, inactive session.
+pub fn set_title(dir: &Path, id: &str, title: Option<&str>) -> Result<SessionSummary, StoreError> {
+    let path = existing_journal(dir, id)?;
+    let title = title.map(normalize_title).transpose()?;
+    let (_, mut writer) = SessionWriter::resume_locked(&path).map_err(|e| missing_id(e, id))?;
+    writer.write_title(title)
+}
+
+/// Delete an inactive session and its sidecars while holding its journal lock.
+pub fn delete(dir: &Path, id: &str) -> Result<(), StoreError> {
+    let path = existing_journal(dir, id)?;
+    let _lock = lock_existing(&path, true).map_err(|e| missing_id(e, id))?;
+    // Keep the journal in place until cleanup succeeds. This allows retrying an I/O
+    // failure and prevents a new journal with this id from acquiring old sidecars.
+    remove_if_present(&events_path(dir, id))?;
+    remove_if_present(&meta_path(dir, id))?;
+    fs::remove_file(&path).map_err(|e| missing_id(StoreError::io(&path, e), id))
 }
 
 /// Every stored session, most recently active first. Files that cannot be read are skipped.
@@ -1163,10 +1453,13 @@ pub fn list(dir: &Path) -> Result<Vec<SessionSummary>, StoreError> {
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().is_none_or(|x| x != "jsonl") {
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if path.extension().is_none_or(|x| x != "jsonl") || !valid_session_id(id) {
             continue;
         }
-        match summarize(&path) {
+        match summarize_id(dir, id) {
             Ok(s) => out.push(s),
             Err(e) => tracing::warn!("skipping {e}"),
         }
@@ -1516,6 +1809,159 @@ mod tests {
         SessionWriter::resume(&path, s.valid_len).unwrap();
         // Stopping twice, and requesting after a stop, are harmless.
         sync.stop().await;
+    }
+
+    #[test]
+    fn first_step_creates_private_summary_and_later_steps_leave_it_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = journal_path(dir.path(), "s1");
+        let meta = path.with_extension("meta.json");
+        let mut writer = SessionWriter::create(&path, header("s1"));
+        writer
+            .append_unsynced(&step(1, 1, 0, vec![user("first")]))
+            .unwrap();
+        let first = fs::read(&meta).expect("first step creates its summary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&meta).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        writer
+            .append_unsynced(&step(2, 1, 0, vec![user("second")]))
+            .unwrap();
+        assert_eq!(fs::read(&meta).unwrap(), first);
+        writer.append(&turn(2, 0, vec![user("done")])).unwrap();
+        assert_eq!(list(dir.path()).unwrap()[0].turns, 2);
+    }
+
+    #[test]
+    fn listing_large_journals_reads_only_their_small_summaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let message = user(&"x".repeat(64 * 1024));
+        for n in 0..1000 {
+            let id = format!("session-{n}");
+            let path = journal_path(dir.path(), &id);
+            let mut writer = SessionWriter::create(&path, header(&id));
+            writer.append(&turn(1, 0, vec![message.clone()])).unwrap();
+            assert!(fs::metadata(&path).unwrap().len() >= 64 * 1024);
+            assert!(fs::metadata(meta_path(dir.path(), &id)).unwrap().len() < 2048);
+            fs::write(events_path(dir.path(), &id), b"event").unwrap();
+        }
+
+        META_BYTES_READ.set(0);
+        JOURNAL_BYTES_READ.set(0);
+        EVENT_BYTES_READ.set(0);
+        let sessions = list(dir.path()).unwrap();
+        assert_eq!(sessions.len(), 1000);
+        assert!(sessions.iter().all(|s| s.turns == 1));
+        assert!((1..2_048_000).contains(&META_BYTES_READ.get()));
+        assert_eq!(JOURNAL_BYTES_READ.get(), 0);
+        assert_eq!(EVENT_BYTES_READ.get(), 0);
+    }
+
+    #[test]
+    fn legacy_and_corrupt_summaries_fall_back_to_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        for (id, version) in [("v1", 1), ("v2", 2)] {
+            let path = journal_path(dir.path(), id);
+            let mut h = header(id);
+            h.v = version;
+            let mut writer = SessionWriter::create(&path, h);
+            writer.append(&turn(1, 0, vec![user("legacy")])).unwrap();
+            drop(writer);
+            let meta = meta_path(dir.path(), id);
+            fs::remove_file(&meta).unwrap();
+            assert_eq!(load_id(dir.path(), id).unwrap().title, None);
+            assert!(
+                list(dir.path())
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.id == id && s.title.is_none())
+            );
+            let (_, writer) = SessionWriter::resume_locked(&path).unwrap();
+            assert!(meta.is_file());
+            drop(writer);
+
+            let expected = set_title(dir.path(), id, Some("From journal")).unwrap();
+            fs::write(&meta, b"broken").unwrap();
+            assert_eq!(summarize_id(dir.path(), id).unwrap(), expected);
+            let file = File::create(&meta).unwrap();
+            file.set_len(MAX_META_BYTES + 1).unwrap();
+            META_BYTES_READ.set(0);
+            assert_eq!(summarize_id(dir.path(), id).unwrap(), expected);
+            assert_eq!(META_BYTES_READ.get(), 0);
+        }
+    }
+
+    #[test]
+    fn title_and_delete_validate_ids_and_respect_the_journal_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let id = "s1";
+        let path = journal_path(dir, id);
+        let events = events_path(dir, id);
+        let meta = meta_path(dir, id);
+        let mut writer = SessionWriter::create(&path, header(id));
+        writer.append(&turn(1, 0, vec![user("first")])).unwrap();
+        fs::write(&events, b"event").unwrap();
+        let before = [&path, &events, &meta].map(|p| fs::read(p).unwrap());
+        assert!(matches!(
+            set_title(dir, id, Some("locked")),
+            Err(StoreError::Locked { .. })
+        ));
+        assert!(matches!(delete(dir, id), Err(StoreError::Locked { .. })));
+        assert_eq!(
+            [&path, &events, &meta].map(|p| fs::read(p).unwrap()),
+            before
+        );
+        drop(writer);
+
+        for title in [
+            "",
+            "  ",
+            "a\nb",
+            "a\n",
+            "a\tb",
+            "a\u{2028}b",
+            &"🐚".repeat(201),
+        ] {
+            assert!(matches!(
+                set_title(dir, id, Some(title)),
+                Err(StoreError::BadTitle(_))
+            ));
+        }
+        assert_eq!(fs::read(&path).unwrap(), before[0]);
+        assert_eq!(
+            normalize_title(&"🐚".repeat(200)).unwrap().chars().count(),
+            200
+        );
+        let titled = set_title(dir, id, Some("  A title  ")).unwrap();
+        assert_eq!(titled.title.as_deref(), Some("A title"));
+        assert_eq!(load_id(dir, id).unwrap().title, titled.title);
+        assert_eq!(summarize_id(dir, id).unwrap(), titled);
+        let cleared = set_title(dir, id, None).unwrap();
+        assert_eq!(cleared.title, None);
+        assert_eq!(load_id(dir, id).unwrap().title, None);
+        assert_eq!(summarize_id(dir, id).unwrap(), cleared);
+
+        delete(dir, id).unwrap();
+        assert!([path, events, meta].iter().all(|p| !p.exists()));
+        assert!(matches!(delete(dir, id), Err(StoreError::NotFound(_))));
+        assert!(matches!(
+            set_title(dir, id, None),
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(matches!(delete(dir, "../s1"), Err(StoreError::BadId(_))));
+        assert!(matches!(
+            set_title(dir, "../s1", None),
+            Err(StoreError::BadId(_))
+        ));
+        fs::write(events_path(dir, id), b"orphan").unwrap();
+        write_summary(&meta_path(dir, id), &cleared).unwrap();
+        assert!(list(dir).unwrap().is_empty());
     }
 
     #[test]

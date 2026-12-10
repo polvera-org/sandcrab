@@ -20,7 +20,7 @@
 //! preceding history changed.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -44,7 +44,8 @@ use crate::cost::UsageTotals;
 use crate::llm::{ErrorClass, LlmClient, LlmError, LlmEvent, Request, Response, Usage};
 use crate::media;
 use crate::store::{
-    BackgroundSync, Compaction, Record, SessionWriter, StepRecord, TurnRecord, now_ts,
+    BackgroundSync, Compaction, Record, SessionSummary, SessionWriter, StepRecord, StoreError,
+    TurnRecord, now_ts,
 };
 use crate::tools::ToolOutcome;
 
@@ -93,7 +94,7 @@ pub(crate) struct Session {
     history: History,
     max_turns: u32,
     usage: UsageTotals,
-    store: Option<SessionWriter>,
+    store: Option<Arc<Mutex<SessionWriter>>>,
     preamble: Option<String>,
     prompt_note: Option<String>,
     out: Arc<Emitter>,
@@ -198,7 +199,7 @@ impl Session {
             history,
             max_turns: cfg.max_turns.max(1),
             usage: cfg.usage,
-            store: cfg.store,
+            store: cfg.store.map(|writer| Arc::new(Mutex::new(writer))),
             preamble: cfg.preamble.filter(|p| !p.is_empty()),
             prompt_note: cfg.prompt_note.filter(|p| !p.is_empty()),
             out,
@@ -256,6 +257,27 @@ impl Session {
         self.history.as_slice()
     }
 
+    pub(crate) fn writer(&self) -> Option<&Arc<Mutex<SessionWriter>>> {
+        self.store.as_ref()
+    }
+
+    pub(crate) fn set_title(
+        writer: Option<&Mutex<SessionWriter>>,
+        out: &Emitter,
+        title: Option<&str>,
+    ) -> Result<SessionSummary, StoreError> {
+        let writer = writer.ok_or_else(|| StoreError::NotFound(out.session.to_string()))?;
+        let summary = writer.lock().expect("journal writer").set_title(title)?;
+        out.journal_started();
+        Ok(summary)
+    }
+
+    fn journal_started(&self) -> bool {
+        self.store
+            .as_ref()
+            .is_some_and(|store| store.lock().expect("journal writer").started())
+    }
+
     /// The journal could not be written: say so once and stop saving. The session goes on.
     fn store_failed(&mut self, e: &crate::store::StoreError) {
         self.store = None;
@@ -268,10 +290,11 @@ impl Session {
 
     /// Append a record that does not borrow the history.
     fn append(&mut self, record: &Record<'_>) {
-        let Some(store) = &mut self.store else {
+        let Some(store) = &self.store else {
             return;
         };
-        match store.append(record) {
+        let result = store.lock().expect("journal writer").append(record);
+        match result {
             Ok(()) => self.out.journal_started(),
             Err(e) => self.store_failed(&e),
         }
@@ -293,14 +316,14 @@ impl Session {
     }
 
     fn journal(&mut self, step: u32, compaction: Option<Compaction>) {
-        let Some(mut store) = self.store.take() else {
+        let Some(store) = &self.store else {
             return;
         };
         let (base, messages) = self.history.pending();
         if messages.is_empty() && base == self.history.len() && compaction.is_none() {
-            self.store = Some(store);
             return;
         }
+        let mut store = store.lock().expect("journal writer");
         let res = store.append_unsynced(&Record::Step(StepRecord {
             ts: now_ts(),
             turn: self.turns,
@@ -311,14 +334,15 @@ impl Session {
             totals: self.usage.clone(),
             compaction,
         }));
+        let sync_file = res.is_ok().then(|| store.sync_file()).flatten();
+        drop(store);
         match res {
             Ok(()) => {
-                if let Some(file) = store.sync_file() {
+                if let Some(file) = sync_file {
                     self.sync
                         .get_or_insert_with(BackgroundSync::start)
                         .request(file);
                 }
-                self.store = Some(store);
                 self.history.mark_stored();
                 self.out.journal_started();
             }
@@ -346,27 +370,28 @@ impl Session {
         usage: Usage,
         timings: &TurnTimings,
     ) {
-        // Detached from `self` so the record can borrow the messages while it is written.
-        let Some(mut store) = self.store.take() else {
+        let Some(store) = &self.store else {
             return;
         };
         let (base, messages) = self.history.pending();
-        let res = store.append(&Record::Turn(TurnRecord {
-            ts: now_ts(),
-            started,
-            turn,
-            model: self.llm.model().to_owned(),
-            base,
-            messages: std::borrow::Cow::Borrowed(messages),
-            outcome: outcome.clone(),
-            in_flight: in_flight.cloned(),
-            usage,
-            totals: self.usage.clone(),
-            timings: timings.clone(),
-        }));
+        let res = store
+            .lock()
+            .expect("journal writer")
+            .append(&Record::Turn(TurnRecord {
+                ts: now_ts(),
+                started,
+                turn,
+                model: self.llm.model().to_owned(),
+                base,
+                messages: std::borrow::Cow::Borrowed(messages),
+                outcome: outcome.clone(),
+                in_flight: in_flight.cloned(),
+                usage,
+                totals: self.usage.clone(),
+                timings: timings.clone(),
+            }));
         match res {
             Ok(()) => {
-                self.store = Some(store);
                 self.history.mark_stored();
                 self.out.journal_started();
             }
@@ -385,7 +410,7 @@ impl Session {
     /// The session is closing.
     pub(crate) fn end(&mut self) {
         // A session that never got an answer has no journal, and gets none now.
-        if self.store.as_ref().is_some_and(SessionWriter::started) {
+        if self.journal_started() {
             let record = Record::End {
                 ts: now_ts(),
                 turns: self.turns,
@@ -399,7 +424,7 @@ impl Session {
     pub(crate) fn reset(&mut self) {
         self.history.clear();
         self.meter.forget();
-        if self.store.as_ref().is_some_and(SessionWriter::started) {
+        if self.journal_started() {
             self.append(&Record::Reset { ts: now_ts() });
         }
     }
