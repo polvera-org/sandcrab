@@ -907,6 +907,107 @@ project instructions: /work/kit/CLAUDE.md (truncated: first 32.0 KiB of 51.4 KiB
   starts in that run (after `/reset`).
 - Workspaces mounted by name (`-w`, `--mount`) are not searched.
 
+## Serve mode
+
+`sandcrab-agent serve` is the same agent behind a local HTTP server that speaks the OpenAI
+Responses API. It is the third front end, next to the command line and `sandcrab-agent acp`.
+One process serves any number of sessions. Each session has its own engine and a lazy
+sandbox, started by the first tool call that needs one.
+
+```sh
+sandcrab-agent serve                                     # Unix socket at <state root>/agent/serve.sock
+sandcrab-agent serve --allowed-roots ~/src:/data         # requests may mount host directories below these
+sandcrab-agent serve --listen 127.0.0.1:8080 --bearer-token-file ~/.config/sandcrab/token
+```
+
+**Backend.** `serve` picks its backend once at start, with the same rule as the command line:
+`--backend` or `SANDCRAB_BACKEND`, then the saved default, then the platform default
+(libkrun on Apple Silicon macOS, Docker elsewhere). It prints the choice and its
+capabilities at start and stops when the backend is not ready. It never falls back, and a
+request cannot choose a backend. The provider and model are settled at start too (flags,
+then variables, then saved settings). `--provider codex` is refused because it needs
+interactive use.
+
+**Listeners.**
+
+- By default, a Unix socket at `<state root>/agent/serve.sock` (`--socket`,
+  `SANDCRAB_AGENT_SERVE_SOCKET`). Its directory is created with mode `0700` and the socket
+  has mode `0600`. Only peers with the daemon's own uid are served. A stale socket of a
+  dead daemon is replaced; a live one makes `serve` stop.
+- `--listen ADDR` (`SANDCRAB_AGENT_SERVE_LISTEN`) uses TCP instead. The address must be
+  loopback, and a bearer token is required: `--bearer-token` (`SANDCRAB_AGENT_SERVE_TOKEN`)
+  or `--bearer-token-file`. Every request must then carry `Authorization: Bearer <token>`
+  or gets `401`. On the Unix socket a token is optional, and checked when one is set.
+- A failed accept (for example out of file descriptors) is logged, and the listener tries
+  again 100 ms later. SIGTERM or SIGINT closes every live session (and its sandbox) before
+  the process exits.
+
+The server is single-user. A client that passes its checks (on the Unix socket: the same
+user as the server, plus the bearer token when one is set; on the loopback TCP listener,
+which always needs a token: the bearer token) can list, read, resume, cancel and delete
+every stored session in the server's sessions directory. With the default directory, that
+includes sessions created by the CLI.
+
+**Host mounts.** `--allowed-roots` (`SANDCRAB_AGENT_ALLOWED_ROOTS`, `:`-separated) lists the
+directories that requests may mount from. Each must be an existing absolute directory. With
+none, no request may mount anything, and a request that asks gets `400`. A mount (`sandcrab.mounts`:
+`host`, `guest`, `read_only`) must lie below an allowed root, outside the state root and the
+sessions directory. Its guest path must be normalized and must not cover a system directory
+of the guest (`/usr`, `/etc`, `/run`, `/var/run`, `/var/lock`, ...).
+
+**Timeouts.**
+
+| Flag | Variable | Default | Meaning |
+| :--- | :--- | :--- | :--- |
+| `--sandbox-idle-timeout` | `SANDCRAB_AGENT_SANDBOX_IDLE_TIMEOUT_SECS` | `300` | Stop a session's sandbox after this many seconds without a turn. The next tool call starts a new one. `0`: never. |
+| `--session-idle-timeout` | `SANDCRAB_AGENT_SESSION_IDLE_TIMEOUT_SECS` | `300` | Close a live session (engine, sandbox, journal lock) after this many seconds without a turn. Its next request resumes it from its journal. `0`: never. |
+| `--caller-tool-timeout` | `SANDCRAB_AGENT_CALLER_TOOL_TIMEOUT_SECS` | `300` | How long a call of one of the caller's own tools waits for its output. Past that, the model is told it timed out and the turn goes on. |
+
+`--sessions-dir` (`SANDCRAB_AGENT_SESSIONS_DIR`) moves the session store. It must be private
+to the daemon's user.
+
+### Routes
+
+| Route | What it does |
+| :--- | :--- |
+| `POST /v1/responses` | Run a turn. `stream: true` answers with server-sent events, and `background: true` answers at once with a `queued` response. |
+| `GET /v1/responses/{id}` | The response as it stands. With `?stream=true[&starting_after=N]`, its events after `N`, then live ones until it ends. A finished response is replayed from the session's stored events, after a restart too. |
+| `POST /v1/responses/{id}/cancel` | Cancel a running response. Cancelling it again answers the same. A response that already finished gets `400`. |
+| `GET /v1/models` | `sandcrab-agent` (an alias of the configured model), the configured model, and the known Anthropic models when the provider speaks the Anthropic API. |
+| `GET /v1/sessions`, `GET /v1/sessions/{id}` | Stored sessions, with `active` (live in this daemon) and `last_response_id`. |
+| `PATCH /v1/sessions/{id}` | `{"title": string or null}`. It works on a live session, mid-turn too. |
+| `DELETE /v1/sessions/{id}` | Close the session (and destroy its sandbox) if live, then delete it from the store. |
+
+Every response carries `X-Sandcrab-Session-Id`, and the request's `metadata` is left as it
+is.
+
+### Sessions
+
+A request continues a session by `previous_response_id`, by `sandcrab.session_id`, or by
+outputs for calls of the caller's own tools (`function_call_output`) that a live session
+waits for. Anything else starts a new session. A session that is not live (after a restart,
+or closed while idle) is resumed from its journal. A continued session keeps the sandbox it
+was made with: a request that leaves out `sandcrab.template`, `sandcrab.cwd` or
+`sandcrab.mounts` gets the session's, and one that sends a different value gets `409`. It
+keeps its model, too.
+
+A request that ends in tool outputs, with no call waiting for them and no
+`previous_response_id` or `session_id`, starts a new session from that explicit history.
+That covers outputs that come after a timeout, a restart, or from calls another server made.
+Outputs alone, with no history, then get `409`.
+
+`409` answers:
+
+- a request for a session that has a running response, a turn still running (after a
+  caller-tool timeout), or calls waiting for the caller's outputs;
+- outputs for calls that are not waiting, that belong to different sessions, or whose call
+  ID is ambiguous without `previous_response_id`;
+- a request whose `template`, `cwd` or `mounts` differ from the session's;
+- a session whose journal another process holds.
+
+Requests for one session are handled one at a time. Different sessions never wait for each
+other, even while one is closing its sandbox or compacting.
+
 ## ACP mode
 
 `sandcrab-agent acp` is the same agent behind the [Agent Client Protocol](https://agentclientprotocol.com)

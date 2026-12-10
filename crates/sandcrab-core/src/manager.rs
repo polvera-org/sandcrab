@@ -439,6 +439,7 @@ impl SandboxManager {
                 host_mounts: host_mounts
                     .into_iter()
                     .map(|m| HostMount {
+                        guest_path: (m.guest_path != m.host_path).then_some(m.guest_path),
                         path: m.host_path,
                         mode: m.mode,
                         delivery: if m.sync.is_some() {

@@ -140,6 +140,22 @@ fn every_old_flag_variable_is_read() {
         ("CRABAGENT_CONTEXT_RESERVE", "some", false),
         ("CRABAGENT_MAX_RESULT_BYTES", "many", false),
     ];
+    let serve: &[(&str, &str, &[&str])] = &[
+        ("CRABAGENT_SERVE_LISTEN", "bad", &["serve"]),
+        (
+            "CRABAGENT_SERVE_SOCKET",
+            "socket",
+            &["serve", "--listen", "127.0.0.1:0"],
+        ),
+        (
+            "CRABAGENT_SERVE_TOKEN",
+            "token",
+            &["serve", "--bearer-token-file", "unused"],
+        ),
+        ("CRABAGENT_CALLER_TOOL_TIMEOUT_SECS", "soon", &["serve"]),
+        ("CRABAGENT_SANDBOX_IDLE_TIMEOUT_SECS", "soon", &["serve"]),
+        ("CRABAGENT_SESSION_IDLE_TIMEOUT_SECS", "soon", &["serve"]),
+    ];
     let shown = [
         "CRABAGENT_MODEL",
         "CRABAGENT_SESSIONS_DIR",
@@ -164,10 +180,18 @@ fn every_old_flag_variable_is_read() {
         .iter()
         .map(|(n, _, _)| (*n).to_owned())
         .chain(shown.iter().map(|n| (*n).to_owned()))
+        .chain(serve.iter().map(|(n, _, _)| (*n).to_owned()))
         .collect();
     assert_eq!(all, listed);
 
     let dirs = Dirs::new();
+    for &(old, bad, args) in serve {
+        let new = old.replace("CRABAGENT_", "SANDCRAB_AGENT_");
+        for name in [old, &new] {
+            let out = dirs.run(Path::new(NEW), &[(name, bad)], args);
+            assert_eq!(out.code, Some(2), "{name}: {}", out.stderr);
+        }
+    }
     for (old, bad, acp) in refused {
         let new = old.replace("CRABAGENT_", "SANDCRAB_AGENT_");
         let run = |env: &[(&str, &str)]| {
