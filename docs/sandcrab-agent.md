@@ -930,6 +930,7 @@ secret on the command line needs only `sandcrab-agent acp`:
 | `SANDCRAB_HOME` | State root (template pins, artifacts, journals). Default `~/.sandcrab` |
 | `SANDCRAB_AGENT_SESSIONS_DIR` | Where session journals go, when they should not live under the state root (a per-run directory, say). Default `<state root>/agent/sessions` |
 | `SANDCRAB_AGENT_ALLOWED_ROOTS` | Directories a session may work in, separated by `:` (absolute, existing). Set: a `cwd` or additional directory that is not one of them or inside one is refused. Unset: the client decides. See [Sessions and their directories](#sessions-and-their-directories) |
+| `SANDCRAB_HOST_PROXY_KEY_VARS` | `--host-sandbox` only: a comma-separated list of the standard key variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `OPENCODE_API_KEY`) of **other** providers that hold scoped proxy tokens and may reach `bash` and `process_start`. The resolved key variable, the active provider's standard variable and any listed variable carrying the model key's value are still removed. Read at start. See [Host-sandbox mode](#host-sandbox-mode---host-sandbox) |
 | `SANDCRAB_AGENT_ACP_MODE` | The mode a session starts in: `ask` (default) or `auto` |
 | `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | The proxy for requests to the model API (see [Redirects and proxies](#precedence)). Never used for MCP servers |
 | `SANDCRAB_AGENT_PERMISSION_TIMEOUT_SECS` | How long the client has to answer a permission request (default 600) |
