@@ -1003,7 +1003,7 @@ async fn events_are_stored_beside_the_journal_and_replay_from_any_seq() {
         store::read_events_id(&sessions, "../s1", 0),
         Err(store::StoreError::BadId(_))
     ));
-    // The listing reads journals only.
+    // The listing never reads the events file.
     let listed = store::list(&sessions).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, "s1");
@@ -1436,4 +1436,22 @@ async fn a_live_session_can_be_titled_while_a_tool_waits() {
     assert_eq!(store::load(&path).unwrap().title, summary.title);
     store::delete(dir.path(), "live").unwrap();
     assert!(store::list(dir.path()).unwrap().is_empty());
+}
+
+/// A running session without a journal is not "not found": it says it is not saved.
+#[tokio::test]
+async fn titling_a_live_session_that_is_not_saved_says_so() {
+    let llm = Arc::new(ScriptedLlm::new(Vec::new()));
+    let mut cfg = EngineConfig::new(llm, executor(), "sys", Vec::new());
+    cfg.session_id = "unsaved".into();
+    let mut rig = Rig::start(cfg);
+    rig.until(|k| matches!(k, EventKind::Ready { .. })).await;
+    let e = rig.engine.set_title(Some("A title")).await.unwrap_err();
+    let message = e.to_string();
+    assert_eq!(message, "session `unsaved` is not being saved");
+    let engine::SetTitleError::Store(store::StoreError::NotSaved(id)) = e else {
+        panic!("{message}");
+    };
+    assert_eq!(id, "unsaved");
+    rig.close().await;
 }

@@ -35,8 +35,11 @@
 //! is [`SYNC_INTERVAL`] old, else that long after it. So a power cut can cost the last
 //! step or two, and the turn loop never waits for a disk.
 //!
-//! Listings use a bounded summary sidecar (`<id>.meta.json`, mode `0600`). The journal
-//! remains authoritative. A missing or unreadable summary falls back to the journal.
+//! Listings use a bounded summary sidecar (`<id>.meta.json`, mode `0600`), rewritten with
+//! every record but `step` and stamped with the journal's length. The journal remains
+//! authoritative: a missing or unreadable summary, or one written for a journal of another
+//! length (steps of a turn that was killed, records of an older sandcrab-agent), falls back
+//! to reading the journal, and resuming the session rewrites it.
 //!
 //! The session's events ([`crate::engine::Event`]) are kept beside the journal, in
 //! `<id>.events` (`0600`): one JSON line per event, in `seq` order, a resumed session's
@@ -345,6 +348,10 @@ pub enum StoreError {
     BadId(String),
     #[error("invalid session title: {0}")]
     BadTitle(String),
+    /// A running session that has no journal: started without one, or its saving stopped
+    /// after a write failed.
+    #[error("session `{0}` is not being saved")]
+    NotSaved(String),
     #[error("session journal {}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
     #[error("session journal {}: line {line}: {message}", path.display())]
@@ -601,7 +608,16 @@ impl SessionWriter {
             write_failed: false,
             dup: None,
         };
-        if read_summary(&meta_path_for_journal(path), &writer.summary.id).is_none() {
+        // A summary written before steps (a killed turn) or before another writer appended
+        // (an older sandcrab-agent) describes a shorter journal: replace it.
+        let journal_len = len.min(loaded.valid_len);
+        if read_summary(
+            &meta_path_for_journal(path),
+            &writer.summary.id,
+            journal_len,
+        )
+        .is_none()
+        {
             writer.publish_summary();
         }
         Ok((loaded, writer))
@@ -653,9 +669,19 @@ impl SessionWriter {
         Ok(self.summary.clone())
     }
 
+    /// Write the summary with the journal's current length, so a reader can tell when the
+    /// journal has grown past it (steps, or another writer).
     fn publish_summary(&self) {
         let path = meta_path_for_journal(&self.path);
-        if let Err(e) = write_summary(&path, &self.summary) {
+        let journal_len = match self.file.as_ref().map(|f| f.0.metadata()) {
+            Some(Ok(m)) => m.len(),
+            Some(Err(e)) => {
+                tracing::warn!("could not write session summary {}: {e}", path.display());
+                return;
+            }
+            None => return,
+        };
+        if let Err(e) = write_summary(&path, &self.summary, journal_len) {
             tracing::warn!("could not write session summary {}: {e}", path.display());
         }
     }
@@ -1193,7 +1219,7 @@ pub fn load_id(dir: &Path, id: &str) -> Result<LoadedSession, StoreError> {
 pub struct SessionSummary {
     pub id: String,
     pub created: String,
-    /// Last activity recorded in the summary. Subsequent unsynced steps may be newer.
+    /// Time of the journal's last complete record (a step of a turn that was cut counts).
     pub last_active: String,
     pub turns: u64,
     pub model: String,
@@ -1254,8 +1280,20 @@ impl SessionSummary {
     }
 }
 
-fn write_summary(path: &Path, summary: &SessionSummary) -> io::Result<()> {
-    let bytes = serde_json::to_vec(summary)?;
+/// What `<id>.meta.json` holds: the summary, and the length of the journal it describes.
+/// A journal of another length has records the summary has not seen (steps of a turn
+/// that was killed, or records of an older sandcrab-agent), so it is not used then.
+#[derive(Serialize, Deserialize)]
+struct MetaFile<S> {
+    journal_len: u64,
+    summary: S,
+}
+
+fn write_summary(path: &Path, summary: &SessionSummary, journal_len: u64) -> io::Result<()> {
+    let bytes = serde_json::to_vec(&MetaFile {
+        journal_len,
+        summary,
+    })?;
     if bytes.len() as u64 > MAX_META_BYTES {
         // The journal still supports specs that are too large to cache.
         return Err(io::Error::other("summary exceeds the metadata size limit"));
@@ -1278,7 +1316,9 @@ fn write_summary(path: &Path, summary: &SessionSummary) -> io::Result<()> {
     result
 }
 
-fn read_summary(path: &Path, id: &str) -> Option<SessionSummary> {
+/// The summary in `path`, if it is of session `id` and was written for a journal of
+/// `journal_len` bytes.
+fn read_summary(path: &Path, id: &str, journal_len: u64) -> Option<SessionSummary> {
     let metadata = fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_META_BYTES {
         return None;
@@ -1294,8 +1334,8 @@ fn read_summary(path: &Path, id: &str) -> Option<SessionSummary> {
     if bytes.len() as u64 > MAX_META_BYTES {
         return None;
     }
-    let summary: SessionSummary = serde_json::from_slice(&bytes).ok()?;
-    (summary.id == id).then_some(summary)
+    let meta: MetaFile<SessionSummary> = serde_json::from_slice(&bytes).ok()?;
+    (meta.summary.id == id && meta.journal_len == journal_len).then_some(meta.summary)
 }
 
 #[cfg(test)]
@@ -1365,20 +1405,23 @@ fn read_journal(path: &Path) -> Result<Vec<u8>, StoreError> {
     Ok(bytes)
 }
 
-/// Read a session summary by id, falling back to its journal when needed.
+/// Read a session summary by id, falling back to its journal when the summary is missing,
+/// unreadable, or written for a journal of another length (the journal is only `stat`ed).
 pub fn summarize_id(dir: &Path, id: &str) -> Result<SessionSummary, StoreError> {
-    let path = existing_journal(dir, id)?;
-    let summary = read_summary(&meta_path(dir, id), id).map_or_else(|| summarize(&path), Ok);
+    let (path, journal_len) = existing_journal(dir, id)?;
+    let summary =
+        read_summary(&meta_path(dir, id), id, journal_len).map_or_else(|| summarize(&path), Ok);
     summary.map_err(|e| missing_id(e, id))
 }
 
-fn existing_journal(dir: &Path, id: &str) -> Result<PathBuf, StoreError> {
+/// The journal of `id` and its length.
+fn existing_journal(dir: &Path, id: &str) -> Result<(PathBuf, u64), StoreError> {
     if !valid_session_id(id) {
         return Err(StoreError::BadId(id.to_owned()));
     }
     let path = journal_path(dir, id);
     match fs::metadata(&path) {
-        Ok(m) if m.is_file() => Ok(path),
+        Ok(m) if m.is_file() => Ok((path, m.len())),
         Ok(_) => Err(StoreError::NotFound(id.to_owned())),
         Err(e) => Err(missing_id(StoreError::io(&path, e), id)),
     }
@@ -1438,7 +1481,7 @@ fn remove_if_present(path: &Path) -> Result<(), StoreError> {
 
 /// Set or clear the title of a stored, inactive session.
 pub fn set_title(dir: &Path, id: &str, title: Option<&str>) -> Result<SessionSummary, StoreError> {
-    let path = existing_journal(dir, id)?;
+    let (path, _) = existing_journal(dir, id)?;
     let title = title.map(normalize_title).transpose()?;
     let (_, mut writer) = SessionWriter::resume_locked(&path).map_err(|e| missing_id(e, id))?;
     writer.write_title(title)
@@ -1446,7 +1489,7 @@ pub fn set_title(dir: &Path, id: &str, title: Option<&str>) -> Result<SessionSum
 
 /// Delete an inactive session and its sidecars while holding its journal lock.
 pub fn delete(dir: &Path, id: &str) -> Result<(), StoreError> {
-    let path = existing_journal(dir, id)?;
+    let (path, _) = existing_journal(dir, id)?;
     let _lock = lock_existing(&path, true).map_err(|e| missing_id(e, id))?;
     // Keep the journal in place until cleanup succeeds. This allows retrying an I/O
     // failure and prevents a new journal with this id from acquiring old sidecars.
@@ -1871,6 +1914,54 @@ mod tests {
         assert_eq!(list(dir.path()).unwrap()[0].turns, 2);
     }
 
+    /// A summary written before the journal grew (steps of a killed turn, records of an
+    /// older sandcrab-agent) is not listed; resuming the session writes a current one.
+    #[test]
+    fn a_summary_older_than_its_journal_falls_back_and_resume_replaces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "s1";
+        let path = journal_path(dir.path(), id);
+        let mut writer = SessionWriter::create(&path, header(id));
+        writer.append(&turn(1, 0, vec![user("one")])).unwrap();
+        let before = list(dir.path()).unwrap().remove(0);
+        assert_eq!(before.turns, 1);
+        std::thread::sleep(Duration::from_millis(5));
+        let cut = step(2, 1, 0, vec![user("two")]);
+        let Record::Step(s) = &cut else {
+            unreachable!()
+        };
+        let step_ts = s.ts.clone();
+        writer.append_unsynced(&cut).unwrap();
+        // Killed in the middle of turn 2: no `turn` record follows the step.
+        drop(writer);
+        let listed = list(dir.path()).unwrap().remove(0);
+        assert_eq!(listed.turns, 2);
+        assert_eq!(listed.last_active, step_ts);
+        assert_ne!(listed.last_active, before.last_active);
+
+        // An older sandcrab-agent appends without touching the summary.
+        std::thread::sleep(Duration::from_millis(5));
+        let old_ts = now_ts();
+        let mut line = serde_json::to_vec(&Record::Reset { ts: old_ts.clone() }).unwrap();
+        line.push(b'\n');
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&line)
+            .unwrap();
+        assert_eq!(summarize_id(dir.path(), id).unwrap().last_active, old_ts);
+
+        // Resuming rewrites the summary: listing then reads no journal bytes.
+        let (_, writer) = SessionWriter::resume_locked(&path).unwrap();
+        drop(writer);
+        let expected = summarize(&path).unwrap();
+        assert_eq!((expected.turns, expected.last_active.as_str()), (2, &*old_ts));
+        JOURNAL_BYTES_READ.set(0);
+        assert_eq!(summarize_id(dir.path(), id).unwrap(), expected);
+        assert_eq!(JOURNAL_BYTES_READ.get(), 0);
+    }
+
     #[test]
     fn listing_large_journals_reads_only_their_small_summaries() {
         let dir = tempfile::tempdir().unwrap();
@@ -1994,7 +2085,7 @@ mod tests {
             Err(StoreError::BadId(_))
         ));
         fs::write(events_path(dir, id), b"orphan").unwrap();
-        write_summary(&meta_path(dir, id), &cleared).unwrap();
+        write_summary(&meta_path(dir, id), &cleared, 0).unwrap();
         assert!(list(dir).unwrap().is_empty());
     }
 

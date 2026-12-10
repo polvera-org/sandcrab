@@ -647,7 +647,11 @@ Every session is saved to a journal, `<state root>/agent/sessions/<session id>.j
 (directory `0700`, files `0600`). The banner and the last line of a run print the id.
 
 ```sh
-sandcrab-agent sessions                                  # id, last activity, turns, template, directory, mounts
+sandcrab-agent sessions                                  # id, title, last activity, turns, template, directory, mounts
+sandcrab-agent sessions list                             # the same
+sandcrab-agent sessions title 20261202-101500-ab12cd "Fix the login form"   # set a title
+sandcrab-agent sessions title 20261202-101500-ab12cd --clear                # remove it
+sandcrab-agent sessions delete 20261202-101500-ab12cd    # remove the journal, its events and its summary
 sandcrab-agent --backend libkrun --continue              # the most recent session started from this directory
 sandcrab-agent --backend libkrun --rw ~/code/app --continue   # ... or the most recent one with these mounts
 sandcrab-agent --backend libkrun --resume 20261202-101500-ab12cd
@@ -673,6 +677,10 @@ mounts are gone, the mounted directories are as they were left.
 - `--continue` with mount flags picks the most recent session with exactly those mounts;
   without them, the most recent session started from the current directory.
 - One process per session: a journal that another `sandcrab-agent` has open is refused.
+  This holds for `sessions title` and `sessions delete` too: a session in use is neither
+  titled nor deleted from the command line, and nothing of it is removed.
+- A title is one line of at most 200 characters; surrounding spaces are trimmed, and an
+  empty title or one with control characters is refused.
 - `/reset` forgets the conversation in the journal too (a later resume starts empty).
 
 ### What the journal holds
@@ -686,6 +694,7 @@ One JSON object per line, each with a wall-clock `ts` (RFC 3339, UTC):
 | `turn` | once per user turn, when it ends | `turn`, `started`, `model`, `base`, `messages` (what the steps have not written, usually none), `outcome`, `in_flight` (a cancelled turn), `usage` (this turn), `totals` (the session, per model), `timings` (the marks of `--timings`, in microseconds) |
 | `reset` | `/reset` | |
 | `spec` | a resume with another spec (`--override-mounts`, another template or directory) | the new `spec` |
+| `title` | a title is set or cleared | `title` (absent when the title was cleared) |
 | `end` | the session closes | `turns`, `totals` |
 
 `messages` are the exact API messages. `base` says how many messages of the history before
@@ -696,7 +705,7 @@ turn rolled back) has a smaller `base` and carries everything after it again. Re
 
 The journal is written **step by step**. Every assistant message and every round of tool
 results is appended as it completes, in one `write` of what changed; the file of a new
-session appears with its first answer. A process that is killed or crashes in the middle of
+session appears with its first answer, or earlier when a title is set before it. A process that is killed or crashes in the middle of
 a turn therefore loses nothing that finished: a resume has the prompt, every completed
 round, and the model's last message. Tool calls of that message that have no result (the
 process died while they ran) are answered on resume with an `interrupted` error that says
@@ -705,7 +714,8 @@ their effect is unknown, so the model checks before it repeats them. Nothing is 
 Durability: a `step` record is in the file at once (which is what survives the death of the
 process) and its `fdatasync` runs on another thread, at most every 250 ms, so the turn loop
 never waits for a disk. The `turn` record that closes a turn is followed by `fdatasync`
-before the turn is reported as finished. A power cut can therefore cost the last steps of a
+before the turn is reported as finished, and so are `reset`, `spec`, `title` and `end`
+records (a title change is answered only once it is on the disk). A power cut can therefore cost the last steps of a
 running turn, never a finished turn. A record cut short by a crash is dropped when the
 journal is loaded, and removed on the next resume. Measured cost of a step record on the
 build host (debug build, 4 KiB tool result, spinning disks): 0.3 ms at the median and at
@@ -716,6 +726,23 @@ conversation. Replaying the journal gives that conversation: a resume never asks
 for a summary again.
 
 Journals of format 2 are refused by older builds; this build reads format 1.
+
+The `title` record keeps the format at version 2, but builds before it (0.4.x and earlier
+2.x builds) do not know it: they refuse to resume a session that has ever been titled (as
+damage in the middle of the file, or as a last record they cannot read). Clearing a title writes another `title` record, so it does
+not make the journal readable for them again.
+
+### Session summary
+
+Beside the journal, `<session id>.meta.json` (`0600`, at most 16 KiB) holds what a listing
+shows: id, creation time, last activity, turns, model, spec and title, with the length of
+the journal it was written for. It is only a cache: it is replaced (written to a temporary
+file, then renamed) with every record except `step`, and the journal stays authoritative.
+`sandcrab-agent sessions` reads the summaries and only looks at the size of each journal;
+it reads a journal instead when its summary is missing, damaged, too large, or was written
+for a journal of another length. That is the case for a session that is running, one whose
+process was killed in the middle of a turn, and one an older build wrote to; resuming such a
+session writes a current summary.
 
 ### Session events
 
@@ -735,7 +762,7 @@ session that ran several times is one stream, with a `closed` event at the end o
 Each event is one `write`; `fdatasync` follows every `turn_finished` and `closed`. A line
 cut short by a crash is not read, and is removed on the next resume. Sessions saved before
 this file existed have none; their next run starts one at `seq` 1. `sandcrab-agent sessions`
-lists journals only.
+never reads this file (it reads the summaries above, or the journals).
 
 A reader that is behind the events a running session holds in memory reads the older ones
 back from this file, each line once. A read that fails with an I/O error is tried again a

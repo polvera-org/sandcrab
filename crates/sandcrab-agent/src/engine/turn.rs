@@ -266,7 +266,7 @@ impl Session {
         out: &Emitter,
         title: Option<&str>,
     ) -> Result<SessionSummary, StoreError> {
-        let writer = writer.ok_or_else(|| StoreError::NotFound(out.session.to_string()))?;
+        let writer = writer.ok_or_else(|| StoreError::NotSaved(out.session.to_string()))?;
         let summary = writer.lock().expect("journal writer").set_title(title)?;
         out.journal_started();
         Ok(summary)
