@@ -192,10 +192,17 @@ fn baseline(share: &VirtioFsShare, cap: usize, ids: &mut HashSet<Identity>) -> R
     let id = identity(&fs::fstat(&fd)?);
     ids.insert(id);
     let mut remaining = cap;
-    walk(&fd, id.0, 1, &mut remaining, Phase::Capture, &mut |_, _, st, _| {
-        ids.insert(identity(st));
-        Ok(())
-    })
+    walk(
+        &fd,
+        id.0,
+        1,
+        &mut remaining,
+        Phase::Capture,
+        &mut |_, _, st, _| {
+            ids.insert(identity(st));
+            Ok(())
+        },
+    )
 }
 
 pub(crate) struct ShareModeTracker {
