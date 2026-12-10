@@ -419,13 +419,20 @@ mod tests {
         let dev = identity(&fs::fstat(&fd).unwrap()).0;
         let mut visited = Vec::new();
         let mut remaining = MAX_ENTRIES;
-        walk(&fd, dev, 1, &mut remaining, Phase::Capture, &mut |_, name, _, _| {
-            if visited.is_empty() {
-                host::remove_file(path.join(&order[1])).unwrap();
-            }
-            visited.push(name.to_str().unwrap().to_owned());
-            Ok(())
-        })
+        walk(
+            &fd,
+            dev,
+            1,
+            &mut remaining,
+            Phase::Capture,
+            &mut |_, name, _, _| {
+                if visited.is_empty() {
+                    host::remove_file(path.join(&order[1])).unwrap();
+                }
+                visited.push(name.to_str().unwrap().to_owned());
+                Ok(())
+            },
+        )
         .unwrap();
         let mut expected = order.clone();
         expected.remove(1);
