@@ -141,6 +141,7 @@ fn every_old_flag_variable_is_read() {
         ("CRABAGENT_MAX_RESULT_BYTES", "many", false),
     ];
     let shown = [
+        "CRABAGENT_HOST_OWNED",
         "CRABAGENT_MODEL",
         "CRABAGENT_SESSIONS_DIR",
         "CRABAGENT_ALLOWED_ROOTS",

@@ -996,6 +996,7 @@ fn only_the_host_sandbox_flag_can_enable_isolation() {
             vec![("SANDCRAB_AGENT_HOST_OWNED", "isolation")],
             vec!["acp"],
         ),
+        (vec![("CRABAGENT_HOST_OWNED", "isolation")], vec!["acp"]),
         (vec![], vec!["config", "set", "host-owned", "isolation"]),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_sandcrab-agent"))
