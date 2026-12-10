@@ -1187,9 +1187,12 @@ mod tests {
                 "response.completed",
             ],
         );
-        assert!(stream.iter().enumerate().all(|(i, event)| {
-            event.sequence_number == i as u64
-        }));
+        assert!(
+            stream
+                .iter()
+                .enumerate()
+                .all(|(i, event)| { event.sequence_number == i as u64 })
+        );
         assert_eq!(stream[0].payload["response"]["status"], "queued");
         assert_eq!(stream[5].payload["delta"], "discard");
         assert_eq!(stream[8].payload["item"]["id"], "msg_resp_1_0");
