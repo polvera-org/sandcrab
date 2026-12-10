@@ -1956,7 +1956,10 @@ mod tests {
         let (_, writer) = SessionWriter::resume_locked(&path).unwrap();
         drop(writer);
         let expected = summarize(&path).unwrap();
-        assert_eq!((expected.turns, expected.last_active.as_str()), (2, &*old_ts));
+        assert_eq!(
+            (expected.turns, expected.last_active.as_str()),
+            (2, &*old_ts)
+        );
         JOURNAL_BYTES_READ.set(0);
         assert_eq!(summarize_id(dir.path(), id).unwrap(), expected);
         assert_eq!(JOURNAL_BYTES_READ.get(), 0);
