@@ -848,3 +848,12 @@ spawn.
 Sandboxes are named `sc-<instance id>-<sandbox id>`; the instance id is kept in the state root
 (`vercel-instance-id`). What a crashed run leaves behind is stopped by the provider at its session timeout
 (TTL plus 120 s) and stays listed, stopped, until it is deleted.
+
+### macOS virtio-fs host permissions
+
+With LinuxComplete semantics, new files appear on the Mac as `0600` and new directories as
+`0700` while the sandbox runs. At destroy, after the helper stops, the backend copies permissions
+from `user.containers.override_stat` on new regular files and directories in writable shares.
+It strips special bits and group/other write, preserves the attribute, and skips pre-existing
+inodes, including renamed files. Atomic replacements have new inodes. An incomplete baseline
+skips the share. If the host process receives SIGKILL before destroy, host modes stay private.

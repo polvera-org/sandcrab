@@ -34,6 +34,7 @@ pub mod control;
 #[allow(unsafe_code)]
 pub mod ffi;
 pub mod helper_proto;
+mod modes;
 pub mod net;
 pub mod netstack;
 pub mod netstack_pins;

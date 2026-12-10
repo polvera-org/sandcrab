@@ -525,7 +525,11 @@ impl LibkrunBackend {
         Ok((disk, image_env))
     }
 
-    async fn spawn_vm(&self, spec: &ResolvedSpec, vm: &mut KrunVm) -> Result<()> {
+    async fn spawn_vm(
+        &self,
+        spec: &ResolvedSpec,
+        vm: &mut KrunVm,
+    ) -> Result<Option<crate::modes::ShareModeTracker>> {
         let cfg = &self.config;
         let t = &spec.timings;
         let network = net::plan(&spec.network, self.net_options())?;
@@ -554,6 +558,19 @@ impl LibkrunBackend {
             network == HelperNetwork::Userspace,
             workspace::device_room(),
         )?;
+        let modes = if cfg!(target_os = "macos")
+            && cfg.virtiofs_semantics == crate::helper_proto::VirtiofsSemantics::LinuxComplete
+        {
+            let shares = plan.shares.clone();
+            tokio::task::spawn_blocking(move || crate::modes::ShareModeTracker::capture(&shares))
+                .await
+                .inspect_err(
+                    |e| tracing::warn!(error=%e,"skipping interrupted share mode baseline"),
+                )
+                .ok()
+        } else {
+            None
+        };
         t.mark_custom("ws_attach_done");
 
         let netstack = match (network, &self.libs.netstack) {
@@ -620,7 +637,8 @@ impl LibkrunBackend {
             sandbox = %spec.id, guest_boot_ms = configured.boot_ms,
             serve_pid = configured.serve_pid, "guest configured"
         );
-        vm.wait_tools(deadline, t).await
+        vm.wait_tools(deadline, t).await?;
+        Ok(modes)
     }
 }
 
@@ -861,7 +879,7 @@ impl RuntimeBackend for LibkrunBackend {
         let (dir, meta) = reap::create_run_dir(&self.config.run_dir, spec.id)?;
         let mut vm = KrunVm::new(spec.id, dir, meta);
         let started = async {
-            self.spawn_vm(spec, &mut vm).await?;
+            let modes = self.spawn_vm(spec, &mut vm).await?;
             let connector = Arc::new(vm.connector());
             // Published ports: 127.0.0.1 listeners → `tunnel.open` over v.sock (§9).
             let ports =
@@ -869,11 +887,12 @@ impl RuntimeBackend for LibkrunBackend {
             if !ports.is_empty() {
                 spec.timings.mark_custom("ports_published");
             }
-            Ok::<_, SandboxError>((connector, ports))
+            Ok::<_, SandboxError>((connector, ports, modes))
         }
         .await;
         match started {
-            Ok((connector, ports)) => Ok(Box::new(KrunSandbox {
+            Ok((connector, ports, modes)) => Ok(Box::new(KrunSandbox {
+                modes,
                 ports,
                 connector,
                 vm,

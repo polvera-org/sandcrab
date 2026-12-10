@@ -2718,3 +2718,48 @@ async fn forwards_over_vsock_with_network_disabled() {
     assert!(leftovers(&env).is_empty());
     assert!(no_helper_left(), "helper exited");
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires real macOS libkrun VM"]
+async fn macos_share_modes_after_destroy() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = env();
+    for (name, mode) in [("private", 0o600), ("ordinary", 0o644)] {
+        let p = env.project.join(name);
+        std::fs::write(&p, "existing").unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let sb = env
+        .manager
+        .spawn(SandboxConfig::from_template("base").mount(
+            "project",
+            "/workspace",
+            MountMode::ReadWrite,
+        ))
+        .await
+        .unwrap();
+    let result=bash(&sb,"set -e; umask 022; touch script plain secret suid; chmod +x script; chmod 600 secret; chmod 4755 suid; mkfifo fifo; mkdir folder; chmod 644 private; chmod 755 ordinary; echo complete").await;
+    assert_eq!(result.stdout.trim(), "complete");
+    sb.destroy().await.unwrap();
+    for (name, expected) in [
+        ("script", 0o755),
+        ("plain", 0o644),
+        ("secret", 0o600),
+        ("suid", 0o755),
+        ("fifo", 0o600),
+        ("folder", 0o755),
+        ("private", 0o600),
+        ("ordinary", 0o644),
+    ] {
+        assert_eq!(
+            std::fs::metadata(env.project.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            expected,
+            "{name}"
+        );
+    }
+}

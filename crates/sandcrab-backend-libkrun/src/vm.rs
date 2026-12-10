@@ -513,6 +513,7 @@ impl Connector for KrunConnector {
 /// Live libkrun sandbox. Dropping it without `destroy` closes the published ports (field
 /// order: before the VM is killed).
 pub(crate) struct KrunSandbox {
+    pub modes: Option<crate::modes::ShareModeTracker>,
     pub ports: PortForwards,
     pub vm: KrunVm,
     pub connector: Arc<KrunConnector>,
@@ -560,6 +561,12 @@ impl SandboxHandle for KrunSandbox {
         t.mark_custom("vmm_exited");
         tracing::debug!(sandbox = %self.vm.id, how, "libkrun helper stopped");
         // Live virtio-fs: no workspace export, the writes already landed on the host.
+        if let Some(modes) = self.modes.take() {
+            if let Err(e) = tokio::task::spawn_blocking(move || modes.reconcile()).await {
+                tracing::warn!(error=%e,"share mode reconciliation interrupted");
+            }
+            t.mark_custom("modes_reconciled");
+        }
         self.vm.cleanup();
         t.mark_custom("cleanup_done");
         Ok(())

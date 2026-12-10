@@ -965,3 +965,12 @@ Frontiers: {rootfs-crate, protocol-mounts} → {lk-scaffold, guest-virtiofs, tem
    designed in now (§4) and implemented before the first public release.
 6. **CLI default features:** add `libkrun` to the CLI's default features (on macOS aarch64 and Linux) once e2e is green.
 7. **Apple Containerization:** "maybe later", outside Phase 2.
+
+### macOS virtio-fs host permissions
+
+With LinuxComplete semantics, new files appear on the Mac as `0600` and new directories as
+`0700` while the sandbox runs. At destroy, after the helper stops, the backend copies permissions
+from `user.containers.override_stat` on new regular files and directories in writable shares.
+It strips special bits and group/other write, preserves the attribute, and skips pre-existing
+inodes, including renamed files. Atomic replacements have new inodes. An incomplete baseline
+skips the share. If the host process receives SIGKILL before destroy, host modes stay private.
