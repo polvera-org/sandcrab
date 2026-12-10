@@ -1511,11 +1511,7 @@ fn a_host_session_with_the_sdk_mcp_server() {
                     "tool_search",
                     json!({"server":"my app","query":"send"}),
                 ),
-                tool_use(
-                    "list",
-                    "tool_search",
-                    json!({"server":"my app","limit":20}),
-                ),
+                tool_use("list", "tool_search", json!({"server":"my app","limit":20})),
             ],
             "tool_use",
         ),
