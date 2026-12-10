@@ -1145,6 +1145,11 @@ Kinds: `execute` (`bash`, `process_*`), `read` (`file_read`, `list_dir`, `downlo
 file; a new file has `oldText: null`. Long values are cut. Every call that starts ends
 exactly once, also when its turn is cancelled (`failed`).
 
+Each model request's update carries `_meta.sandcrab.usage` in the same shape as the prompt
+answer's `usage`. It counts that request's uncached `inputTokens`, `cachedReadTokens`,
+`cachedWriteTokens`, `outputTokens` and `totalTokens`, even when the cost is unknown.
+Compaction notifications omit this object.
+
 `cost.amount` (USD) is the cost of the **whole session**, earlier runs of a resumed session
 included; `_meta.sandcrab.runCostUsd` is the cost since this process started. A cost is what
 the server says it charged when it says so (`usage.cost`, as OpenRouter sends it), else the

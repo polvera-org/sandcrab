@@ -686,7 +686,11 @@ impl Mapper {
                     "size": context.window,
                 });
                 let (session_usd, priced) = self.session.cost();
-                let mut meta = json!({"model": model, "costKnown": priced});
+                let mut meta = json!({
+                    "model": model,
+                    "costKnown": priced,
+                    "usage": usage_json(usage),
+                });
                 if priced {
                     u["cost"] = json!({"amount": session_usd, "currency": "USD"});
                     meta["runCostUsd"] = json!(self.run.cost().0);
@@ -1143,18 +1147,24 @@ mod tests {
                     input_tokens: 1_000_000,
                     output_tokens: 10,
                     cache_read_input_tokens: 90,
+                    cache_creation_input_tokens: 23,
                     ..Usage::default()
                 },
                 context: ContextUsage {
-                    used: 1_000_100,
+                    used: 1_000_123,
                     window: 200_000,
                 },
             },
             &never,
         );
         assert_eq!(u[0]["sessionUpdate"], "usage_update");
-        assert_eq!(u[0]["used"], 1_000_100);
+        assert_eq!(u[0]["used"], 1_000_123);
         assert_eq!(u[0]["size"], 200_000);
+        assert_eq!(
+            u[0]["_meta"]["sandcrab"]["usage"],
+            json!({"inputTokens": 1_000_000, "outputTokens": 10, "cachedReadTokens": 90,
+                   "cachedWriteTokens": 23, "totalTokens": 1_000_123})
+        );
         assert_eq!(u[0]["cost"]["currency"], "USD");
         let session = u[0]["cost"]["amount"].as_f64().unwrap();
         let run = u[0]["_meta"]["sandcrab"]["runCostUsd"].as_f64().unwrap();
@@ -1219,6 +1229,7 @@ mod tests {
             json!({"reason": "auto", "messagesBefore": 80, "messagesAfter": 7,
                    "tokensBefore": 150_000, "tokensAfter": 21_000})
         );
+        assert!(c[0]["_meta"]["sandcrab"].get("usage").is_none());
         let said = u[0]["cost"]["amount"].as_f64().unwrap();
         assert!((said - 0.000_041_6).abs() < 1e-12, "{said}");
         assert_eq!(u[0]["_meta"]["sandcrab"]["costKnown"], true);
