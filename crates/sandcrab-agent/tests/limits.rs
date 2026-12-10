@@ -389,10 +389,14 @@ async fn a_conversation_that_cannot_be_made_to_fit_ends_the_turn_and_keeps_every
 }
 
 /// H1: `Op::Compact` compacts on request, between turns, and the conversation goes on.
+/// Most of the old part is the model's own prose, which stubbing cannot shrink: the
+/// summary is the step that makes room.
 #[tokio::test]
 async fn compaction_on_request() {
+    let mut first = call("t1", "ls");
+    first.content.insert(0, text(&"looking ".repeat(2_000)));
     let llm = Arc::new(ScriptedLlm::new(vec![
-        call("t1", "ls"),
+        first,
         said("Two files."),
         said("1. Task: list the files. There are two."),
         said("Still two."),
@@ -408,6 +412,7 @@ async fn compaction_on_request() {
     r.engine.compact().unwrap();
     r.until(|k| matches!(k, EventKind::Compacted { .. })).await;
     assert_eq!(r.compactions(), [CompactReason::Manual]);
+    assert_eq!(methods(&r), ["summary"]);
     // Nothing is running: no note that would make the model act without being asked.
     assert!(
         !serde_json::to_string(&r.history().await)
@@ -418,17 +423,68 @@ async fn compaction_on_request() {
     let history = r.history().await;
     assert_eq!(history.len(), 2);
     assert_sendable(&history);
-    assert!(
-        history[0]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("<user_message>\nwhat is here?\n</user_message>")
-    );
+    let summary = history[0]["content"][0]["text"].as_str().unwrap();
+    assert!(summary.starts_with(SUMMARY_OPEN), "{summary}");
+    assert!(summary.contains("<user_message>\nwhat is here?\n</user_message>"), "{summary}");
+    assert!(summary.contains("There are two."), "{summary}");
     assert_eq!(history[1]["content"], json!([text("Two files.")]));
     assert_eq!(r.turn("sure?").await, TurnOutcome::Done);
     let last = llm.requests().pop().unwrap();
     assert_eq!(last[..2], history[..]);
     assert_eq!(last[2]["content"], "sure?");
+    r.close().await;
+}
+
+/// `Op::Compact` on a conversation whose bulk is an old tool result: stubbing makes the
+/// room, no summary is asked for, and the conversation goes on. The provider counted far
+/// fewer tokens (120) than the estimate of the history; the limits of a manual compaction
+/// are taken in the same units as the candidates, so that low count does not make the
+/// stubbed conversation look too large.
+#[tokio::test]
+async fn compaction_on_request_stubs_an_old_tool_result_without_a_summary() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        call("t1", "ls"),
+        said("Two files."),
+        said("Still two."),
+    ]));
+    let mut r = Rig::start(EngineConfig::new(
+        llm.clone(),
+        printing(3_000),
+        "sys",
+        Vec::new(),
+    ));
+    assert_eq!(r.turn("what is here?").await, TurnOutcome::Done);
+    let raw = r.history().await;
+    assert_eq!(raw.len(), 4);
+    r.engine.compact().unwrap();
+    r.until(|k| matches!(k, EventKind::Compacted { .. })).await;
+    assert_eq!(r.compactions(), [CompactReason::Manual]);
+    assert_eq!(methods(&r), ["stubbed"]);
+    assert!(r.errors().is_empty(), "{:?}", r.errors());
+    // No request for a summary was made.
+    assert_eq!(llm.requests().len(), 2);
+    assert!(
+        llm.requests()
+            .iter()
+            .all(|req| req.last().unwrap()["content"] != COMPACT_PROMPT)
+    );
+    // Every message is still there; only the old result is a stub.
+    let history = r.history().await;
+    assert_eq!(history.len(), 4);
+    assert_sendable(&history);
+    assert_eq!(history[..2], raw[..2]);
+    assert_eq!(history[3], raw[3]);
+    assert_eq!(history[2]["content"][0]["tool_use_id"], "t1");
+    assert!(
+        history[2]["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("[tool result stubbed: bash(ls)")
+    );
+    assert_eq!(r.turn("sure?").await, TurnOutcome::Done);
+    let last = llm.requests().pop().unwrap();
+    assert_eq!(last[..4], history[..]);
+    assert_eq!(last[4]["content"], "sure?");
     r.close().await;
 }
 

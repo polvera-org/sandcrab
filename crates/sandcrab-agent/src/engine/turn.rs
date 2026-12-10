@@ -636,6 +636,16 @@ impl Session {
             // compact also a conversation that is far from the threshold.
             keep = keep.min(before.used / 4);
         }
+        let raw = self.history.as_slice();
+        let Some(k) = cut_index(raw, keep) else {
+            return Err(CompactFail::Nothing);
+        };
+        let raw_est = self.meter.estimate(raw);
+        // Candidates are measured in the units of `original`: estimates scaled up to the
+        // provider's count when it counted more, plain estimates when it counted less.
+        // Limits taken from the conversation's own size use the same units, so a provider
+        // count below the estimate cannot make stubbing look insufficient.
+        let original = raw_est.max(before.used);
         let usable = self.ctx.usable(before.window);
         let (hard_limit, target) = match reason {
             CompactReason::Auto => {
@@ -646,20 +656,11 @@ impl Session {
                 (threshold, post_compact_target(threshold))
             }
             CompactReason::Overflow => (
-                usable.min(before.used.saturating_sub(1)),
-                usable.min(post_compact_target(before.used)),
+                usable.min(original.saturating_sub(1)),
+                usable.min(post_compact_target(original)),
             ),
-            CompactReason::Manual => (
-                before.used.saturating_sub(1),
-                post_compact_target(before.used),
-            ),
+            CompactReason::Manual => (original.saturating_sub(1), post_compact_target(original)),
         };
-
-        let raw = self.history.as_slice();
-        let Some(k) = cut_index(raw, keep) else {
-            return Err(CompactFail::Nothing);
-        };
-        let raw_est = self.meter.estimate(raw);
         let stub_end = if reason != CompactReason::Overflow
             && k == raw.len()
             && raw.last().is_some_and(is_tool_results)
@@ -672,7 +673,6 @@ impl Session {
         let estimate = |meter: &Meter, messages: &[Value]| {
             scaled_estimate(meter.estimate(messages), raw_est, before.used)
         };
-        let original = raw_est.max(before.used);
         let stub_tokens = stubbed.as_deref().map(|m| estimate(&self.meter, m));
         let (new, method) = if stub_tokens.is_some_and(|n| n <= target && n < original) {
             (
