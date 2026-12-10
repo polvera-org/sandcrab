@@ -16,6 +16,7 @@ pub struct ScriptedLlm {
     pub requests: Mutex<Vec<Vec<Value>>>,
     /// `system` of every request received, in order.
     pub systems: Mutex<Vec<String>>,
+    pub request_tools: Mutex<Vec<Vec<Value>>>,
     /// Wait this long before the first byte of every response (a stand-in for model latency).
     delay: Duration,
 }
@@ -33,6 +34,7 @@ impl ScriptedLlm {
             script: Mutex::new(results.into()),
             requests: Mutex::new(Vec::new()),
             systems: Mutex::new(Vec::new()),
+            request_tools: Mutex::default(),
             delay: Duration::ZERO,
         }
     }
@@ -115,6 +117,10 @@ impl LlmClient for ScriptedLlm {
             .lock()
             .expect("lock")
             .push(req.system.to_owned());
+        self.request_tools
+            .lock()
+            .expect("lock")
+            .push(req.tools.to_vec());
         let next = self.script.lock().expect("lock").pop_front();
         let delay = self.delay;
         LlmStream::spawn(move |mut tx| async move {

@@ -417,7 +417,12 @@ pub(super) fn stub_old_results(raw: &[Value], end: usize) -> Option<StubResult> 
             let label = if let Some(call) = call {
                 let name = call["name"].as_str().unwrap_or("tool");
                 let detail = crate::tools::summarize_call(name, &call["input"]);
-                if detail.is_empty() {
+                if name == "tool_search" {
+                    format!(
+                        "call tool_search again to reload schemas ({})",
+                        super::history::short(&detail, 80)
+                    )
+                } else if detail.is_empty() {
                     name.to_owned()
                 } else {
                     format!("{name}({})", super::history::short(&detail, 120))

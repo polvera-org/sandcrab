@@ -1361,11 +1361,19 @@ fn an_mcp_call_is_cancelled_and_a_forgotten_session_is_opened_again() {
     let mcp = Mcp::start(TOKEN);
     let model = Model::start(vec![
         Step::Reply(
-            vec![tool_use("s1", "mcp__app__slow", json!({}))],
+            vec![tool_use(
+                "s1",
+                "tool_call",
+                json!({"name":"mcp__app__slow","arguments":{}}),
+            )],
             "tool_use",
         ),
         Step::Reply(
-            vec![tool_use("e1", "mcp__app__echo", json!({"text": "back"}))],
+            vec![tool_use(
+                "e1",
+                "tool_call",
+                json!({"name":"mcp__app__echo","arguments":{"text": "back"}}),
+            )],
             "tool_use",
         ),
         Step::Reply(vec![text("ok")], "end_turn"),
@@ -1461,20 +1469,44 @@ fn a_host_session_with_the_sdk_mcp_server() {
     assert_ne!(dotted, "mcp__my_app__send_message");
     let model = Model::start(vec![
         Step::Reply(
-            vec![tool_use("d1", dotted, json!({"to": "ada"}))],
+            vec![tool_use(
+                "find",
+                "tool_search",
+                json!({"server":"my app","query":"send"}),
+            )],
             "tool_use",
         ),
         Step::Reply(
-            vec![tool_use("s1", "mcp__my_app__slow", json!({"ms": 30000}))],
+            vec![tool_use(
+                "d1",
+                "tool_call",
+                json!({"name":dotted,"arguments":{"to":"ada"}}),
+            )],
             "tool_use",
         ),
         Step::Reply(
-            vec![tool_use("e1", "mcp__my_app__echo", json!({"text": "back"}))],
+            vec![tool_use(
+                "s1",
+                "tool_call",
+                json!({"name":"mcp__my_app__slow","arguments":{"ms": 30000}}),
+            )],
+            "tool_use",
+        ),
+        Step::Reply(
+            vec![tool_use(
+                "e1",
+                "tool_call",
+                json!({"name":"mcp__my_app__echo","arguments":{"text": "back"}}),
+            )],
             "tool_use",
         ),
         Step::Reply(vec![text("ok")], "end_turn"),
         Step::Reply(
-            vec![tool_use("e2", "mcp__my_app__echo", json!({"text": "gone"}))],
+            vec![tool_use(
+                "e2",
+                "tool_call",
+                json!({"name":"mcp__my_app__echo","arguments":{"text": "gone"}}),
+            )],
             "tool_use",
         ),
         Step::Reply(vec![text("the server is away")], "end_turn"),
@@ -1518,7 +1550,7 @@ fn a_host_session_with_the_sdk_mcp_server() {
     assert_eq!(announced["_meta"], call["_meta"]);
     a.send(&json!({
         "jsonrpc": "2.0", "id": asked["id"],
-        "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}},
+        "result": {"outcome": {"outcome": "selected", "optionId": "allow_always"}},
     }));
     let asked = a.until("permission request", |v| {
         v["method"] == "session/request_permission"
@@ -1552,26 +1584,11 @@ fn a_host_session_with_the_sdk_mcp_server() {
     }
     assert_tool_calls_paired(&a.updates());
 
-    // What the model was offered: every tool of the server, under names its API takes.
     let bodies = model.bodies();
-    let offered: Vec<&str> = bodies[0]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|t| t["name"].as_str())
-        .filter(|n| n.starts_with("mcp__"))
-        .collect();
-    assert_eq!(offered.len(), 16, "{offered:?}");
-    assert!(offered.contains(&dotted) && offered.contains(&"mcp__my_app__send_message"));
-    for n in &offered {
-        assert!(
-            n.len() <= 64
-                && n.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
-            "{n}"
-        );
-    }
-    assert!(bodies[1]["messages"].to_string().contains("sent to ada"));
+    assert!(!bodies[0]["tools"].to_string().contains("mcp__"));
+    let found = bodies[1]["messages"].to_string();
+    assert!(found.contains(dotted) && found.contains("mcp__my_app__send_message"));
+    assert!(bodies[2]["messages"].to_string().contains("sent to ada"));
 
     // 2. The server forgets the session; the next call still goes through.
     node.forget_sessions();
@@ -1581,9 +1598,9 @@ fn a_host_session_with_the_sdk_mcp_server() {
     assert_eq!(asked.len(), 1);
     let bodies = model.bodies();
     assert!(
-        bodies[3]["messages"].to_string().contains("echo: back"),
+        bodies[4]["messages"].to_string().contains("echo: back"),
         "{}",
-        bodies[3]["messages"]
+        bodies[4]["messages"]
     );
     assert_eq!(node.state()["initialized"], 2);
 
@@ -1631,7 +1648,15 @@ fn mcp_tools_of_the_session_reach_the_model_and_the_token_stays_secret() {
     let mcp = Mcp::start(TOKEN);
     let model = Model::start(vec![
         Step::Reply(
-            vec![tool_use("m1", "mcp__app__echo", json!({"text": "ping"}))],
+            vec![tool_use("search1", "tool_search", json!({"query":"echo"}))],
+            "tool_use",
+        ),
+        Step::Reply(
+            vec![tool_use(
+                "m1",
+                "tool_call",
+                json!({"name":"mcp__app__echo","arguments":{"text":"ping"}}),
+            )],
             "tool_use",
         ),
         Step::Reply(vec![text("ok")], "end_turn"),
@@ -1691,16 +1716,14 @@ fn mcp_tools_of_the_session_reach_the_model_and_the_token_stays_secret() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert!(
-        tools.contains(&"bash") && tools.contains(&"mcp__app__echo"),
-        "{tools:?}"
-    );
-    assert!(
-        tools.contains(&"mcp__app__send_message"),
-        "second page, sanitized: {tools:?}"
-    );
-    assert!(bodies[0]["system"].to_string().contains("mcp__app__echo"));
-    let result = bodies[1]["messages"].to_string();
+    assert!(tools.contains(&"tool_search") && tools.contains(&"tool_call"));
+    assert!(!tools.iter().any(|n| n.starts_with("mcp__")));
+    assert!(bodies[1]["messages"].to_string().contains("mcp__app__echo"));
+    for body in &bodies[1..] {
+        assert_eq!(body["system"], bodies[0]["system"]);
+        assert_eq!(body["tools"], bodies[0]["tools"]);
+    }
+    let result = bodies[2]["messages"].to_string();
     assert!(
         result.contains("echo: ping") && result.contains("[redacted]"),
         "{result}"

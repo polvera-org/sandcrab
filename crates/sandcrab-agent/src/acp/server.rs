@@ -22,7 +22,7 @@ use super::conn::Conn;
 use super::llm::SwitchLlm;
 use super::map::{self, Mapper, McpNames, Mode};
 use super::permission::{Gate, ModeCell, PermissionExecutor};
-use super::prefix::{Prefix, prompt_context, session_prefix};
+use super::prefix::{Prefix, fixed_prefix, prompt_context};
 use super::rpc::{self, Incoming, RpcError};
 use crate::cost::UsageTotals;
 use crate::engine::{self, EngineConfig, EngineHandle, EventKind, Events, ToolExecutor};
@@ -593,20 +593,21 @@ impl Shared {
                 return Err(e);
             }
         };
+        let mut all = crate::tools::anthropic_tools(&opened.tools);
+        all.extend_from_slice(mcp.definitions());
+        let (mut catalog, direct) = crate::catalog::ToolCatalog::build(all, &mcp.origins());
         let mcp_names = McpNames::new(mcp.origins());
 
         let cwd = dirs.cwd.display().to_string();
-        let Prefix { system, tools } = session_prefix(
-            prompt_context(
-                &opened.template,
-                &opened.network,
-                opened.host_sandbox,
-                &dirs,
-            ),
-            &opened.tools,
-            mcp.definitions(),
-            appended.as_deref(),
+        let mut context = prompt_context(
+            &opened.template,
+            &opened.network,
+            opened.host_sandbox,
+            &dirs,
         );
+        context.mcp_servers = mcp.server_names();
+        catalog.set_servers(context.mcp_servers.clone());
+        let Prefix { system, tools } = fixed_prefix(context, direct, appended.as_deref());
         let spec = SessionSpec {
             dir: dirs.cwd.clone(),
             template: opened.template.clone(),
@@ -649,6 +650,7 @@ impl Shared {
         let exec = Arc::new(PermissionExecutor::new(routed, gate.clone()));
 
         let mut cfg = EngineConfig::new(llm.clone(), exec, system.clone(), tools);
+        cfg.deferred = Some(Arc::new(catalog));
         cfg.session_id.clone_from(&id);
         cfg.max_turns = self.opts.max_turns.max(1);
         cfg.context = self.opts.limits.context.clone();

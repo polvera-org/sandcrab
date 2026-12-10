@@ -173,8 +173,15 @@ fn first_line(s: &str, max: usize) -> String {
 /// Short argument summary for the call line (`npm run build`, `src/app.ts`, ...).
 #[must_use]
 pub fn summarize_call(name: &str, input: &Value) -> String {
+    if name == "tool_call" {
+        let (inner, args) = crate::catalog::unwrap_tool_call(name, input);
+        if inner != "tool_call" {
+            return format!("{inner} {}", summarize_call(&inner, &args));
+        }
+    }
     let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("");
     match name {
+        "tool_search" => format!("{} {}", s("server"), s("query")).trim().to_owned(),
         "bash" | "process_start" => first_line(s("command"), 80),
         "file_move" => format!("{} → {}", s("from"), s("to")),
         "glob" => s("pattern").to_owned(),
@@ -210,6 +217,7 @@ pub fn summarize_result(name: &str, output: &Value, is_error: bool) -> String {
     let n = |k: &str| output.get(k).and_then(Value::as_u64);
     let len = |k: &str| output.get(k).and_then(Value::as_array).map(Vec::len);
     match name {
+        "tool_search" => len("tools").map_or_else(|| "catalog".into(), |n| format!("{n} tools")),
         "bash" => match (output["exit_code"].as_i64(), output["signal"].as_i64()) {
             _ if output["cancelled"] == true => "cancelled".into(),
             _ if output["timed_out"] == true => "timed out".into(),

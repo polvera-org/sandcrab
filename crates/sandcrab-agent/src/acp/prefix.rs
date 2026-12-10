@@ -50,6 +50,7 @@ pub fn prompt_context(
         network: network.to_owned(),
         ports: Vec::new(),
         tools: Vec::new(),
+        mcp_servers: Vec::new(),
         one_shot: false,
         keep_alive_secs: 0,
         cache_dir: None,
@@ -67,16 +68,35 @@ pub fn session_prefix(
     mcp: &[Value],
     appended: Option<&str>,
 ) -> Prefix {
-    let mcp_names: Vec<String> = mcp
+    let servers: std::collections::BTreeSet<_> = mcp
+        .iter()
+        .filter_map(|d| {
+            d["name"]
+                .as_str()?
+                .strip_prefix("mcp__")?
+                .split_once("__")
+                .map(|(server, _)| server.to_owned())
+        })
+        .collect();
+    if ctx.mcp_servers.is_empty() {
+        ctx.mcp_servers = servers.into_iter().collect();
+    }
+    let (_, tools) =
+        crate::catalog::ToolCatalog::build(anthropic_tools(builtin), &Default::default());
+    fixed_prefix(ctx, tools, appended)
+}
+
+pub(crate) fn fixed_prefix(
+    mut ctx: PromptContext,
+    tools: Vec<Value>,
+    appended: Option<&str>,
+) -> Prefix {
+    ctx.tools = tools
         .iter()
         .filter_map(|d| d["name"].as_str().map(str::to_owned))
         .collect();
-    let mut tools = anthropic_tools(builtin);
-    tools.extend(mcp.iter().cloned());
-    ctx.tools = builtin.iter().map(|d| d.name.to_owned()).collect();
-    ctx.tools.extend(mcp_names.iter().cloned());
     Prefix {
-        system: session_system_prompt(&ctx, &mcp_names, appended),
+        system: session_system_prompt(&ctx, appended),
         tools,
     }
 }
@@ -134,27 +154,13 @@ pub fn sandbox_prefix(template: &str, network: &str, dirs: &SessionDirs, mcp: &[
 
 /// The session's system prompt: the agent's own, what it must know about this front end,
 /// then the client's text.
-pub(crate) fn session_system_prompt(
-    ctx: &PromptContext,
-    mcp_tools: &[String],
-    appended: Option<&str>,
-) -> String {
+pub(crate) fn session_system_prompt(ctx: &PromptContext, appended: Option<&str>) -> String {
     let mut s = system_prompt(ctx);
     s.push_str(
         "\n# Approvals\nThe user may be asked to approve a tool call before it runs. A call \
          that was not approved returns the error `permission_denied`: do not repeat it \
          unchanged; take another approach or say what you need.\n",
     );
-    if !mcp_tools.is_empty() {
-        s.push_str(
-            "\n# Tools of the host application\nTools whose names start with `mcp__` belong to \
-             the application that started this session. They run on its side, not in the \
-             sandbox, and see none of the sandbox's files unless you pass their content:\n",
-        );
-        for t in mcp_tools {
-            s.push_str(&format!("- {t}\n"));
-        }
-    }
     if let Some(text) = appended {
         s.push('\n');
         s.push_str(text);
@@ -278,8 +284,7 @@ pub fn report(prefix: &Prefix, cwd: &str) -> String {
     s.push_str(
         "\nest. tokens: the agent's own estimate (about 3 bytes per token, on the high side), \
          not a provider's count.\nThe budget enforced in CI counts o200k_base tokens; see \
-         docs/bench/agent-baseline.md.\nEach MCP tool of a session adds its definition and one \
-         line of the system prompt.\n",
+         docs/bench/agent-baseline.md.\nDeferred tool schemas are returned by tool_search.\n",
     );
     s
 }
@@ -316,36 +321,31 @@ mod tests {
             cwd: "/w".into(),
             network: "disabled".into(),
             tools: vec!["bash".into()],
+            mcp_servers: vec!["app".into()],
             ..PromptContext::default()
         };
-        let a = session_system_prompt(&ctx, &["mcp__app__send".into()], Some("You are Ada."));
+        let a = session_system_prompt(&ctx, Some("You are Ada."));
         assert!(a.starts_with(&system_prompt(&ctx)));
-        assert!(a.contains("permission_denied") && a.contains("- mcp__app__send\n"));
+        assert!(a.contains("permission_denied") && a.contains("Host MCP servers: app"));
         assert!(a.ends_with("\nYou are Ada.\n"));
-        assert_eq!(
-            a,
-            session_system_prompt(&ctx, &["mcp__app__send".into()], Some("You are Ada."))
-        );
-        assert!(!session_system_prompt(&ctx, &[], None).contains("mcp__"));
+        assert_eq!(a, session_system_prompt(&ctx, Some("You are Ada.")));
+        assert!(!session_system_prompt(&ctx, None).contains("mcp__"));
     }
 
     #[test]
     fn a_session_prefix_lists_the_builtin_tools_then_the_mcp_tools() {
         let builtin = sandcrab_sdk::tool_definitions();
         let p = host_sandbox_prefix(&dirs(), &[mcp_tool("mcp__app__send")]);
-        assert_eq!(p.tools.len(), builtin.len() + 1);
+        assert_eq!(p.tools.len(), 11);
         assert_eq!(p.tools[0]["name"], builtin[0].name);
-        assert_eq!(p.tools[builtin.len()]["name"], "mcp__app__send");
-        // The tool list of the system prompt names both, and the MCP section the MCP one.
-        assert!(p.system.contains(&format!("{}, ", builtin[0].name)));
-        assert!(p.system.contains("mcp__app__send\n"));
-        assert!(p.system.contains("- mcp__app__send\n"));
+        assert!(p.system.contains("Host MCP servers: app"));
+        assert!(!p.system.contains("mcp__app__send"));
         assert!(p.system.contains("Working directory: /srv/run/work"));
         assert!(p.system.contains(HOST_NETWORK));
         assert!(p.system.contains("the program that started you"));
 
         let bare = host_sandbox_prefix(&dirs(), &[]);
-        assert_eq!(bare.tools.len(), builtin.len());
+        assert_eq!(bare.tools, p.tools);
         assert!(!bare.system.contains("mcp__"));
         assert_eq!(
             bare,
@@ -371,9 +371,9 @@ mod tests {
             "system: # Tools",
             "system: # How to work",
             "system: # Approvals",
-            "system: # Tools of the host application",
+            "system: # On-demand tools",
             "tool: bash",
-            "tool: mcp__app__send",
+            "tool: tool_search",
         ] {
             assert!(names.contains(&want), "{want} not in {names:?}");
         }

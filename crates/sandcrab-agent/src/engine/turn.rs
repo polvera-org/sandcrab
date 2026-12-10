@@ -95,6 +95,7 @@ pub(crate) struct Session {
     exec: Arc<dyn ToolExecutor>,
     system: String,
     tools: Vec<Value>,
+    deferred: Option<Arc<crate::catalog::ToolCatalog>>,
     history: History,
     max_turns: u32,
     usage: UsageTotals,
@@ -215,6 +216,7 @@ impl Session {
             exec: cfg.exec,
             system: cfg.system,
             tools: cfg.tools,
+            deferred: cfg.deferred,
             history,
             max_turns: cfg.max_turns.max(1),
             usage: cfg.usage,
@@ -1287,8 +1289,34 @@ impl Session {
         // The first tool call of a session is what waits for the sandbox, not the model
         // request before it (and, lazy, what starts it). Once the sandbox is up this returns
         // at once.
+        let mut resolved = calls.to_vec();
+        let mut local = HashMap::new();
+        if let Some(catalog) = &self.deferred {
+            for (id, name, input) in &mut resolved {
+                if invalid.contains_key(id) {
+                    continue;
+                }
+                match name.as_str() {
+                    "tool_search" => {
+                        local.insert(id.clone(), catalog.search(input));
+                    }
+                    "tool_call" => match catalog.prepare_call(input) {
+                        Ok((inner, args)) => {
+                            *name = inner;
+                            *input = args;
+                        }
+                        Err(error) => {
+                            local.insert(id.clone(), error);
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+        let calls = resolved.as_slice();
         let sandbox = calls.iter().any(|(id, name, _)| {
             !invalid.contains_key(id)
+                && !local.contains_key(id)
                 && !self.caller_tools.contains(name)
                 && self.exec.needs_sandbox(name)
         });
@@ -1347,6 +1375,24 @@ impl Session {
                     ));
                     self.finish_tool(&o, None);
                     slots[i] = Some(o);
+                    continue;
+                }
+                if let Some(mut output) = local.remove(id) {
+                    self.emit(EventKind::ToolCallStarted {
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: input.clone(),
+                    });
+                    cap_result(name, &mut output, cap);
+                    let outcome = Arc::new(ToolOutcome::from_dispatch(
+                        id,
+                        name,
+                        input.clone(),
+                        Ok(output),
+                        Duration::ZERO,
+                    ));
+                    self.finish_tool(&outcome, None);
+                    slots[i] = Some(outcome);
                     continue;
                 }
                 if self.caller_tools.contains(name) {

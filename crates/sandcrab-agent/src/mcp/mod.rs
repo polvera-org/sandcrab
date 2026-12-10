@@ -663,6 +663,14 @@ impl McpTools {
     }
 
     #[must_use]
+    pub fn server_names(&self) -> Vec<String> {
+        self.clients
+            .iter()
+            .map(|c| c.server().name.clone())
+            .collect()
+    }
+
+    #[must_use]
     pub fn names(&self) -> Vec<String> {
         self.definitions
             .iter()

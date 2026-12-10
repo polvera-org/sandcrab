@@ -22,6 +22,7 @@ pub struct PromptContext {
     /// `(guest port, host address)`.
     pub ports: Vec<(u16, String)>,
     pub tools: Vec<String>,
+    pub mcp_servers: Vec<String>,
     /// One-shot (`-p`) session: the sandbox is destroyed when the task ends.
     pub one_shot: bool,
     /// `--keep-alive` seconds the sandbox is held after a one-shot task (0 = none).
@@ -174,6 +175,14 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
         crate::media::MAX_IMAGE_SIDE
     );
     let _ = writeln!(s, "\n# Tools\n{}", ctx.tools.join(", "));
+    s.push_str("\n# On-demand tools\nSearch processes, transfer, or host tools with tool_search, then run a match with tool_call.\n");
+    let mut servers = ctx.mcp_servers.join(", ");
+    servers.truncate(crate::engine::context::floor_boundary(&servers, 512));
+    let _ = writeln!(
+        s,
+        "Host MCP servers: {}. Their tools run on the host and cannot see sandbox files.",
+        if servers.is_empty() { "none" } else { &servers }
+    );
     s.push_str(
         "\n# How to work\n\
          - Look before you change things: list_dir, glob, grep and file_read are cheap.\n\
@@ -217,6 +226,7 @@ mod tests {
             ],
             network: "unrestricted".into(),
             ports: vec![(5173, "127.0.0.1:40001".into())],
+            mcp_servers: Vec::new(),
             tools: vec!["bash".into(), "file_edit".into(), "process_start".into()],
             one_shot: true,
             keep_alive_secs: 0,
@@ -282,6 +292,7 @@ mod tests {
                 },
             ],
             network: "whatever the caller's environment allows".into(),
+            mcp_servers: Vec::new(),
             tools: vec!["bash".into(), "file_edit".into()],
             host_sandbox: true,
             ..PromptContext::default()

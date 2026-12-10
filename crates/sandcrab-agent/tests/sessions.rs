@@ -107,6 +107,65 @@ fn executor() -> Arc<FakeExecutor> {
     }))
 }
 
+#[tokio::test]
+async fn catalog_download_returns_an_image_under_the_model_call_id() {
+    let model = Arc::new(ScriptedLlm::new(vec![
+        reply(
+            vec![tool_use(
+                "search",
+                "tool_search",
+                json!({"query":"download"}),
+            )],
+            "tool_use",
+        ),
+        reply(
+            vec![tool_use(
+                "image",
+                "tool_call",
+                json!({"name":"download","arguments":{"path":"shot.png"}}),
+            )],
+            "tool_use",
+        ),
+        reply(vec![text("One pixel.")], "end_turn"),
+        reply(vec![text("Yes.")], "end_turn"),
+    ]));
+    let defs = sandcrab_agent::tools::anthropic_tools(&sandcrab_sdk::tool_definitions());
+    let (catalog, tools) = sandcrab_agent::catalog::ToolCatalog::build(defs, &Default::default());
+    let mut cfg = EngineConfig::new(model.clone(), executor(), "sys", tools);
+    cfg.deferred = Some(Arc::new(catalog));
+    let mut rig = Rig::start(cfg);
+    assert_eq!(rig.turn("Inspect shot.png").await.1, TurnOutcome::Done);
+    let history = rig.history().await;
+    let result = &history[4]["content"][0];
+    assert_eq!(result["tool_use_id"], "image");
+    assert_eq!(result["content"][1]["type"], "image");
+    assert!(
+        !result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("content_base64")
+    );
+    rig.engine.compact().unwrap();
+    rig.until(|k| matches!(k, EventKind::Compacted { .. }))
+        .await;
+    assert!(rig.history().await.iter().any(|m| {
+        m.to_string()
+            .contains("call tool_search again to reload schemas")
+    }));
+    assert_eq!(rig.turn("sure?").await.1, TurnOutcome::Done);
+    assert!(model.systems().windows(2).all(|pair| pair[0] == pair[1]));
+    assert!(
+        model
+            .request_tools
+            .lock()
+            .unwrap()
+            .windows(2)
+            .all(|pair| serde_json::to_vec(&pair[0]).unwrap()
+                == serde_json::to_vec(&pair[1]).unwrap())
+    );
+    rig.close().await;
+}
+
 /// A new session writing to `path`.
 fn new_session(path: &Path, id: &str, script: Vec<Response>) -> (Rig, Arc<ScriptedLlm>) {
     let llm = Arc::new(ScriptedLlm::new(script));

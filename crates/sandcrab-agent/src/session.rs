@@ -1536,13 +1536,19 @@ async fn drive(
 
     let one_shot = opts.prompt.is_some();
     let defs = sandcrab_sdk::tool_definitions();
+    let (catalog, direct) =
+        crate::catalog::ToolCatalog::build(anthropic_tools(&defs), &Default::default());
     let system = system_prompt(&PromptContext {
         template: opts.template.clone(),
         cwd: cwd.clone(),
         mounts: front.infos.clone(),
         network: front.network.clone(),
         ports: ports.clone(),
-        tools: defs.iter().map(|d| d.name.to_owned()).collect(),
+        mcp_servers: Vec::new(),
+        tools: direct
+            .iter()
+            .filter_map(|d| d["name"].as_str().map(str::to_owned))
+            .collect(),
         one_shot,
         keep_alive_secs: opts.keep_alive_secs,
         cache_dir,
@@ -1577,7 +1583,8 @@ async fn drive(
     front.session.clone_from(&session);
     front.journal = Some(writer.path().to_path_buf());
 
-    let mut cfg = EngineConfig::new(llm, exec, system, anthropic_tools(&defs));
+    let mut cfg = EngineConfig::new(llm, exec, system, direct);
+    cfg.deferred = Some(Arc::new(catalog));
     cfg.session_id = session;
     cfg.max_turns = opts.max_turns.max(1);
     cfg.context = opts.limits.context.clone();
