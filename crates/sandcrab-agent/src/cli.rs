@@ -993,10 +993,12 @@ mod tests {
                 None => child.env_remove(SETTING),
             };
             let output = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            // A filter that matches nothing also exits 0: the child must have run this test.
             assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stdout)
+                output.status.success() && stdout.contains(" 1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
             );
         }
     }

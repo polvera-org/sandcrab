@@ -1130,7 +1130,7 @@ conversation id (`x-opencode-session`), so the prompt cache starts again.
 | `agent_message_chunk`, `agent_thought_chunk` | Text and thinking as they stream, with a `messageId` per block |
 | `tool_call` | A call starts: `toolCallId`, `title`, `kind`, `status`, `locations`, `rawInput`, for edits a `diff` in `content`, the tool's name in `_meta.sandcrab.toolName` (for an MCP tool also `mcpServer` and `mcpTool`) |
 | `tool_call_update` | `in_progress` after an approval; `completed` or `failed` with the output as text `content` and as `rawOutput` |
-| `usage_update` | After every model request: `used` (tokens the conversation takes of the context window), `size` (the window), `cost`. Also after a compaction, then with `_meta.sandcrab.compaction` (`reason` `auto` / `manual` / `overflow`, `messagesBefore`, `messagesAfter`, `tokensBefore`, `tokensAfter`) and the smaller `used` |
+| `usage_update` | After every model request: `used` (tokens the conversation takes of the context window), `size` (the window), `cost`. Also after a compaction, then with `_meta.sandcrab.compaction` (`reason` `auto` / `manual` / `overflow`, `method` `stubbed` / `summary` / `dropped`, `messagesBefore`, `messagesAfter`, `tokensBefore`, `tokensAfter`) and the smaller `used` |
 | `current_mode_update` | After `session/set_mode` |
 
 Kinds: `execute` (`bash`, `process_*`), `read` (`file_read`, `list_dir`, `download`), `edit`

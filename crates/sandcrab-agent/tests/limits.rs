@@ -962,18 +962,22 @@ async fn a_long_session_survives_when_every_summary_fails() {
 
 #[tokio::test]
 async fn dropping_rounds_happens_only_when_stubbing_and_summary_are_not_enough() {
+    // `prose`: how many times each prompt repeats "prose " (0: a short prompt). With 1_500
+    // the stubbed conversation is still over the threshold; with 700 it fits under the
+    // threshold but not under the post-compaction target, so a summary is asked for.
     for (prose, summary, expected, summary_calls) in [
-        (false, None, "stubbed", 0),
-        (true, Some("summary".into()), "summary", 1),
-        (true, None, "dropped", 1),
-        (true, Some("oversized ".repeat(12_000)), "dropped", 1),
+        (0, None, "stubbed", 0),
+        (1_500, Some("summary".into()), "summary", 1),
+        (1_500, None, "dropped", 1),
+        (1_500, Some("oversized ".repeat(12_000)), "dropped", 1),
+        (700, Some("oversized ".repeat(12_000)), "stubbed", 1),
     ] {
         let model = CompactionModel::new(summary);
         let mut cfg = compaction_config(model.clone());
         for i in 0..8 {
             let id = format!("t{i}");
-            let prompt = if prose {
-                "prose ".repeat(1_500)
+            let prompt = if prose > 0 {
+                "prose ".repeat(prose)
             } else {
                 "read".into()
             };
@@ -987,7 +991,13 @@ async fn dropping_rounds_happens_only_when_stubbing_and_summary_are_not_enough()
         let mut r = Rig::start(cfg);
         assert_eq!(r.turn("finish").await, TurnOutcome::Done);
         assert_eq!(methods(&r), [expected]);
-        assert_sendable(&r.history().await);
+        let history = r.history().await;
+        assert_sendable(&history);
+        if expected == "stubbed" && prose > 0 {
+            // Stubbing keeps every prompt verbatim.
+            let kept = "prose ".repeat(prose);
+            assert_eq!(history.iter().filter(|m| m["content"] == kept).count(), 8);
+        }
         let requests = model.requests.lock().unwrap();
         assert_eq!(
             requests.iter().filter(|r| is_summary(r)).count(),

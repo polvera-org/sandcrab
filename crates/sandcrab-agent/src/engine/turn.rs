@@ -6,8 +6,9 @@
 //! each of which the session store records, see [`Session::commit`]):
 //!
 //! - **compaction**: before the conversation reaches the end of the model's context
-//!   window, its older part is replaced by a summary (see [`Session::compact`] and
-//!   [`super::compact`]);
+//!   window, it is compacted at a trigger: old tool results are stubbed, the older part
+//!   is summarised when stubbing is not enough, and as a last resort the oldest rounds
+//!   are dropped (see [`Session::compact`] and [`super::compact`]);
 //! - **image elision**: past [`media::MAX_IMAGES_IN_HISTORY`] image blocks, the oldest are
 //!   replaced by text placeholders (see [`Session::bound_images`]);
 //! - **image rejection recovery**: if the API rejects a request over an image, the images
@@ -697,8 +698,20 @@ impl Session {
                     let candidate = rebuild(raw, k, &text, mid_turn);
                     if estimate(&self.meter, &candidate) <= hard_limit {
                         (candidate, CompactMethod::Summary)
+                    } else if stub_tokens.is_some_and(|n| n <= hard_limit && n < original) {
+                        // The summary came back too long, but the stubbed conversation
+                        // fits: keep all the prose rather than drop rounds.
+                        (
+                            stubbed.expect("estimated stub candidate"),
+                            CompactMethod::Stubbed,
+                        )
                     } else {
-                        drop(&candidate, "the summarised conversation exceeds the limit")?
+                        // Last resort. Drop from the stubbed (or original) history, not
+                        // from the summary candidate, whose first round is the summary.
+                        drop(
+                            stubbed.as_deref().unwrap_or(raw),
+                            "the summarised conversation exceeds the limit",
+                        )?
                     }
                 }
                 Err(_) if stub_tokens.is_some_and(|n| n <= hard_limit && n < original) => (
