@@ -154,6 +154,7 @@ fn every_old_flag_variable_is_read() {
         ),
         ("CRABAGENT_CALLER_TOOL_TIMEOUT_SECS", "soon", &["serve"]),
         ("CRABAGENT_SANDBOX_IDLE_TIMEOUT_SECS", "soon", &["serve"]),
+        ("CRABAGENT_SESSION_IDLE_TIMEOUT_SECS", "soon", &["serve"]),
     ];
     let shown = [
         "CRABAGENT_MODEL",

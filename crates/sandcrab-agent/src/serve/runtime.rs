@@ -535,7 +535,9 @@ fn same_sandbox(
     } else {
         return Ok(());
     };
-    Err(conflict(format!("session {differs} differs from the request")))
+    Err(conflict(format!(
+        "session {differs} differs from the request"
+    )))
 }
 
 async fn submit(engine: &EngineHandle, answers: &[(String, Value)]) -> Result<(), ApiError> {
@@ -688,15 +690,13 @@ impl ServeCore {
                 if let Some((live, reply)) = closing {
                     close(live.engine, live.seq, reply).await;
                 }
-                let deleted = store::delete(&self.dir, id)
-                    .map_err(stored)
-                    .and_then(|()| {
-                        let receipts = self.dir.join(format!("{id}.responses"));
-                        if receipts.is_dir() {
-                            std::fs::remove_dir_all(receipts).map_err(internal)?;
-                        }
-                        Ok(())
-                    });
+                let deleted = store::delete(&self.dir, id).map_err(stored).and_then(|()| {
+                    let receipts = self.dir.join(format!("{id}.responses"));
+                    if receipts.is_dir() {
+                        std::fs::remove_dir_all(receipts).map_err(internal)?;
+                    }
+                    Ok(())
+                });
                 drop(held);
                 {
                     let mut index = self.index.lock().await;
@@ -971,15 +971,18 @@ impl ServeCore {
                 data: std::sync::Mutex::new(ReplyData { translator, frames }),
                 changed: watch::channel(0).0,
             });
-            let live = index.sessions.entry(sid.to_owned()).or_insert_with(|| Live {
-                engine: engine.clone(),
-                last: String::new(),
-                running: false,
-                turn_active: false,
-                seq,
-                model: model.clone(),
-                spec: fresh.unwrap_or_default(),
-            });
+            let live = index
+                .sessions
+                .entry(sid.to_owned())
+                .or_insert_with(|| Live {
+                    engine: engine.clone(),
+                    last: String::new(),
+                    running: false,
+                    turn_active: false,
+                    seq,
+                    model: model.clone(),
+                    spec: fresh.unwrap_or_default(),
+                });
             live.running = true;
             live.turn_active = true;
             live.last = id.clone();
@@ -1421,10 +1424,7 @@ mod session_tests {
         // with no response open.
         until(&core, |index| index.waiting.is_empty()).await;
         let next = value!({"input":"next","previous_response_id":first["id"]});
-        assert_eq!(
-            response(&core, next.clone()).await.unwrap_err().status,
-            409
-        );
+        assert_eq!(response(&core, next.clone()).await.unwrap_err().status, 409);
         until(&core, |index| {
             index.sessions.values().all(|live| !live.turn_active)
         })
