@@ -268,7 +268,11 @@ mod tests {
             // The rest of the file is kept.
             assert_eq!(s.backend.as_deref(), Some("docker"));
 
-            std::fs::write(store.settings_path(), format!(r#"{{"host_owned":{saved}}}"#)).unwrap();
+            std::fs::write(
+                store.settings_path(),
+                format!(r#"{{"host_owned":{saved}}}"#),
+            )
+            .unwrap();
             store
                 .update(|s| s.host_owned = Some(vec!["browser".into()]))
                 .unwrap();

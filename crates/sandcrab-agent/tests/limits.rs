@@ -1128,7 +1128,8 @@ async fn host_compaction_keeps_history_and_returns_both_window_errors() {
         let history = r.history().await;
         r.engine.compact().unwrap();
         let owned = "compaction is owned by the host";
-        r.until(|k| matches!(k, EventKind::Error { message } if message == owned)).await;
+        r.until(|k| matches!(k, EventKind::Error { message } if message == owned))
+            .await;
         assert_eq!(r.history().await, history);
         assert!(r.compactions().is_empty());
         assert_eq!(llm.requests().len(), 1);
