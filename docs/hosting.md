@@ -692,6 +692,17 @@ who can reach that file and runs it gets `<user>`'s uid. Docker bind mounts beha
 On a shared host, keep workspace directories (and registered host directories) unreadable by
 other users (mode `0700` on the workspace root or a parent).
 
+**macOS host permissions.** With LinuxComplete semantics, new files appear on the Mac as `0600`
+and new directories as `0700` while the sandbox runs (`doctor` notes this as
+`lk:virtiofs_modes`). At destroy, after the helper stops, the backend copies permissions from
+`user.containers.override_stat` on new regular files and directories in writable shares. It
+strips special bits and group/other write, preserves the attribute, and skips pre-existing
+inodes, including renamed files. Atomic replacements (`file_write`, `file_edit`) have new
+inodes, so they get their mode back. An entry that vanishes during the walk, or a directory
+the host user cannot enter, is skipped; a share that exceeds the walk cap (250 000 entries or
+64 levels) at spawn is skipped whole. If the host process receives SIGKILL before destroy, host
+modes stay private.
+
 **Not multi-tenant safe.** The device model (virtio-fs server, vsock, block) runs in the
 helper as the host user, without Seatbelt on macOS or Landlock/seccomp on Linux. An escape
 through device emulation yields that user's privileges, including every other sandbox's
@@ -848,12 +859,3 @@ spawn.
 Sandboxes are named `sc-<instance id>-<sandbox id>`; the instance id is kept in the state root
 (`vercel-instance-id`). What a crashed run leaves behind is stopped by the provider at its session timeout
 (TTL plus 120 s) and stays listed, stopped, until it is deleted.
-
-### macOS virtio-fs host permissions
-
-With LinuxComplete semantics, new files appear on the Mac as `0600` and new directories as
-`0700` while the sandbox runs. At destroy, after the helper stops, the backend copies permissions
-from `user.containers.override_stat` on new regular files and directories in writable shares.
-It strips special bits and group/other write, preserves the attribute, and skips pre-existing
-inodes, including renamed files. Atomic replacements have new inodes. An incomplete baseline
-skips the share. If the host process receives SIGKILL before destroy, host modes stay private.

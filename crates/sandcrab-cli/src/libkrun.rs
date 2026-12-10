@@ -289,7 +289,12 @@ fn cgroup(c: &LibkrunConfig, r: &mut Report, blockers: &mut Vec<&str>, bad: Stat
     {
         let _ = (c, blockers, bad);
         #[cfg(target_os = "macos")]
-        r.add("lk:virtiofs_modes", Status::Info, "LinuxComplete shares restore capped host permissions for new files and directories at sandbox destroy");
+        r.add(
+            "lk:virtiofs_modes",
+            Status::Info,
+            "new files and directories on writable shares stay 0600/0700 on the Mac while the \
+             sandbox runs; capped modes are restored at destroy (not after SIGKILL)",
+        );
         r.add(
             "lk:cgroup",
             Status::Info,

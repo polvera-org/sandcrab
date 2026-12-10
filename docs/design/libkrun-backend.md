@@ -331,7 +331,7 @@ model, not FC's copy/sync.
 |---|---|---|---|
 | rw writes visible on host | live | **live** (VMM process writes as the host user) | at teardown (sync-back) |
 | ro enforcement | kernel bind `ro` | **host virtio-fs server returns `EROFS`**; guest remount cannot lift it **[spike]** | FC `is_read_only` |
-| Guest root powers on the host | real uid 0 in the container userns | **none**: files are created as the host user, 0600. chown/mknod/setuid become xattr metadata **[spike]** | none |
+| Guest root powers on the host | real uid 0 in the container userns | **none**: files are created as the host user, 0600 (capped modes restored at destroy on macOS, see below). chown/mknod/setuid become xattr metadata **[spike]** | none |
 | Symlinks written by the guest | real symlinks | **real host symlinks** **[spike]** | unpacked as symlinks |
 | Crash semantics | writes landed | writes landed (modulo guest page cache at SIGKILL) | turn lost, image kept for recovery |
 | Spawn/teardown cost | ~0 | ~0 | O(size) |
@@ -353,6 +353,16 @@ Mechanics:
   overrides it. **Rejected as default:** `LINUX_SIMPLIFIED`, where every guest uid owns everything and mode bits are written to
   the real host files. It is convenient but weakens in-guest multi-user semantics. It stays available behind
   `LibkrunConfig.virtiofs_semantics` if templates need a fixed non-root user.
+- **macOS host permissions (`modes.rs`):** with LinuxComplete semantics, new files appear on the Mac as `0600` and new
+  directories as `0700` while the sandbox runs. At spawn the backend records the `(dev, ino)` of every entry on each
+  writable share. At destroy, after the helper stops and before cleanup, it copies permissions from
+  `user.containers.override_stat` onto new regular files and directories (post-order, `O_NOFOLLOW`, same device). It
+  strips special bits and group/other write, preserves the attribute, and skips pre-existing inodes, including renamed
+  files. Atomic replacements (`file_write`, `file_edit`) have new inodes, so they get their mode back. A vanished entry,
+  or a directory the host user cannot enter, is skipped in both walks; any other error at destroy skips only that
+  entry. Only a share over the walk cap at spawn (or another walk error there) loses its baseline and is skipped whole.
+  If the host process receives SIGKILL before destroy, host modes stay private. `doctor` notes this as
+  `lk:virtiofs_modes`.
 - **Case-insensitive APFS:** host-dir workspaces on a default macOS volume behave case-insensitively in the guest **[spike]**.
   This is the same as Docker Desktop on Mac. `doctor` warns. Option: managed workspaces on a case-sensitive APFS sparse image (open question 4).
 - `BlockVolume` workspaces: attach with `krun_add_disk` (rw/ro) through the existing `MountSource::Block` path. This is cheap
@@ -965,12 +975,3 @@ Frontiers: {rootfs-crate, protocol-mounts} → {lk-scaffold, guest-virtiofs, tem
    designed in now (§4) and implemented before the first public release.
 6. **CLI default features:** add `libkrun` to the CLI's default features (on macOS aarch64 and Linux) once e2e is green.
 7. **Apple Containerization:** "maybe later", outside Phase 2.
-
-### macOS virtio-fs host permissions
-
-With LinuxComplete semantics, new files appear on the Mac as `0600` and new directories as
-`0700` while the sandbox runs. At destroy, after the helper stops, the backend copies permissions
-from `user.containers.override_stat` on new regular files and directories in writable shares.
-It strips special bits and group/other write, preserves the attribute, and skips pre-existing
-inodes, including renamed files. Atomic replacements have new inodes. An incomplete baseline
-skips the share. If the host process receives SIGKILL before destroy, host modes stay private.

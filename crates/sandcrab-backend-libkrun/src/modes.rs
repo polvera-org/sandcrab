@@ -43,13 +43,71 @@ fn root(share: &VirtioFsShare) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// Why a walk stopped. Only the cap and errors the phase cannot skip stop it.
+#[derive(Debug)]
+enum Stop {
+    Limit,
+    Io(io::Error),
+}
+impl From<io::Error> for Stop {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+impl From<rustix::io::Errno> for Stop {
+    fn from(e: rustix::io::Errno) -> Self {
+        Self::Io(e.into())
+    }
+}
+impl std::fmt::Display for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Limit => f.write_str("share walk limit reached"),
+            Self::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Capture,
+    Reconcile,
+}
+impl Phase {
+    /// Per-entry error policy. At capture an entry that vanished, or one the host user (and so
+    /// libkrun's server, which runs as that user) cannot reach, hides nothing from the guest;
+    /// any other error fails the baseline closed. At destroy every entry is best effort.
+    fn skip(self, e: io::Error) -> Result<(), Stop> {
+        use io::ErrorKind::{NotFound, PermissionDenied};
+        match (self, e.kind()) {
+            (Self::Reconcile, _) => {
+                tracing::debug!(error=%e,"skipping share entry");
+                Ok(())
+            }
+            (Self::Capture, NotFound | PermissionDenied) => Ok(()),
+            (Self::Capture, _) => Err(Stop::Io(e)),
+        }
+    }
+}
+
+fn open_dir(parent: &OwnedFd, name: &CStr, st: &Stat) -> io::Result<OwnedFd> {
+    let child = fs::openat(parent, name, FLAGS | OFlags::DIRECTORY, Mode::empty())?;
+    if identity(&fs::fstat(&child)?) != identity(st) {
+        return Err(io::Error::other("directory replaced"));
+    }
+    Ok(child)
+}
+
+/// Post-order walk of regular files and directories on `dev`. `visit` gets the directory's fd,
+/// or `None` for a regular file and for a directory that could not be entered.
 fn walk(
     dir: &OwnedFd,
     dev: u64,
     depth: usize,
     remaining: &mut usize,
+    phase: Phase,
     visit: &mut impl FnMut(&OwnedFd, &CStr, &Stat, Option<&OwnedFd>) -> io::Result<()>,
-) -> io::Result<()> {
+) -> Result<(), Stop> {
     for entry in Dir::read_from(dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -57,20 +115,37 @@ fn walk(
             continue;
         }
         if depth > MAX_DEPTH || *remaining == 0 {
-            return Err(io::Error::other("share walk limit reached"));
+            return Err(Stop::Limit);
         }
         *remaining -= 1;
-        let st = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let st = match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(e) => {
+                phase.skip(e.into())?;
+                continue;
+            }
+        };
         if identity(&st).0 != dev {
             continue;
         }
         match FileType::from_raw_mode(st.st_mode) {
             FileType::Directory => {
-                let child = fs::openat(dir, name, FLAGS | OFlags::DIRECTORY, Mode::empty())?;
-                if identity(&fs::fstat(&child)?) != identity(&st) {
-                    return Err(io::Error::other("directory replaced"));
+                let child = match open_dir(dir, name, &st) {
+                    Ok(child) => child,
+                    Err(e) => {
+                        let gone = e.kind() == io::ErrorKind::NotFound;
+                        phase.skip(e)?;
+                        if !gone {
+                            // Its contents are out of reach, but the directory still exists.
+                            visit(dir, name, &st, None)?;
+                        }
+                        continue;
+                    }
+                };
+                match walk(&child, dev, depth + 1, remaining, phase, visit) {
+                    Err(Stop::Io(e)) => phase.skip(e)?,
+                    result => result?,
                 }
-                walk(&child, dev, depth + 1, remaining, visit)?;
                 visit(dir, name, &st, Some(&child))?;
             }
             FileType::RegularFile => visit(dir, name, &st, None)?,
@@ -111,6 +186,18 @@ fn apply_mode(
     Ok(())
 }
 
+/// Records the identity of the share root and of every file and directory beneath it.
+fn baseline(share: &VirtioFsShare, cap: usize, ids: &mut HashSet<Identity>) -> Result<(), Stop> {
+    let fd = root(share)?;
+    let id = identity(&fs::fstat(&fd)?);
+    ids.insert(id);
+    let mut remaining = cap;
+    walk(&fd, id.0, 1, &mut remaining, Phase::Capture, &mut |_, _, st, _| {
+        ids.insert(identity(st));
+        Ok(())
+    })
+}
+
 pub(crate) struct ShareModeTracker {
     shares: Vec<VirtioFsShare>,
     // A pre-existing inode can move between writable shares on the same device.
@@ -125,16 +212,7 @@ impl ShareModeTracker {
         let mut preexisting = HashSet::new();
         for share in shares.iter().filter(|s| !s.read_only) {
             let mut seen = HashSet::new();
-            let result = root(share).and_then(|fd| {
-                let id = identity(&fs::fstat(&fd)?);
-                seen.insert(id);
-                let mut remaining = limit;
-                walk(&fd, id.0, 1, &mut remaining, &mut |_, _, st, _| {
-                    seen.insert(identity(st));
-                    Ok(())
-                })
-            });
-            match result {
+            match baseline(share, limit, &mut seen) {
                 Ok(()) => tracked.push(share.clone()),
                 Err(e) => {
                     tracing::warn!(share=%share.tag,error=%e,"skipping incomplete share mode baseline")
@@ -156,15 +234,20 @@ impl ShareModeTracker {
     }
     fn reconcile_with(self, read: impl Fn(&OwnedFd) -> io::Result<Option<u32>>) {
         for share in self.shares {
-            let result = root(&share).and_then(|fd| {
+            let result = root(&share).map_err(Stop::Io).and_then(|fd| {
                 let mut remaining = MAX_ENTRIES;
                 walk(
                     &fd,
                     identity(&fs::fstat(&fd)?).0,
                     1,
                     &mut remaining,
+                    Phase::Reconcile,
                     &mut |parent, name, st, dir| {
-                        let expected = if dir.is_some() { 0o700 } else { 0o600 };
+                        let expected = match (FileType::from_raw_mode(st.st_mode), dir) {
+                            (FileType::Directory, Some(_)) => 0o700,
+                            (FileType::RegularFile, None) => 0o600,
+                            _ => return Ok(()),
+                        };
                         if self.preexisting.contains(&identity(st))
                             || st.st_mode & 0o7777 != expected
                         {
@@ -312,6 +395,98 @@ mod tests {
         }
         assert_eq!(outside.as_file().metadata().unwrap().mode() & 0o7777, 0o600);
         chmod("readonly", 0o700);
+    }
+    fn names(path: &std::path::Path) -> Vec<String> {
+        host::read_dir(path)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+    #[test]
+    fn vanished_entries_do_not_stop_walks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path();
+        let mode = |name: &str| host::metadata(path.join(name)).unwrap().mode() & 0o7777;
+        let tracker = ShareModeTracker::capture(&[share(path)]);
+        for i in 0..8 {
+            let name = path.join(format!("f{i}"));
+            host::write(&name, "new").unwrap();
+            host::set_permissions(name, host::Permissions::from_mode(0o600)).unwrap();
+        }
+        // Capture: the second entry vanishes after readdir listed it, before its statat.
+        let order = names(path);
+        let fd = root(&share(path)).unwrap();
+        let dev = identity(&fs::fstat(&fd).unwrap()).0;
+        let mut visited = Vec::new();
+        let mut remaining = MAX_ENTRIES;
+        walk(&fd, dev, 1, &mut remaining, Phase::Capture, &mut |_, name, _, _| {
+            if visited.is_empty() {
+                host::remove_file(path.join(&order[1])).unwrap();
+            }
+            visited.push(name.to_str().unwrap().to_owned());
+            Ok(())
+        })
+        .unwrap();
+        let mut expected = order.clone();
+        expected.remove(1);
+        assert_eq!(visited, expected);
+        // Reconcile: the same race on the remaining entries leaves the rest reconciled.
+        let order = names(path);
+        let first = std::cell::Cell::new(true);
+        tracker.reconcile_with(|_| {
+            if first.replace(false) {
+                host::remove_file(path.join(&order[1])).unwrap();
+            }
+            Ok(Some(0o100644))
+        });
+        assert!(!path.join(&order[1]).exists());
+        for (i, name) in order.iter().enumerate() {
+            if i != 1 {
+                assert_eq!(mode(name), 0o644, "{name}");
+            }
+        }
+    }
+    #[test]
+    fn unreachable_directories_are_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path();
+        let chmod = |name: &str, mode| {
+            host::set_permissions(path.join(name), host::Permissions::from_mode(mode)).unwrap()
+        };
+        let mode = |name: &str| host::metadata(path.join(name)).unwrap().mode() & 0o7777;
+        // A guest `chmod 000` reconciled by an earlier session.
+        host::create_dir(path.join("locked")).unwrap();
+        host::write(path.join("locked/inner"), "old").unwrap();
+        chmod("locked", 0o000);
+        if host::read_dir(path.join("locked")).is_ok() {
+            // Mode bits do not bind this user (root): there is no unreachable directory.
+            chmod("locked", 0o700);
+            return;
+        }
+        let tracker = ShareModeTracker::capture(&[share(path)]);
+        assert_eq!(tracker.shares.len(), 1, "the share keeps its baseline");
+        let m = host::metadata(path.join("locked")).unwrap();
+        assert!(tracker.preexisting.contains(&(m.dev(), m.ino())));
+        // New this session, around a directory the guest locks.
+        host::write(path.join("a"), "new").unwrap();
+        host::create_dir(path.join("sealed")).unwrap();
+        host::write(path.join("sealed/inner"), "new").unwrap();
+        host::write(path.join("z"), "new").unwrap();
+        for name in ["a", "sealed/inner", "z"] {
+            chmod(name, 0o600);
+        }
+        chmod("sealed", 0o000);
+        tracker.reconcile_with(|_| Ok(Some(0o100755)));
+        for (name, expected) in [
+            ("a", 0o755),
+            ("z", 0o755),
+            ("locked", 0o000),
+            ("sealed", 0o000),
+        ] {
+            assert_eq!(mode(name), expected, "{name}");
+        }
+        chmod("locked", 0o700);
+        chmod("sealed", 0o700);
     }
     #[cfg(target_os = "macos")]
     #[test]
