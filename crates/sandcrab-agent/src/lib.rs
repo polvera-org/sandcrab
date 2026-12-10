@@ -35,6 +35,7 @@ pub mod mcp;
 pub mod media;
 pub mod names;
 pub mod prompt;
+pub mod serve;
 pub mod session;
 pub mod settings;
 pub mod store;

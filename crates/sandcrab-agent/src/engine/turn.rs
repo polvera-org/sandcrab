@@ -405,7 +405,13 @@ impl Session {
     }
 
     /// Run one user turn to completion: `TurnStarted` … `TurnFinished`.
-    pub(crate) async fn run_turn(&mut self, prompt: String, stop: &TurnStop) {
+    pub(crate) async fn run_turn(&mut self, prompt: Option<String>, stop: &TurnStop) {
+        if prompt.is_none() && self.messages().last().is_none_or(|m| m["role"] != "user") {
+            self.emit(EventKind::Error {
+                message: "`continue` rejected: history must end in a user message".into(),
+            });
+            return;
+        }
         let clock = Clock::start();
         let started = now_ts();
         self.turns += 1;
@@ -417,7 +423,11 @@ impl Session {
         self.guard = TurnGuard::new();
         self.auto_off = false;
         self.compact_us = 0;
-        let (outcome, in_flight) = self.turn_loop(&prompt, stop, &clock, &mut timings).await;
+        self.turn_start = self.history.len();
+        if let Some(prompt) = prompt {
+            self.push_prompt(prompt);
+        }
+        let (outcome, in_flight) = self.turn_loop(stop, &clock, &mut timings).await;
         timings.total_us = clock.now();
         let usage = usage_since(&self.usage.total(), &before);
         self.commit(turn, started, &outcome, in_flight.as_ref(), usage, &timings);
@@ -432,14 +442,7 @@ impl Session {
         });
     }
 
-    async fn turn_loop(
-        &mut self,
-        prompt: &str,
-        stop: &TurnStop,
-        clock: &Clock,
-        timings: &mut TurnTimings,
-    ) -> (TurnOutcome, Option<InFlight>) {
-        self.turn_start = self.history.len();
+    fn push_prompt(&mut self, prompt: String) {
         // What comes with the prompt goes in front of it as content blocks of the same
         // message: the system prompt, and with it the cached prefix, never changes.
         let mut blocks = Vec::new();
@@ -459,7 +462,14 @@ impl Session {
         };
         self.history
             .push(json!({"role": "user", "content": content}));
+    }
 
+    async fn turn_loop(
+        &mut self,
+        stop: &TurnStop,
+        clock: &Clock,
+        timings: &mut TurnTimings,
+    ) -> (TurnOutcome, Option<InFlight>) {
         for step in 1..=self.max_turns {
             timings.steps.push(StepTimings {
                 step,
