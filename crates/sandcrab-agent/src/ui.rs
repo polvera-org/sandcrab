@@ -217,15 +217,17 @@ impl Ui {
             EventKind::HistoryReset => self.info("conversation cleared"),
             EventKind::Compacted {
                 reason,
+                method,
                 messages_before,
                 messages_after,
                 tokens_before,
                 tokens_after,
                 window,
             } => self.info(&format!(
-                "[context compacted ({}): {} → {} of {} tokens, {messages_before} → \
-                 {messages_after} messages; older messages are now a summary]",
+                "[context compacted ({}, {}): {} → {} of {} tokens, {messages_before} → \
+                 {messages_after} messages]",
                 reason.as_str(),
+                method.as_str(),
                 crate::cost::human(*tokens_before),
                 crate::cost::human(*tokens_after),
                 crate::cost::human(*window),

@@ -286,6 +286,8 @@ pub struct StepRecord<'a> {
 pub struct Compaction {
     /// `auto`, `manual` or `overflow`.
     pub reason: String,
+    #[serde(default)]
+    pub method: crate::engine::CompactMethod,
     pub messages_before: usize,
     pub messages_after: usize,
     /// Tokens the conversation took before and after (partly estimated).

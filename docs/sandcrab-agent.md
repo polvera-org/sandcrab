@@ -463,8 +463,7 @@ sandcrab-agent --backend libkrun --rw ~/code/app --rw ~/code/lib --ro ~/code/des
 | Exit code | 0 | 0 done, 1 not done (a limit of the prompt, a loop, refusal, API error, full context, lost sandbox), 130 Ctrl-C |
 
 REPL commands: `/exit` (or Ctrl-D) quits, destroys the sandbox and keeps the workspace;
-`/reset` forgets the conversation and keeps the sandbox; `/compact` replaces the older part
-of the conversation by a summary (see [Context window and compaction](#context-window-and-compaction));
+`/reset` forgets the conversation and keeps the sandbox; `/compact` reduces the size of the conversation (see [Context window and compaction](#context-window-and-compaction));
 `/ports` lists published ports; `/cost` shows token usage, estimated cost and how full the
 context window is; `/login`, `/logout` and `/model` save a key, remove one and pick the model
 ([Saved settings and `/login`](#saved-settings-and-login)); `/help`. Ctrl-C interrupts the current turn
@@ -521,7 +520,7 @@ sandcrab-agent -w landing --port 5173 --network unrestricted --backend docker \
 | `--max-turn-cost <usd>` | no cap | US dollars one user turn may cost, where the cost is known. Also `SANDCRAB_AGENT_MAX_TURN_COST` |
 | `--loop-limit <n>` | `8` | Stop a turn when the same tool calls returned the same results this many rounds in a row; `0`: never. Also `SANDCRAB_AGENT_LOOP_LIMIT` |
 | `--context-window <tokens>` | per model family, else `128000` | The model's context window. Also `SANDCRAB_AGENT_CONTEXT_WINDOW` |
-| `--compact-at <percent>` | `70` | Compact when the conversation takes this share of the window after the reserve; `0`: never automatically. Also `SANDCRAB_AGENT_COMPACT_AT` |
+| `--compact-at <percent>` | `40` | Compact when the conversation takes this share of the window after the reserve; `0`: never automatically. Also `SANDCRAB_AGENT_COMPACT_AT` |
 | `--context-reserve <tokens>` | `20000` | Part of the window kept free for the answer. Also `SANDCRAB_AGENT_CONTEXT_RESERVE` |
 | `--max-result-bytes <n>` | `98304` | The most bytes one tool result may put into the conversation. Also `SANDCRAB_AGENT_MAX_RESULT_BYTES` |
 | `--no-fallback` | off | Do not send the server-side refusal fallback (`anthropic` only) |
@@ -783,39 +782,34 @@ how many bytes were left out and how to ask that tool for less: `offset` and `li
 `root` or `glob` for `grep` and `glob`, a narrower `path` or smaller `depth` for
 `list_dir`, a smaller piece for any other tool.
 
-**Automatic compaction.** Before a model request, when the conversation takes 70%
-(`--compact-at`) of the window minus the reserve for the answer (`--context-reserve`, 20k
-tokens), the older part is replaced by a summary. With the defaults and a 200k window that
-is at 126k tokens. `--compact-at 0` turns it off. The reserve is a fixed number of tokens
-(at most half the window), so on a small window it dominates: a 40k window compacts at 14k
-(70% of 40k − 20k), a 32k one at 11.2k. For a model with a small window, lower
-`--context-reserve` to what its answers need.
+**Automatic compaction.** Before a model request, the agent compacts when the
+conversation takes 40% of the window left after the answer reserve (`--context-reserve`,
+20k tokens by default). In a 200k window, that is 72k tokens. Change the percentage with
+`--compact-at <percent>` or `SANDCRAB_AGENT_COMPACT_AT`. Set it to `0` to disable
+automatic compaction. Between triggers, new messages usually extend the cached prefix.
+Image elision and recovery from a provider error can still rewrite earlier messages.
 
-- The model writes the summary, in one extra request: the conversation up to the cut, then
-  a fixed instruction to summarise the task, the decisions, the files touched, the commands
-  and their outcomes, the open todos and the instructions in force. It is sent with the
-  same system prompt and tools, so it is read from the prompt cache. Its text is not shown
-  as an answer; its tokens are counted.
-- **Kept as they are**: the most recent messages, up to a quarter of the threshold (31.5k
-  tokens with the defaults). The cut never separates a tool call from its result. A single
-  recent round larger than that is summarised with the rest.
-- **Kept word for word by the harness, not by the model**: everything the user wrote, in
-  order (6 KiB per message, 24 KiB in all; beyond that the first message and the most
-  recent ones), carried again through later compactions.
-- **Not touched**: the system prompt, the tool definitions and the project instruction
-  block, which stays the first block of the first message byte for byte. The cached prefix
-  up to there survives; everything after it is new, so the first request after a compaction
-  writes the cache again (once, for a much smaller conversation).
-- The thinking blocks of the kept messages are removed (their preceding history changed).
-- **In the middle of a turn** the work must go on afterwards. The summary has a fixed
-  "Done so far / Remaining / Next step" section, and the conversation ends with a note
-  from the harness (`<harness_note>`, the last block after the last tool result) that says
-  the request is not finished and to continue from "Next step" without reporting progress.
-  A compaction before the first request of a turn, or on `/compact`, carries no such note:
-  the user speaks next.
+1. The harness replaces bulky old tool results with short stubs. It keeps the tool
+   calls, their result IDs, and the conversation around them. If this frees enough
+   room, the agent makes no summary request.
+2. If stubbing falls short, the model summarises the old messages from the original
+   history with the same system prompt and tools, so the summary request can reuse
+   the warm cache. The harness carries the project instructions and bounded excerpts
+   of the user's messages. Recent messages can use up to a quarter of the threshold
+   (18k tokens with the defaults), with each tool call kept together with its result.
+3. If the summary also fails to make enough room, the harness drops the oldest
+   messages at boundaries that preserve tool-call and result pairs. It keeps the
+   project instructions, bounded excerpts of user messages, and the active tail.
+
+The append-only session journal keeps the original messages and tool results and
+records the compacted history that resume will replay. The agent removes thinking
+blocks whose preceding history changed. After a summary or drop inside a turn, the
+harness adds a note asking the model to continue the unfinished work.
+
 - `--timings` shows the time a compaction took as `compaction`, per step and per turn; it
   is not counted as harness overhead (journal: `timings.steps[].compaction_us`).
-- The CLI prints one line; ACP sends a `usage_update` with `_meta.sandcrab.compaction`.
+- The CLI prints one line; ACP sends a `usage_update` with `_meta.sandcrab.compaction` and a `method` of
+  `stubbed`, `summary`, or `dropped`.
 
 `/compact` does the same on request, between turns (there is no ACP method for it yet).
 

@@ -582,7 +582,7 @@ pub fn render(r: &AgentResults) -> String {
         );
     }
     s.push_str(
-        "\n| task | prompts | tool calls | requests | compactions | tokens sent | cacheable (est.) | peak request | largest tool result |\n\
+        "\n| task | prompts | tool calls | requests | summary calls | tokens sent | cacheable (est.) | peak request | largest tool result |\n\
          |---|---:|---:|---:|---:|---:|---:|---:|---|\n",
     );
     for t in &r.tasks {
@@ -668,10 +668,21 @@ mod tests {
         assert_eq!(task("large-output").requests, 5);
         let long = task("long-session");
         assert!(
-            long.summary_requests >= 1,
-            "50 turns of 16 KiB reads compact"
+            long.tokens_sent <= 5_000_000,
+            "50 prompts sent {} tokens",
+            long.tokens_sent
         );
-        assert!(long.tokens_cached_est < long.tokens_sent);
+        let uncached = long.tokens_sent - long.tokens_cached_est;
+        assert!(
+            (1..=545_000).contains(&uncached),
+            "{uncached} uncached tokens"
+        );
+        for name in ["typical", "large-output"] {
+            assert!(
+                task(name).tokens_sent <= 150_000,
+                "{name} exceeded 150k tokens"
+            );
+        }
         assert!(r.memory.idle.rss_kib > 0 && r.memory.after_turns.rss_kib > 0);
         assert_eq!(r.start.session_ready.n, 2);
         let table = render(&r);

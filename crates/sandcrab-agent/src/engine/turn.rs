@@ -28,7 +28,10 @@ use tokio::task::JoinSet;
 
 use super::budget::{Budget, TurnGuard};
 use super::caller::{PendingCallerCalls, answer_of};
-use super::compact::{MAX_TOKENS_CONTINUE, cut_index, rebuild, summary_request, summary_text};
+use super::compact::{
+    MAX_TOKENS_CONTINUE, cut_index, drop_oldest_rounds, is_tool_results, rebuild, stub_old_results,
+    summary_request, summary_text,
+};
 use super::context::{ContextConfig, ContextUsage, Meter, cap_result};
 use super::exec::{CancelToken, IdleStop, ToolCallRef, ToolExecutor};
 use super::history::{
@@ -37,8 +40,8 @@ use super::history::{
 };
 use super::timing::{Clock, StepTimings, ToolTiming, TurnTimings};
 use super::{
-    CompactReason, Emitter, EngineConfig, EventKind, IDLE_RESTART_NOTE, InFlight, Notice,
-    SandboxStopReason, TurnOutcome,
+    CompactMethod, CompactReason, Emitter, EngineConfig, EventKind, IDLE_RESTART_NOTE, InFlight,
+    Notice, SandboxStopReason, TurnOutcome,
 };
 use crate::cost::UsageTotals;
 use crate::llm::{ErrorClass, LlmClient, LlmError, LlmEvent, Request, Response, Usage};
@@ -146,6 +149,21 @@ enum Reply {
     Message(Box<Response>),
     /// The prompt's retry budget is used up.
     Budget(String),
+}
+
+const POST_COMPACT_TARGET_PCT: u128 = 60;
+
+fn post_compact_target(tokens: u64) -> u64 {
+    (u128::from(tokens) * POST_COMPACT_TARGET_PCT / 100) as u64
+}
+
+fn scaled_estimate(est: u64, raw_est: u64, before_used: u64) -> u64 {
+    if before_used > raw_est && raw_est > 0 {
+        let scaled = u128::from(est) * u128::from(before_used) / u128::from(raw_est);
+        u64::try_from(scaled).unwrap_or(u64::MAX)
+    } else {
+        est
+    }
 }
 
 /// Why a compaction did not happen. The conversation is unchanged.
@@ -583,18 +601,8 @@ impl Session {
         });
     }
 
-    /// Replace the older part of the conversation by a summary that the model writes.
-    ///
-    /// The request for the summary is the conversation up to the cut plus one user message
-    /// ([`super::compact::COMPACT_PROMPT`]), with the session's system prompt and tools:
-    /// the same prefix as the requests before it, so it is read from the provider's cache.
-    /// If that request is itself too long, it is sent once more with tool results cut
-    /// short. Nothing is streamed to the front end; the usage is counted.
-    ///
-    /// On success the history is the summary message and the recent messages
-    /// ([`rebuild`]), the journal has it as one record (a resume replays it and never
-    /// summarises again), and [`EventKind::Compacted`] is emitted. On failure nothing
-    /// changed.
+    /// Reduce the conversation at a trigger, keeping the original history until a
+    /// candidate fits. Only the summary attempt calls the model.
     async fn compact(
         &mut self,
         reason: CompactReason,
@@ -627,33 +635,82 @@ impl Session {
             // compact also a conversation that is far from the threshold.
             keep = keep.min(before.used / 4);
         }
-        let Some(k) = cut_index(self.history.as_slice(), keep) else {
+        let usable = self.ctx.usable(before.window);
+        let (hard_limit, target) = match reason {
+            CompactReason::Auto => {
+                let threshold = self
+                    .ctx
+                    .compact_at(before.window)
+                    .expect("automatic trigger");
+                (threshold, post_compact_target(threshold))
+            }
+            CompactReason::Overflow => (
+                usable.min(before.used.saturating_sub(1)),
+                usable.min(post_compact_target(before.used)),
+            ),
+            CompactReason::Manual => (
+                before.used.saturating_sub(1),
+                post_compact_target(before.used),
+            ),
+        };
+
+        let raw = self.history.as_slice();
+        let Some(k) = cut_index(raw, keep) else {
             return Err(CompactFail::Nothing);
         };
-        let mut clipped = false;
-        let summary = loop {
-            let req = summary_request(&self.history.as_slice()[..k], clipped);
-            match self.summarise(&req, stop).await {
-                Reply::Message(resp) => {
-                    self.account(step, &resp, None);
-                    match summary_text(&resp.content) {
-                        Some(s) => break s,
-                        None => {
-                            return Err(CompactFail::Failed(
-                                "the model returned no summary".into(),
-                            ));
-                        }
+        let raw_est = self.meter.estimate(raw);
+        let stub_end = if reason != CompactReason::Overflow
+            && k == raw.len()
+            && raw.last().is_some_and(is_tool_results)
+        {
+            k.saturating_sub(2)
+        } else {
+            k
+        };
+        let stubbed = stub_old_results(raw, stub_end).map(|stub| stub.messages);
+        let estimate = |meter: &Meter, messages: &[Value]| {
+            scaled_estimate(meter.estimate(messages), raw_est, before.used)
+        };
+        let original = raw_est.max(before.used);
+        let stub_tokens = stubbed.as_deref().map(|m| estimate(&self.meter, m));
+        let (new, method) = if stub_tokens.is_some_and(|n| n <= target && n < original) {
+            (
+                stubbed.expect("estimated stub candidate"),
+                CompactMethod::Stubbed,
+            )
+        } else {
+            // The summary forks from the original messages, including any tool outputs
+            // considered for stubbing. The prior request's cached prefix is still warm.
+            let summary = self.request_summary(k, stop, step).await?;
+            let raw = self.history.as_slice();
+            let drop = |base: &[Value], why: &str| {
+                drop_oldest_rounds(base, target, hard_limit, original, mid_turn, |m| {
+                    estimate(&self.meter, m)
+                })
+                .map(|messages| (messages, CompactMethod::Dropped))
+                .ok_or_else(|| {
+                    CompactFail::Failed(format!("{why}; the remaining conversation does not fit"))
+                })
+            };
+            match summary {
+                Ok(text) => {
+                    let candidate = rebuild(raw, k, &text, mid_turn);
+                    if estimate(&self.meter, &candidate) <= hard_limit {
+                        (candidate, CompactMethod::Summary)
+                    } else {
+                        drop(&candidate, "the summarised conversation exceeds the limit")?
                     }
                 }
-                Reply::Failed(e) if !clipped && e.class() == ErrorClass::ContextTooLong => {
-                    clipped = true;
-                }
-                Reply::Failed(e) => return Err(CompactFail::Failed(e.to_string())),
-                Reply::Cancelled { .. } => return Err(CompactFail::Cancelled),
-                Reply::Budget(msg) => return Err(CompactFail::Budget(msg)),
+                Err(_) if stub_tokens.is_some_and(|n| n <= hard_limit && n < original) => (
+                    stubbed.expect("estimated stub candidate"),
+                    CompactMethod::Stubbed,
+                ),
+                Err(why) => drop(stubbed.as_deref().unwrap_or(raw), &why)?,
             }
         };
-        let new = rebuild(self.history.as_slice(), k, &summary, mid_turn);
+        // An automatic trigger may run before the first request of a new turn. Persist
+        // any pending originals before writing the replacement record.
+        self.journal_step(step);
         self.history.replace(new);
         self.meter.forget();
         self.turn_start = self.history.len();
@@ -662,6 +719,7 @@ impl Session {
             step,
             Some(Compaction {
                 reason: reason.as_str().to_owned(),
+                method,
                 messages_before,
                 messages_after: self.history.len(),
                 tokens_before: before.used,
@@ -670,6 +728,7 @@ impl Session {
         );
         self.emit(EventKind::Compacted {
             reason,
+            method,
             messages_before,
             messages_after: self.history.len(),
             tokens_before: before.used,
@@ -677,6 +736,31 @@ impl Session {
             window: after.window,
         });
         Ok(())
+    }
+
+    async fn request_summary(
+        &mut self,
+        k: usize,
+        stop: &TurnStop,
+        step: u32,
+    ) -> Result<Result<String, String>, CompactFail> {
+        let mut clipped = false;
+        loop {
+            let req = summary_request(&self.history.as_slice()[..k], clipped);
+            match self.summarise(&req, stop).await {
+                Reply::Message(resp) => {
+                    self.account(step, &resp, None);
+                    return Ok(summary_text(&resp.content)
+                        .ok_or_else(|| "the model returned no summary".into()));
+                }
+                Reply::Failed(e) if !clipped && e.class() == ErrorClass::ContextTooLong => {
+                    clipped = true;
+                }
+                Reply::Failed(e) => return Ok(Err(e.to_string())),
+                Reply::Cancelled { .. } => return Err(CompactFail::Cancelled),
+                Reply::Budget(msg) => return Err(CompactFail::Budget(msg)),
+            }
+        }
     }
 
     /// [`Op::Compact`](super::Op::Compact): compact now, between turns.
