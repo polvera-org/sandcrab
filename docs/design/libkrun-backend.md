@@ -74,7 +74,7 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld RUSTFLAGS="-C target-fea
 | `SIGTERM` to the VMM process | Dies immediately (143). libkrun installs no handler, so there is no guest flush |
 | Idle RSS, 512 MiB guest | ~105 MB |
 | virtio-fs `read_only=true` | ✅ `EROFS`, **even after the guest runs `mount -o remount,rw`**. Enforced by the host-side server |
-| Guest `chown`/`mknod`/`mkfifo`/`chmod 4755` on an rw share | They succeed in the guest. On the host they are **plain 0600 regular files owned by the host user**, with guest metadata in an xattr `user.containers.override_stat` (e.g. `1000:1000:0104755`) |
+| Guest `chown`/`mknod`/`mkfifo`/`chmod 4755` on an rw share | They succeed in the guest. On the host they are **plain 0600 regular files owned by the host user** until destroy; then owner-only, see below (`chmod 4755` gives `0700`). Guest metadata stays in an xattr `user.containers.override_stat` (e.g. `1000:1000:0104755`) |
 | Guest `ln -s /etc/passwd lnk` on an rw share | Creates a **real host symlink** `lnk -> /etc/passwd`. Host tools must not follow it (the registry already never follows) |
 | Case-insensitive APFS share | `echo > readme` **overwrote** the existing `Readme` |
 | Non-root guest user on an rw share | Default semantics: host files show as `uid 501 gid 0`, so uid 65534 gets `EACCES`. With `KRUN_SEMANTICS_LINUX_SIMPLIFIED`, every guest uid is the owner and writes succeed |
@@ -331,7 +331,7 @@ model, not FC's copy/sync.
 |---|---|---|---|
 | rw writes visible on host | live | **live** (VMM process writes as the host user) | at teardown (sync-back) |
 | ro enforcement | kernel bind `ro` | **host virtio-fs server returns `EROFS`**; guest remount cannot lift it **[spike]** | FC `is_read_only` |
-| Guest root powers on the host | real uid 0 in the container userns | **none**: files are created as the host user, 0600. chown/mknod/setuid become xattr metadata **[spike]** | none |
+| Guest root powers on the host | real uid 0 in the container userns | **none**: files are created as the host user, 0600 (capped modes restored at destroy on macOS, see below). chown/mknod/setuid become xattr metadata **[spike]** | none |
 | Symlinks written by the guest | real symlinks | **real host symlinks** **[spike]** | unpacked as symlinks |
 | Crash semantics | writes landed | writes landed (modulo guest page cache at SIGKILL) | turn lost, image kept for recovery |
 | Spawn/teardown cost | ~0 | ~0 | O(size) |
@@ -353,6 +353,18 @@ Mechanics:
   overrides it. **Rejected as default:** `LINUX_SIMPLIFIED`, where every guest uid owns everything and mode bits are written to
   the real host files. It is convenient but weakens in-guest multi-user semantics. It stays available behind
   `LibkrunConfig.virtiofs_semantics` if templates need a fixed non-root user.
+- **macOS host permissions (`modes.rs`):** with LinuxComplete semantics, new files appear on the Mac as `0600` and new
+  directories as `0700` while the sandbox runs. At spawn the backend records the `(dev, ino)` of every entry on each
+  writable share. At destroy, after the helper stops and before cleanup, it reads
+  `user.containers.override_stat` on new regular files (post-order, `O_NOFOLLOW`, same device) and sets owner-only
+  modes: `0700` if the guest mode has any `x` bit, else `0600`; never group or other bits, no special bits. New
+  directories stay `0700`, the mode they already have. It preserves the attribute, and skips pre-existing inodes,
+  including renamed files. Atomic replacements (`file_write`, `file_edit`) have new inodes, so they get owner-only
+  modes too (`0700` or `0600`), not their original mode: a `0644` file comes back `0600`. A vanished entry,
+  or a directory the host user cannot enter, is skipped in both walks; any other error at destroy skips only that
+  entry. Only a share over the walk cap at spawn (or another walk error there) loses its baseline and is skipped whole.
+  If the host process receives SIGKILL before destroy, host modes stay private. `doctor` notes this as
+  `lk:virtiofs_modes`.
 - **Case-insensitive APFS:** host-dir workspaces on a default macOS volume behave case-insensitively in the guest **[spike]**.
   This is the same as Docker Desktop on Mac. `doctor` warns. Option: managed workspaces on a case-sensitive APFS sparse image (open question 4).
 - `BlockVolume` workspaces: attach with `krun_add_disk` (rw/ro) through the existing `MountSource::Block` path. This is cheap

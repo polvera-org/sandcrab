@@ -846,19 +846,23 @@ async fn full_lifecycle() {
         t0.elapsed()
     );
     let names: Vec<_> = marks.custom.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            "rootfs_ready",
-            "ws_attach_done",
-            "helper_started",
-            "control_connected",
-            "init_configured",
-            "tools_ready",
-            "vmm_exited",
-            "cleanup_done",
-        ]
-    );
+    // Destroy marks "modes_reconciled" only when a share-mode tracker was captured at start:
+    // `backend.rs` creates it on macOS with LinuxComplete virtio-fs semantics (this test
+    // keeps the default), and `vm.rs` marks the phase when that tracker is `Some`.
+    let mut expected = vec![
+        "rootfs_ready",
+        "ws_attach_done",
+        "helper_started",
+        "control_connected",
+        "init_configured",
+        "tools_ready",
+        "vmm_exited",
+    ];
+    if cfg!(target_os = "macos") {
+        expected.push("modes_reconciled");
+    }
+    expected.push("cleanup_done");
+    assert_eq!(names, expected);
     assert!(marks.backend_started.is_some() && marks.ready.is_some());
     assert!(marks.backend_started <= marks.ready);
     let methods: Vec<_> = e

@@ -2718,3 +2718,91 @@ async fn forwards_over_vsock_with_network_disabled() {
     assert!(leftovers(&env).is_empty());
     assert!(no_helper_left(), "helper exited");
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires real macOS libkrun VM"]
+async fn macos_share_modes_after_destroy() {
+    use sandcrab_protocol::{FileEditParams, FileEditResult};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let env = env();
+    for (name, mode) in [
+        ("private", 0o600),
+        ("ordinary", 0o644),
+        // Replaced atomically below by `file_write` / `file_edit` (new host inodes).
+        ("notes.txt", 0o644),
+        ("run.sh", 0o755),
+        ("creds", 0o600),
+    ] {
+        let p = env.project.join(name);
+        std::fs::write(&p, "existing").unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    const REPLACED: [&str; 3] = ["notes.txt", "run.sh", "creds"];
+    let ino = |name: &str| std::fs::metadata(env.project.join(name)).unwrap().ino();
+    let before = REPLACED.map(ino);
+    let sb = env
+        .manager
+        .spawn(SandboxConfig::from_template("base").mount(
+            "project",
+            "/workspace",
+            MountMode::ReadWrite,
+        ))
+        .await
+        .unwrap();
+    sb.call::<FileWriteResult>(FileWriteParams {
+        path: "notes.txt".into(),
+        content: "rewritten\n".into(),
+        append: false,
+    })
+    .await
+    .unwrap();
+    for name in ["run.sh", "creds"] {
+        let edit = sb
+            .call::<FileEditResult>(FileEditParams {
+                path: name.into(),
+                old_string: "existing".into(),
+                new_string: "edited".into(),
+                replace_all: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(edit.replacements, 1, "{name}");
+    }
+    let after = REPLACED.map(ino);
+    for ((name, old), new) in REPLACED.into_iter().zip(before).zip(after) {
+        assert_ne!(old, new, "{name}: file tools replace the inode atomically");
+    }
+    let result = bash(
+        &sb,
+        "set -e; umask 022; touch script plain secret suid; chmod +x script; chmod 600 secret; \
+         chmod 4755 suid; mkfifo fifo; mkdir folder; chmod 755 private; chmod 755 ordinary; \
+         echo complete",
+    )
+    .await;
+    assert_eq!(result.stdout.trim(), "complete");
+    sb.destroy().await.unwrap();
+    for (name, expected) in [
+        ("script", 0o700),
+        ("plain", 0o600),
+        ("secret", 0o600),
+        ("suid", 0o700),
+        ("fifo", 0o600),
+        ("folder", 0o700),
+        ("private", 0o600),
+        ("ordinary", 0o644),
+        ("notes.txt", 0o600),
+        ("run.sh", 0o700),
+        ("creds", 0o600),
+    ] {
+        assert_eq!(
+            std::fs::metadata(env.project.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            expected,
+            "{name}"
+        );
+    }
+}
