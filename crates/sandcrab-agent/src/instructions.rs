@@ -55,7 +55,7 @@ fn kib(n: u64) -> String {
 }
 
 /// Read at most `cap` bytes of `file`, cut back to a character boundary.
-fn read_capped(file: std::fs::File, cap: usize) -> std::io::Result<(String, bool)> {
+pub(crate) fn read_capped(file: std::fs::File, cap: usize) -> std::io::Result<(String, bool)> {
     let mut buf = Vec::with_capacity(cap.min(8192) + 1);
     file.take(cap as u64 + 1).read_to_end(&mut buf)?;
     let truncated = buf.len() > cap;
@@ -87,7 +87,7 @@ impl From<rustix::io::Errno> for NotOpened {
 /// the way: every directory with `O_DIRECTORY | O_NOFOLLOW`, the file with `O_NOFOLLOW`.
 /// `O_NONBLOCK`: a FIFO planted under the name does not block the open (it is refused
 /// afterwards, by what the descriptor is).
-fn open_below(root: &OwnedFd, rel: &Path) -> Result<OwnedFd, rustix::io::Errno> {
+pub(crate) fn open_below(root: &OwnedFd, rel: &Path) -> Result<OwnedFd, rustix::io::Errno> {
     let common = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut parts: Vec<&std::ffi::OsStr> = rel.iter().collect();
     let Some(last) = parts.pop() else {

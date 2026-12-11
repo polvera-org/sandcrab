@@ -39,6 +39,12 @@ pub const CEILINGS: [(usize, u64); 0] = [];
 /// Measured 2026-12-09 (#25 review), above [`TARGET`] like the host-sandbox counts.
 pub const SANDBOX_CEILINGS: [(usize, u64); 0] = [];
 
+/// Ceilings of the skill index in `o200k_base` tokens: one skill with a 100-character
+/// description, ten with 150, and the largest index the 8 KiB cap allows.
+const CEILING_ONE: u64 = 120;
+const CEILING_TYPICAL: u64 = 620;
+const CEILING_FULL: u64 = 1_900;
+
 /// How far under its ceiling a count may fall before the ceiling has to be lowered.
 pub const SLACK: u64 = 50;
 
@@ -146,6 +152,36 @@ mod tests {
             let _ = writeln!(s, "  {t:>6}  {name}");
         }
         s
+    }
+
+    /// The skill index (#38) is a block of the first user message, not part of the fixed
+    /// prefix, and it costs tokens only when there are skills. Its size is bounded: the
+    /// ceilings are what an index of one skill, of a typical set, and of the largest the cap
+    /// allows measured in `o200k_base` tokens on 2026-12-11.
+    #[test]
+    fn the_skill_index_is_bounded_and_costs_nothing_without_skills() {
+        use sandcrab_agent::skills::{MAX_DESCRIPTION_CHARS, Skill, Skills};
+        let of = |n: usize, chars: usize| Skills {
+            skills: (0..n)
+                .map(|i| Skill {
+                    name: format!("skill-{i}"),
+                    description: "Describe when to use this skill. ".repeat(20)[..chars].to_owned(),
+                    path: format!("/work/app/.agents/skills/skill-{i}/SKILL.md"),
+                })
+                .collect(),
+            skipped: Vec::new(),
+        };
+        assert_eq!(Skills::default().render(), None);
+        let cost = |s: &Skills| tokens::count(&s.render().unwrap());
+        let (one, typical, full) = (
+            cost(&of(1, 100)),
+            cost(&of(10, 150)),
+            cost(&of(500, MAX_DESCRIPTION_CHARS)),
+        );
+        eprintln!("skill index: 1 skill {one} tokens, 10 skills {typical}, capped {full}");
+        assert!(one <= CEILING_ONE, "one skill: {one} tokens");
+        assert!(typical <= CEILING_TYPICAL, "ten skills: {typical} tokens");
+        assert!(full <= CEILING_FULL, "capped index: {full} tokens");
     }
 
     #[tokio::test]

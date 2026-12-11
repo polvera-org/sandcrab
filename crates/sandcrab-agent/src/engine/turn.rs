@@ -42,7 +42,7 @@ use super::history::{
 use super::timing::{Clock, StepTimings, ToolTiming, TurnTimings};
 use super::{
     CompactMethod, CompactReason, Emitter, EngineConfig, EventKind, IDLE_RESTART_NOTE, InFlight,
-    Notice, SandboxStopReason, TurnOutcome,
+    Notice, RESUME_NOTE, SandboxStopReason, TurnOutcome,
 };
 use crate::cost::UsageTotals;
 use crate::llm::{ErrorClass, LlmClient, LlmError, LlmEvent, Request, Response, Usage};
@@ -105,8 +105,8 @@ pub(crate) struct Session {
     max_turns: u32,
     usage: UsageTotals,
     store: Option<Arc<Mutex<SessionWriter>>>,
-    preamble: Option<String>,
-    prompt_note: Option<String>,
+    preamble: Vec<String>,
+    prompt_notes: Vec<String>,
     out: Arc<Emitter>,
     turns: u64,
     cancel_wait: Duration,
@@ -231,8 +231,12 @@ impl Session {
             max_turns: cfg.max_turns.max(1),
             usage: cfg.usage,
             store: cfg.store.map(|writer| Arc::new(Mutex::new(writer))),
-            preamble: cfg.preamble.filter(|p| !p.is_empty()),
-            prompt_note: cfg.prompt_note.filter(|p| !p.is_empty()),
+            preamble: cfg.preamble.into_iter().filter(|p| !p.is_empty()).collect(),
+            prompt_notes: cfg
+                .prompt_notes
+                .into_iter()
+                .filter(|p| !p.is_empty())
+                .collect(),
             out,
             turns: cfg.turns,
             cancel_wait: cfg.cancel_wait,
@@ -275,8 +279,13 @@ impl Session {
             }),
         }
         // A note not yet sent (a resume's) already says as much.
-        self.prompt_note
-            .get_or_insert_with(|| IDLE_RESTART_NOTE.to_owned());
+        if !self
+            .prompt_notes
+            .iter()
+            .any(|n| n == IDLE_RESTART_NOTE || n == RESUME_NOTE)
+        {
+            self.prompt_notes.push(IDLE_RESTART_NOTE.to_owned());
+        }
     }
 
     /// Where answers to caller tool calls go ([`super::Op::ToolResult`]).
@@ -502,14 +511,18 @@ impl Session {
         // What comes with the prompt goes in front of it as content blocks of the same
         // message: the system prompt, and with it the cached prefix, never changes.
         let mut blocks = Vec::new();
-        if self.history.is_empty()
-            && let Some(p) = &self.preamble
-        {
-            blocks.push(json!({"type": "text", "text": p}));
+        if self.history.is_empty() {
+            blocks.extend(
+                self.preamble
+                    .iter()
+                    .map(|p| json!({"type": "text", "text": p})),
+            );
         }
-        if let Some(note) = self.prompt_note.take() {
-            blocks.push(json!({"type": "text", "text": note}));
-        }
+        blocks.extend(
+            std::mem::take(&mut self.prompt_notes)
+                .into_iter()
+                .map(|note| json!({"type": "text", "text": note})),
+        );
         let content = if blocks.is_empty() {
             json!(prompt)
         } else {

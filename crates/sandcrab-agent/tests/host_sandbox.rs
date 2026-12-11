@@ -1010,3 +1010,69 @@ fn only_the_host_sandbox_flag_can_enable_isolation() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("isolation is set only by"));
     }
 }
+
+// ---------------------------------------------------------------- skills (#38)
+
+/// A skill root staged read-only gives the index in the first user message; the model reads
+/// the body with `file_read` through the tools of this process; `$HOME` and the state root
+/// are not looked at.
+#[test]
+fn a_staged_skill_is_listed_and_its_body_is_read_with_file_read() {
+    let dirs = Dirs::new();
+    let skill = dirs.file("extra/.agents/skills/deploy");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: deploy\ndescription: Ship the app.\n---\n# Deploy\nRun `make ship`.\n",
+    )
+    .unwrap();
+    // Skills where an ambient scan would find them.
+    let home = dirs.file("home");
+    for root in [
+        home.join(".agents/skills/ambient"),
+        dirs.file("state/agent/skills/ambient2"),
+    ] {
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("SKILL.md"), "---\ndescription: Ambient.\n---\n").unwrap();
+    }
+    let path = format!("{}/SKILL.md", skill.display());
+    let model = Model::start(vec![
+        (
+            vec![tool_use("r1", "file_read", json!({"path": path}))],
+            "tool_use",
+        ),
+        (vec![text("Read it.")], "end_turn"),
+    ]);
+    let home_s = home.display().to_string();
+    let mut a = Agent::host(
+        &dirs,
+        &model,
+        &[("HOME", home_s.as_str())],
+        &["--mode", "auto"],
+    );
+    a.initialize();
+    let extra = dirs.path("extra");
+    let sid = a.new_session(json!({
+        "cwd": dirs.path("work"),
+        "additionalDirectories": [extra],
+        "mcpServers": [],
+        "_meta": {"sandcrab": {"readOnlyDirectories": [extra]}},
+    }));
+    let r = a.prompt(&sid, "deploy it");
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    let first = model.bodies()[0].clone();
+    let user = first["messages"][0]["content"].to_string();
+    assert!(
+        user.contains("<available_skills>")
+            && user.contains(&format!("- deploy ({path}): Ship the app.")),
+        "{user}"
+    );
+    assert!(!user.contains("make ship"), "the body is not in the index");
+    assert!(!first["system"].to_string().contains("available_skills"));
+    assert!(!user.contains("Ambient"), "{user}");
+    // The body arrives with the call.
+    let body = model.tool_result("r1");
+    assert!(body.contains("make ship"), "{body}");
+    let (code, stderr) = a.finish();
+    assert_eq!(code, 0, "{stderr}");
+}

@@ -198,6 +198,12 @@ pub enum SandboxStopReason {
     Idle,
 }
 
+/// What the model is told with the first prompt after a resume.
+pub const RESUME_NOTE: &str = "[This session was resumed in a new sandbox. Processes started \
+    earlier are gone, and so is everything outside the mounts ($HOME, /tmp, packages installed \
+    system-wide). The mounted directories are as they were left, unless they were changed from \
+    outside in the meantime: look before you rely on what you remember.]";
+
 /// What the model is told with the first prompt after its sandbox was stopped while idle
 /// ([`EngineConfig::sandbox_idle_timeout`]).
 pub const IDLE_RESTART_NOTE: &str = "[The sandbox was stopped while this session was idle. \
@@ -462,12 +468,14 @@ pub struct EngineConfig {
     /// The session's journal. `history` must be what it holds: only later changes are
     /// written. `None`: the session is not saved.
     pub store: Option<SessionWriter>,
-    /// Text put in front of the first user message of a conversation (at the start and
-    /// after a reset), as its own content block: project instruction files. It is part of
-    /// the history from then on, so the system prompt and the cached prefix do not move.
-    pub preamble: Option<String>,
-    /// Text put in front of the next user message, once (a resume says the sandbox is new).
-    pub prompt_note: Option<String>,
+    /// Texts put in front of the first user message of a conversation (at the start and
+    /// after a reset), each as its own content block: project instruction files, the skill
+    /// index. They are part of the history from then on, so the system prompt and the cached
+    /// prefix do not move. Empty texts are skipped.
+    pub preamble: Vec<String>,
+    /// Texts put in front of the next user message, once, each as its own content block (a
+    /// resume says the sandbox is new, and what changed in the skills).
+    pub prompt_notes: Vec<String>,
     /// When the process started, for the `startup` mark of [`EventKind::Ready`].
     pub process_start: Option<Instant>,
     /// After [`Op::Cancel`]: how long running tool calls get to stop and return.
@@ -522,8 +530,8 @@ impl EngineConfig {
             usage: UsageTotals::default(),
             turns: 0,
             store: None,
-            preamble: None,
-            prompt_note: None,
+            preamble: Vec::new(),
+            prompt_notes: Vec::new(),
             process_start: None,
             cancel_wait: DEFAULT_CANCEL_WAIT,
             context: ContextConfig::default(),
