@@ -764,14 +764,12 @@ mod tests {
         )
         .unwrap();
         std::fs::create_dir(root.join("fifo")).unwrap();
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            root.join("fifo").join(FILE_NAME),
-            rustix::fs::FileType::Fifo,
-            Mode::RUSR | Mode::WUSR,
-            0,
-        )
-        .unwrap();
+        // `mkfifo(1)`: rustix has no `mkfifoat` on Apple targets.
+        let made = std::process::Command::new("mkfifo")
+            .arg(root.join("fifo").join(FILE_NAME))
+            .status()
+            .unwrap();
+        assert!(made.success());
         skill(&root, "ok", "---\ndescription: fine\n---\n");
         let s = load(&[flat(&root, "/s")]);
         assert_eq!(names(&s), ["ok"]);
