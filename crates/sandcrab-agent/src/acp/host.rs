@@ -431,11 +431,13 @@ fn model_key_vars(provider: Option<&ResolvedProvider>) -> Vec<std::ffi::OsString
         provider::OPENAI_KEY_ENV,
         provider::OPENROUTER_KEY_ENV,
         provider::OPENCODE_KEY_ENV,
+        provider::SUBQ_KEY_ENV,
     ]
     .into_iter()
     .filter(|&name| {
         let Some(p) = provider else { return true };
-        name == p.provider.default_key_env()
+        name == provider::SUBQ_KEY_ENV
+            || name == p.provider.default_key_env()
             || name == p.key_env
             || !proxy_vars.split(',').any(|var| var.trim() == name)
     })
@@ -482,11 +484,12 @@ fn auth_message(e: &ResolveError) -> String {
             provider.name()
         ),
         ResolveError::NoKey => format!(
-            "no API key in the agent's environment: set {}, {} or {}, or name a provider \
+            "no API key in the agent's environment: set {}, {}, {} or {}, or name a provider \
              with {}",
             provider::ANTHROPIC_KEY_ENV,
             provider::OPENCODE_KEY_ENV,
             provider::OPENROUTER_KEY_ENV,
+            provider::SUBQ_KEY_ENV,
             provider::PROVIDER_ENV
         ),
         ResolveError::Invalid(m) => m.clone(),
@@ -660,6 +663,7 @@ fn unresolved_provider_removes_all_standard_keys() {
         "OPENAI_API_KEY",
         "OPENROUTER_API_KEY",
         "OPENCODE_API_KEY",
+        "SUBQ_API_KEY",
     ] {
         assert!(removed.contains(&std::ffi::OsString::from(name)));
     }

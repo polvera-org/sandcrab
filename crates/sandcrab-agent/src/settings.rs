@@ -349,6 +349,24 @@ mod tests {
     }
 
     #[test]
+    fn subq_settings_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path());
+        store
+            .update(|s| {
+                s.provider = Some("subq".into());
+                s.models.insert("subq".into(), "subq-savant-1.4".into());
+            })
+            .unwrap();
+        let subq = crate::llm::provider::parse_provider("subq").unwrap();
+        store.set_key(subq, &Secret::new("subq-test-key")).unwrap();
+        let saved = SettingsStore::new(dir.path()).saved().unwrap();
+        assert_eq!(saved.provider, Some(subq));
+        assert_eq!(saved.model(subq), Some("subq-savant-1.4"));
+        assert_eq!(saved.key(subq).unwrap().expose(), "subq-test-key");
+    }
+
+    #[test]
     fn defaults_round_trip_and_unknown_names_are_errors() {
         let dir = tempfile::tempdir().unwrap();
         let store = SettingsStore::new(dir.path());

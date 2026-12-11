@@ -74,8 +74,7 @@ const ANTHROPIC_PAGES_MAX: usize = 20;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// [`Catalog`] over HTTP: the Anthropic API's `GET /v1/models`, the OpenAI-style
-/// `GET <base>/models`, and OpenRouter's `GET <base>/key` for the check (its model list
-/// does not prove a key).
+/// `GET <base>/models`, and dedicated key checks for providers with public model lists.
 #[derive(Debug, Clone)]
 pub struct HttpCatalog {
     http: reqwest::Client,
@@ -151,11 +150,15 @@ impl Catalog for HttpCatalog {
         base_url: &str,
         key: &Secret,
     ) -> Result<(), CatalogError> {
-        if provider == ProviderArg::Openrouter {
-            let url = format!("{}/key", base_url.trim_end_matches('/'));
-            return self.get(provider, &url, Some(key)).await.map(|_| ());
-        }
-        self.models(provider, base_url, Some(key)).await.map(|_| ())
+        let path = match provider {
+            ProviderArg::Openrouter => "/key",
+            // SubQ's model list returns 200 even with an invalid key. The files
+            // list requires authentication and costs no generation tokens.
+            ProviderArg::Subq => "/files?limit=1",
+            _ => return self.models(provider, base_url, Some(key)).await.map(|_| ()),
+        };
+        let url = format!("{}{path}", base_url.trim_end_matches('/'));
+        self.get(provider, &url, Some(key)).await.map(|_| ())
     }
 
     async fn models(
@@ -724,6 +727,96 @@ mod tests {
         let saved = store.saved().unwrap();
         assert_eq!(saved.provider, Some(ProviderArg::Openrouter));
         assert!(saved.key(ProviderArg::Openai).is_some());
+    }
+
+    #[tokio::test]
+    async fn subq_login_checks_bearer_key_and_lists_models() {
+        let (url, seen) = provider(|path, head| match path {
+            "/v1/models" => (
+                200,
+                r#"{"object":"list","data":[{"id":"subq-savant-1.4"}]}"#.into(),
+            ),
+            "/v1/files?limit=1" if head.contains(&format!("authorization: bearer {GOOD}")) => (
+                200,
+                r#"{"object":"list","data":[],"has_more":false}"#.into(),
+            ),
+            "/v1/files?limit=1" => (401, r#"{"error":{"code":"invalid_api_key"}}"#.into()),
+            _ => (404, "{}".into()),
+        })
+        .await;
+        let (_d, store) = store();
+        let cat = HttpCatalog::new().unwrap();
+        let base = format!("{url}/v1");
+        let base_url = |_: ProviderArg| base.clone();
+
+        let mut rejected = Script::new(&[Some("subq"), Some("sk-bad-key")]);
+        assert!(
+            login(&mut rejected, &store, &cat, &base_url, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(rejected.text().contains("refused the key"));
+        assert!(!store.credentials_path().exists());
+
+        let mut prompt = Script::new(&[Some("subq"), Some(GOOD)]);
+        let logged = login(&mut prompt, &store, &cat, &base_url, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(logged.provider.name(), "subq");
+        assert!(
+            prompt
+                .text()
+                .lines()
+                .any(|line| line.trim().ends_with("subq"))
+        );
+        assert_eq!(prompt.asked_secret, 1);
+        let saved = store.saved().unwrap();
+        assert_eq!(saved.provider, Some(logged.provider));
+        let key = saved.key(logged.provider).unwrap();
+        assert_eq!(key.expose(), GOOD);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.credentials_path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let mut prompt = Script::new(&[Some("1")]);
+        assert_eq!(
+            pick_model(
+                &mut prompt,
+                &cat,
+                logged.provider,
+                &base,
+                Some(key),
+                "",
+                None
+            )
+            .await
+            .as_deref(),
+            Some("subq-savant-1.4")
+        );
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].line, "GET /v1/files?limit=1 HTTP/1.1");
+        assert_eq!(requests[1].line, "GET /v1/files?limit=1 HTTP/1.1");
+        assert_eq!(requests[2].line, "GET /v1/models HTTP/1.1");
+        assert!(
+            requests[2]
+                .head
+                .to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {GOOD}"))
+        );
+        assert_eq!(
+            logout(&mut prompt, &store, Some("subq")).unwrap(),
+            Some(logged.provider)
+        );
+        assert!(store.saved().unwrap().key(logged.provider).is_none());
     }
 
     fn url_last(seen: &std::sync::Mutex<Vec<Seen>>) -> String {

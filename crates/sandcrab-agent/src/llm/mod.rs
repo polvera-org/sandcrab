@@ -436,7 +436,7 @@ pub fn synthetic_call_id(block: usize) -> String {
 /// Which provider a client talks to, for the session record. Never a credential.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderId {
-    /// `anthropic`, `openai-compatible`, `opencode`, `openrouter`, `openai`, `codex`; empty
+    /// `anthropic`, `openai-compatible`, `opencode`, `openrouter`, `subq`, `openai`, `codex`; empty
     /// for a test double.
     pub name: String,
     pub base_url: String,

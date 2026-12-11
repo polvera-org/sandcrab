@@ -35,6 +35,7 @@ pub const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 pub const OPENCODE_KEY_ENV: &str = "OPENCODE_API_KEY";
 pub const OPENROUTER_KEY_ENV: &str = "OPENROUTER_API_KEY";
 pub const OPENAI_KEY_ENV: &str = "OPENAI_API_KEY";
+pub const SUBQ_KEY_ENV: &str = "SUBQ_API_KEY";
 
 /// OpenCode Console, pay-as-you-go, OpenAI Chat Completions (`<base>/chat/completions`).
 pub const OPENCODE_BASE_URL: &str = "https://opencode.ai/inference/openai/v1";
@@ -43,6 +44,9 @@ pub const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 
 /// OpenRouter, OpenAI Chat Completions.
 pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+
+/// SubQ, OpenAI Chat Completions.
+pub const SUBQ_BASE_URL: &str = "https://api.subq.ai/v1";
 
 /// The OpenAI API, Responses (`<base>/responses`).
 pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -186,6 +190,8 @@ pub enum ProviderArg {
     Opencode,
     /// OpenRouter: OpenAI-compatible, with its base URL and key variable; needs a model.
     Openrouter,
+    /// SubQ: OpenAI-compatible, with its base URL and key variable; needs a model.
+    Subq,
     /// The OpenAI API over Responses, with a static API key; needs a model.
     Openai,
     /// The ChatGPT-backed Responses endpoint with the sign-in the Codex CLI stored. Only
@@ -194,13 +200,14 @@ pub enum ProviderArg {
 }
 
 /// The hosted providers a lone key can select, with the variable that selects each.
-const HOSTED: [(ProviderArg, &str); 3] = [
+const HOSTED: [(ProviderArg, &str); 4] = [
     (ProviderArg::Anthropic, ANTHROPIC_KEY_ENV),
     (ProviderArg::Opencode, OPENCODE_KEY_ENV),
     (ProviderArg::Openrouter, OPENROUTER_KEY_ENV),
+    (ProviderArg::Subq, SUBQ_KEY_ENV),
 ];
 
-const PROVIDER_NAMES: &str = "anthropic|openai-compatible|opencode|openrouter|openai|codex";
+const PROVIDER_NAMES: &str = "anthropic|openai-compatible|opencode|openrouter|subq|openai|codex";
 
 impl ProviderArg {
     #[must_use]
@@ -210,6 +217,7 @@ impl ProviderArg {
             Self::OpenAiCompatible => "openai-compatible",
             Self::Opencode => "opencode",
             Self::Openrouter => "openrouter",
+            Self::Subq => "subq",
             Self::Openai => "openai",
             Self::Codex => "codex",
         }
@@ -221,7 +229,9 @@ impl ProviderArg {
     pub fn wire(self) -> WireApi {
         match self {
             Self::Anthropic => WireApi::AnthropicMessages,
-            Self::OpenAiCompatible | Self::Opencode | Self::Openrouter => WireApi::OpenAiChat,
+            Self::OpenAiCompatible | Self::Opencode | Self::Openrouter | Self::Subq => {
+                WireApi::OpenAiChat
+            }
             Self::Openai | Self::Codex => WireApi::OpenAiResponses,
         }
     }
@@ -235,6 +245,7 @@ impl ProviderArg {
             Self::OpenAiCompatible | Self::Openai | Self::Codex => OPENAI_KEY_ENV,
             Self::Opencode => OPENCODE_KEY_ENV,
             Self::Openrouter => OPENROUTER_KEY_ENV,
+            Self::Subq => SUBQ_KEY_ENV,
         }
     }
 
@@ -245,6 +256,7 @@ impl ProviderArg {
             Self::OpenAiCompatible => None,
             Self::Opencode => Some(OPENCODE_BASE_URL),
             Self::Openrouter => Some(OPENROUTER_BASE_URL),
+            Self::Subq => Some(SUBQ_BASE_URL),
             Self::Openai => Some(OPENAI_BASE_URL),
             Self::Codex => Some(CODEX_BASE_URL),
         }
@@ -257,6 +269,7 @@ impl ProviderArg {
             Self::OpenAiCompatible
             | Self::Opencode
             | Self::Openrouter
+            | Self::Subq
             | Self::Openai
             | Self::Codex => None,
         }
@@ -278,6 +291,7 @@ pub fn parse_provider(s: &str) -> Result<ProviderArg, String> {
         "codex" => Ok(ProviderArg::Codex),
         "opencode" => Ok(ProviderArg::Opencode),
         "openrouter" => Ok(ProviderArg::Openrouter),
+        "subq" => Ok(ProviderArg::Subq),
         other => Err(format!("unknown provider `{other}` ({PROVIDER_NAMES})")),
     }
 }
@@ -301,11 +315,12 @@ pub struct ProviderRequest<'a> {
 /// The providers `/login` saves a key for: hosted ones, each with its own address.
 /// (`openai-compatible` has no address of its own; `codex` reads another program's
 /// sign-in.)
-pub const LOGIN_PROVIDERS: [ProviderArg; 4] = [
+pub const LOGIN_PROVIDERS: [ProviderArg; 5] = [
     ProviderArg::Anthropic,
     ProviderArg::Openai,
     ProviderArg::Opencode,
     ProviderArg::Openrouter,
+    ProviderArg::Subq,
 ];
 
 /// Saved settings, as [`resolve`] uses them. Read from files by `crate::settings`.
@@ -410,8 +425,8 @@ impl std::fmt::Display for ResolveError {
         match self {
             Self::NoKey => write!(
                 f,
-                "no API key: set {ANTHROPIC_KEY_ENV}, {OPENCODE_KEY_ENV} or \
-                 {OPENROUTER_KEY_ENV} (environment or .env), or name a provider with \
+                "no API key: set {ANTHROPIC_KEY_ENV}, {OPENCODE_KEY_ENV}, \
+                 {OPENROUTER_KEY_ENV} or {SUBQ_KEY_ENV} (environment or .env), or name a provider with \
                  --provider"
             ),
             Self::MissingKey { provider, key_env } => write!(
@@ -438,7 +453,7 @@ impl From<String> for ResolveError {
 ///
 /// Precedence, each on its own: a flag, then its `SANDCRAB_AGENT_*` variable, then the saved
 /// settings (`req.saved`), then the provider's default. Without a named provider: the one
-/// of `ANTHROPIC_API_KEY` / `OPENCODE_API_KEY` / `OPENROUTER_API_KEY` that is set; more
+/// of `ANTHROPIC_API_KEY` / `OPENCODE_API_KEY` / `OPENROUTER_API_KEY` / `SUBQ_API_KEY` that is set; more
 /// than one set is an error, never a silent pick; none set: the saved default provider, or
 /// the provider of the only saved key. `openai` and `codex` are never inferred from a
 /// variable: `OPENAI_API_KEY` is set on many machines for other tools. A saved key is used
@@ -1219,6 +1234,49 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn subq_resolves_from_flag_current_or_legacy_env_and_lone_key() {
+        let subq = parse_provider("subq").unwrap();
+        let vars = [("SUBQ_API_KEY", KEY)];
+        for (flag, variable) in [
+            (Some(subq), None),
+            (None, Some(PROVIDER_ENV)),
+            (None, Some("CRABAGENT_PROVIDER")),
+            (None, None),
+        ] {
+            let mut vars = vars.to_vec();
+            if let Some(variable) = variable {
+                vars.push((variable, "subq"));
+                vars.push((ANTHROPIC_KEY_ENV, "another-key"));
+            }
+            let r = ProviderRequest {
+                provider: flag,
+                model: Some("subq-savant-1.4"),
+                ..ProviderRequest::default()
+            };
+            let lookup = env(&vars);
+            let p = resolve(&r, &|name| crate::names::read(name, &lookup)).unwrap();
+            assert_eq!(p.provider, subq);
+            assert_eq!(p.inferred, flag.is_none() && variable.is_none());
+            assert_eq!(p.wire, WireApi::OpenAiChat);
+            assert_eq!(p.key_env, "SUBQ_API_KEY");
+            assert_eq!(p.base_url, "https://api.subq.ai/v1");
+            assert_eq!(p.model, "subq-savant-1.4");
+            let cfg = openai_chat_config(&p, &ClientOptions::default());
+            assert_eq!(cfg.token.unwrap().token().await.unwrap().expose(), KEY);
+        }
+
+        let missing = resolve(&req(Some(subq)), &env(&[])).unwrap_err();
+        assert!(
+            matches!(missing, ResolveError::MissingKey { key_env, .. } if key_env == "SUBQ_API_KEY")
+        );
+        let no_model = resolve(&req(None), &env(&vars)).unwrap_err().to_string();
+        assert!(no_model.contains("provider subq has no default model"));
+        let both = [("SUBQ_API_KEY", KEY), (ANTHROPIC_KEY_ENV, "another-key")];
+        let ambiguous = resolve(&req(None), &env(&both)).unwrap_err().to_string();
+        assert!(ambiguous.contains("SUBQ_API_KEY") && ambiguous.contains("--provider"));
+    }
+
     #[test]
     fn provider_names_parse() {
         for p in [
@@ -1226,6 +1284,7 @@ mod tests {
             ProviderArg::OpenAiCompatible,
             ProviderArg::Opencode,
             ProviderArg::Openrouter,
+            ProviderArg::Subq,
             ProviderArg::Openai,
             ProviderArg::Codex,
         ] {

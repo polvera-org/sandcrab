@@ -588,7 +588,7 @@ pub struct AcpArgs {
         Pick up the last session of this directory (or of these mounts):\n  \
         sandcrab-agent --backend libkrun --continue\n\n\
         Model provider: --provider, else SANDCRAB_AGENT_PROVIDER, else the one of ANTHROPIC_API_KEY / \
-        OPENCODE_API_KEY / OPENROUTER_API_KEY that is set (more than one: an error, name the \
+        OPENCODE_API_KEY / OPENROUTER_API_KEY / SUBQ_API_KEY that is set (more than one: an error, name the \
         provider), else the saved default (/login, `sandcrab-agent config`). Base URL, key variable \
         and model each: the flag, else its SANDCRAB_AGENT_* variable, else (key, model) what /login \
         and /model saved, else the provider's default. Variables are read from the environment, then \
@@ -682,10 +682,10 @@ pub struct Cli {
     pub crabd: Option<PathBuf>,
 
     /// Model provider: anthropic | openai-compatible (any Chat Completions or Responses
-    /// server; needs --base-url and --model) | opencode | openrouter (presets of
+    /// server; needs --base-url and --model) | opencode | openrouter | subq (presets of
     /// openai-compatible) | openai (the OpenAI Responses API with OPENAI_API_KEY) | codex
     /// (see --allow-codex-token-reuse). Also SANDCRAB_AGENT_PROVIDER. Default: the one of
-    /// anthropic, opencode, openrouter whose key is set.
+    /// anthropic, opencode, openrouter, subq whose key is set.
     #[arg(long, value_parser = parse_provider)]
     pub provider: Option<ProviderArg>,
 
@@ -711,7 +711,7 @@ pub struct Cli {
     pub base_url: Option<String>,
 
     /// Name of the variable that holds the API key. Also SANDCRAB_AGENT_API_KEY_ENV. Default:
-    /// ANTHROPIC_API_KEY, OPENCODE_API_KEY, OPENROUTER_API_KEY or OPENAI_API_KEY, by provider
+    /// ANTHROPIC_API_KEY, OPENCODE_API_KEY, OPENROUTER_API_KEY, SUBQ_API_KEY or OPENAI_API_KEY, by provider
     /// (codex reads no key).
     #[arg(long, value_name = "VAR")]
     pub api_key_env: Option<String>,

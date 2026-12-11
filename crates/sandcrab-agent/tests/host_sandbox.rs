@@ -910,6 +910,7 @@ fn keys_are_kept_from_tools(provider_var: &str, key_env_var: &str, declare_proxy
         ("OPENROUTER_API_KEY", "sk-or-secret-9a2b"),
         ("OPENCODE_API_KEY", "gw-secret-5d1c"),
         ("ARBITRARY_COPY", "gw-secret-5d1c"),
+        ("SUBQ_API_KEY", "sk-subq-secret-17dc"),
     ];
     let mut env: Vec<(&str, &str)> = vec![
         ("ANTHROPIC_BASE_URL", model.url.as_str()),
@@ -920,7 +921,7 @@ fn keys_are_kept_from_tools(provider_var: &str, key_env_var: &str, declare_proxy
     if declare_proxy {
         env.push((
             "SANDCRAB_HOST_PROXY_KEY_VARS",
-            "OPENAI_API_KEY, ANTHROPIC_API_KEY, SANDCRAB_AGENT_GATEWAY_TOKEN, OPENCODE_API_KEY, ARBITRARY_COPY",
+            "OPENAI_API_KEY, ANTHROPIC_API_KEY, SANDCRAB_AGENT_GATEWAY_TOKEN, OPENCODE_API_KEY, ARBITRARY_COPY, SUBQ_API_KEY",
         ));
     }
     env.extend_from_slice(&secrets);

@@ -128,11 +128,11 @@ An OS keychain is a later step.
 
 REPL commands:
 
-- `/login [provider]` lists `anthropic`, `openai`, `opencode` and `openrouter` (marking those
+- `/login [provider]` lists `anthropic`, `openai`, `opencode`, `openrouter` and `subq` (marking those
   with a saved key), takes a pasted key without echoing it, and checks it with one request
   that spends no tokens: the model list (`GET /v1/models` on Anthropic, `GET <base>/models`
-  on OpenAI and OpenCode) or, on OpenRouter, `GET <base>/key` (its model list is public and
-  proves nothing). Only a key the provider accepted is saved; a refused key, or one that
+  on OpenAI and OpenCode), OpenRouter's `GET <base>/key`, or SubQ's
+  `GET <base>/files?limit=1`. OpenRouter and SubQ serve public model lists. Only a key the provider accepted is saved; a refused key, or one that
   could not be checked (network, server error), is not. The provider becomes the saved
   default. For the provider of the running session, the session uses the new key from the
   next request on; another provider is used from the next start, since a conversation cannot
@@ -171,6 +171,7 @@ on all of them.
 | `openai-compatible` | OpenAI Chat Completions, or Responses with `--wire-api responses` | none: `--base-url` is required | `OPENAI_API_KEY`, optional (a local server may need none) | none: `--model` is required |
 | `opencode` | OpenAI Chat Completions (preset; built from OpenCode Console's docs, not verified) | `https://opencode.ai/inference/openai/v1` | `OPENCODE_API_KEY` | none: `--model` is required |
 | `openrouter` | OpenAI Chat Completions (preset) | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | none: `--model` is required |
+| `subq` | OpenAI Chat Completions (preset) | `https://api.subq.ai/v1` | `SUBQ_API_KEY` | none: `--model` is required |
 | `openai` | OpenAI Responses | `https://api.openai.com/v1` | `OPENAI_API_KEY` | none: `--model` is required |
 | `codex` | OpenAI Responses | `https://chatgpt.com/backend-api/codex` | none: the ChatGPT sign-in stored by `codex login`. Refused without `--allow-codex-token-reuse`, see [below](#the-codex-provider-not-allowed-by-openais-terms) | none: `--model` is required |
 
@@ -193,6 +194,10 @@ sandcrab-agent --provider openai-compatible --wire-api responses --base-url http
   --model <id> -w demo --backend docker
 ```
 
+For SubQ, run `sandcrab-agent --provider subq --model subq-savant-1.4` with
+`SUBQ_API_KEY` set, or save a key with `/login subq`. The SubQ catalog can show
+both Savant and Snap models. Choose a Savant model for Chat Completions.
+
 For OpenAI-compatible providers the base URL ends with the version segment (`.../v1`);
 sandcrab-agent appends `/chat/completions`, or `/responses` on the Responses API. `openai` used
 to be accepted as another spelling of `openai-compatible`; it is now the OpenAI API itself.
@@ -203,7 +208,7 @@ Each setting is settled on its own, in this order:
 
 | Setting | 1. Flag | 2. Variable | 3. Saved (command line only) | 4. Otherwise |
 | --- | --- | --- | --- | --- |
-| Provider | `--provider` | `SANDCRAB_AGENT_PROVIDER`, else the one of `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` that is set. More than one set: an error that asks for `--provider`. `openai` and `codex` are never chosen this way: `OPENAI_API_KEY` is set on many machines for other tools | The saved default provider, else the provider of the only saved key (more than one saved and no default: an error that asks for `--provider`) | An error |
+| Provider | `--provider` | `SANDCRAB_AGENT_PROVIDER`, else the one of `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY`, `SUBQ_API_KEY` that is set. More than one set: an error that asks for `--provider`. `openai` and `codex` are never chosen this way: `OPENAI_API_KEY` is set on many machines for other tools | The saved default provider, else the provider of the only saved key (more than one saved and no default: an error that asks for `--provider`) | An error |
 | Wire API | `--wire-api chat\|responses` | `SANDCRAB_AGENT_WIRE_API` | | The provider's. Only `openai-compatible` has a choice; naming another API for any other provider is an error |
 | Base URL | `--base-url` | `SANDCRAB_AGENT_BASE_URL` (then `ANTHROPIC_BASE_URL`, for `anthropic` only) | | The provider's |
 | Key | `--api-key-env <VAR>` names the variable | `SANDCRAB_AGENT_API_KEY_ENV` names it; else the provider's own variable | The key `/login` saved for the provider; never when a key variable is named | An error (`openai-compatible`: no key) |
@@ -507,7 +512,7 @@ sandcrab-agent -w landing --port 5173 --network unrestricted --backend docker \
 | `--state-dir <dir>` | `$SANDCRAB_HOME`, else `~/.sandcrab` | State root |
 | `--templates-dir <dir>` | `./templates`, then `<state root>/templates` | Repeatable, first wins |
 | `--crabd <path>` | `$SANDCRAB_CRABD`, else the `crabd` next to the `sandcrab-agent` binary (links resolved, so an installed release finds its own), else `<target dir>/<arch>-unknown-linux-musl/release/crabd` (target dir: `$CARGO_TARGET_DIR`, else `target/`) | Static `crabd` |
-| `--provider anthropic\|openai-compatible\|opencode\|openrouter\|openai\|codex` | the one of the first, third and fourth whose key is set, else the saved default | See [Model providers](#model-providers). Also `SANDCRAB_AGENT_PROVIDER` |
+| `--provider anthropic\|openai-compatible\|opencode\|openrouter\|subq\|openai\|codex` | the one of `anthropic`, `opencode`, `openrouter` and `subq` whose key is set, else the saved default | See [Model providers](#model-providers). Also `SANDCRAB_AGENT_PROVIDER` |
 | `--wire-api chat\|responses` | `chat` | `openai-compatible` only: the API the server is spoken to in. Also `SANDCRAB_AGENT_WIRE_API` |
 | `--allow-codex-token-reuse` | off | Allows `--provider codex`, which [OpenAI's terms do not allow](#the-codex-provider-not-allowed-by-openais-terms). No variable |
 | `--base-url <url>` | the provider's | Needs a provider. Also `SANDCRAB_AGENT_BASE_URL` |
@@ -1136,9 +1141,9 @@ secret on the command line needs only `sandcrab-agent acp`:
 
 | Variable | Meaning |
 | :--- | :--- |
-| `SANDCRAB_AGENT_PROVIDER` | `anthropic`, `openai-compatible`, `opencode`, `openrouter` or `openai` (the OpenAI API over Responses). Not `codex`: see below. Unset: the one of `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` that is set |
+| `SANDCRAB_AGENT_PROVIDER` | `anthropic`, `openai-compatible`, `opencode`, `openrouter`, `subq` or `openai` (the OpenAI API over Responses). Not `codex`: see below. Unset: the one of `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY`, `SUBQ_API_KEY` that is set |
 | `SANDCRAB_AGENT_BASE_URL` | The provider's API base URL. Required for `openai-compatible` (it ends with the version segment, `.../v1`); the presets have their own. Needs a named provider. For `anthropic`, `ANTHROPIC_BASE_URL` is read too |
-| `SANDCRAB_AGENT_API_KEY_ENV` | The **name** of the variable that holds the API key. Default by provider: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` (`openai-compatible` and `openai`), `OPENCODE_API_KEY`, `OPENROUTER_API_KEY` |
+| `SANDCRAB_AGENT_API_KEY_ENV` | The **name** of the variable that holds the API key. Default by provider: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` (`openai-compatible` and `openai`), `OPENCODE_API_KEY`, `OPENROUTER_API_KEY`, `SUBQ_API_KEY` |
 | `SANDCRAB_AGENT_WIRE_API` | `openai-compatible` only: `chat` (default) or `responses` |
 | the key variable | The API key itself. Needed to open a session, except for `openai-compatible` when no key variable is named (a local server) |
 | `SANDCRAB_AGENT_MODEL` | The model a new session starts with. Required for every provider but `anthropic` (`claude-sonnet-5-5`) |
@@ -1210,13 +1215,14 @@ deliberate exception to "every tool goes through `crabd`" ([AGENTS.md](../AGENTS
 process, see what it sees and reach what it reaches on the network; nothing here confines
 them. The model key sits in the same process as the tools: it is left out of the
 environment of `bash` and `process_start` programs. By default, the agent removes the
-resolved key variable and the four standard variables `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
-`OPENROUTER_API_KEY`, and `OPENCODE_API_KEY`, and any other variable whose value equals the
-resolved model key, whatever its name.
+resolved key variable and the standard variables `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+`OPENROUTER_API_KEY`, `OPENCODE_API_KEY`, and `SUBQ_API_KEY`, and any other variable whose
+value equals the resolved model key.
 
 An embedding host can set `SANDCRAB_HOST_PROXY_KEY_VARS` to a comma-separated list of
 standard variables whose inherited values the host has verified are scoped proxy tokens.
-Only variables for other providers are eligible. The resolved key variable, the active
+The four eligible variables are listed in the table above. `SUBQ_API_KEY` is always stripped.
+The resolved key variable, the active
 provider's standard key variable, and any variable carrying the same value as the resolved
 model key are still stripped. Listing another provider's real secret hands it to the
 model's commands. The list is read at process startup.
