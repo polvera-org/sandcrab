@@ -54,18 +54,18 @@ sandcrab-agent --provider openai-compatible --base-url http://127.0.0.1:11434/v1
 
 | Variable | |
 | --- | --- |
-| `SANDCRAB_AGENT_PROVIDER` | `anthropic`, `openai-compatible`, `opencode` (built from docs, not verified), `openrouter`, `openai`, `codex` (flag: `--provider`) |
+| `SANDCRAB_AGENT_PROVIDER` | `anthropic`, `openai-compatible`, `opencode` (built from docs, not verified), `openrouter`, `subq`, `openai`, `codex` (flag: `--provider`) |
 | `SANDCRAB_AGENT_WIRE_API` | `chat` or `responses`, for `openai-compatible` (flag: `--wire-api`) |
 | `SANDCRAB_AGENT_REASONING_SUMMARY` | `0`: do not ask for reasoning summaries on the Responses API |
 | `SANDCRAB_AGENT_BASE_URL` | API base URL (flag: `--base-url`); needs a provider |
 | `SANDCRAB_AGENT_API_KEY_ENV` | Name of the variable that holds the key (flag: `--api-key-env`) |
 | `SANDCRAB_AGENT_MODEL` | Model id (flag: `--model`); required for every provider but `anthropic` |
-| `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY` | The default key variable of `anthropic`, `opencode`, `openrouter`, and of `openai` and `openai-compatible` |
+| `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `OPENROUTER_API_KEY`, `SUBQ_API_KEY`, `OPENAI_API_KEY` | The default key variable of `anthropic`, `opencode`, `openrouter`, `subq`, and of `openai` and `openai-compatible` |
 | `SANDCRAB_AGENT_ECHO_REASONING`, `SANDCRAB_AGENT_CACHE_CONTROL` | `1` / `0` for `--echo-reasoning` / `--cache-control` |
 
 Precedence, for each setting on its own: the flag, then its `SANDCRAB_AGENT_*` variable, then the
 provider's default. Without a named provider, the one of `ANTHROPIC_API_KEY`,
-`OPENCODE_API_KEY`, `OPENROUTER_API_KEY` that is set decides; more than one set is an error
+`OPENCODE_API_KEY`, `OPENROUTER_API_KEY`, or `SUBQ_API_KEY` that is set decides; more than one set is an error
 that asks for `--provider`. A provider other than plain Anthropic is announced on stderr at
 start, with its base URL and model, never with the key.
 

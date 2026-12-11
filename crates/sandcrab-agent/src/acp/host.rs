@@ -436,8 +436,7 @@ fn model_key_vars(provider: Option<&ResolvedProvider>) -> Vec<std::ffi::OsString
     .into_iter()
     .filter(|&name| {
         let Some(p) = provider else { return true };
-        name == provider::SUBQ_KEY_ENV
-            || name == p.provider.default_key_env()
+        name == p.provider.default_key_env()
             || name == p.key_env
             || !proxy_vars.split(',').any(|var| var.trim() == name)
     })

@@ -841,6 +841,7 @@ fn model_keys_are_not_in_the_tools_environment() {
         "SANDCRAB_AGENT_PROVIDER",
         "SANDCRAB_AGENT_API_KEY_ENV",
         false,
+        false,
     );
 }
 
@@ -848,7 +849,7 @@ fn model_keys_are_not_in_the_tools_environment() {
 /// is kept from the tools just the same (#23).
 #[test]
 fn a_key_variable_named_by_the_old_spelling_is_not_in_the_tools_environment() {
-    keys_are_kept_from_tools("CRABAGENT_PROVIDER", "CRABAGENT_API_KEY_ENV", false);
+    keys_are_kept_from_tools("CRABAGENT_PROVIDER", "CRABAGENT_API_KEY_ENV", false, false);
 }
 
 #[test]
@@ -857,11 +858,27 @@ fn host_declared_proxy_keys_reach_tools() {
         "SANDCRAB_AGENT_PROVIDER",
         "SANDCRAB_AGENT_API_KEY_ENV",
         true,
+        false,
+    );
+}
+
+#[test]
+fn subq_proxy_variable_is_stripped_when_it_holds_the_active_model_key() {
+    keys_are_kept_from_tools(
+        "SANDCRAB_AGENT_PROVIDER",
+        "SANDCRAB_AGENT_API_KEY_ENV",
+        true,
+        true,
     );
 }
 
 /// Exercise the inherited environment of both `bash` and `process_start`.
-fn keys_are_kept_from_tools(provider_var: &str, key_env_var: &str, declare_proxy: bool) {
+fn keys_are_kept_from_tools(
+    provider_var: &str,
+    key_env_var: &str,
+    declare_proxy: bool,
+    use_subq_key: bool,
+) {
     let dirs = Dirs::new();
     let model = Model::start(vec![
         (
@@ -903,6 +920,14 @@ fn keys_are_kept_from_tools(provider_var: &str, key_env_var: &str, declare_proxy
         "polvo-cred-",
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     );
+    let subq_key = if use_subq_key {
+        "gw-secret-5d1c"
+    } else {
+        concat!(
+            "polvo-cred-",
+            "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        )
+    };
     let secrets = [
         (inherited_key_var, "gw-secret-5d1c"),
         ("ANTHROPIC_API_KEY", "sk-ant-secret-77ab"),
@@ -910,12 +935,19 @@ fn keys_are_kept_from_tools(provider_var: &str, key_env_var: &str, declare_proxy
         ("OPENROUTER_API_KEY", "sk-or-secret-9a2b"),
         ("OPENCODE_API_KEY", "gw-secret-5d1c"),
         ("ARBITRARY_COPY", "gw-secret-5d1c"),
-        ("SUBQ_API_KEY", "sk-subq-secret-17dc"),
+        ("SUBQ_API_KEY", subq_key),
     ];
     let mut env: Vec<(&str, &str)> = vec![
         ("ANTHROPIC_BASE_URL", model.url.as_str()),
         (provider_var, "anthropic"),
-        (key_env_var, model_key_var),
+        (
+            key_env_var,
+            if use_subq_key {
+                "SUBQ_API_KEY"
+            } else {
+                model_key_var
+            },
+        ),
         ("CANARY", "inherited-1"),
     ];
     if declare_proxy {
@@ -934,10 +966,12 @@ fn keys_are_kept_from_tools(provider_var: &str, key_env_var: &str, declare_proxy
         let out = model.tool_result(id);
         assert!(out.contains("CANARY=inherited-1"), "{id}: {out}");
         for (name, value) in secrets {
-            if declare_proxy && name == "OPENAI_API_KEY" {
+            if declare_proxy
+                && (name == "OPENAI_API_KEY" || (name == "SUBQ_API_KEY" && !use_subq_key))
+            {
                 assert!(
                     out.contains(&format!("{name}={value}")),
-                    "{id}: declared proxy key missing"
+                    "{id}: declared proxy key {name} missing"
                 );
                 continue;
             }

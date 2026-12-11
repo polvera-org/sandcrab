@@ -740,7 +740,10 @@ mod tests {
                 200,
                 r#"{"object":"list","data":[],"has_more":false}"#.into(),
             ),
-            "/v1/files?limit=1" => (401, r#"{"error":{"code":"invalid_api_key"}}"#.into()),
+            "/v1/files?limit=1" => (
+                401,
+                r#"{"error":{"code":"invalid_api_key","message":"bad key sk-bad-key"}}"#.into(),
+            ),
             _ => (404, "{}".into()),
         })
         .await;
@@ -757,6 +760,7 @@ mod tests {
                 .is_none()
         );
         assert!(rejected.text().contains("refused the key"));
+        assert!(!rejected.text().contains("sk-bad-key"));
         assert!(!store.credentials_path().exists());
 
         let mut prompt = Script::new(&[Some("subq"), Some(GOOD)]);
