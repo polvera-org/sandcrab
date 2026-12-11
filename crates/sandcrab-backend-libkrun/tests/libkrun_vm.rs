@@ -2776,7 +2776,7 @@ async fn macos_share_modes_after_destroy() {
     let result = bash(
         &sb,
         "set -e; umask 022; touch script plain secret suid; chmod +x script; chmod 600 secret; \
-         chmod 4755 suid; mkfifo fifo; mkdir folder; chmod 644 private; chmod 755 ordinary; \
+         chmod 4755 suid; mkfifo fifo; mkdir folder; chmod 755 private; chmod 755 ordinary; \
          echo complete",
     )
     .await;
