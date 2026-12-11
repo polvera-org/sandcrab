@@ -33,6 +33,7 @@ use crate::llm::provider;
 use crate::llm::{LlmClient, ProviderId};
 use crate::login;
 use crate::prompt::{MountInfo, PromptContext, system_prompt};
+use crate::skills::{self, Layout, SkillRoot, Skills};
 use crate::store::{
     self, LoadedSession, MountSource, MountSpec, Record, SessionHeader, SessionSpec,
     SessionSummary, SessionWriter,
@@ -243,11 +244,7 @@ pub enum ResumeTarget {
     Latest,
 }
 
-/// What the model is told with the first prompt after a resume.
-pub const RESUME_NOTE: &str = "[This session was resumed in a new sandbox. Processes started \
-    earlier are gone, and so is everything outside the mounts ($HOME, /tmp, packages installed \
-    system-wide). The mounted directories are as they were left, unless they were changed from \
-    outside in the meantime: look before you rely on what you remember.]";
+pub use crate::engine::RESUME_NOTE;
 
 /// Everything a session needs besides the backend and the model.
 #[derive(Debug, Clone, Default)]
@@ -801,6 +798,14 @@ pub async fn run_session(
             sync: None,
         });
     }
+    // Skills: `.agents/skills` of the mounted host directories, and the user's own directory,
+    // mounted read-only outside the session's mount list (adding a skill must not make a
+    // stored session's mounts differ, and the system prompt stays the same).
+    let (skills, user_skills) = if opts.host_owned.skills {
+        (Skills::default(), None)
+    } else {
+        find_skills(&ws, &opts, sc.state_dir(), &mounts, &mut ui)
+    };
     for m in &mounts {
         infos.push(MountInfo {
             guest_path: m.guest_path.display().to_string(),
@@ -831,6 +836,7 @@ pub async fn run_session(
     // session idle past the default TTL would otherwise lose its sandbox under it (#24).
     let mut config = SandboxConfig::from_template(&opts.template).ttl(None);
     config.mounts.clone_from(&mounts);
+    config.mounts.extend(user_skills);
     config.default_cwd = cwd.as_ref().map(PathBuf::from);
     // Caches go into the managed workspace at the cwd, so `npm i`, `uv sync` or a
     // Playwright browser download survive across sessions ($HOME does not). Not into a
@@ -907,6 +913,7 @@ pub async fn run_session(
         sessions,
         spec,
         preamble: found.render(),
+        skills,
         resumed,
     };
     let session = drive(front, Arc::new(exec), llm, &opts, start, intr);
@@ -1488,6 +1495,133 @@ impl Front {
 const NO_ACCOUNT: &str = "not available here: /login, /logout and /model belong to the \
                           sandcrab-agent command line";
 
+/// Look for skills in the mounted host directories and in the user's skills directory.
+/// Returns them with the mount the user's directory needs, when it has skills.
+fn find_skills(
+    ws: &WorkspaceClient,
+    opts: &SessionOptions,
+    state_root: &Path,
+    mounts: &[WorkspaceMount],
+    ui: &mut Ui,
+) -> (Skills, Option<WorkspaceMount>) {
+    let mut roots: Vec<SkillRoot> = opts
+        .host_mounts
+        .iter()
+        .map(|h| SkillRoot {
+            host: h.host.clone(),
+            guest: h.guest.display().to_string(),
+            layout: Layout::DotAgents,
+        })
+        .collect();
+    let user_dir = skills::user_dir(state_root);
+    let guest = PathBuf::from(skills::USER_GUEST);
+    let taken = mounts
+        .iter()
+        .any(|m| m.guest_path.starts_with(&guest) || guest.starts_with(&m.guest_path));
+    if taken {
+        // Not an error: the directory is just not offered.
+        if user_dir.is_dir() {
+            ui.line(&format!(
+                "warning: {} is not offered: a mount covers {}",
+                user_dir.display(),
+                skills::USER_GUEST
+            ));
+        }
+    } else {
+        roots.push(SkillRoot {
+            host: user_dir.clone(),
+            guest: skills::USER_GUEST.to_owned(),
+            layout: Layout::Flat,
+        });
+    }
+    let mut found = skills::load(&roots);
+    for s in &found.skipped {
+        ui.line(&format!("warning: skill not loaded: {s}"));
+    }
+    let from_user = |k: &skills::Skill| k.path.starts_with(&format!("{}/", skills::USER_GUEST));
+    if !found.skills.iter().any(from_user) {
+        return (found, None);
+    }
+    match user_skills_mount(ws, &user_dir) {
+        Ok((name, snap)) => {
+            for s in &snap.skipped {
+                ui.line(&format!("warning: skill file not copied: {s}"));
+            }
+            // The index names only what the model can read: a skill whose file was left
+            // out of the copy (limits, a change since it was found) is not listed.
+            let prefix = format!("{}/", skills::USER_GUEST);
+            found.skills.retain(|k| {
+                !from_user(k)
+                    || k.path
+                        .strip_prefix(&prefix)
+                        .is_some_and(|rel| snap.files.iter().any(|(p, _)| p == rel))
+            });
+            (
+                found,
+                Some(WorkspaceMount {
+                    workspace: WorkspaceRef::parse(&name),
+                    guest_path: guest,
+                    mode: MountMode::ReadOnly,
+                    sync: None,
+                }),
+            )
+        }
+        Err(e) => {
+            ui.line(&format!(
+                "warning: skills in {} are not offered: {e:#}",
+                user_dir.display()
+            ));
+            found.skills.retain(|k| !from_user(k));
+            (found, None)
+        }
+    }
+}
+
+/// Prefix of the managed workspaces that hold a copy of the user's skills.
+const SKILLS_WORKSPACE: &str = "skills-";
+/// Written last: a workspace without it is not finished.
+const SKILLS_DONE: &str = ".sandcrab-complete";
+
+/// A managed workspace with a copy of the user's skills directory, named by its content.
+///
+/// A copy, not the directory itself: `<state root>/agent/skills` lies inside the state root,
+/// which holds the keys and every workspace, and a registered host directory may not overlap
+/// it. The copy is never changed once finished (a running sandbox that has it mounted never
+/// sees a file change), a changed directory makes a new one, and the ones that are no longer
+/// current are removed when nothing has them mounted.
+fn user_skills_mount(
+    ws: &WorkspaceClient,
+    user_dir: &Path,
+) -> anyhow::Result<(String, skills::Snapshot)> {
+    let snap =
+        skills::snapshot(user_dir).with_context(|| format!("reading {}", user_dir.display()))?;
+    let name = format!("{SKILLS_WORKSPACE}{}", snap.digest());
+    let done = ws
+        .read_file(WorkspaceRef::parse(&name), SKILLS_DONE)
+        .is_ok();
+    if !done {
+        ensure_workspace(ws, &name)?;
+        for (path, bytes) in &snap.files {
+            ws.put_file(WorkspaceRef::parse(&name), path, bytes)?;
+        }
+    }
+    // Written again on every use: it is what keeps the copy from looking unused (below).
+    ws.put_file(WorkspaceRef::parse(&name), SKILLS_DONE, b"")?;
+    // Earlier copies: removed when no sandbox holds them (the registry refuses otherwise).
+    // A session that chose one a moment ago may not have mounted it yet: only the ones left
+    // alone for ten minutes go.
+    let stale = chrono::Utc::now() - chrono::Duration::minutes(10);
+    for old in ws.list()?.into_iter().filter(|w| {
+        w.name.starts_with(SKILLS_WORKSPACE)
+            && w.name != name
+            && matches!(w.backing, WorkspaceBacking::ManagedDir(_))
+            && w.updated_at < stale
+    }) {
+        let _ = ws.remove(WorkspaceRef::parse(&old.name), true); // ignore: still mounted elsewhere
+    }
+    Ok((name, snap))
+}
+
 /// What `run_session` worked out before the engine starts.
 struct Start {
     cwd: Option<String>,
@@ -1498,6 +1632,8 @@ struct Start {
     spec: SessionSpec,
     /// Project instruction files, rendered.
     preamble: Option<String>,
+    /// The skills found on the host (none when the host owns them).
+    skills: Skills,
     /// The stored session to continue and its (locked) journal.
     resumed: Option<(LoadedSession, SessionWriter)>,
 }
@@ -1517,6 +1653,7 @@ async fn drive(
         sessions,
         spec,
         preamble,
+        skills,
         resumed,
     } = start;
     // The system prompt is fixed for the session, so it is written before the first
@@ -1594,13 +1731,20 @@ async fn drive(
     cfg.budget = opts.limits.budget.clone();
     cfg.store = writer;
     cfg.context.compaction_disabled = opts.host_owned.compaction;
-    cfg.preamble = preamble;
+    cfg.preamble = preamble.into_iter().chain(skills.render()).collect();
     cfg.process_start = opts.process_start;
     if let Some(loaded) = seed {
+        // The index the journal holds stays as it is; what changed since comes as a note.
+        cfg.prompt_notes = std::iter::once(RESUME_NOTE.to_owned())
+            .chain(
+                (!opts.host_owned.skills)
+                    .then(|| skills.update_since(&loaded.messages))
+                    .flatten(),
+            )
+            .collect();
         cfg.history = loaded.messages;
         cfg.usage = loaded.totals;
         cfg.turns = loaded.turns;
-        cfg.prompt_note = Some(RESUME_NOTE.to_owned());
     }
     let (engine, mut events) = engine::start(cfg);
 

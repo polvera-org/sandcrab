@@ -40,6 +40,7 @@ pub mod prompt;
 pub mod serve;
 pub mod session;
 pub mod settings;
+pub mod skills;
 pub mod store;
 pub mod tools;
 pub mod ui;

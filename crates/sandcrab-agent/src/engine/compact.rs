@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 
 use super::context::{BYTES_PER_TOKEN, cut_middle, estimate_tokens, floor_boundary};
 use super::history::strip_thinking_from;
+use crate::skills;
 
 /// How a summary block starts. Also how an earlier one is recognised.
 pub const SUMMARY_OPEN: &str = "<conversation_summary>";
@@ -157,6 +158,7 @@ fn own_text(m: &Value) -> Option<String> {
                     !t.starts_with(SUMMARY_OPEN)
                         && !t.starts_with(DROPPED_OPEN)
                         && !t.starts_with(INSTRUCTIONS_OPEN)
+                        && !crate::skills::is_block(t)
                         && !t.starts_with(NOTE_OPEN)
                         && *t != MAX_TOKENS_CONTINUE
                 })
@@ -339,10 +341,19 @@ fn replace_prefix(messages: &[Value], k: usize, block: &str, note: Option<&str>)
             b["type"] == "text"
                 && b["text"]
                     .as_str()
-                    .is_some_and(|t| t.starts_with(INSTRUCTIONS_OPEN))
+                    .is_some_and(|t| t.starts_with(INSTRUCTIONS_OPEN) || skills::is_block(t))
         })
+        .filter(|b| !b["text"].as_str().is_some_and(skills::is_block))
         .cloned()
         .collect();
+    // The skill index that is current at the cut stays at the front, as one block: the
+    // newest of the compacted part, unless the kept part carries a newer one itself (it stays
+    // where it is), or the newest says the skills are gone.
+    if skills::latest_block(&messages[k..]).is_none()
+        && let Some(index) = skills::active_block(&messages[..k])
+    {
+        head.push(json!({"type": "text", "text": index}));
+    }
     head.push(json!({"type": "text", "text": block}));
 
     let mut kept = messages[k..].to_vec();

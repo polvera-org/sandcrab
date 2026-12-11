@@ -162,7 +162,7 @@ async fn a_conversation_near_the_window_is_compacted_and_resumes_compacted() {
     }));
     let mut cfg = EngineConfig::new(llm.clone(), exec, "sys", Vec::new());
     cfg.session_id = "s1".into();
-    cfg.preamble = Some(INSTRUCTIONS.into());
+    cfg.preamble = vec![INSTRUCTIONS.into()];
     cfg.store = Some(SessionWriter::create(
         &path,
         SessionHeader::new("s1", "fake-model", "sys", SessionSpec::default()),
@@ -1170,4 +1170,134 @@ async fn host_compaction_answers_the_calls_of_a_cut_answer() {
     assert_eq!(sent.last().unwrap()["content"], "again");
     assert!(r.compactions().is_empty());
     r.close().await;
+}
+
+const AVAILABLE: &str =
+    "<available_skills>\nhead\n- deploy (/s/deploy/SKILL.md): ship\n</available_skills>";
+const UPDATED: &str =
+    "<skills_updated>\nThe skills changed.\n- lint (/s/lint/SKILL.md): tidy\n</skills_updated>";
+const CLEARED: &str = "<skills_updated>\nNo skills are available any more. Ignore the earlier skill index.\n</skills_updated>";
+
+/// The blocks a compacted conversation starts with, and the user's words in its summary.
+async fn compacted_head(
+    preamble: &[&str],
+    notes: &[&str],
+    history: Vec<Value>,
+) -> (Vec<Value>, String) {
+    let mut first = call("t1", "ls");
+    first.content.insert(0, text(&"looking ".repeat(2_000)));
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        first,
+        said("Two files."),
+        said("1. Task: list the files."),
+    ]));
+    let mut cfg = EngineConfig::new(llm.clone(), printing(3_000), "sys", Vec::new());
+    cfg.preamble = preamble.iter().map(|s| (*s).to_owned()).collect();
+    cfg.prompt_notes = notes.iter().map(|s| (*s).to_owned()).collect();
+    cfg.history = history;
+    let mut r = Rig::start(cfg);
+    assert_eq!(r.turn("what is here?").await, TurnOutcome::Done);
+    r.engine.compact().unwrap();
+    r.until(|k| matches!(k, EventKind::Compacted { .. })).await;
+    let history = r.history().await;
+    assert_sendable(&history);
+    r.close().await;
+    let blocks = history[0]["content"].as_array().unwrap().clone();
+    let summary = blocks
+        .iter()
+        .filter_map(|b| b["text"].as_str())
+        .find(|t| t.starts_with(SUMMARY_OPEN))
+        .unwrap()
+        .to_owned();
+    (blocks, summary)
+}
+
+/// Sandcrab#38: the skill index is a block of the first message. A compaction keeps it
+/// there, next to the instruction block and in front of the summary, and neither it nor
+/// an update is taken for something the user wrote.
+#[tokio::test]
+async fn the_skill_index_survives_compaction_in_the_first_message() {
+    let (blocks, summary) = compacted_head(&[INSTRUCTIONS, AVAILABLE], &[], Vec::new()).await;
+    assert_eq!(blocks.len(), 3, "{blocks:?}");
+    assert_eq!(blocks[0], text(INSTRUCTIONS));
+    assert_eq!(blocks[1], text(AVAILABLE));
+    assert!(summary.contains("<user_message>\nwhat is here?\n</user_message>"));
+    assert!(!summary.contains("available_skills") && !summary.contains("deploy"));
+}
+
+/// A resumed conversation that was told its skills changed: after a compaction only the
+/// newest index is left, and a cleared one is dropped.
+#[tokio::test]
+async fn a_skills_update_replaces_the_older_index_across_compaction_and_a_clear_drops_it() {
+    let old = vec![
+        json!({"role": "user", "content": [text(INSTRUCTIONS), text(AVAILABLE), text("first")]}),
+        json!({"role": "assistant", "content": [text("done")]}),
+    ];
+    let (blocks, summary) = compacted_head(&[], &[UPDATED], old.clone()).await;
+    assert_eq!(blocks.len(), 3, "{blocks:?}");
+    assert_eq!(blocks[0], text(INSTRUCTIONS));
+    assert_eq!(blocks[1], text(UPDATED));
+    assert!(
+        !serde_json::to_string(&blocks)
+            .unwrap()
+            .contains("(/s/deploy")
+    );
+    assert!(summary.contains("<user_message>\nfirst\n</user_message>"));
+    assert!(!summary.contains("skills_updated") && !summary.contains("lint"));
+
+    let (blocks, summary) = compacted_head(&[], &[CLEARED], old).await;
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert_eq!(blocks[0], text(INSTRUCTIONS));
+    assert!(
+        blocks[1]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(SUMMARY_OPEN)
+    );
+    assert!(!summary.contains("deploy") && !summary.contains("No skills"));
+}
+
+/// Reading a skill is a `file_read`: a small SKILL.md arrives whole, a large one is cut to
+/// the room the context has left, with the words that say how to read the rest.
+#[tokio::test]
+async fn a_skill_read_through_file_read_is_whole_when_small_and_paged_when_large() {
+    async fn read(body: String) -> String {
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            reply(
+                vec![tool_use(
+                    "t1",
+                    "file_read",
+                    json!({"path": "/s/deploy/SKILL.md"}),
+                )],
+                "tool_use",
+            ),
+            said("ok"),
+        ]));
+        let exec = Arc::new(FakeExecutor::new().on("file_read", move |_| {
+            Ok(json!({"path": "/s/deploy/SKILL.md", "content": body.clone()}))
+        }));
+        let mut cfg = EngineConfig::new(llm.clone(), exec, "sys", Vec::new());
+        cfg.context.window = Some(200_000);
+        cfg.preamble = vec![AVAILABLE.into()];
+        let mut r = Rig::start(cfg);
+        assert_eq!(r.turn("deploy").await, TurnOutcome::Done);
+        let out = llm.requests()[1][2]["content"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        r.close().await;
+        out
+    }
+    let small = "# Deploy\nRun `make ship`.\n".to_owned();
+    let out = read(small.clone()).await;
+    let body: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(body["content"], small);
+
+    let large: String = (0..40_000).map(|i| format!("step {i}\n")).collect();
+    let out = read(large.clone()).await;
+    assert!(out.len() < large.len() / 4, "{}", out.len());
+    let body: Value = serde_json::from_str(&out).unwrap();
+    let text = body["content"].as_str().unwrap();
+    assert!(text.starts_with("step 0\n"));
+    assert!(text.contains("call file_read again with `offset` and `limit`"));
 }

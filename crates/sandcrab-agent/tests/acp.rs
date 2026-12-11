@@ -2899,3 +2899,233 @@ fn wire_owned_sessions_write_no_journal_after_a_turn() {
             .map_or(!journals.exists(), |mut entries| entries.next().is_none())
     );
 }
+
+// ---------------------------------------------------------------- skills (#38)
+
+fn write_skill(root: &std::path::Path, name: &str, description: &str, body: &str) {
+    let d = root.join(".agents/skills").join(name);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: {description}\n---\n{body}\n"),
+    )
+    .unwrap();
+}
+
+/// The text blocks of the last user message of a request body.
+fn last_user_blocks(body: &Value) -> Vec<String> {
+    let m = body["messages"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(m["role"], "user", "{m}");
+    match &m["content"] {
+        Value::String(s) => vec![s.clone()],
+        blocks => blocks
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["text"].as_str().map(str::to_owned))
+            .collect(),
+    }
+}
+
+fn say(a: &mut Agent, sid: &str, text: &str) {
+    let r = a.call(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": text}]}),
+    );
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+}
+
+/// A skill root a host staged read-only in `additionalDirectories`, and the project's own
+/// `.agents/skills`, give an index in the first user message: name, path, description,
+/// never the body, and never the system prompt. Skills in `$HOME` and in the state root are
+/// not read, although `skills` is not host-owned.
+#[test]
+fn a_staged_skill_root_gives_an_index_in_the_first_message_and_ambient_ones_are_not_read() {
+    let dirs = Dirs::new();
+    let (skills, work) = (dirs.root.join("skills"), dirs.root.join("work"));
+    write_skill(&skills, "deploy", "Ship the app.", "BODY-OF-DEPLOY");
+    write_skill(&work, "lint", "Tidy the code.", "BODY-OF-LINT");
+    // Ambient places that must stay unread.
+    let home = dirs.root.join("home");
+    write_skill(&home, "from-home", "Ambient.", "BODY");
+    let state_skills = dirs.root.join("state/agent/skills/from-state");
+    std::fs::create_dir_all(&state_skills).unwrap();
+    std::fs::write(
+        state_skills.join("SKILL.md"),
+        "---\ndescription: Ambient too.\n---\n",
+    )
+    .unwrap();
+
+    let model = Model::start(vec![Step::Reply(vec![text("Hi.")], "end_turn")]);
+    let home_s = home.display().to_string();
+    let mut a = Agent::spawn_env(
+        &dirs,
+        &[
+            ("ANTHROPIC_BASE_URL", &model.url),
+            ("ANTHROPIC_API_KEY", "k"),
+            ("HOME", &home_s),
+        ],
+        &[],
+    );
+    a.initialize();
+    let r = a.ok(
+        "session/new",
+        json!({
+            "cwd": dirs.path("work"),
+            "additionalDirectories": [dirs.path("skills")],
+            "mcpServers": [],
+            "_meta": {"sandcrab": {"readOnlyDirectories": [dirs.path("skills")]}},
+        }),
+    );
+    let sid = r["sessionId"].as_str().unwrap().to_owned();
+    say(&mut a, &sid, "hello");
+    let body = &model.bodies()[0];
+    let blocks = last_user_blocks(body);
+    let index = blocks
+        .iter()
+        .find(|b| b.starts_with("<available_skills>"))
+        .unwrap_or_else(|| panic!("{blocks:?}"));
+    assert!(index.ends_with("</available_skills>"));
+    assert!(index.contains(&format!(
+        "- deploy ({}/.agents/skills/deploy/SKILL.md): Ship the app.",
+        dirs.path("skills")
+    )));
+    assert!(index.contains(&format!(
+        "- lint ({}/.agents/skills/lint/SKILL.md): Tidy the code.",
+        dirs.path("work")
+    )));
+    // The first directory named (the cwd) comes first; the bodies are not inlined.
+    assert!(index.find("- lint").unwrap() < index.find("- deploy").unwrap());
+    let all = body.to_string();
+    for absent in ["BODY-OF-DEPLOY", "BODY-OF-LINT", "from-home", "from-state"] {
+        assert!(!all.contains(absent), "{absent} reached the model");
+    }
+    // The index is a block of the user message, in front of the prompt; not the system.
+    assert_eq!(blocks.last().unwrap(), "hello");
+    assert!(!body["system"].to_string().contains("available_skills"));
+    assert!(!body["system"].to_string().contains("Ship the app."));
+    assert_eq!(a.finish().0, 0);
+}
+
+/// A resume with the same skills adds nothing (the cached history stays as it is); after a
+/// skill is edited, added or removed it adds one `<skills_updated>` block; and a load does
+/// not replay either block.
+#[test]
+fn a_resume_tells_the_model_only_what_changed_in_the_skills() {
+    let dirs = Dirs::new();
+    let skills = dirs.root.join("skills");
+    write_skill(&skills, "deploy", "Ship the app.", "b");
+    let new = |a: &mut Agent| {
+        let r = a.ok(
+            "session/new",
+            json!({"cwd": dirs.path("work"), "additionalDirectories": [dirs.path("skills")], "mcpServers": []}),
+        );
+        r["sessionId"].as_str().unwrap().to_owned()
+    };
+    let model = Model::start(vec![Step::Reply(vec![text("One.")], "end_turn")]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("k"), &[]);
+    a.initialize();
+    let sid = new(&mut a);
+    say(&mut a, &sid, "first");
+    assert!(
+        last_user_blocks(&model.bodies()[0])
+            .iter()
+            .any(|b| b.starts_with("<available_skills>"))
+    );
+    assert_eq!(a.finish().0, 0);
+
+    let resume = |a: &mut Agent| {
+        a.ok(
+            "session/resume",
+            json!({"sessionId": sid, "cwd": dirs.path("work"), "additionalDirectories": [dirs.path("skills")], "mcpServers": []}),
+        );
+    };
+    // Same skills: only the resume note goes with the prompt.
+    let model = Model::start(vec![Step::Reply(vec![text("Two.")], "end_turn")]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("k"), &[]);
+    a.initialize();
+    resume(&mut a);
+    say(&mut a, &sid, "second");
+    let blocks = last_user_blocks(&model.bodies()[0]);
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert!(blocks[0].starts_with("[This session was resumed"));
+    assert!(!model.bodies()[0].to_string().contains("skills_updated"));
+    assert_eq!(a.finish().0, 0);
+
+    // An edited description, a new skill.
+    write_skill(&skills, "deploy", "Ship it to prod.", "b");
+    write_skill(&skills, "audit", "Check licences.", "b");
+    let model = Model::start(vec![Step::Reply(vec![text("Three.")], "end_turn")]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("k"), &[]);
+    a.initialize();
+    resume(&mut a);
+    say(&mut a, &sid, "third");
+    let blocks = last_user_blocks(&model.bodies()[0]);
+    assert_eq!(blocks.len(), 3, "{blocks:?}");
+    assert!(blocks[1].starts_with("<skills_updated>"), "{blocks:?}");
+    assert!(blocks[1].contains("Ship it to prod.") && blocks[1].contains("Check licences."));
+    // The old index is still in the history, byte for byte.
+    assert!(model.bodies()[0].to_string().contains("Ship the app."));
+    assert_eq!(a.finish().0, 0);
+
+    // Told once: the same skills again add nothing. Then every skill is removed.
+    let model = Model::start(vec![
+        Step::Reply(vec![text("Four.")], "end_turn"),
+        Step::Reply(vec![text("Five.")], "end_turn"),
+    ]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("k"), &[]);
+    a.initialize();
+    resume(&mut a);
+    say(&mut a, &sid, "fourth");
+    assert_eq!(last_user_blocks(&model.bodies()[0]).len(), 2);
+    assert_eq!(a.finish().0, 0);
+    std::fs::remove_dir_all(skills.join(".agents")).unwrap();
+    let model = Model::start(vec![Step::Reply(vec![text("Six.")], "end_turn")]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("k"), &[]);
+    a.initialize();
+    resume(&mut a);
+    say(&mut a, &sid, "fifth");
+    let blocks = last_user_blocks(&model.bodies()[0]);
+    assert!(blocks[1].contains("No skills are available"), "{blocks:?}");
+    assert_eq!(a.finish().0, 0);
+
+    // A load replays what the user and the model said, not the skill blocks.
+    let mut a = Agent::spawn(&dirs, None, Some("k"), &[]);
+    a.initialize();
+    a.ok(
+        "session/load",
+        json!({"sessionId": sid, "cwd": dirs.path("work"), "additionalDirectories": [dirs.path("skills")], "mcpServers": []}),
+    );
+    let said: Vec<String> = a
+        .updates()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "user_message_chunk")
+        .map(|u| u["content"]["text"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(said, ["first", "second", "third", "fourth", "fifth"]);
+    assert_eq!(a.finish().0, 0);
+}
+
+/// With `skills` host-owned nothing is looked for and nothing is said about skills.
+#[test]
+fn host_owned_skills_are_not_discovered() {
+    let dirs = Dirs::new();
+    write_skill(&dirs.root.join("skills"), "deploy", "Ship the app.", "b");
+    write_skill(&dirs.root.join("work"), "lint", "Tidy.", "b");
+    let model = Model::start(vec![Step::Reply(vec![text("Hi.")], "end_turn")]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("k"), &[]);
+    a.ok(
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"sandcrab":{"hostOwned":["skills"]}}}}),
+    );
+    let r = a.ok(
+        "session/new",
+        json!({"cwd": dirs.path("work"), "additionalDirectories": [dirs.path("skills")], "mcpServers": []}),
+    );
+    say(&mut a, r["sessionId"].as_str().unwrap(), "hello");
+    let all = model.bodies()[0].to_string();
+    for absent in ["available_skills", "Ship the app.", "Tidy."] {
+        assert!(!all.contains(absent), "{absent}");
+    }
+    assert_eq!(a.finish().0, 0);
+}

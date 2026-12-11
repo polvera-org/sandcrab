@@ -24,7 +24,7 @@ use sandcrab_agent::store::{
     self, LoadedSession, MountSource, SessionHeader, SessionSpec, SessionWriter,
 };
 use sandcrab_core::testing::FakeBackend;
-use sandcrab_sdk::{MountMode, Sandcrab};
+use sandcrab_sdk::{MountMode, Sandcrab, WorkspaceRef};
 use serde_json::{Value, json};
 
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -187,7 +187,7 @@ fn resumed_session(
     cfg.usage = loaded.totals.clone();
     cfg.turns = loaded.turns;
     cfg.store = Some(SessionWriter::resume(&loaded.path, loaded.valid_len).unwrap());
-    cfg.prompt_note = Some(RESUME_NOTE.to_owned());
+    cfg.prompt_notes = vec![RESUME_NOTE.to_owned()];
     (Rig::start(cfg), llm)
 }
 
@@ -560,7 +560,7 @@ async fn rewrites_of_earlier_messages_rollbacks_and_resets_replay() {
     ]));
     let mut cfg = EngineConfig::new(llm.clone(), executor(), "sys", Vec::new());
     cfg.store = Some(SessionWriter::create(&path, header("s1")));
-    cfg.preamble = Some("<project_instructions>use pnpm</project_instructions>".into());
+    cfg.preamble = vec!["<project_instructions>use pnpm</project_instructions>".into()];
     let mut r = Rig::start(cfg);
 
     r.turn("what is in shot.png?").await;
@@ -1513,4 +1513,249 @@ async fn titling_a_live_session_that_is_not_saved_says_so() {
     };
     assert_eq!(id, "unsaved");
     rig.close().await;
+}
+
+// ---- Skills on demand (#38) ----
+
+fn put_skill(root: &Path, name: &str, description: &str) {
+    let d = root.join(name);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: {description}\n---\nBODY\n"),
+    )
+    .unwrap();
+}
+
+fn text_blocks(m: &Value) -> Vec<String> {
+    m["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["text"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test]
+async fn project_and_user_skills_are_indexed_and_the_user_directory_is_mounted_read_only() {
+    let h = host();
+    let app = h.repo("app");
+    put_skill(&app.join(".agents/skills"), "lint", "Tidy the code.");
+    let user = h.root.join("state/agent/skills");
+    put_skill(&user, "notes", "Take notes.");
+    // A skill both have: the project's wins.
+    put_skill(&user, "lint", "The user's lint.");
+
+    let opts = |prompt: &str| SessionOptions {
+        template: "base".into(),
+        host_mounts: vec![mount(&app, "/work/app", MountMode::ReadWrite)],
+        dir: app.clone(),
+        prompt: Some(prompt.into()),
+        ..SessionOptions::default()
+    };
+    let (first, llm) = h.run(opts("go")).await;
+    let first = first.unwrap();
+    let blocks = text_blocks(&llm.requests()[0][0]);
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    let index = &blocks[0];
+    assert!(index.starts_with("<available_skills>\n") && index.ends_with("</available_skills>"));
+    assert!(index.contains("- lint (/work/app/.agents/skills/lint/SKILL.md): Tidy the code."));
+    assert!(
+        index.contains("- notes (/sandcrab/skills/notes/SKILL.md): Take notes."),
+        "{index}"
+    );
+    assert!(!index.contains("The user's lint") && !index.contains("BODY"));
+    assert!(!llm.systems()[0].contains("available_skills"));
+    // The user directory is mounted read-only, and is not part of the system prompt's mounts.
+    let spec = h.backend.last_spec().unwrap();
+    let skills = spec
+        .mounts
+        .iter()
+        .find(|m| m.guest_path == Path::new("/sandcrab/skills"))
+        .expect("the user skills are mounted");
+    assert_eq!(skills.mode, MountMode::ReadOnly);
+    assert!(!llm.systems()[0].contains("/sandcrab/skills"));
+    // What it holds is a copy of the user's directory, not the directory (that lies in the
+    // state root, which no mount may overlap).
+    let copy =
+        h.sc.workspaces()
+            .read_file(
+                WorkspaceRef::parse(&skills.workspace_name),
+                "notes/SKILL.md",
+            )
+            .unwrap();
+    assert!(String::from_utf8(copy).unwrap().contains("Take notes."));
+    // The stored mounts are the session's own, so `--resume` matching does not see it.
+    let stored = store::load(first.journal.as_ref().unwrap()).unwrap();
+    assert_eq!(stored.header.spec.mounts.len(), 1);
+
+    // Same skills on a resume: nothing is added. A new user skill: one update, and the
+    // stored session is still found under the same mounts.
+    let resume_opts = |prompt: &str| SessionOptions {
+        host_mounts: vec![mount(&app, "/work/app", MountMode::ReadWrite)],
+        ..resume(&first.session_id, prompt)
+    };
+    let (r, llm) = h.run(resume_opts("again")).await;
+    r.unwrap();
+    let blocks = text_blocks(llm.requests()[0].last().unwrap());
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert!(blocks[0].starts_with("[This session was resumed"));
+    put_skill(&user, "audit", "Check licences.");
+    let (r, llm) = h.run(resume_opts("third")).await;
+    r.unwrap();
+    let blocks = text_blocks(llm.requests()[0].last().unwrap());
+    assert_eq!(blocks.len(), 3, "{blocks:?}");
+    assert!(blocks[1].starts_with("<skills_updated>"));
+    assert!(blocks[1].contains("/sandcrab/skills/audit/SKILL.md"));
+}
+
+#[tokio::test]
+async fn without_user_skills_nothing_is_mounted_and_a_taken_path_is_left_alone() {
+    let h = host();
+    let app = h.repo("app");
+    let (res, llm) = h
+        .run(SessionOptions {
+            template: "base".into(),
+            host_mounts: vec![mount(&app, "/work/app", MountMode::ReadWrite)],
+            prompt: Some("go".into()),
+            ..SessionOptions::default()
+        })
+        .await;
+    res.unwrap();
+    assert_eq!(llm.requests()[0][0]["content"], json!("go"));
+    assert!(
+        h.backend
+            .last_spec()
+            .unwrap()
+            .mounts
+            .iter()
+            .all(|m| m.guest_path != Path::new("/sandcrab/skills"))
+    );
+
+    // The user has skills, but a mount of the session sits on `/sandcrab/skills`: they are
+    // not offered (the paths would lead somewhere else).
+    put_skill(&h.root.join("state/agent/skills"), "notes", "Take notes.");
+    let other = h.repo("other");
+    let (res, llm) = h
+        .run(SessionOptions {
+            template: "base".into(),
+            host_mounts: vec![mount(&other, "/sandcrab/skills", MountMode::ReadOnly)],
+            prompt: Some("go".into()),
+            ..SessionOptions::default()
+        })
+        .await;
+    res.unwrap();
+    assert_eq!(llm.requests()[0][0]["content"], json!("go"));
+}
+
+#[tokio::test]
+async fn host_owned_skills_are_not_discovered_in_the_cli_session() {
+    let h = host();
+    let app = h.repo("app");
+    put_skill(&app.join(".agents/skills"), "lint", "Tidy the code.");
+    put_skill(&h.root.join("state/agent/skills"), "notes", "Take notes.");
+    let (res, llm) = h
+        .run(SessionOptions {
+            template: "base".into(),
+            host_mounts: vec![mount(&app, "/work/app", MountMode::ReadWrite)],
+            host_owned: sandcrab_agent::host_mode::HostOwned::parse_names(["skills"]).unwrap(),
+            prompt: Some("go".into()),
+            ..SessionOptions::default()
+        })
+        .await;
+    res.unwrap();
+    assert_eq!(llm.requests()[0][0]["content"], json!("go"));
+    assert!(
+        h.backend
+            .last_spec()
+            .unwrap()
+            .mounts
+            .iter()
+            .all(|m| m.guest_path != Path::new("/sandcrab/skills"))
+    );
+}
+
+#[tokio::test]
+async fn a_resume_with_host_owned_skills_adds_no_skill_block() {
+    let h = host();
+    let app = h.repo("app");
+    put_skill(&app.join(".agents/skills"), "lint", "Tidy the code.");
+    let mounts = vec![mount(&app, "/work/app", MountMode::ReadWrite)];
+    let (first, _) = h
+        .run(SessionOptions {
+            template: "base".into(),
+            host_mounts: mounts.clone(),
+            prompt: Some("go".into()),
+            ..SessionOptions::default()
+        })
+        .await;
+    let first = first.unwrap();
+    let (res, llm) = h
+        .run(SessionOptions {
+            host_mounts: mounts,
+            host_owned: sandcrab_agent::host_mode::HostOwned::parse_names(["skills"]).unwrap(),
+            ..resume(&first.session_id, "again")
+        })
+        .await;
+    res.unwrap();
+    let blocks = text_blocks(llm.requests()[0].last().unwrap());
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert!(blocks[0].starts_with("[This session was resumed"));
+}
+
+#[tokio::test]
+async fn a_user_skill_left_out_of_the_copy_is_not_in_the_index() {
+    let h = host();
+    let app = h.repo("app");
+    let user = h.root.join("state/agent/skills");
+    // 600 small files in the first skill use up the copy's file limit; `zz` sorts after.
+    put_skill(&user, "aa", "Fits.");
+    for i in 0..600 {
+        std::fs::write(user.join("aa").join(format!("f{i:04}.txt")), "x").unwrap();
+    }
+    put_skill(&user, "zz", "Does not fit.");
+    let (res, llm) = h
+        .run(SessionOptions {
+            template: "base".into(),
+            host_mounts: vec![mount(&app, "/work/app", MountMode::ReadWrite)],
+            prompt: Some("go".into()),
+            ..SessionOptions::default()
+        })
+        .await;
+    res.unwrap();
+    let index = &text_blocks(&llm.requests()[0][0])[0];
+    assert!(
+        index.contains("- aa (/sandcrab/skills/aa/SKILL.md)"),
+        "{index}"
+    );
+    assert!(!index.contains("zz"), "{index}");
+}
+
+#[tokio::test]
+async fn reusing_a_skills_copy_counts_as_using_it() {
+    let h = host();
+    let app = h.repo("app");
+    put_skill(&h.root.join("state/agent/skills"), "notes", "Take notes.");
+    let opts = || SessionOptions {
+        template: "base".into(),
+        host_mounts: vec![mount(&app, "/work/app", MountMode::ReadWrite)],
+        prompt: Some("go".into()),
+        ..SessionOptions::default()
+    };
+    h.run(opts()).await.0.unwrap();
+    let ws = h.sc.workspaces();
+    let copy = |ws: &sandcrab_sdk::WorkspaceClient| {
+        ws.list()
+            .unwrap()
+            .into_iter()
+            .find(|w| w.name.starts_with("skills-"))
+            .unwrap()
+    };
+    let before = copy(&ws).updated_at;
+    std::thread::sleep(Duration::from_millis(20));
+    h.run(opts()).await.0.unwrap();
+    assert!(
+        copy(&ws).updated_at > before,
+        "a reused copy keeps its old time"
+    );
 }

@@ -926,6 +926,84 @@ project instructions: /work/kit/CLAUDE.md (truncated: first 32.0 KiB of 51.4 KiB
   starts in that run (after `/reset`).
 - Workspaces mounted by name (`-w`, `--mount`) are not searched.
 
+## Skills
+
+A skill is a directory with a `SKILL.md`: instructions for one kind of task. The model gets a
+short index when a conversation starts, one line per skill, and reads a skill's `SKILL.md`
+with `file_read` when a task matches it. A skill costs nothing until it is used: no tool is
+added, so the fixed prefix (system prompt and tool definitions) does not grow, and a
+`SKILL.md` too large for one result is cut like any other file, with the line range
+(`offset`, `limit`) to read the rest.
+
+```text
+<root>/.agents/skills/<name>/SKILL.md
+```
+
+```markdown
+---
+name: deploy
+description: Ship the app to production. Use when the user asks for a release.
+---
+# Deploy
+…
+```
+
+`name` defaults to the directory name. `description` is required and is cut to one line of
+at most 300 characters (`…`); a `description` may be plain, `"JSON-quoted"`, `'single-quoted'`
+or a `>` / `|` block. A directory without front matter or without a description is skipped
+(the CLI prints why).
+
+**Where skills are looked for.**
+
+| Front end | Roots, in order (the first skill of a name wins) |
+| --- | --- |
+| `sandcrab-agent acp` | `<dir>/.agents/skills` for the session's `cwd`, then each of `additionalDirectories`. **Never** `$HOME` and never the state root: a host that stages a skill root gets that root and the project, and no second set of skills of the user's. |
+| CLI and REPL | `<dir>/.agents/skills` of every mounted host directory (`--rw`, `--ro`, `--mount-host`), then the user's `<state root>/agent/skills/<name>/SKILL.md` (flat) |
+
+The user's directory lies inside the state root, which holds the keys and no mount may
+overlap, so a session mounts a **copy** of it read-only at `/sandcrab/skills`: a managed
+workspace named `skills-<digest of the content>`, written once and never changed (a changed
+directory makes a new one; copies nobody has mounted and that are over ten minutes old are
+removed). Links and special files are not copied, up to 512 files and 16 MiB. It is not part
+of the session's mounts, so adding a skill does not make `--resume` see other mounts, and not
+part of the system prompt. When a mount of the session already covers `/sandcrab/skills`, the
+user's skills are not offered (a warning says so).
+
+**The index.** One text block of the first user message, after the project instructions,
+never the system prompt (skill names and descriptions come from the project, like `AGENTS.md`):
+
+```text
+<available_skills>
+Skills are instructions for particular kinds of task, kept in files. … read its SKILL.md
+with file_read before you start …
+- deploy (/work/app/.agents/skills/deploy/SKILL.md): Ship the app to production. …
+</available_skills>
+```
+
+Each line is `- <name> (<path the model can read>): <description>`; the path is the one in the
+sandbox (the host path itself under `acp --host-sandbox`). The block is at most 8 KiB (about
+1,900 `o200k_base` tokens; 10 skills with 150-character descriptions take about 600, and the
+text around the list about 75); skills that do not fit are counted in a closing line. No skills:
+no block. The bench (`the_skill_index_is_bounded_and_costs_nothing_without_skills`) holds the
+ceilings.
+
+**Resume.** The stored conversation keeps the index it was given, byte for byte, so the prompt
+cache is not disturbed. If the skills found now differ from the newest index in it (added,
+edited, moved or all removed), the next prompt gets one more block,
+`<skills_updated>` with the whole new index (or "No skills are available any more"), next to the
+resume note. Nothing is added when they are the same. `session/load` does not replay either
+block to the client.
+
+**Compaction.** The newest index (or update) stays at the front of the compacted history,
+after the project instructions and before the summary; a cleared one is dropped; neither is
+taken for something the user wrote in the summary's `<user_message>` list.
+
+**For a host that stages skills (ACP).** Put the skills at `<root>/.agents/skills/<name>/SKILL.md`,
+name `<root>` in `additionalDirectories` and, to keep it read-only, in
+`_meta.sandcrab.readOnlyDirectories`. Nothing else is needed, and nothing has to go into
+`systemPrompt`. A host that wants to do it itself says `hostOwned: ["skills"]` (or
+`--host-owned skills`): then nothing is looked for, mounted or added.
+
 ## Serve mode
 
 `sandcrab-agent serve` is the same agent behind a local HTTP server that speaks the OpenAI
@@ -1661,7 +1739,8 @@ agent leaves them to it ([design](design/host-mode.md)). The names are `isolatio
 | `compaction` | No automatic compaction, no compaction after a "context too long" answer, and `/compact` is refused ([Context window and compaction](#context-window-and-compaction)) |
 | `sessions` | No journal is written; `--resume` and `--continue` are refused, and over ACP `loadSession` is `false`, `sessionCapabilities.resume` is absent and `session/load` / `session/resume` fail ([Sessions and resume](#sessions-and-resume)) |
 | `approvals` | ACP `ask` mode still sends permission requests, and the system prompt keeps its `# Approvals` section, so it does not change with `session/set_mode` |
-| `skills`, `delegation`, `memory`, `mcp` | Accepted and echoed; this version has no feature of its own for them, so they change nothing yet |
+| `skills` | No `SKILL.md` is looked for, nothing is mounted for skills and no skill block is added ([Skills](#skills)) |
+| `delegation`, `memory`, `mcp` | Accepted and echoed; this version has no feature of its own for them, so they change nothing yet |
 
 No host-owned feature adds anything to the fixed prefix (system prompt and tool
 definitions); a test of the context budget checks every one.

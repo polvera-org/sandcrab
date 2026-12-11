@@ -30,6 +30,7 @@ use crate::instructions;
 use crate::llm::LlmClient;
 use crate::mcp::{self, HttpServer, McpTools, RoutedExecutor};
 use crate::session::{RESUME_NOTE, check_resumed_provider};
+use crate::skills::{self, Layout, SkillRoot, Skills};
 use crate::store::{
     self, MountSource, MountSpec, Record, SessionHeader, SessionSpec, SessionWriter, StoreError,
 };
@@ -557,11 +558,28 @@ impl Shared {
                 .map(|d| (d.path.clone(), d.path.display().to_string()))
                 .collect();
             let found = instructions::load(&roots);
-            Ok((dirs, loaded, found))
+            // Only the directories this session names, never `$HOME` or the state root: a
+            // host that stages a skill root gets that root and the project, nothing else.
+            let skills = if owned.skills {
+                Skills::default()
+            } else {
+                skills::load(
+                    &dirs
+                        .all
+                        .iter()
+                        .map(|d| SkillRoot {
+                            host: d.path.clone(),
+                            guest: d.path.display().to_string(),
+                            layout: Layout::DotAgents,
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            };
+            Ok((dirs, loaded, found, skills))
         })
         .await
         .map_err(|e| blocking_failed(&e))?;
-        let (dirs, loaded, found) = files?;
+        let (dirs, loaded, found, skills) = files?;
 
         let id = match &loaded {
             Some((l, _)) => l.header.id.clone(),
@@ -634,6 +652,9 @@ impl Shared {
         for s in &found.skipped {
             tracing::warn!(session = %id, "project instructions not loaded: {s}");
         }
+        for s in &skills.skipped {
+            tracing::warn!(session = %id, "skill not loaded: {s}");
+        }
 
         let mode = ModeCell::new(self.opts.default_mode);
         let gate = Arc::new(
@@ -660,7 +681,7 @@ impl Shared {
         cfg.context = self.opts.limits.context.clone();
         cfg.context.compaction_disabled = owned.compaction;
         cfg.budget = self.opts.limits.budget.clone();
-        cfg.preamble = found.render();
+        cfg.preamble = found.render().into_iter().chain(skills.render()).collect();
         cfg.process_start = self.opts.process_start;
         let mut prior = UsageTotals::default();
         let mut history: Vec<Value> = Vec::new();
@@ -682,7 +703,16 @@ impl Shared {
                 cfg.history = l.messages;
                 cfg.usage = l.totals;
                 cfg.turns = l.turns;
-                cfg.prompt_note = Some(RESUME_NOTE.to_owned());
+                // The skills may have changed since the session was saved. The index it
+                // holds stays as it is (the cached history does not move); a change comes
+                // as a note with the next prompt.
+                cfg.prompt_notes = std::iter::once(RESUME_NOTE.to_owned())
+                    .chain(
+                        (!owned.skills)
+                            .then(|| skills.update_since(&cfg.history))
+                            .flatten(),
+                    )
+                    .collect();
                 cfg.store = Some(writer);
             }
             None => {
@@ -697,7 +727,9 @@ impl Shared {
             }
         }
         // A load replays the conversation before it answers, at the pace the client reads.
-        let skip = |t: &str| t == RESUME_NOTE || t.starts_with("<project_instructions>");
+        let skip = |t: &str| {
+            t == RESUME_NOTE || t.starts_with("<project_instructions>") || skills::is_block(t)
+        };
         for u in map::replay(&history, &cwd, &mcp_names, &skip) {
             self.conn.ready().await;
             self.conn.update(&id, u);
