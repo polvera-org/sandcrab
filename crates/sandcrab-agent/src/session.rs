@@ -1543,15 +1543,29 @@ fn find_skills(
         return (found, None);
     }
     match user_skills_mount(ws, &user_dir) {
-        Ok(name) => (
-            found,
-            Some(WorkspaceMount {
-                workspace: WorkspaceRef::parse(&name),
-                guest_path: guest,
-                mode: MountMode::ReadOnly,
-                sync: None,
-            }),
-        ),
+        Ok((name, snap)) => {
+            for s in &snap.skipped {
+                ui.line(&format!("warning: skill file not copied: {s}"));
+            }
+            // The index names only what the model can read: a skill whose file was left
+            // out of the copy (limits, a change since it was found) is not listed.
+            let prefix = format!("{}/", skills::USER_GUEST);
+            found.skills.retain(|k| {
+                !from_user(k)
+                    || k.path
+                        .strip_prefix(&prefix)
+                        .is_some_and(|rel| snap.files.iter().any(|(p, _)| p == rel))
+            });
+            (
+                found,
+                Some(WorkspaceMount {
+                    workspace: WorkspaceRef::parse(&name),
+                    guest_path: guest,
+                    mode: MountMode::ReadOnly,
+                    sync: None,
+                }),
+            )
+        }
         Err(e) => {
             ui.line(&format!(
                 "warning: skills in {} are not offered: {e:#}",
@@ -1575,7 +1589,10 @@ const SKILLS_DONE: &str = ".sandcrab-complete";
 /// it. The copy is never changed once finished (a running sandbox that has it mounted never
 /// sees a file change), a changed directory makes a new one, and the ones that are no longer
 /// current are removed when nothing has them mounted.
-fn user_skills_mount(ws: &WorkspaceClient, user_dir: &Path) -> anyhow::Result<String> {
+fn user_skills_mount(
+    ws: &WorkspaceClient,
+    user_dir: &Path,
+) -> anyhow::Result<(String, skills::Snapshot)> {
     let snap =
         skills::snapshot(user_dir).with_context(|| format!("reading {}", user_dir.display()))?;
     let name = format!("{SKILLS_WORKSPACE}{}", snap.digest());
@@ -1587,8 +1604,9 @@ fn user_skills_mount(ws: &WorkspaceClient, user_dir: &Path) -> anyhow::Result<St
         for (path, bytes) in &snap.files {
             ws.put_file(WorkspaceRef::parse(&name), path, bytes)?;
         }
-        ws.put_file(WorkspaceRef::parse(&name), SKILLS_DONE, b"")?;
     }
+    // Written again on every use: it is what keeps the copy from looking unused (below).
+    ws.put_file(WorkspaceRef::parse(&name), SKILLS_DONE, b"")?;
     // Earlier copies: removed when no sandbox holds them (the registry refuses otherwise).
     // A session that chose one a moment ago may not have mounted it yet: only the ones left
     // alone for ten minutes go.
@@ -1601,7 +1619,7 @@ fn user_skills_mount(ws: &WorkspaceClient, user_dir: &Path) -> anyhow::Result<St
     }) {
         let _ = ws.remove(WorkspaceRef::parse(&old.name), true); // ignore: still mounted elsewhere
     }
-    Ok(name)
+    Ok((name, snap))
 }
 
 /// What `run_session` worked out before the engine starts.
@@ -1718,7 +1736,11 @@ async fn drive(
     if let Some(loaded) = seed {
         // The index the journal holds stays as it is; what changed since comes as a note.
         cfg.prompt_notes = std::iter::once(RESUME_NOTE.to_owned())
-            .chain(skills.update_since(&loaded.messages))
+            .chain(
+                (!opts.host_owned.skills)
+                    .then(|| skills.update_since(&loaded.messages))
+                    .flatten(),
+            )
             .collect();
         cfg.history = loaded.messages;
         cfg.usage = loaded.totals;

@@ -1674,3 +1674,88 @@ async fn host_owned_skills_are_not_discovered_in_the_cli_session() {
             .all(|m| m.guest_path != Path::new("/sandcrab/skills"))
     );
 }
+
+#[tokio::test]
+async fn a_resume_with_host_owned_skills_adds_no_skill_block() {
+    let h = host();
+    let app = h.repo("app");
+    put_skill(&app.join(".agents/skills"), "lint", "Tidy the code.");
+    let mounts = vec![mount(&app, "/work/app", MountMode::ReadWrite)];
+    let (first, _) = h
+        .run(SessionOptions {
+            template: "base".into(),
+            host_mounts: mounts.clone(),
+            prompt: Some("go".into()),
+            ..SessionOptions::default()
+        })
+        .await;
+    let first = first.unwrap();
+    let (res, llm) = h
+        .run(SessionOptions {
+            host_mounts: mounts,
+            host_owned: sandcrab_agent::host_mode::HostOwned::parse_names(["skills"]).unwrap(),
+            ..resume(&first.session_id, "again")
+        })
+        .await;
+    res.unwrap();
+    let blocks = text_blocks(llm.requests()[0].last().unwrap());
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert!(blocks[0].starts_with("[This session was resumed"));
+}
+
+#[tokio::test]
+async fn a_user_skill_left_out_of_the_copy_is_not_in_the_index() {
+    let h = host();
+    let app = h.repo("app");
+    let user = h.root.join("state/agent/skills");
+    // 600 small files in the first skill use up the copy's file limit; `zz` sorts after.
+    put_skill(&user, "aa", "Fits.");
+    for i in 0..600 {
+        std::fs::write(user.join("aa").join(format!("f{i:04}.txt")), "x").unwrap();
+    }
+    put_skill(&user, "zz", "Does not fit.");
+    let (res, llm) = h
+        .run(SessionOptions {
+            template: "base".into(),
+            host_mounts: vec![mount(&app, "/work/app", MountMode::ReadWrite)],
+            prompt: Some("go".into()),
+            ..SessionOptions::default()
+        })
+        .await;
+    res.unwrap();
+    let index = &text_blocks(&llm.requests()[0][0])[0];
+    assert!(
+        index.contains("- aa (/sandcrab/skills/aa/SKILL.md)"),
+        "{index}"
+    );
+    assert!(!index.contains("zz"), "{index}");
+}
+
+#[tokio::test]
+async fn reusing_a_skills_copy_counts_as_using_it() {
+    let h = host();
+    let app = h.repo("app");
+    put_skill(&h.root.join("state/agent/skills"), "notes", "Take notes.");
+    let opts = || SessionOptions {
+        template: "base".into(),
+        host_mounts: vec![mount(&app, "/work/app", MountMode::ReadWrite)],
+        prompt: Some("go".into()),
+        ..SessionOptions::default()
+    };
+    h.run(opts()).await.0.unwrap();
+    let ws = h.sc.workspaces();
+    let copy = |ws: &sandcrab_sdk::WorkspaceClient| {
+        ws.list()
+            .unwrap()
+            .into_iter()
+            .find(|w| w.name.starts_with("skills-"))
+            .unwrap()
+    };
+    let before = copy(&ws).updated_at;
+    std::thread::sleep(Duration::from_millis(20));
+    h.run(opts()).await.0.unwrap();
+    assert!(
+        copy(&ws).updated_at > before,
+        "a reused copy keeps its old time"
+    );
+}

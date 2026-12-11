@@ -35,6 +35,9 @@ pub const MAX_HEADER_BYTES: usize = 8 * 1024;
 /// Most characters of a description in the index; longer ones end in `…`.
 pub const MAX_DESCRIPTION_CHARS: usize = 300;
 
+/// Most characters of a skill name (the Agent Skills format's limit); longer ones end in `…`.
+pub const MAX_NAME_CHARS: usize = 64;
+
 /// Most bytes of the rendered index. Skills that do not fit are counted, not listed.
 pub const MAX_INDEX_BYTES: usize = 8 * 1024;
 
@@ -245,7 +248,7 @@ fn read_skill(dir: &OwnedFd, dir_name: &str) -> Result<(Skill, (u64, u64)), Stri
         return Err("no description".into());
     }
     let name = name
-        .map(|n| one_line(&n))
+        .map(|n| cut(&one_line(&n), MAX_NAME_CHARS))
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| dir_name.to_owned());
     Ok((
@@ -455,8 +458,9 @@ impl Skills {
         let mut listed = 0;
         for k in &self.skills {
             let line = format!("\n- {} ({}): {}", k.name, k.path, k.description);
+            // A line that cannot fit does not hide the ones after it.
             if s.len() + line.len() + reserve > MAX_INDEX_BYTES {
-                break;
+                continue;
             }
             s.push_str(&line);
             listed += 1;
@@ -802,6 +806,28 @@ mod tests {
         assert_eq!(s.digest().len(), 16);
         std::fs::write(root.join("a/refs/x.md"), "y").unwrap();
         assert_ne!(s.digest(), snapshot(&root).unwrap().digest());
+    }
+
+    #[test]
+    fn a_long_name_is_cut_and_one_line_that_does_not_fit_hides_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "n".repeat(5_000);
+        skill(
+            dir.path(),
+            "a",
+            &format!("---\nname: {long}\ndescription: d\n---\n"),
+        );
+        skill(dir.path(), "b", "---\ndescription: later\n---\n");
+        let s = load(&[flat(dir.path(), "/s")]);
+        assert_eq!(s.skills[0].name.chars().count(), MAX_NAME_CHARS);
+        assert!(s.skills[0].name.ends_with('…'));
+        // A line too large for the index (made by hand) is passed over, not the end of it.
+        let mut big = skills_of(3, "d");
+        big.skills[0].description = "x".repeat(MAX_INDEX_BYTES);
+        let text = big.render().unwrap();
+        assert!(text.contains("skill-0001") && text.contains("skill-0002"));
+        assert!(!text.contains("skill-0000"));
+        assert!(text.contains("[1 more skill(s)"));
     }
 
     fn skills_of(n: usize, desc: &str) -> Skills {
