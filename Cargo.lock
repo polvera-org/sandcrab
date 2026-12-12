@@ -1623,7 +1623,7 @@ dependencies = [
 
 [[package]]
 name = "sandcrab-agent"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1658,7 +1658,7 @@ dependencies = [
 
 [[package]]
 name = "sandcrab-archive"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "globset",
@@ -1670,7 +1670,7 @@ dependencies = [
 
 [[package]]
 name = "sandcrab-backend-docker"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "bollard",
@@ -1687,7 +1687,7 @@ dependencies = [
 
 [[package]]
 name = "sandcrab-backend-firecracker"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1710,7 +1710,7 @@ dependencies = [
 
 [[package]]
 name = "sandcrab-backend-libkrun"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1731,7 +1731,7 @@ dependencies = [
 
 [[package]]
 name = "sandcrab-backend-vercel"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1762,7 +1762,7 @@ dependencies = [
 
 [[package]]
 name = "sandcrab-bench"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1785,7 +1785,7 @@ dependencies = [
 
 [[package]]
 name = "sandcrab-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1804,7 +1804,7 @@ dependencies = [
 
 [[package]]
 name = "sandcrab-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1826,7 +1826,7 @@ dependencies = [
 
 [[package]]
 name = "sandcrab-guest"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -1856,7 +1856,7 @@ dependencies = [
 
 [[package]]
 name = "sandcrab-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "schemars",
  "serde",
@@ -1867,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "sandcrab-rootfs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "clap",
@@ -1883,7 +1883,7 @@ dependencies = [
 
 [[package]]
 name = "sandcrab-sdk"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1906,7 +1906,7 @@ dependencies = [
 
 [[package]]
 name = "sandcrab-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "getrandom 0.4.3",

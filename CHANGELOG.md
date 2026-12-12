@@ -2,6 +2,124 @@
 
 All notable changes to Sandcrab. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.0] - 2026-12-11
+
+`crabagent` becomes `sandcrab-agent`, with the old names supported through 0.4.x. The new `serve` mode exposes the
+Responses API and session management. Tools and skills load on demand, and the agent sizes tool output and compacts
+history to stay within its context budget.
+
+### sandcrab-agent (formerly crabagent)
+- **Renamed `crabagent` to `sandcrab-agent`**: the binary, the variables (`SANDCRAB_AGENT_*`), the scripts and the
+  docs (`docs/sandcrab-agent.md`). During 0.4.x the old names keep working: `crabagent` is a second binary of the same
+  program (its `--version` says `crabagent <version>`; the release archive holds a `crabagent` link, `install.sh` links
+  both), every `CRABAGENT_*` variable is read from the environment and from `.env` when its `SANDCRAB_AGENT_*` name is
+  not set, with one notice on stderr, and the static musl archive ships as both
+  `sandcrab-agent-<version>-<arch>-unknown-linux-musl.tar.gz` and `crabagent-<version>-<arch>-unknown-linux-musl.tar.gz`
+  (`scripts/package-sandcrab-agent-musl.sh`; the old script name runs it). The `.env` guard and the host-sandbox key
+  scrubbing cover both spellings. On the wire, ACP `agentInfo.name`, the `User-Agent`, the MCP `clientInfo.name` and
+  the `codex` provider's `originator` header now say `sandcrab-agent` (#23).
+- `sandcrab-bench agent --agent` (was `--crabagent`, still accepted; variable `SANDCRAB_BENCH_AGENT`) (#23).
+- A command-line session's sandbox has no TTL: it lives until the session ends, instead of being removed under an
+  idle session after the 30-minute default (`sandcrab-agent acp` already set none) (#24).
+- `crabd` is found next to the `sandcrab-agent` binary (links resolved, so an installed release finds its own) after
+  `--crabd` and `$SANDCRAB_CRABD`, before the cargo build path (#24).
+- **Context budget enforced in CI**: a `cargo test` (`sandcrab-bench`, `src/agent/budget.rs`) builds the fixed prefix
+  of an `acp --host-sandbox` session with the agent's own code (0, 20 and 100 MCP tools), and of a sandboxed session on
+  the `base` template, counts it in `o200k_base` tokens and fails when it grows past its ceiling. The accepted target
+  is 2,500 tokens; until it is met the ceiling is today's count, a ratchet that must be lowered when the prefix shrinks.
+  `sandcrab-agent --context-report` prints the host-sandbox prefix part by part, and refuses a task or subcommand (#25).
+- Sessions discover process, transfer and MCP tools with `tool_search` and invoke them with `tool_call`.
+  Their schemas enter the conversation when requested (#26).
+- A tool result is sized to the room the conversation has left: one round may take a twelfth of what is left in the
+  window minus the answer reserve (at 2 bytes a token), shared by its calls, between 2 KiB and `--max-result-bytes`
+  (was: up to 96 KiB each, a quarter of the window per round). A cut result says how to ask that tool for less
+  (`offset`/`limit`, `pattern`/`root`/`glob`, `path`/`depth`, filtering a command). In the #27 benchmark with a 70% compaction trigger,
+  `large-output` sent 132,461 tokens instead of 244,451 and the 50-prompt `long-session` sent 7,643,288 instead of
+  7,987,559. The `typical` task was unchanged.
+- The agent first stubs old tool results at a compaction trigger, keeping the originals in the session journal. If
+  needed, it asks for a summary using the original cached history and drops old rounds only as a last resort.
+  The default automatic trigger is 40% of the usable context window, configurable with `--compact-at` (#28).
+- Stored sessions list quickly from small summaries. Use `sandcrab-agent sessions title <id> <title>` to name
+  a session, `sessions title <id> --clear` to clear its title, and `sessions delete <id>` to remove it (#30).
+- **Skills loaded on demand**: sessions find `SKILL.md` directories (`<dir>/.agents/skills/<name>/SKILL.md` of the
+  session's directories over ACP, never `$HOME`; the same plus the user's `<state root>/agent/skills` in the CLI)
+  and give the model a short `<available_skills>` index in the first user message. The model reads a skill with
+  `file_read` when it needs it, so no tool is added and the fixed prefix does not grow. A resume adds a
+  `<skills_updated>` block only when the skills changed, and compaction keeps the newest index.
+  `--host-owned skills` turns all of it off (#38).
+- ACP usage updates include each model request's uncached input, cache reads, cache writes and output tokens (#55).
+- Session events are stored and can be replayed: a saved session writes every event as one JSON line to `<id>.events`
+  beside its journal (`0600`, created with the journal and never without it; a
+  resumed session continues the `seq` numbers), read back with `store::read_events`. Any number of readers can follow
+  a running session with `EngineHandle::subscribe(after_seq)` and each gets the same stream, in order, with no gap and
+  no duplicate, whenever it attaches; a slow reader loses nothing, memory holds only a bounded tail, and a reader
+  behind it reads the file back once, line by line (#70).
+- The engine can leave tool calls to its caller: calls of the tools named in `EngineConfig::caller_tools` are announced
+  with a `ToolCallWaiting` event instead of running in the sandbox, and the caller answers them with
+  `EngineHandle::submit_tool_result`. Several can wait at once beside sandbox calls, a round of only caller calls never
+  starts the sandbox, an unanswered call becomes a `caller_tool_timeout` error the model sees after
+  `caller_tool_timeout` (default 300 s), and a cancel or close ends the wait at once (#71).
+- The engine can start its sandbox only when a tool call needs one and stop it while the session is idle:
+  `SandboxExecutor::lazy` starts none until the first call that runs in the sandbox (text, caller-tool and MCP rounds
+  start nothing; calls that wait together share one spawn), and with `EngineConfig::sandbox_idle_timeout` the sandbox
+  is stopped between turns once that time has passed, reported with a `SandboxStopped` event (one still starting is
+  kept and tried again a timeout later; `ToolExecutor::stop_idle` returns an `IdleStop`). The next prompt then tells
+  the model the sandbox is new, and its next sandbox call starts a fresh one. The command line and `sandcrab-agent acp`
+  still start the sandbox with the session (#72).
+- A tool call that runs longer than 3 s prints a `still running` line (then every 30 s), a session whose sandbox could
+  not start no longer ends with `interrupted`, and `never falls back to another backend` is said once (#86).
+- A provider with no default model (OpenRouter, a custom base URL) no longer stops the start right after `/login`:
+  on a terminal the agent lists the provider's models, asks for a filter, saves the pick as that provider's model and
+  goes on. Without a terminal the error is unchanged (`--model` or `SANDCRAB_AGENT_MODEL`) (#91).
+- At an idle prompt of the REPL, a second Ctrl-C in a row now quits (the first prints how to leave); before, only Ctrl-D
+  or `/exit` did, and Ctrl-C did nothing visible. Ctrl-C on a line with text only clears it and does not count. During a
+  turn Ctrl-C still interrupts the turn.
+- A caller's answer that lands as its tool call times out or is cancelled is no longer lost: when
+  `submit_tool_result` takes it, it is the call's result (also when a second cancel stops the turn without
+  waiting), and otherwise the caller gets an `Error` event (#96).
+- Host-sandbox callers can declare which other providers' proxy key variables reach `bash` and `process_start`.
+  The session's own model key stays out of both tools' inherited environments (#103).
+- Embedding hosts can declare the features they provide at startup or during ACP initialization. Sessions can run
+  without a journal or agent-managed compaction (#106).
+- Host-sandbox commands now strip copies of the session model key under any inherited variable name (#110).
+- The Responses API translation layer validates requests, reports sandbox tool results as SDK-compatible MCP calls,
+  and can replay the same response stream from recorded engine events (#111).
+- `sandcrab-agent serve` exposes Responses, model listing and session management over a private Unix socket
+  or a loopback TCP listener with bearer authentication. Idle sessions close after `--session-idle-timeout`
+  and resume from their journal; a continued session keeps its template, working directory and mounts (#112).
+
+### Rootfs (libkrun, Firecracker)
+- A pinned template's cached rootfs is keyed from the host-local pin: a cache hit runs no `docker`, so libkrun starts
+  with Docker quit. A miss still asks Docker for the image ID, checks it against the pin and builds (#24).
+
+### SDK
+- `VercelConfig::images` maps a template to a `TemplateImage` (`image` and the image's recorded `env`) instead of an
+  `ImageRef`; `ImageRef::parse(..)?.into()` gives the entry without an `ENV` (#87).
+
+### Benchmarks
+- `sandcrab-bench agent`: `crabagent`'s context and resource baselines with a fake model and a fake MCP server on
+  loopback (fixed prefix with 0, 20 and 100 MCP tools, tokens per scripted task, resident memory, start time, binary
+  size; tokens counted locally with `o200k_base`, no provider call). Linux numbers for v0.3.0 and proposed targets in
+  `docs/bench/agent-baseline.md` (#21).
+
+### Fixed
+- Ctrl-C (or `SIGINT` sent to the process) interrupts the running turn in the `sandcrab-agent` REPL again, as `/help`
+  promises: the line editor had replaced the agent's `SIGINT` handler, so a long command ran to its end. One-shot `-p`
+  mode was not affected (#82).
+- On libkrun and Firecracker, commands run with the image's `ENV` (`HOME=/home/sandcrab`, `XDG_*`, `PATH`, ...) and the
+  caller's env on top, as on Docker. `HOME` was the working directory, so caches and dotfiles (an npm cache, git config)
+  landed in the mounted project. The rootfs cache records the image's `ENV` now (pipeline version 3), so each template's
+  rootfs is rebuilt once after the upgrade, which needs Docker running (#83).
+- On macOS, destroying a libkrun sandbox sets owner-only host permissions (`0700` for
+  executables, else `0600`) on newly created files in writable LinuxComplete shares, so scripts made
+  executable in the guest run on the Mac (#84).
+- On Vercel, commands run with the image's `ENV` (`HOME=/home/sandcrab`, `XDG_*`, `PATH`, ...) and the caller's env on
+  top, as on Docker, libkrun and Firecracker. `HOME` was the working directory, a synced mount, so caches and dotfiles
+  were copied back to the host. `templates/push-vercel.sh` now prints a `[vercel.images.<template>]` entry with `image`
+  and the image's `env`; an entry that is only the reference still works without the `ENV`, and `doctor` warns about it.
+  In upload mode the managed image's `ENV` is not read, so `doctor` asks for an `env` list with a `HOME` outside the
+  working directory. Push the template images again, or add `env` to their entries, to get the fix (#87).
+
 ## [0.3.0] - 2026-12-07
 
 ### Release
