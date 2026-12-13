@@ -18,6 +18,8 @@ use crate::llm::{EventSink, LlmError, LlmEvent, Response, Usage};
 
 /// The delta fields servers stream reasoning in.
 const REASONING_FIELDS: [&str; 2] = ["reasoning_content", "reasoning"];
+/// SubQ sends its reasoning encrypted, as one token with this prefix: nothing to show or keep.
+const OPAQUE_REASONING: &str = "rt1.";
 
 /// Chat Completions `usage` → [`Usage`]. Cached tokens are part of `prompt_tokens` there
 /// and separate here.
@@ -260,7 +262,10 @@ impl ChatAccumulator {
         }
         let delta = &choice["delta"];
         for field in REASONING_FIELDS {
-            if let Some(t) = delta[field].as_str().filter(|t| !t.is_empty()) {
+            if let Some(t) = delta[field]
+                .as_str()
+                .filter(|t| !t.is_empty() && !t.starts_with(OPAQUE_REASONING))
+            {
                 let i = self.open(Open::Thinking, field, sink);
                 append(&mut self.resp.content[i], "thinking", t);
                 sink.on_event(LlmEvent::ThinkingDelta(t.to_owned()));
@@ -622,6 +627,22 @@ mod tests {
         assert_eq!(r.stop_reason.as_deref(), Some("max_tokens"));
         assert_eq!(r.content.len(), 1);
         assert_eq!(r.content[0]["type"], "thinking");
+    }
+
+    /// SubQ's encrypted `reasoning` is neither shown nor kept.
+    #[test]
+    fn opaque_reasoning_is_dropped() {
+        let mut acc = ChatAccumulator::default();
+        let mut sink = Rec::default();
+        let chunk =
+            json!({"choices": [{"delta": {"reasoning": "rt1.0.c2VjcmV0", "content": "391"}}]});
+        acc.apply(&chunk, &mut sink).unwrap();
+        assert_eq!(acc.resp.content, [json!({"type": "text", "text": "391"})]);
+        assert!(
+            !sink.0.iter().any(|e| e.starts_with("think:")),
+            "{:?}",
+            sink.0
+        );
     }
 
     /// `reasoning_content` (synthetic: OpenRouter sends `reasoning`).
