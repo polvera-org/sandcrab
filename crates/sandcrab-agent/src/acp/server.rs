@@ -462,6 +462,10 @@ struct Sessions {
 /// What the read loop and the tasks that open and close sessions share.
 struct Shared {
     effective: std::sync::OnceLock<crate::host_mode::HostOwned>,
+    /// The client shows ACP `compaction_update`s (`clientCapabilities.session.compaction`)
+    /// and the agent owns compaction: set once by `initialize`, for every session of the
+    /// connection.
+    compaction_updates: std::sync::OnceLock<bool>,
     conn: Conn,
     host: Arc<dyn Host>,
     opts: ServerOptions,
@@ -962,6 +966,15 @@ impl Server {
             .effective
             .set(effective)
             .expect("first initialize");
+        // `{}` advertises the capability; omitted, `null` or another type does not.
+        let compaction_updates = !effective.compaction
+            && params
+                .pointer("/clientCapabilities/session/compaction")
+                .is_some_and(Value::is_object);
+        self.shared
+            .compaction_updates
+            .set(compaction_updates)
+            .expect("first initialize");
         self.initialized = true;
         let stored = !effective.sessions && self.shared.host.sessions_dir().is_some();
         let mut session_caps = json!({
@@ -976,7 +989,10 @@ impl Server {
         Ok(json!({
             "protocolVersion": PROTOCOL_VERSION,
             "agentCapabilities": {
-                "_meta":{"sandcrab":{"hostOwned":effective.names()}},
+                "_meta":{"sandcrab":{
+                    "hostOwned":effective.names(),
+                    "compactionUpdates":compaction_updates,
+                }},
                 "loadSession": stored,
                 "promptCapabilities": {"image": false, "audio": false, "embeddedContext": true},
                 "mcpCapabilities": {"http": true, "sse": false},
@@ -1282,6 +1298,7 @@ where
     let mut server = Server {
         shared: Arc::new(Shared {
             effective: Default::default(),
+            compaction_updates: Default::default(),
             conn: conn.clone(),
             host,
             opts,

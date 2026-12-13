@@ -2859,6 +2859,38 @@ fn a_null_host_ownership_is_not_sent() {
     assert_eq!(agent.finish().0, 0);
 }
 
+/// `clientCapabilities.session.compaction: {}` is read at `initialize` and echoed as
+/// `compactionUpdates`; omitted, `null`, another type, or host-owned compaction is `false`.
+#[test]
+fn the_clients_compaction_capability_is_kept_per_connection() {
+    let dirs = Dirs::new();
+    let cases = [
+        (json!({"session":{"compaction":{}}}), true),
+        (json!({"session":{"compaction":{"x":1}}}), true),
+        (json!({}), false),
+        (json!({"session":{}}), false),
+        (json!({"session":{"compaction":null}}), false),
+        (json!({"session":{"compaction":true}}), false),
+        (
+            json!({"session":{"compaction":{}},"_meta":{"sandcrab":{"hostOwned":["compaction"]}}}),
+            false,
+        ),
+    ];
+    for (client, want) in cases {
+        let mut agent = Agent::spawn(&dirs, None, Some("test-key"), &[]);
+        let r = agent.ok(
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":client}),
+        );
+        assert_eq!(
+            r["agentCapabilities"]["_meta"]["sandcrab"]["compactionUpdates"],
+            json!(want),
+            "{client}"
+        );
+        assert_eq!(agent.finish().0, 0);
+    }
+}
+
 #[test]
 fn wire_compaction_respects_explicit_threshold_from_either_env_spelling() {
     for key in ["SANDCRAB_AGENT_COMPACT_AT", "CRABAGENT_COMPACT_AT"] {
