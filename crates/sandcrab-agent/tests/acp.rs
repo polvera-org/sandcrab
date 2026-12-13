@@ -3305,3 +3305,142 @@ fn the_compact_command_is_advertised_after_new_load_and_resume() {
     assert!(command_updates(&a).is_empty());
     assert_eq!(a.finish().0, 0);
 }
+
+/// A session with `turns` long exchanges, then a model that answers one more request with a
+/// summary. Returns the agent, the model and the session id.
+fn a_long_conversation(dirs: &Dirs, caps: Value, turns: usize) -> (Agent, Model, String) {
+    let long = "lorem ipsum dolor sit amet ".repeat(400);
+    let mut steps: Vec<Step> = (0..turns)
+        .map(|_| Step::Reply(vec![text(&long)], "end_turn"))
+        .collect();
+    steps.push(Step::Reply(
+        vec![text("<summary>The user and the agent talked at length.</summary>")],
+        "end_turn",
+    ));
+    let model = Model::start(steps);
+    let mut a = Agent::spawn(dirs, Some(&model.url), Some("k"), &[]);
+    a.ok(
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":caps}),
+    );
+    let sid = a.new_session(dirs);
+    for i in 0..turns {
+        say(&mut a, &sid, &format!("question {i}: {long}"));
+    }
+    (a, model, sid)
+}
+
+fn compaction_updates(a: &Agent) -> Vec<Value> {
+    a.updates()
+        .into_iter()
+        .filter(|u| u["sessionUpdate"] == "compaction_update")
+        .collect()
+}
+
+/// With the capability: `in_progress` then `completed` with the four numbers, a
+/// `usage_update` (no `_meta`) whose `used` is `tokensAfter` between them, and the model saw
+/// only the summary request, not a turn.
+#[test]
+fn compact_with_the_capability_sends_compaction_updates_and_no_model_turn() {
+    let dirs = Dirs::new();
+    let (mut a, model, sid) = a_long_conversation(&dirs, json!({"session":{"compaction":{}}}), 5);
+    let before = model.bodies().len();
+    let r = prompt_text_of(&mut a, &sid, "/compact");
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    // Exactly one request: the summary. No ordinary turn followed.
+    assert_eq!(model.bodies().len(), before + 1);
+    let ups = a.updates();
+    let from = ups
+        .iter()
+        .position(|u| u["sessionUpdate"] == "compaction_update")
+        .expect("a compaction_update");
+    let tail = &ups[from..];
+    // The summary request's own meter reading may sit in between; the meter after the
+    // compaction comes last, right before `completed`.
+    let k = kinds(tail);
+    assert_eq!(k.first().unwrap(), "compaction_update", "{tail:#?}");
+    assert_eq!(k.last().unwrap(), "compaction_update", "{tail:#?}");
+    assert!(k[1..k.len() - 1].iter().all(|x| x == "usage_update"), "{k:?}");
+    assert!(k.len() >= 3, "{k:?}");
+    let (start, usage, done) = (&tail[0], &tail[tail.len() - 2], &tail[tail.len() - 1]);
+    assert_eq!(start["status"], "in_progress");
+    assert_eq!(start["_meta"]["sandcrab"]["reason"], "manual");
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["compactionId"], start["compactionId"]);
+    let id = start["compactionId"].as_str().unwrap();
+    assert!(
+        id.len() == 36
+            && id.starts_with("cmp_")
+            && id[4..].chars().all(|c| c.is_ascii_hexdigit() && !c.is_uppercase()),
+        "{id}"
+    );
+    let meta = &done["_meta"]["sandcrab"];
+    assert_eq!(meta["reason"], "manual");
+    assert!(["stubbed", "summary", "dropped"].contains(&meta["method"].as_str().unwrap()));
+    let (tb, ta) = (
+        meta["tokensBefore"].as_u64().unwrap(),
+        meta["tokensAfter"].as_u64().unwrap(),
+    );
+    // The scripted model reports tiny usage, so only that both are counted is checked.
+    assert!(tb > 0 && ta > 0, "{meta}");
+    assert_eq!(usage["used"].as_u64().unwrap(), ta);
+    assert!(usage.get("_meta").is_none(), "{usage}");
+    assert_eq!(compaction_updates(&a).len(), 2);
+    assert_eq!(a.finish().0, 0);
+}
+
+/// Without the capability: today's `usage_update` with `_meta.sandcrab.compaction` only.
+#[test]
+fn compact_without_the_capability_sends_the_legacy_usage_update_only() {
+    let dirs = Dirs::new();
+    let (mut a, model, sid) = a_long_conversation(&dirs, json!({}), 5);
+    let before = model.bodies().len();
+    let r = prompt_text_of(&mut a, &sid, "/compact");
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    assert_eq!(model.bodies().len(), before + 1);
+    assert!(compaction_updates(&a).is_empty());
+    let legacy = a
+        .updates()
+        .into_iter()
+        .rfind(|u| u["sessionUpdate"] == "usage_update")
+        .unwrap();
+    let c = &legacy["_meta"]["sandcrab"]["compaction"];
+    assert_eq!(c["reason"], "manual", "{legacy}");
+    for k in ["method", "messagesBefore", "messagesAfter", "tokensBefore", "tokensAfter"] {
+        assert!(c.get(k).is_some(), "{k}: {legacy}");
+    }
+    assert_eq!(legacy["used"], c["tokensAfter"]);
+    assert_eq!(a.finish().0, 0);
+}
+
+/// With the capability and a conversation too short: `in_progress`, `failed` with
+/// `nothingToCompact`, one message, `end_turn`, no model request.
+#[test]
+fn compact_with_nothing_to_compact_and_the_capability_fails_the_compaction_not_the_prompt() {
+    let dirs = Dirs::new();
+    let model = Model::start(vec![]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("k"), &[]);
+    a.initialize();
+    let sid = a.new_session(&dirs);
+    let r = prompt_text_of(&mut a, &sid, "/compact");
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    assert!(r.get("error").is_none());
+    let ups = a.updates();
+    let from = ups
+        .iter()
+        .position(|u| u["sessionUpdate"] == "compaction_update")
+        .unwrap();
+    assert_eq!(
+        kinds(&ups[from..]),
+        ["compaction_update", "compaction_update", "agent_message_chunk"],
+        "{ups:#?}"
+    );
+    assert_eq!(ups[from]["status"], "in_progress");
+    let failed = &ups[from + 1];
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["compactionId"], ups[from]["compactionId"]);
+    assert_eq!(failed["_meta"]["sandcrab"]["nothingToCompact"], true);
+    assert!(failed["error"].as_str().unwrap().starts_with("nothing to compact"));
+    assert!(model.bodies().is_empty());
+    assert_eq!(a.finish().0, 0);
+}
