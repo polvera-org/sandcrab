@@ -588,6 +588,38 @@ impl CompactionUpdates {
     }
 }
 
+/// Whether a prompt's text is the `/compact` command (`docs/design/host-mode.md` §5.7
+/// point 5): the word alone, or followed by whitespace and anything (ignored).
+#[must_use]
+pub fn is_compact_command(text: &str) -> bool {
+    match text.trim().strip_prefix("/compact") {
+        Some(rest) => rest.is_empty() || rest.starts_with(char::is_whitespace),
+        None => false,
+    }
+}
+
+/// The one short `agent_message_chunk` that tells a `/compact` that did nothing why.
+#[must_use]
+pub fn compact_note(message: &str) -> Value {
+    chunk(
+        "agent_message_chunk",
+        message,
+        &format!("cmd_{}", uuid::Uuid::new_v4().simple()),
+    )
+}
+
+/// The `available_commands_update` of §5.7 point 6.
+#[must_use]
+pub fn available_commands() -> Value {
+    json!({
+        "sessionUpdate": "available_commands_update",
+        "availableCommands": [{
+            "name": "compact",
+            "description": "Compact the conversation to free context window",
+        }],
+    })
+}
+
 /// A new `compactionId`: unique within the session, also across processes that resume it.
 fn compaction_id() -> String {
     format!("cmp_{}", uuid::Uuid::new_v4().simple())

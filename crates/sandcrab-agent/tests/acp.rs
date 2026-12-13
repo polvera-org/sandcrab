@@ -3161,3 +3161,72 @@ fn host_owned_skills_are_not_discovered() {
     }
     assert_eq!(a.finish().0, 0);
 }
+
+fn prompt_text_of(a: &mut Agent, sid: &str, text: &str) -> Value {
+    a.call(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": text}]}),
+    )
+}
+
+/// `/compact` is a command, not a turn: no model request, `end_turn`, and a conversation
+/// too short to compact is a normal end with a short message.
+#[test]
+fn compact_with_nothing_to_compact_ends_the_turn_normally_without_a_model_request() {
+    for text in ["/compact", "  /compact  \n", "/compact the auth work"] {
+        let dirs = Dirs::new();
+        let model = Model::start(vec![]);
+        let mut a = Agent::spawn(&dirs, Some(&model.url), Some("test-key"), &[]);
+        a.initialize();
+        let sid = a.new_session(&dirs);
+        let r = prompt_text_of(&mut a, &sid, text);
+        assert_eq!(r["result"]["stopReason"], "end_turn", "{text:?}: {r}");
+        let ups = a.updates();
+        let msg = ups
+            .iter()
+            .find(|u| u["sessionUpdate"] == "agent_message_chunk")
+            .unwrap_or_else(|| panic!("no agent message: {ups:#?}"));
+        assert!(
+            msg["content"]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("nothing to compact"),
+            "{msg}"
+        );
+        assert!(model.bodies().is_empty(), "a model request was made");
+        assert_eq!(a.finish().0, 0);
+    }
+}
+
+/// The word elsewhere in a prompt is an ordinary prompt.
+#[test]
+fn a_prompt_that_only_mentions_compact_is_an_ordinary_turn() {
+    for word in ["please /compact now", "/compaction", "/compactx"] {
+        let dirs = Dirs::new();
+        let model = Model::start(vec![Step::Reply(vec![text("ok")], "end_turn")]);
+        let mut a = Agent::spawn(&dirs, Some(&model.url), Some("test-key"), &[]);
+        a.initialize();
+        let sid = a.new_session(&dirs);
+        let r = prompt_text_of(&mut a, &sid, word);
+        assert_eq!(r["result"]["stopReason"], "end_turn", "{word:?}: {r}");
+        assert_eq!(model.bodies().len(), 1, "{word:?}");
+        assert_eq!(a.finish().0, 0);
+    }
+}
+
+/// While the host owns compaction, `/compact` is refused with today's error.
+#[test]
+fn compact_while_the_host_owns_compaction_is_refused() {
+    let dirs = Dirs::new();
+    let mut a = Agent::spawn(&dirs, None, Some("test-key"), &[]);
+    a.ok(
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"sandcrab":{"hostOwned":["compaction"]}}}}),
+    );
+    let sid = a.new_session(&dirs);
+    let r = prompt_text_of(&mut a, &sid, "/compact");
+    assert_eq!(r["error"]["code"], -32600, "{r}");
+    assert_eq!(r["error"]["message"], "compaction is owned by the host");
+    assert_eq!(r["error"]["data"]["kind"], "host_owned");
+    assert_eq!(a.finish().0, 0);
+}
