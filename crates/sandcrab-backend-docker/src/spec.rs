@@ -30,8 +30,10 @@
 //!   instance metadata and credentials (169.254.169.254): right after the sandbox starts, a
 //!   one-shot **netguard** container ([`build_netguard_spec`]) joins its network namespace as
 //!   root with `CAP_NET_ADMIN` only, runs `crabd net-deny` (an `unreachable` route for
-//!   169.254.0.0/16) and exits. The sandbox has no capability, so it cannot remove the
-//!   route. A netguard that fails fails the spawn. IPv4 only: the default bridge has no IPv6;
+//!   169.254.0.0/16, and one for `host.docker.internal` where it resolves: on Docker Desktop
+//!   that address reaches the host's loopback) and exits. The sandbox has no capability, so
+//!   it cannot remove the routes. A netguard that fails fails the spawn. IPv4 only: the
+//!   default bridge has no IPv6;
 //! - ad-hoc host mounts are bind mounts at the same absolute path as on the host, like
 //!   directory workspaces;
 //! - `crabd` requires a per-sandbox auth token on every connection

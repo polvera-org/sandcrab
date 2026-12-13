@@ -200,11 +200,6 @@ async fn sandbox_hardening_network_user_capabilities() {
 #[ignore = "e2e: needs a sandbox backend (SANDCRAB_E2E_BACKEND, default docker) and internet"]
 async fn unrestricted_network_never_reaches_host_loopback() {
     run("net-unrestricted", |h| async move {
-        if h.is_docker() && cfg!(target_os = "macos") {
-            // Docker Desktop maps `host.docker.internal` to the host by design.
-            println!("SKIP Docker Desktop: host-gateway access is a Docker Desktop feature");
-            return;
-        }
         let listen = |ip: &str| {
             let l = std::net::TcpListener::bind((ip, 0)).unwrap();
             l.set_nonblocking(true).unwrap();
@@ -250,6 +245,10 @@ async fn unrestricted_network_never_reaches_host_loopback() {
         let mut targets: Vec<String> = vec![gw.clone()];
         if h.backend == E2eBackend::Libkrun {
             targets.extend(["192.168.127.254".into(), "192.168.127.1".into()]);
+        }
+        if h.is_docker() {
+            // Docker Desktop's name for the host; it does not resolve on Docker Engine.
+            targets.push("host.docker.internal".into());
         }
         targets.extend(lan.map(|ip| ip.to_string()));
         targets.retain(|t| !t.is_empty());

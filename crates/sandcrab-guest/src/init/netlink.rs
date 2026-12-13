@@ -27,6 +27,11 @@ const RTA_DST: u16 = 1;
 pub const DENIED_ROUTES: [(std::net::Ipv4Addr, u8); 1] =
     [(std::net::Ipv4Addr::new(169, 254, 0, 0), 16)];
 
+/// Docker Desktop's name for the host, its loopback-only services included. It does not
+/// resolve on Docker Engine.
+#[cfg(target_os = "linux")]
+const HOST_NAME: &str = "host.docker.internal";
+
 /// `RTM_NEWLINK` setting `IFF_UP` on interface `index` (native endian, as netlink requires).
 #[must_use]
 pub fn encode_link_up(index: u32, seq: u32) -> [u8; NLMSG_HDRLEN + IFINFOMSG_LEN] {
@@ -127,11 +132,18 @@ pub fn link_up(name: &str) -> std::io::Result<()> {
     request(&encode_link_up(index, 1), 1)
 }
 
-/// Make every range of [`DENIED_ROUTES`] unreachable in this network namespace. Needs
-/// `CAP_NET_ADMIN`; a process without it cannot undo the routes.
+/// Make every range of [`DENIED_ROUTES`], and the address of [`HOST_NAME`] where it
+/// resolves, unreachable in this network namespace. Needs `CAP_NET_ADMIN`; a process without
+/// it cannot undo the routes.
 #[cfg(target_os = "linux")]
 pub fn deny_routes() -> std::io::Result<()> {
-    for (seq, (dst, prefix)) in (1u32..).zip(DENIED_ROUTES) {
+    use std::net::{IpAddr, ToSocketAddrs};
+    let host = (HOST_NAME, 0).to_socket_addrs().into_iter().flatten();
+    let host = host.filter_map(|a| match a.ip() {
+        IpAddr::V4(ip) => Some((ip, 32)),
+        IpAddr::V6(_) => None,
+    });
+    for (seq, (dst, prefix)) in (1u32..).zip(DENIED_ROUTES.into_iter().chain(host)) {
         request(&encode_unreachable_route(dst, prefix, seq), seq)
             .map_err(|e| std::io::Error::new(e.kind(), format!("route {dst}/{prefix}: {e}")))?;
     }

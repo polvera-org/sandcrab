@@ -11,7 +11,7 @@
 //! crabd probe       # the self-test's in-sandbox half
 //! crabd prepare --config <file>   # root, cloud sandboxes: sync roots, then `serve --ws` as the user
 //! crabd seal <path>...            # root: bind-remount a synced read-only mount read-only
-//! crabd net-deny    # Docker backend helper: unreachable routes for link-local, then exit
+//! crabd net-deny    # Docker backend helper: unreachable routes for link-local and the host, then exit
 //! ```
 //!
 //! Subcommands:
