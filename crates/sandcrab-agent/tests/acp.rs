@@ -1133,7 +1133,7 @@ fn a_session_is_resumed_or_loaded_by_a_new_process() {
     let r = a.ok("session/resume", params.clone());
     assert_eq!(r["modes"]["currentModeId"], "auto");
     assert!(r["configOptions"].is_array());
-    assert!(a.updates().is_empty());
+    assert!(a.updates().iter().all(is_commands_update));
     // Open twice on one connection: refused.
     assert_eq!(
         a.call("session/resume", params.clone())["error"]["code"],
@@ -1172,7 +1172,11 @@ fn a_session_is_resumed_or_loaded_by_a_new_process() {
     a.initialize();
     let r = a.ok("session/load", params);
     assert!(r.get("sessionId").is_none());
-    let replayed = a.updates();
+    let replayed: Vec<Value> = a
+        .updates()
+        .into_iter()
+        .filter(|u| !is_commands_update(u))
+        .collect();
     assert_eq!(
         kinds(&replayed),
         [
@@ -3228,5 +3232,76 @@ fn compact_while_the_host_owns_compaction_is_refused() {
     assert_eq!(r["error"]["code"], -32600, "{r}");
     assert_eq!(r["error"]["message"], "compaction is owned by the host");
     assert_eq!(r["error"]["data"]["kind"], "host_owned");
+    assert_eq!(a.finish().0, 0);
+}
+
+fn is_commands_update(u: &Value) -> bool {
+    u["sessionUpdate"] == "available_commands_update"
+}
+
+fn command_updates(a: &Agent) -> Vec<Value> {
+    a.updates()
+        .into_iter()
+        .filter(|u| u["sessionUpdate"] == "available_commands_update")
+        .collect()
+}
+
+/// `compact` is listed once after the answer to session/new, load and resume, with or
+/// without the client's compaction capability; not when the host owns compaction.
+#[test]
+fn the_compact_command_is_advertised_after_new_load_and_resume() {
+    let want = json!([{"name":"compact","description":"Compact the conversation to free context window"}]);
+    for caps in [json!({"session":{"compaction":{}}}), json!({})] {
+        let dirs = Dirs::new();
+        let model = Model::start(vec![Step::Reply(vec![text("hi")], "end_turn")]);
+        let mut a = Agent::spawn(&dirs, Some(&model.url), Some("k"), &[]);
+        a.ok(
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":caps}),
+        );
+        let id = a.request(
+            "session/new",
+            json!({"cwd": dirs.path("work"), "mcpServers": []}),
+        );
+        let r = a.response(id);
+        let sid = r["result"]["sessionId"].as_str().unwrap().to_owned();
+        // The update follows the answer, for the id the answer gave.
+        let u = a.until("available_commands_update", |m| {
+            m["params"]["update"]["sessionUpdate"] == "available_commands_update"
+        });
+        assert_eq!(u["params"]["sessionId"], sid);
+        assert_eq!(u["params"]["update"]["availableCommands"], want);
+        assert_eq!(command_updates(&a).len(), 1);
+        // A stored session needs a turn.
+        say(&mut a, &sid, "hello");
+        a.ok("session/close", json!({"sessionId": sid}));
+
+        for method in ["session/resume", "session/load"] {
+            let id = a.request(
+                method,
+                json!({"sessionId": sid, "cwd": dirs.path("work"), "mcpServers": []}),
+            );
+            a.response(id);
+            let n = command_updates(&a).len();
+            let u = a.until("available_commands_update", |m| {
+                m["params"]["update"]["sessionUpdate"] == "available_commands_update"
+            });
+            assert_eq!(u["params"]["sessionId"], sid, "{method}");
+            assert_eq!(command_updates(&a).len(), n + 1, "{method}");
+            a.ok("session/close", json!({"sessionId": sid}));
+        }
+        assert_eq!(a.finish().0, 0);
+    }
+
+    // Host-owned compaction: no other command, so none is listed.
+    let dirs = Dirs::new();
+    let mut a = Agent::spawn(&dirs, None, Some("k"), &[]);
+    a.ok(
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"sandcrab":{"hostOwned":["compaction"]}}}}),
+    );
+    a.new_session(&dirs);
+    assert!(a.next(Duration::from_millis(400)).is_none());
+    assert!(command_updates(&a).is_empty());
     assert_eq!(a.finish().0, 0);
 }

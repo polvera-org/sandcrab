@@ -1088,8 +1088,19 @@ impl Server {
         let (shared, id, params) = (self.shared.clone(), id.clone(), params.clone());
         let opened = self.opened_tx.clone();
         self.opens.spawn(async move {
-            let result = shared.clone().open(how, params).await;
+            let result = shared.clone().open(how, params.clone()).await;
+            // The client knows the session id only from the answer: commands come after it.
+            let commands_for = match &result {
+                Ok(r) if !shared.effective.get().is_some_and(|o| o.compaction) => r["sessionId"]
+                    .as_str()
+                    .or_else(|| params["sessionId"].as_str())
+                    .map(str::to_owned),
+                _ => None,
+            };
             shared.conn.respond(&id, result);
+            if let Some(sid) = commands_for {
+                shared.conn.update(&sid, map::available_commands());
+            }
             if let Some(sid) = stored {
                 let _ = opened.send(sid);
             }
