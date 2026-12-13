@@ -2,6 +2,20 @@
 
 All notable changes to Sandcrab. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.1] - 2026-12-13
+
+### sandcrab-agent (formerly crabagent)
+- Use SubQ with `--provider subq` and `SUBQ_API_KEY`, or save the key with `/login subq` and choose a Savant model
+  (#136).
+
+### Security
+- On Docker Desktop, an `unrestricted` Docker sandbox no longer reaches the host through `host.docker.internal`, which
+  exposed services bound to the host's loopback.
+
+### Fixed
+- SubQ's encrypted reasoning (`rt1.…`) is no longer shown as thinking, sent to ACP and `serve` clients or written to
+  the session journal.
+
 ## [0.4.0] - 2026-12-11
 
 `crabagent` becomes `sandcrab-agent`, with the old names supported through 0.4.x. The new `serve` mode exposes the

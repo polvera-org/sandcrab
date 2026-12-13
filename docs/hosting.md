@@ -136,12 +136,13 @@ read-only, and a per-sandbox 256-bit token that every connection to `crabd` must
 ([template-pins.md](template-pins.md); local integrity, not provenance). It still shares the
 host kernel, so it is not hardware isolation.
 
-An `unrestricted` sandbox joins Docker's default bridge and has no egress filter, with one
-exception: link-local addresses (`169.254.0.0/16`), where cloud hosts serve instance metadata
-and credentials at `169.254.169.254`, are unreachable. Right after the sandbox container starts
+An `unrestricted` sandbox joins Docker's default bridge and has no egress filter, with two
+exceptions: link-local addresses (`169.254.0.0/16`), where cloud hosts serve instance metadata
+and credentials at `169.254.169.254`, and Docker Desktop's `host.docker.internal`, which reaches
+services on the host's loopback, are unreachable. Right after the sandbox container starts
 and before anything can run in it, a one-shot helper container (`sandcrab-<id>-netguard`) joins
-its network namespace as root with `CAP_NET_ADMIN` only, installs an `unreachable` route with
-`crabd net-deny` and exits. The sandbox has no capability, so it cannot remove the route. If the
+its network namespace as root with `CAP_NET_ADMIN` only, installs `unreachable` routes with
+`crabd net-deny` and exits. The sandbox has no capability, so it cannot remove them. If the
 helper fails, the spawn fails. This adds one short-lived container to every `unrestricted`
 spawn. Limits: IPv4 only (the default bridge has no IPv6), and the host's LAN and other private
 ranges stay reachable, as on any Docker bridge; use libkrun for a filtered `unrestricted`.

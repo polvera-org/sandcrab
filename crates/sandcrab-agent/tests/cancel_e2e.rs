@@ -327,7 +327,10 @@ async fn closing_a_session_with_a_command_running_destroys_the_sandbox_in_time()
     })
     .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(new_containers(&before).len(), 1);
+    // Over the `tcp` transport (macOS) a sandbox has a relay container too.
+    let mut running = new_containers(&before);
+    running.retain(|name| !name.ends_with("-relay"));
+    assert_eq!(running.len(), 1);
 
     let closed_at = Instant::now();
     engine.close().unwrap();
