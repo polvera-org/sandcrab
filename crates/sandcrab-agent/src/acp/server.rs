@@ -752,7 +752,10 @@ impl Shared {
             turn: Mutex::default(),
             closed: closed_rx,
         });
-        let mapper = Mapper::new(cwd.clone(), prior).with_mcp_names(mcp_names.clone());
+        let mut mapper = Mapper::new(cwd.clone(), prior).with_mcp_names(mcp_names.clone());
+        if self.compaction_updates.get().copied().unwrap_or(false) {
+            mapper = mapper.with_compaction_updates(map::CompactionUpdates::default());
+        }
         tokio::spawn(pump(
             session.clone(),
             events,
