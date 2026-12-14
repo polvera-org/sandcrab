@@ -562,6 +562,50 @@ pub const COMPACT_NOTHING: &str = "nothing to compact";
 /// How the engine's automatic path says a compaction failed and the turn goes on.
 pub const COMPACT_AUTO_FAILED: &str = "the conversation could not be compacted";
 
+/// Errors the engine may report while a manual compaction runs that do not end it: the
+/// journal could not be written (before `Compacted`, or queued since the session started),
+/// or an idle sandbox could not be stopped. Ending the `/compact` on one of these would
+/// answer it early and report the real end as a second compaction.
+const NOT_A_COMPACTION_END: [&str; 3] = [
+    "this session is no longer saved",
+    "the session's events are not saved",
+    "stopping the idle sandbox",
+];
+
+/// How the engine's answer to `Op::Compact` ended a manual compaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactEnd {
+    Compacted,
+    Cancelled,
+    /// Too short to compact.
+    Nothing,
+    /// Any other error: the compaction failed (model, budget, refused).
+    Failed,
+}
+
+/// Whether `kind` ends a manual compaction, and how. The engine answers `Op::Compact` with
+/// exactly one `Compacted` or `Error`; errors it reports along the way are not the answer.
+#[must_use]
+pub fn compact_end(kind: &EventKind) -> Option<CompactEnd> {
+    match kind {
+        EventKind::Compacted { .. } => Some(CompactEnd::Compacted),
+        EventKind::Error { message } => Some(compact_error_end(message)?),
+        _ => None,
+    }
+}
+
+fn compact_error_end(message: &str) -> Option<CompactEnd> {
+    if NOT_A_COMPACTION_END.iter().any(|p| message.starts_with(p)) {
+        None
+    } else if message.starts_with(COMPACT_CANCELLED) {
+        Some(CompactEnd::Cancelled)
+    } else if message.starts_with(COMPACT_NOTHING) {
+        Some(CompactEnd::Nothing)
+    } else {
+        Some(CompactEnd::Failed)
+    }
+}
+
 /// Compactions reported as ACP `compaction_update`s: the client advertised
 /// `clientCapabilities.session.compaction` and the agent owns compaction
 /// (`docs/design/host-mode.md` §5.7). Shared by a session's [`Mapper`] and whoever starts
@@ -731,13 +775,12 @@ impl Mapper {
     /// An error of the engine that ends a compaction: the announced manual one, or a failed
     /// automatic one (announced and ended at once). Other errors say nothing here.
     fn compaction_error(c: &CompactionUpdates, message: &str) -> Vec<Value> {
-        if let Some((id, reason)) = c.take() {
-            let (status, numbers) = if message.starts_with(COMPACT_CANCELLED) {
-                ("cancelled", None)
-            } else if message.starts_with(COMPACT_NOTHING) {
-                ("failed", Some(json!({"nothingToCompact": true})))
-            } else {
-                ("failed", None)
+        let end = compact_error_end(message);
+        if let Some((id, reason)) = end.and_then(|_| c.take()) {
+            let (status, numbers) = match end {
+                Some(CompactEnd::Cancelled) => ("cancelled", None),
+                Some(CompactEnd::Nothing) => ("failed", Some(json!({"nothingToCompact": true}))),
+                _ => ("failed", None),
             };
             return vec![compaction_update(
                 &id,
@@ -1609,6 +1652,33 @@ mod tests {
         for prefix in [COMPACT_CANCELLED, COMPACT_NOTHING, COMPACT_AUTO_FAILED] {
             assert!(turn.contains(&format!("\"{prefix}")), "{prefix}");
         }
+        let engine = format!("{turn}{}", include_str!("../engine/mod.rs"));
+        for prefix in NOT_A_COMPACTION_END {
+            assert!(engine.contains(&format!("\"{prefix}")), "{prefix}");
+        }
+    }
+
+    /// A journal or sandbox error while `/compact` runs is not its answer: the entity stays
+    /// open and the `Compacted` that follows completes it.
+    #[test]
+    fn an_error_along_the_way_does_not_end_a_manual_compaction() {
+        let (mut m, c) = with_updates();
+        let id = c.start()["compactionId"].clone();
+        for message in NOT_A_COMPACTION_END {
+            let e = error(&format!("{message}: disk full"));
+            assert!(m.updates(&e, &never).is_empty(), "{message}");
+            assert_eq!(compact_end(&e), None, "{message}");
+        }
+        let u = m.updates(&compacted(crate::engine::CompactReason::Manual), &never);
+        assert_eq!(u.len(), 2, "{u:?}");
+        assert_eq!(u[1]["compactionId"], id);
+        assert_eq!(u[1]["status"], "completed");
+        assert_eq!(
+            compact_end(&error(
+                "compaction failed, the conversation is unchanged: x"
+            )),
+            Some(CompactEnd::Failed)
+        );
     }
 
     #[test]

@@ -477,7 +477,9 @@ exactly as before this contract (byte for byte):
 text, trimmed, is `/compact` or starts with `/compact` followed by whitespace runs the engine's manual
 compaction and no model turn. Text after the word is ignored in this version (no focus
 instructions). A prompt that has the word anywhere else is an ordinary prompt. The command is accepted
-only between turns, like `Op::Compact`. Answers:
+only between turns, like `Op::Compact`. The engine's one `Compacted` or `Error` answer to it ends the
+command; an error it reports along the way (the journal could not be written, an idle sandbox could not be
+stopped) is forwarded as usual and does not. Answers:
 
 | Case | Updates | `session/prompt` answer |
 | --- | --- | --- |

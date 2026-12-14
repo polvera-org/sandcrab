@@ -319,14 +319,12 @@ async fn pump(
             conn.update(&session.id, u);
         }
         // A `/compact` has no turn: the engine's answer to `Op::Compact` ends the prompt.
-        let compact_end = match &kind {
-            EventKind::Compacted { .. } => Some((None, "end_turn")),
-            EventKind::Error { message } if message.starts_with(map::COMPACT_CANCELLED) => {
-                Some((None, "cancelled"))
-            }
-            EventKind::Error { message } => Some((Some(message.clone()), "end_turn")),
-            _ => None,
-        };
+        let compact_end = map::compact_end(&kind).map(|end| match (end, &kind) {
+            (map::CompactEnd::Compacted, _) => (None, "end_turn"),
+            (map::CompactEnd::Cancelled, _) => (None, "cancelled"),
+            (_, EventKind::Error { message }) => (Some(message.clone()), "end_turn"),
+            (_, _) => (None, "end_turn"),
+        });
         if let Some((note, stop)) = compact_end {
             let id = {
                 let mut t = session.turn.lock().expect("lock");
