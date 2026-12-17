@@ -1,0 +1,185 @@
+# ministack execution flow: crab-providers. Source of truth; plan in docs/plans/crab-providers.plan.mdx.
+# Parallelism is the ABSENCE of a dependency edge. Each step's `notes` carries its acceptance and its
+# verification command. Cargo commands run on dev-vps or in CI, not on mac-m2 (disk).
+# Validate with: node <ministack>/scripts/validate-flow.mjs docs/plans/crab-providers.flow.yaml
+
+slug: crab-providers
+name: "crab: the agent's short name, OpenCode Go, and Sign in with ChatGPT"
+summary: >-
+  Three changes to the coding agent, one branch family under epic/sandcrab-molting. (1) The agent is renamed from
+  sandcrab-agent to crab: binary, ACP agentInfo, user agent, release archives, docs; variables keep their
+  SANDCRAB_AGENT_* prefix; sandcrab-agent stays an alias through 0.5.x, crabagent is dropped at 0.5.0. Issue #140. (2) The opencode preset (Console pay-as-you-go, nobody uses it) is replaced by
+  opencode-go, the OpenCode Go subscription: same key kind, base https://opencode.ai/inference/go, session header
+  required, default model kimi-k3.1-pro, live model list and a usage meter. Issue #141. (3) A ChatGPT plan becomes usable through OpenAI's own Sign in with
+  ChatGPT for open-source applications (dynamic registration as "crab", loopback PKCE, tokens of our own, the public
+  Responses API), which replaces the --provider codex token reuse that the terms research found prohibited. Provider name chatgpt. Issue #142. The
+  rename lands first because every other step touches the same files and the registration carries the name.
+phases: [plan, implement, verify, document]
+
+steps:
+  # ---- plan
+  - id: cp-plan
+    phase: plan
+    agent: turing
+    title: "Plan: this flow and crab-providers.plan.mdx; OpenCode Go facts read from its docs and its live /v1/models; SIWC facts from docs/design/agent-providers.md (read 2026-12-03)"
+    depends_on: []
+    artifacts: [docs/plans/crab-providers.flow.yaml, docs/plans/crab-providers.plan.mdx]
+    status: done
+
+  - id: cp-approve
+    phase: plan
+    agent: nova
+    title: "Owner approval and answers to the open questions of the plan (Q1 to Q7)"
+    depends_on: [cp-plan]
+    status: done
+    notes: >-
+      Done 2026-12-16: answers in the plan under "Decisions of the owner"; Q3 differs from the recommendation (keep
+      SANDCRAB_AGENT_*), flow revised. Issues #140 (rename), #141 (OpenCode Go), #142 (Sign in with ChatGPT).
+
+  - id: siwc-spike
+    phase: plan
+    agent: nova
+    title: "Spike, live, by the account holder: SIWC dynamic registration with agent_name_hint=crab, loopback PKCE sign-in, one streamed call to api.openai.com/v1/responses with the access token, one refresh; record which request fields are refused and the error bodies (sanitized)"
+    depends_on: [cp-approve]
+    artifacts: [spikes/siwc/RESULTS.md, crates/sandcrab-agent/tests/fixtures/siwc/]
+    status: todo
+    notes: >-
+      Gate for the whole SIWC track: the feature is a preview and "try" is the owner's word. Re-read the four SIWC
+      doc pages first and update docs/design/agent-providers.md §C if anything moved since 2026-12-03. Answers:
+      registration endpoint and body, authorize and token endpoints, scopes, whether a device-code flow exists (for
+      headless and ACP), token lifetimes, which models a Plus/Pro plan exposes, the refused fields listed in the
+      design (max_output_tokens, temperature, metadata, truncation, user, previous_response_id, system role, tool
+      namespaces). If registration is refused for our client, stop the track and report; the rest of the flow does
+      not depend on it. Fixtures hold no token, account id or email. Verify: grep -rEn
+      'eyJ|sk-|@|acct_|user-' spikes/siwc crates/sandcrab-agent/tests/fixtures/siwc prints nothing.
+
+  # ---- frontier 1: the rename, alone (touches ~95 files; anything parallel would conflict)
+  - id: rename-crab
+    phase: implement
+    agent: ada
+    title: "Rename sandcrab-agent to crab: names.rs (NAME=crab, OLD_NAME=sandcrab-agent, ENV_PREFIX stays SANDCRAB_AGENT_, CRABAGENT_ dropped), [[bin]] crab plus the sandcrab-agent alias binary (crabagent binary removed), ACP agentInfo.name, user agent, stderr prefix, help texts, clap command name, every test that spells the name"
+    depends_on: [cp-approve]
+    artifacts: [crates/sandcrab-agent/src/names.rs, crates/sandcrab-agent/Cargo.toml, crates/sandcrab-agent/src/bin/, crates/sandcrab-agent/src/cli.rs, crates/sandcrab-agent/src/entry.rs, crates/sandcrab-agent/src/acp/, crates/sandcrab-agent/tests/]
+    status: todo
+    notes: >-
+      names.rs: OLD_NAME becomes sandcrab-agent (the binary alias, through 0.5.x); the CRABAGENT_ old-spelling path and
+      the crabagent binary are removed, as promised for 0.5.0 (a CRABAGENT_ variable that is set gets one stderr line
+      saying it is no longer read). Variables keep SANDCRAB_AGENT_*. State stays at <state root>/agent/ (no file moves, saved keys and
+      sessions keep working). Journals that recorded agent name sandcrab-agent still resume. The Cargo package stays
+      sandcrab-agent (Q2). Acceptance: `crab --version` prints crab; `sandcrab-agent --version` prints sandcrab-agent
+      and the notice; SANDCRAB_AGENT_MODEL works under both names; ACP initialize answers name crab. tests/old_names.rs covers every alias. Verify: cargo test -p sandcrab-agent &&
+      cargo clippy -p sandcrab-agent --all-targets -- -D warnings && cargo test -p sandcrab-bench
+
+  - id: rename-release
+    phase: implement
+    agent: ada
+    title: "Release and packaging under the new name: scripts/package-sandcrab-agent-musl.sh -> package-crab-musl.sh, release.yml archives crab-* plus the alias archive names, e2e.yml step names, sandcrab-bench agent driving the crab binary, tests/packaging.rs"
+    depends_on: [rename-crab]
+    artifacts: [scripts/, .github/workflows/release.yml, .github/workflows/e2e.yml, crates/sandcrab-bench/, crates/sandcrab-agent/tests/packaging.rs]
+    status: todo
+    notes: >-
+      Archives crab-* and sandcrab-agent-* (through 0.5.x); crabagent-* stop at 0.5.0. Downstream (Polvo) pins
+      crabagent-*: it must move to crab-* before 0.5.0, said in the release notes and on #140. Acceptance: a dry run of the packaging script produces crab-<ver>-<target>.tar.gz with
+      a crab binary and the alias; checksums cover every archive. Verify: cargo test -p sandcrab-agent --test packaging
+      && bash scripts/package-crab-musl.sh --help && actionlint .github/workflows/*.yml
+
+  # ---- frontier 2: the two provider tracks, parallel (no edge between them)
+  - id: opencode-go
+    phase: implement
+    agent: ada
+    title: "Replace the opencode preset with opencode-go: base https://opencode.ai/inference/go/openai/v1 (Chat Completions), OPENCODE_API_KEY, x-opencode-session on every request, user agent crab/<ver>, default model kimi-k3.1-pro; opencode kept as an alias with one notice; saved key and resumed sessions of provider opencode carried over"
+    depends_on: [rename-crab]
+    artifacts: [crates/sandcrab-agent/src/llm/provider.rs, crates/sandcrab-agent/src/login.rs, crates/sandcrab-agent/src/session.rs, crates/sandcrab-agent/src/cli.rs, crates/sandcrab-agent/src/acp/host.rs, crates/sandcrab-agent/src/catalog/]
+    status: todo
+    notes: >-
+      ProviderArg::Opencode -> ProviderArg::OpencodeGo, name opencode-go; OPENCODE_BASE_URL becomes the Go base; the
+      Console pay-as-you-go base is removed (a user who needs it passes --provider openai-compatible --base-url).
+      Inference from the environment: OPENCODE_API_KEY alone selects opencode-go, as it selected opencode. /login
+      lists "OpenCode Go"; a credentials.json entry under "opencode" is read as opencode-go and rewritten on the next
+      save. check_resumed_provider treats opencode and opencode-go as one provider. A 403 EntitlementError maps to a
+      message: "this key's workspace has no Go subscription". Catalog: the Go models with context window and prices
+      from the live list at implementation time (prices change: recorded with the date). Acceptance: unit tests on
+      fixtures for request URL, headers (session id stable across turns of one session, new per session), the 403
+      mapping, alias, credential and journal migration. Verify: cargo test -p sandcrab-agent llm:: login:: session::
+
+  - id: opencode-go-live
+    phase: implement
+    agent: ada
+    title: "OpenCode Go extras: /model lists the workspace's Go models from GET /inference/go/v1/models (key-scoped), /usage (and `crab usage`) prints the rolling, weekly and monthly meters from GET /inference/go/v1/usage"
+    depends_on: [opencode-go]
+    artifacts: [crates/sandcrab-agent/src/llm/provider.rs, crates/sandcrab-agent/src/login.rs, crates/sandcrab-agent/src/cli.rs]
+    status: todo
+    notes: >-
+      Overlaps #107 (preset policy and /v1/models hydration): implement the Go part only and link it there. The model
+      list is fetched on demand, cached for the process, and never blocks startup; the static catalog stays the
+      fallback. Acceptance: fixtures for both endpoints; a failed fetch falls back with one line. Verify: cargo test
+      -p sandcrab-agent
+
+  - id: siwc-token
+    phase: implement
+    agent: ada
+    title: "Sign in with ChatGPT as a TokenSource of our own (llm/siwc.rs): dynamic registration as crab, loopback callback with PKCE and state, tokens in <state root>/agent/chatgpt.json (0600, locked write, never in Debug, errors, logs or events), refresh before expiry and once after a 401"
+    depends_on: [siwc-spike, rename-crab]
+    artifacts: [crates/sandcrab-agent/src/llm/siwc.rs, crates/sandcrab-agent/src/llm/mod.rs, crates/sandcrab-agent/src/settings.rs]
+    status: todo
+    notes: >-
+      Reuses from codex_auth.rs what is generic (JWT exp, the private-file check, the locked atomic write) by moving
+      it to a shared module; no Codex client id, no Codex file, no chatgpt.com/backend-api. The loopback listener binds
+      127.0.0.1 on an ephemeral port, accepts exactly one callback with the expected state, and times out after 5
+      minutes. Opening the browser: `open` / `xdg-open`, and the URL printed for a remote shell. Acceptance: tests
+      against a fake issuer on loopback (registration, authorize redirect, code exchange, refresh, 401 then refresh,
+      refresh_token rotation, a wrong state refused, a second callback refused). Verify: cargo test -p sandcrab-agent
+      siwc
+
+  - id: siwc-provider
+    phase: implement
+    agent: ada
+    title: "Provider chatgpt on the Responses client: base https://api.openai.com/v1, the SIWC token source, request options that drop the refused fields and system-role messages (instructions instead), /login chatgpt and `crab login chatgpt`, /logout; --provider codex removed"
+    depends_on: [siwc-token]
+    artifacts: [crates/sandcrab-agent/src/llm/provider.rs, crates/sandcrab-agent/src/llm/openai_responses/, crates/sandcrab-agent/src/login.rs, crates/sandcrab-agent/src/cli.rs, crates/sandcrab-agent/src/acp/, crates/sandcrab-agent/src/serve/]
+    status: todo
+    notes: >-
+      Never inferred from the environment. ACP and serve use a sign-in saved by the CLI and say how to make one when
+      there is none (a device flow only if the spike found one). The session start line names the provider and
+      "ChatGPT plan (signed in as crab)". Plan-limit answers map to a clear message with the reset time when given.
+      --provider codex and --allow-codex-token-reuse are removed, with an error that names --provider chatgpt;
+      codex_auth.rs goes (Q6). Acceptance: request-shape tests on fixtures from the spike; resume of a chatgpt
+      session; a codex session journal resumes onto chatgpt with one notice. Verify: cargo test -p sandcrab-agent &&
+      cargo clippy -p sandcrab-agent --all-targets -- -D warnings
+
+  # ---- verify
+  - id: live-checks
+    phase: verify
+    agent: nova
+    title: "Live checks by the owner: crab zero-config start (libkrun on mac, Docker on dev-vps), one task each on opencode-go and on chatgpt, a resume on each, /usage, the alias binaries and variables, a Zed ACP session under the new name"
+    depends_on: [rename-release, opencode-go-live, siwc-provider]
+    artifacts: [docs/reviews/crab-providers-results.md]
+    status: todo
+    notes: >-
+      Spends the owner's Go and ChatGPT allowances, a few cents' worth. No key, token, account id or email in the
+      results file. Acceptance: each check has its command, host placeholder and result; anything not run is listed
+      as not verified. Verify: grep -rEn 'oc_sk|eyJ|sk-|acct_' docs/reviews/crab-providers-results.md prints nothing.
+
+  - id: review
+    phase: verify
+    agent: turing
+    title: "Review: token handling in siwc.rs (no leak, loopback listener, PKCE, file modes, refresh races), the alias and migration paths, release archive names; findings in docs/reviews/crab-providers-review.md; fix every medium and up"
+    depends_on: [live-checks]
+    artifacts: [docs/reviews/crab-providers-review.md]
+    status: todo
+    notes: >-
+      Acceptance: each fixed finding has a test. Verify: cargo test --workspace && cargo clippy --workspace
+      --all-targets -- -D warnings && cargo fmt --all -- --check
+
+  # ---- document
+  - id: docs
+    phase: document
+    agent: rosetta
+    title: "docs/sandcrab-agent.md -> docs/crab.md (old path a one-line pointer), README, docs/cli.md, docs/design/host-mode.md, docs/design/agent-providers.md (§C follow-up marked implemented, codex section historical), AGENTS.md crate map and handoff, ROADMAP, crate README; changes/ entries"
+    depends_on: [review]
+    artifacts: [docs/crab.md, docs/sandcrab-agent.md, README.md, docs/cli.md, docs/design/agent-providers.md, AGENTS.md, docs/ROADMAP.md, crates/sandcrab-agent/README.md, changes/]
+    status: todo
+    notes: >-
+      One changes/ file per PR: changes/140-rename-crab.md, changes/141-opencode-go.md, changes/142-chatgpt-sign-in.md.
+      No private host name or path. Verify: node scripts/changelog.mjs check && git grep -n 'sandcrab-agent' -- docs
+      README.md AGENTS.md shows only alias and history mentions.

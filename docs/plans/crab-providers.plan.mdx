@@ -1,0 +1,117 @@
+---
+slug: crab-providers
+name: "crab: short name, OpenCode Go, Sign in with ChatGPT"
+---
+
+import { ExecutionFlowchart, TodoList, PhaseTimeline } from "ministack/components";
+
+# crab: execution plan
+
+Three changes to the coding agent:
+
+1. **Rename** `sandcrab-agent` → **`crab`**.
+2. **Replace** the `opencode` preset (Console pay-as-you-go) with **`opencode-go`** (the OpenCode Go subscription).
+3. **ChatGPT plan via OAuth**: our own *Sign in with ChatGPT* (SIWC), which replaces today's `--provider codex`
+   token reuse.
+
+<PhaseTimeline src="./crab-providers.flow.yaml" />
+
+## Flow
+
+Steps side by side run in parallel. Arrows are real dependencies.
+
+<ExecutionFlowchart src="./crab-providers.flow.yaml" />
+
+The rename goes first and alone. It touches about 95 files, and both provider tracks edit the same files
+(`provider.rs`, `cli.rs`, `login.rs`), so running them in parallel would mean constant conflicts. The SIWC
+registration also carries the agent's name. After the rename, OpenCode Go and SIWC run in parallel. The SIWC spike
+can start right after approval because it writes no product code.
+
+<TodoList src="./crab-providers.flow.yaml" />
+
+## 1. Rename to `crab`
+
+| What | Now | After |
+| --- | --- | --- |
+| Binary | `sandcrab-agent` (+ `crabagent`) | `crab` (+ `sandcrab-agent` alias through 0.5.x; `crabagent` dropped at 0.5.0) |
+| Variables | `SANDCRAB_AGENT_*` (+ `CRABAGENT_*`) | `SANDCRAB_AGENT_*` only (`CRABAGENT_*` dropped at 0.5.0) |
+| ACP `agentInfo.name`, user agent, stderr prefix | `sandcrab-agent` | `crab` |
+| Release archives | `sandcrab-agent-*`, `crabagent-*` | `crab-*` + `sandcrab-agent-*` through 0.5.x |
+| State | `<state root>/agent/` | unchanged: no migration, saved keys and sessions keep working |
+| Cargo package / crate dir | `sandcrab-agent` | unchanged |
+| User guide | `docs/sandcrab-agent.md` | `docs/crab.md`, old path left as a pointer |
+
+In `names.rs`, `NAME` becomes `crab` and `OLD_NAME` becomes `sandcrab-agent`. The `CRABAGENT_*` spelling path goes:
+a `CRABAGENT_*` variable that is still set gets one stderr line saying it is no longer read.
+
+**Downstream:** Polvo pins `crabagent-*` archives, which stop at 0.5.0. Polvo must move to `crab-*` first.
+
+**Name risk:** `crab` is short and generic. Before release, check that no common package (Homebrew, apt, cargo
+install) puts a `crab` binary on PATH.
+
+## 2. OpenCode Go replaces OpenCode
+
+Facts were read on 2026-12-16 from opencode.ai/docs/go, /docs/console/harnesses and the live
+`/inference/go/v1/models`:
+
+- **Base:** `https://opencode.ai/inference/go`. Chat Completions is at `/openai/v1/chat/completions`. The same base
+  also serves Responses, Anthropic Messages and Gemini, and "every API serves every Go text model". We keep Chat
+  Completions, the wire the preset already uses. Choosing the wire per model (`recommended_api`) is a later option.
+- **Key:** the same kind of key as before (`oc_sk_…`, `OPENCODE_API_KEY`), taken from a workspace subscribed to Go.
+  A key from a workspace without Go gets `403 EntitlementError`, which we map to a plain message.
+- **`x-opencode-session` is required** on Go, and we already send it. Go also asks clients to send their own user
+  agent, so we send `crab/<version>`.
+- **Live model list:** `GET /inference/go/v1/models`, scoped to the key. **Usage meters:** `GET /inference/go/v1/usage`
+  (rolling 5 h, weekly, monthly, each with a percentage and a reset time). Both feed the `opencode-go-live` step
+  (`/model` and `/usage`).
+- **Terms:** the docs say Go works with "OpenCode and other coding agents that send typical coding-agent traffic."
+  Our traffic fits that description.
+- The Console pay-as-you-go base is removed. Anyone who still needs it can use
+  `--provider openai-compatible --base-url https://opencode.ai/inference/openai/v1`.
+
+Migration: a saved `opencode` key and resumed `opencode` sessions carry over to `opencode-go`.
+`OPENCODE_API_KEY` alone still selects the preset.
+
+## 3. ChatGPT plan through OAuth (SIWC)
+
+Current state: `--provider codex` reads `~/.codex/auth.json`, refreshes the token with the Codex CLI's client id and
+calls `chatgpt.com/backend-api/codex`, behind `--allow-codex-token-reuse`. Our terms research
+(`docs/design/agent-providers.md` §C) found this **prohibited**. The risk falls on the account holder.
+
+The route OpenAI does permit, and the one this plan builds, is the design doc's own recommended follow-up:
+
+- **Dynamic registration** per user (`client_id=dynamic_agent_client`, `agent_name_hint=crab`)
+- **Browser sign-in** with a loopback callback and PKCE
+- **Tokens stored by us** in `<state root>/agent/chatgpt.json` (mode 0600)
+- **Inference** on the public `https://api.openai.com/v1/responses`. We already have the Responses client.
+- **Request limits:** that endpoint refuses some fields (`max_output_tokens`, `temperature`, `metadata`,
+  `truncation`, `user`, `previous_response_id`, the `system` role), so the preset gets its own request options.
+
+The feature is a **preview**, so a live spike gates the whole track. If OpenAI refuses our registration, the track
+stops and the other two still ship. The spike also checks whether a device-code flow exists. Without one, ACP and
+`serve` can only use a sign-in that was first made in the interactive CLI.
+
+## Decisions of the owner (2026-12-16)
+
+- **Q1: alias window.** `sandcrab-agent` stays an alias binary and archive name through 0.5.x. `crabagent` is
+  dropped at 0.5.0. *(as recommended)*
+- **Q2: crate name.** The Cargo package stays `sandcrab-agent`. *(as recommended)*
+- **Q3: variable prefix.** Keep `SANDCRAB_AGENT_*`; only the binary and the visible name change. *(differs from the
+  recommendation of `CRAB_*`)*
+- **Q4: provider name.** `opencode-go`, with `opencode` accepted as an alias that prints one notice.
+- **Q5: default Go model.** `kimi-k3.1-pro`.
+- **Q6: `--provider codex`.** Removed once `chatgpt` works, together with `--allow-codex-token-reuse` and
+  `codex_auth.rs`. Using it gives an error that names `--provider chatgpt`.
+- **Q7: SIWC provider name.** `chatgpt`.
+
+Issues: #140 (rename), #141 (OpenCode Go), #142 (Sign in with ChatGPT).
+
+## Risks
+
+- **SIWC is a preview.** Its endpoints, refused fields or plan limits may change, or registration may be closed. The
+  spike gates the work, and the design doc is re-read before building.
+- **Go traffic monitoring.** OpenCode watches for "abuse" without defining it. A normal coding-agent session with a
+  session id should not be flagged.
+- **Prices and model ids change often** on Go. The catalog records the date it was read, and `/model` prefers the
+  live list.
+- **Three generations of names.** Aliases add surface area, and Q1 bounds it.
