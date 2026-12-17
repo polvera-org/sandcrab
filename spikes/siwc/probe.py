@@ -144,6 +144,8 @@ class Sanitizer:
             self.secrets.add(value)
 
     def string(self, s, opaque=True):
+        if s.startswith(("https://auth.openai.com", "https://api.openai.com", "https://platform.openai.com")):
+            opaque = False  # the long endpoint URLs of the docs are not secrets
         for secret in sorted(self.secrets, key=len, reverse=True):
             s = s.replace(secret, "<secret>")
         for rx, repl in PATTERNS:
@@ -853,6 +855,7 @@ def self_test():
     check("secret keys redacted", out["access_token"] == "<redacted>" and out["nested"][0]["refresh_token"] == "<redacted>")
     check("plain values kept", out["ok"] == "plain text stays" and out["scope"] == "openid profile" and out["nested"][0]["model"] == "gpt-model-x" and out["n"] == 5)
     kept = Sanitizer().clean({"id": fake_acct, "model": "gpt-model-x", "code": "invalid_api_key"})
+    check("service URLs survive the opaque rule", Sanitizer().clean({"u": "https://auth.openai.com/api/accounts/oauth/token"})["u"] == "https://auth.openai.com/api/accounts/oauth/token")
     check("kept keys still get the id patterns", kept["id"] == "<account-id>")
     check("error codes are not redacted", kept["code"] == "invalid_api_key")
     check("parse_time", parse_time(5) == 5.0 and parse_time("1970-01-01T00:00:10Z") == 10.0 and parse_time("x") is None)
