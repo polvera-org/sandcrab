@@ -1,0 +1,10 @@
+{
+  "_source": "spikes/siwc live run 2026-12-17 (ChatGPT Plus, model gpt-6.3-astra), sanitized; the refresh_token grant returns the same keys, a rotated refresh_token and a new id_token",
+  "access_token": "<access_token_2>",
+  "refresh_token": "<refresh_token_2>",
+  "id_token": "<id_token_2>",
+  "token_type": "Bearer",
+  "expires_in": 3600,
+  "scope": "chatgpt.tokens.use.direct email offline_access openid profile resource.invoke",
+  "earliest_refresh_at": 1797471784
+}
