@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Build and package a standalone static (musl) `sandcrab-agent` for a Linux host that already isolates it.
+# Build and package a standalone static (musl) `crab` for a Linux host that already isolates it.
 #
-# Usage: scripts/package-sandcrab-agent-musl.sh [x86_64|aarch64] [--out <dir>] [--expect-version <x.y.z>] [--dry-run]
+# Usage: scripts/package-crab-musl.sh [x86_64|aarch64] [--out <dir>] [--expect-version <x.y.z>] [--dry-run]
 #
-# For containerised hosts that run `sandcrab-agent acp --host-sandbox` (Polvo's workspace image is
+# For containerised hosts that run `crab acp --host-sandbox` (Polvo's workspace image is
 # debian:bookworm-slim, glibc 2.36; the full Linux release archives need glibc 2.39). Built with
 # `--no-default-features --features host-sandbox`: no Docker, Firecracker or libkrun backend, so
 # no libkrun dlopen and nothing but the static binary. Native builds only (default: host arch);
@@ -11,15 +11,18 @@
 # `ring`'s C build uses).
 #
 # Output, in --out (default: <target dir>/dist), two archives of the same binary:
-#   sandcrab-agent-<version>-<arch>-unknown-linux-musl.tar.gz  one top-level dir of that name,
-#                                                              holding sandcrab-agent (0755), LICENSE
-#   crabagent-<version>-<arch>-unknown-linux-musl.tar.gz       the name before 0.4.0, shipped during
-#                                                              0.4.x for hosts that pin it: one
+#   crab-<version>-<arch>-unknown-linux-musl.tar.gz            one top-level dir of that name,
+#                                                              holding crab (0755), sandcrab-agent
+#                                                              (a link to crab), LICENSE
+#   sandcrab-agent-<version>-<arch>-unknown-linux-musl.tar.gz  the name in 0.4.x, shipped during
+#                                                              0.5.x for hosts that pin it: one
 #                                                              top-level dir of that name, holding
-#                                                              crabagent (0755, same bytes), LICENSE
+#                                                              sandcrab-agent (0755, same bytes),
+#                                                              LICENSE
 #   <archive>.sha256                                           "<sha256>  <archive name>", each
-# It also prints the binary's own SHA-256, for pins that check the extracted file (the same in
-# both archives). The binary answers `--version` with the name it is started by.
+# The `crabagent-*` archives (the name before 0.4.0) are no longer built. It also prints the
+# binary's own SHA-256, for pins that check the extracted file (the same in both archives). The
+# binary answers `--version` with the name it is started by.
 #
 # --expect-version  fail unless the workspace version equals this (CI passes the tag minus `v`).
 # --dry-run         print the plan (version, command, archive layout) without building.
@@ -100,7 +103,7 @@ if [ "$host_os" != Linux ] || [ "$host_arch" != "$arch" ]; then
   fi
 fi
 
-# Workspace version, as Cargo resolves it (sandcrab-agent inherits version.workspace).
+# Workspace version, as Cargo resolves it (the sandcrab-agent package inherits version.workspace).
 version="$(cargo metadata --no-deps --format-version 1 --offline \
   | tr ',' '\n' | grep -A1 -x '{"name":"sandcrab-agent"' | sed -n 's/^"version":"\(.*\)"$/\1/p' | head -n1)"
 if [ -z "$version" ]; then
@@ -116,10 +119,19 @@ if [ -n "$expect_version" ] && [ "$expect_version" != "$version" ]; then
   exit 1
 fi
 
-# One archive per name, <name>-<version>-<target>/<name>: the name, then the one before 0.4.0.
-programs="sandcrab-agent crabagent"
-bin="$target_dir/$target/release/sandcrab-agent"
-build_cmd="cargo build --release --locked --target $target -p sandcrab-agent --bin sandcrab-agent --no-default-features --features host-sandbox"
+# One archive per name, <name>-<version>-<target>/<name>: the name, then the one in 0.4.x.
+programs="crab sandcrab-agent"
+# <link> -> <binary> inside an archive: the alias name next to the binary.
+links_crab="sandcrab-agent:crab"
+links_sandcrab_agent=""
+links_of() {
+  case "$1" in
+    crab) echo "$links_crab" ;;
+    sandcrab-agent) echo "$links_sandcrab_agent" ;;
+  esac
+}
+bin="$target_dir/$target/release/crab"
+build_cmd="cargo build --release --locked --target $target -p sandcrab-agent --bin crab --no-default-features --features host-sandbox"
 
 if [ "$dry_run" = 1 ]; then
   cat <<EOF
@@ -133,6 +145,9 @@ EOF
     echo "archive:  $out/$name.tar.gz (+ .sha256)"
     echo "layout:"
     echo "  $name/$p"
+    for l in $(links_of "$p"); do
+      echo "  $name/${l%%:*} -> ${l#*:}"
+    done
     echo "  $name/LICENSE"
   done
   exit 0
@@ -180,14 +195,20 @@ for p in $programs; do
   chmod u=rwx,go=rx,g-s "$stage"
   cp "$bin" "$stage/$p"
   chmod 0755 "$stage/$p"
+  for l in $(links_of "$p"); do
+    ln -s "${l#*:}" "$stage/${l%%:*}"
+  done
   cp LICENSE "$stage/LICENSE"
   chmod 0644 "$stage/LICENSE"
-  # What a host checks after unpacking: the name it is started by, and the version.
-  got="$("$stage/$p" --version)"
-  if [ "$got" != "$p $version" ]; then
-    echo "error: $stage/$p --version printed '$got', expected '$p $version'" >&2
-    exit 1
-  fi
+  # What a host checks after unpacking: the name it is started by, and the version (stdout
+  # only: the old name also says the new one on stderr).
+  for n in "$p" $(for l in $(links_of "$p"); do echo "${l%%:*}"; done); do
+    got="$("$stage/$n" --version 2>/dev/null)"
+    if [ "$got" != "$n $version" ]; then
+      echo "error: $stage/$n --version printed '$got', expected '$n $version'" >&2
+      exit 1
+    fi
+  done
 
   # GNU tar (Linux, checked above): root-owned entries instead of the build user's uid/gid.
   (cd "$out" && tar --owner=0 --group=0 --numeric-owner -czf "$name.tar.gz" "$name")

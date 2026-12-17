@@ -99,7 +99,7 @@ jobs:
       - name: sandcrab-rootfs rootfs_docker
         if: ${{ !cancelled() && steps.crabd.outcome == 'success' && steps.templates.outcome == 'success' }}
         run: cargo test --locked -p sandcrab-rootfs --test rootfs_docker -- --ignored --nocapture
-      - name: sandcrab-agent docker_e2e (scripted fake LLM, no API key)
+      - name: crab docker_e2e (scripted fake LLM, no API key)
         if: ${{ !cancelled() && steps.crabd.outcome == 'success' && steps.templates.outcome == 'success' }}
         run: cargo test --locked -p sandcrab-agent --test docker_e2e -- --ignored --nocapture
 
