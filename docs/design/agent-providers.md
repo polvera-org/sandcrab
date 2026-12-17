@@ -9,6 +9,9 @@ OpenAI with any credential, and no credential store on any machine was read. The
 tested against synthetic fixtures only. What a live check must cover is listed
 [at the end](#what-a-live-check-must-cover).
 
+Exception: the Sign in with ChatGPT route was checked live on 2026-12-17, see
+[Live check 2026-12-17](#live-check-2026-12-17).
+
 ## Summary
 
 1. The Responses API is a second OpenAI wire format next to Chat Completions. It fits the
@@ -360,6 +363,48 @@ What differs from the text above or from what the plan assumed:
     The `chatgpt` provider should not be offered by `serve` until that is read as allowed, or the
     spike answer below says how OpenAI treats it. Storage must be local and under the user's
     control (so the `0600` file is right, and copying it to a VM is the documented path).
+
+
+### Live check 2026-12-17
+
+Run by the account holder on a ChatGPT Plus plan with `spikes/siwc/probe.py`, model `gpt-6.3-astra`
+(results: `spikes/siwc/RESULTS.md`, fixtures: `crates/sandcrab-agent/tests/fixtures/siwc/`). It
+confirms the route and corrects the documentation in these places:
+
+1. **Registration as `crab` is accepted**, with no review step. The callback carries `code`, `state`,
+   `client_id`, `scope` and `iss`. An ephemeral loopback port worked on the first sign-in, and the
+   six requested scopes were all granted. The discovery document's `scopes_supported` lists only
+   four of them and advertises no device-code grant, which agrees with item 5.
+2. **`max_output_tokens` is accepted** (HTTP 200), although the preview-limitations page lists it as
+   unsupported. Whether the limit is enforced was not checked. Every other documented field was refused
+   with 400 (`temperature`, `metadata`, `truncation`, `user`, `previous_response_id`, `background`,
+   `conversation`, `max_tool_calls`, `prompt_cache_retention`, `safety_identifier`, `top_logprobs`,
+   `top_p`), as were a `system` role item, `store: true` and `stream: false`. Accepted: `instructions`,
+   a `developer` role item, `tool_choice`, `parallel_tool_calls`, `reasoning.effort`, `reasoning.summary`,
+   `include: ["reasoning.encrypted_content"]`, `prompt_cache_key`, and all of those together.
+3. **The 400 body is `{"detail": "<message>"}`**, not the `{"error": {code, param, ...}}` shape that the
+   errors page describes for the `subscription_sharing_*` codes. The field name appears only in the message
+   text (`Unsupported parameter: temperature`, `System messages are not allowed`, `Store must be set to
+   false`). A 401 for an invalid token does use the standard `{"error": {"code": "invalid_api_key"}}` body
+   and its message talks about platform API keys. A client has to read both shapes. The 403, 429 and 503
+   bodies were not provoked.
+4. **The 200 stream has no `Content-Type` header.** A client that waits for `text/event-stream` finds no
+   events (the first live run failed this way). Detect SSE from the request (`stream: true`) or from the
+   body.
+5. **The stream has parts the public API's does not:** a `response.metadata` event, `sequence_number` and
+   `safety_buffering` on every event, `phase` on message items, `cache_write_tokens` and an `attribution`
+   object in `usage`, and many extra response fields. Response headers include `x-codex-turn-state`,
+   `x-codex-safety-buffering-*` and `x-models-etag`. Event parsing must ignore what it does not know.
+6. **Tokens.** Access token 3600 s. Refresh right after sign-in succeeded, rotated the refresh token and
+   returned a new `id_token`; the previous access token stayed valid. `earliest_refresh_at` (about 54 minutes
+   after issue) behaves as a hint, not a gate. Revocation returned 200 with an empty body. The ID token's
+   issuer, audience and nonce matched; its signature was not checked by the probe.
+7. **Plus plan models** (`GET /v1/models`, `visibility == "list"`): `gpt-6.3-astra`, `gpt-6.2-astra`,
+   `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-luna`.
+8. **Open:** after a `function_call_output` the model's answer arrived as an empty `output_text` with no
+   `output_text.delta` event (4 output tokens); the cause is not known. No reasoning items were produced, so
+   the reasoning round trip is untested. Usage-limit behavior on Plus, a Pro plan, a second sign-in with
+   `id_token_hint`, and the reuse of an old refresh token were not run.
 
 ## What a live check must cover
 
