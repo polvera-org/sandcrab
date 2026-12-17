@@ -732,7 +732,11 @@ mod tests {
         .to_string()
     }
 
-    fn go_client(base: &str, model: &str, provider: &str) -> std::sync::Arc<dyn crate::llm::LlmClient> {
+    fn go_client(
+        base: &str,
+        model: &str,
+        provider: &str,
+    ) -> std::sync::Arc<dyn crate::llm::LlmClient> {
         use crate::llm::openai_chat::{OpenAiChatClient, OpenAiChatConfig};
         let mut cfg = OpenAiChatConfig::new(base, model);
         cfg.provider = provider.to_owned();
@@ -757,10 +761,16 @@ mod tests {
         assert_eq!(window(&base, "grok-4.7"), Some(500_000));
         assert_eq!(window(&base, "no-window"), None);
         // Another address keeps its own (here: none read, so the table).
-        assert_eq!(window("http://127.0.0.1:1/x", "kimi-k3.1-pro"), Some(1_048_576));
+        assert_eq!(
+            window("http://127.0.0.1:1/x", "kimi-k3.1-pro"),
+            Some(1_048_576)
+        );
         // Other providers state no window, whatever the model is called.
         for other in ["openrouter", "openai-compatible", LEGACY_NAME] {
-            assert_eq!(go_client(&base, "kimi-k3.1-pro", other).context_window(), None);
+            assert_eq!(
+                go_client(&base, "kimi-k3.1-pro", other).context_window(),
+                None
+            );
         }
         // Behind the client a session switches between: the current one's.
         let switch = crate::acp::llm::SwitchLlm::new(go_client(&base, "kimi-k3", NAME));
@@ -794,7 +804,10 @@ mod tests {
         prefetch_windows(&base);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while window(&base, "kimi-k3.1-pro") != Some(777_000) {
-            assert!(std::time::Instant::now() < deadline, "the list was not read");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the list was not read"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         prefetch_windows(&base);
@@ -812,7 +825,10 @@ mod tests {
                 .unwrap()
                 .contains(&models_url("http://127.0.0.1:1/no-runtime"))
         );
-        assert_eq!(window("http://127.0.0.1:1/no-runtime", "kimi-k3"), Some(1_048_576));
+        assert_eq!(
+            window("http://127.0.0.1:1/no-runtime", "kimi-k3"),
+            Some(1_048_576)
+        );
     }
 
     #[test]

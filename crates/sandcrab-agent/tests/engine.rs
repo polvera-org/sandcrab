@@ -2436,10 +2436,7 @@ async fn the_window_a_provider_states_is_the_one_the_session_reports() {
         });
         let mut r = rig(llm, Arc::new(FakeExecutor::new()));
         r.engine.prompt("q").unwrap();
-        let ev = r
-            .until(|k| matches!(k, EventKind::Usage { .. }))
-            .await
-            .kind;
+        let ev = r.until(|k| matches!(k, EventKind::Usage { .. })).await.kind;
         let EventKind::Usage { context, .. } = ev else {
             unreachable!()
         };
