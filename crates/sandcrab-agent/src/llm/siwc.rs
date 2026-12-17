@@ -348,11 +348,23 @@ impl std::fmt::Debug for PendingSignIn {
 }
 
 /// A finished sign-in.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SignedIn {
     pub file: PathBuf,
     /// The scopes granted.
     pub scope: Option<String>,
+    /// The account's email, from the ID token: shown once after the sign-in, so that a
+    /// sign-in to the wrong account is seen. Not logged anywhere.
+    pub email: Option<String>,
+}
+
+impl std::fmt::Debug for SignedIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignedIn")
+            .field("file", &self.file)
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Bind the listener and build the authorize URL. `agent_dir` holds the host id.
@@ -715,6 +727,7 @@ async fn complete(
         return Err(sign_in_error("the sign-in answer has no ID token".into()));
     };
     check_id_token(id, issuer, client_id, nonce, Utc::now().timestamp())?;
+    let email = id_token_email(id);
     let now = Utc::now();
     let doc = Doc {
         version: FILE_VERSION,
@@ -744,7 +757,29 @@ async fn complete(
     Ok(SignedIn {
         file: file.to_path_buf(),
         scope,
+        email,
     })
+}
+
+/// The account's email in the ID token's claims (`email`, or the one of the OpenAI profile
+/// claim), when it is a plain one-line value.
+fn id_token_email(id_token: &str) -> Option<String> {
+    let claims = jwt_claims(id_token)?;
+    let email = claims
+        .get("email")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            claims
+                .get("https://api.openai.com/profile")
+                .and_then(|p| p.get("email"))
+                .and_then(Value::as_str)
+        })?
+        .trim();
+    let plain = !email.is_empty()
+        && email.len() <= 254
+        && email.contains('@')
+        && !email.chars().any(|c| c.is_control() || c.is_whitespace());
+    plain.then(|| email.to_owned())
 }
 
 /// The ID token's claims against the sign-in: issuer, audience (the issued client id),

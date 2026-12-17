@@ -458,8 +458,13 @@ pub async fn login_chatgpt(
     match res {
         Ok(done) => {
             store.update(|s| s.provider = Some(ProviderArg::Chatgpt.name().to_owned()))?;
+            // The account, so that a sign-in to another account than intended is seen.
+            let who = match &done.email {
+                Some(email) => format!(" as {email}"),
+                None => " (the sign-in names no email)".to_owned(),
+            };
             p.say(&format!(
-                "signed in with ChatGPT; the sign-in is saved in {} (readable by you only); \
+                "signed in with ChatGPT{who}; the sign-in is saved in {} (readable by you only); \
                  chatgpt is the default provider",
                 done.file.display()
             ));
@@ -1633,6 +1638,89 @@ mod tests {
             !shown.contains("at-plan") && !shown.contains("rt-plan"),
             "{shown}"
         );
+    }
+
+    /// The person at the browser: once the sign-in URL is said, the callback is answered
+    /// with a code from `fake` (which then serves the token answer), or, without `fake`, as
+    /// declined.
+    struct AtTheBrowser {
+        script: Script,
+        fake: Option<crate::llm::siwc::tests::FakeIssuer>,
+        served: Option<tokio::task::JoinHandle<Vec<crate::llm::siwc::tests::Seen>>>,
+    }
+
+    impl AtTheBrowser {
+        fn new(answers: &[Option<&'static str>]) -> Self {
+            Self {
+                script: Script::new(answers),
+                fake: None,
+                served: None,
+            }
+        }
+    }
+
+    impl Prompter for AtTheBrowser {
+        fn say(&mut self, text: &str) {
+            use crate::llm::siwc::tests::{ISSUED, token_answer};
+            self.script.say(text);
+            let Some(line) = text
+                .lines()
+                .map(str::trim)
+                .find(|l| l.contains("/api/accounts/authorize?"))
+            else {
+                return;
+            };
+            let q: HashMap<String, String> = reqwest::Url::parse(line)
+                .unwrap()
+                .query_pairs()
+                .into_owned()
+                .collect();
+            let mut params = vec![("state", q["state"].clone())];
+            match self.fake.take() {
+                Some(fake) => {
+                    let issuer = fake.issuer.clone();
+                    let answer =
+                        token_answer("token-response.json", &issuer, &q["nonce"], "at", "rt");
+                    self.served = Some(fake.serve(vec![(200, answer)]));
+                    params.push(("code", "code-fixture".into()));
+                    params.push(("client_id", ISSUED.into()));
+                }
+                None => params.push(("error", "access_denied".into())),
+            }
+            let url = reqwest::Url::parse_with_params(&q["redirect_uri"], params).unwrap();
+            tokio::spawn(async move {
+                let b = reqwest::Client::builder().no_proxy().build().unwrap();
+                let _ = b.get(url).send().await;
+            });
+        }
+        fn ask(&mut self, prompt: &str) -> Option<String> {
+            self.script.ask(prompt)
+        }
+        fn ask_secret(&mut self, prompt: &str) -> Option<String> {
+            self.script.ask_secret(prompt)
+        }
+    }
+
+    #[tokio::test]
+    async fn login_chatgpt_says_which_account_signed_in() {
+        use crate::llm::siwc::tests::{FakeIssuer, SIGNED_IN_EMAIL};
+        let (_d, store) = store();
+        let fake = FakeIssuer::bind().await;
+        let issuer = fake.issuer.clone();
+        let mut p = AtTheBrowser::new(&[]);
+        p.fake = Some(fake);
+        let done = login_chatgpt(&mut p, &store, &issuer, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.provider, ProviderArg::Chatgpt);
+        let text = p.script.text();
+        assert!(
+            text.contains(&format!("signed in with ChatGPT as {SIGNED_IN_EMAIL};")),
+            "{text}"
+        );
+        assert_eq!(p.served.take().unwrap().await.unwrap().len(), 1);
+        assert!(store.chatgpt_path().exists());
     }
 
     #[tokio::test]

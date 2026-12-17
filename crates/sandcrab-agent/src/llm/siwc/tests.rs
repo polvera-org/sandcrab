@@ -19,6 +19,8 @@ pub(crate) fn fixture(name: &str) -> Value {
 pub(crate) const ISSUED: &str = "oaiapp_fixture_client";
 pub(crate) const REFRESH_OLD: &str = "rt-siwc-old-0123456789";
 pub(crate) const REFRESH_NEW: &str = "rt-siwc-new-9876543210";
+/// The account in the ID token of [`token_answer`].
+pub(crate) const SIGNED_IN_EMAIL: &str = "dev@example.com";
 
 /// One request the fake issuer received.
 #[derive(Debug, Clone)]
@@ -122,7 +124,8 @@ pub(crate) fn token_answer(
     m["refresh_token"] = json!(refresh);
     m["id_token"] = json!(jwt_with(
         &json!({"iss": issuer.as_str(), "aud": ISSUED, "nonce": nonce,
-                "exp": Utc::now().timestamp() + 3600, "sub": "fixture"}),
+                "exp": Utc::now().timestamp() + 3600, "sub": "fixture",
+                "email": SIGNED_IN_EMAIL}),
         "id"
     ));
     v.to_string()
@@ -271,6 +274,8 @@ async fn sign_in_takes_one_callback_with_the_right_state_and_stores_the_tokens()
     assert!(r.text().await.unwrap().contains("Signed in"));
     let signed = waiting.await.unwrap().unwrap();
     assert_eq!(signed.file, file);
+    assert_eq!(signed.email.as_deref(), Some(SIGNED_IN_EMAIL));
+    assert!(!format!("{signed:?}").contains(SIGNED_IN_EMAIL));
 
     // The exchange: form-encoded, the issued client id, the PKCE verifier, the resource.
     let seen = served.await.unwrap();
@@ -674,6 +679,23 @@ async fn sign_out_waits_for_a_refresh_and_revokes_its_token() {
     assert!(!file.exists());
     let seen = served.await.unwrap();
     assert_eq!(seen[1].form["token"], REFRESH_NEW);
+}
+
+#[test]
+fn the_email_comes_from_the_id_token_when_it_is_plain() {
+    let email = |claims: Value| id_token_email(&jwt_with(&claims, "id"));
+    assert_eq!(
+        email(json!({"email": "a@example.com"})).as_deref(),
+        Some("a@example.com")
+    );
+    assert_eq!(
+        email(json!({"https://api.openai.com/profile": {"email": "b@example.com"}})).as_deref(),
+        Some("b@example.com")
+    );
+    assert_eq!(email(json!({"sub": "x"})), None);
+    assert_eq!(email(json!({"email": "a@example.com\u{1b}[2J"})), None);
+    assert_eq!(email(json!({"email": "a@example.com\nok"})), None);
+    assert_eq!(email(json!({"email": "not-an-email"})), None);
 }
 
 #[test]
