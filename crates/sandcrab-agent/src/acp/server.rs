@@ -172,9 +172,9 @@ pub trait Host: Send + Sync + 'static {
     /// Models to offer as values of the `model` option.
     fn models(&self) -> Vec<String>;
 
-    /// A client for `model`. Fails with "authentication required" when there is nothing to
-    /// sign in with.
-    fn llm(&self, model: &str) -> Result<Arc<dyn LlmClient>, RpcError>;
+    /// A client for `model` of session `session`. Fails with "authentication required" when
+    /// there is nothing to sign in with.
+    fn llm(&self, session: &str, model: &str) -> Result<Arc<dyn LlmClient>, RpcError>;
 
     /// Where session journals live. `None`: sessions are not saved and cannot be resumed.
     fn sessions_dir(&self) -> Option<PathBuf>;
@@ -590,7 +590,7 @@ impl Shared {
             _ => self.host.default_model(),
         };
         // No key, no session: the client hears "authentication required" here, not later.
-        let llm = Arc::new(SwitchLlm::new(self.host.llm(&model)?));
+        let llm = Arc::new(SwitchLlm::new(self.host.llm(&id, &model)?));
         // A history is not portable between providers: a stored session stays on its own.
         let provider = llm.provider();
         if let Some((l, _)) = &loaded {
@@ -813,7 +813,7 @@ impl Shared {
                     )));
                 }
                 if value != session.model() {
-                    session.llm.switch(self.host.llm(value)?);
+                    session.llm.switch(self.host.llm(&session.id, value)?);
                 }
             }
             other => {

@@ -398,6 +398,10 @@ pub enum Command {
     /// Show the saved defaults of the command line (backend, provider, model per provider,
     /// the providers with a saved key), or change one. `crab acp` does not use them.
     Config(ConfigArgs),
+    /// Print the usage meters of the OpenCode Go plan (rolling, weekly, monthly: percent used
+    /// and when each resets). Needs the key of provider opencode-go; other providers have no
+    /// meters.
+    Usage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
@@ -594,8 +598,10 @@ pub struct AcpArgs {
         and /model saved, else the provider's default. Variables are read from the environment, then \
         a .env file (cwd up to the repo root). The names before 0.4.0 (CRABAGENT_*) are no \
         longer read.\n\n\
-        One OpenCode Console key:\n  OPENCODE_API_KEY=... crab --provider opencode \
-        --model <id> --backend docker\n\
+        One OpenCode Go key (a workspace subscribed to Go; the default model is kimi-k3.1-pro):\n  \
+        OPENCODE_API_KEY=... crab --backend docker\n\
+        (`--provider opencode` is read as opencode-go. The pay-as-you-go Console is no longer a \
+        preset: --provider openai-compatible --base-url https://opencode.ai/inference/openai/v1.)\n\
         Any OpenAI-compatible server:\n  crab --provider openai-compatible --base-url \
         http://127.0.0.1:11434/v1 --model <id> --backend docker\n\
         The OpenAI API (Responses):\n  OPENAI_API_KEY=... crab --provider openai \
@@ -682,10 +688,11 @@ pub struct Cli {
     pub crabd: Option<PathBuf>,
 
     /// Model provider: anthropic | openai-compatible (any Chat Completions or Responses
-    /// server; needs --base-url and --model) | opencode | openrouter | subq (presets of
+    /// server; needs --base-url and --model) | opencode-go (OpenCode Go, default model
+    /// kimi-k3.1-pro; `opencode` is read as opencode-go) | openrouter | subq (presets of
     /// openai-compatible) | openai (the OpenAI Responses API with OPENAI_API_KEY) | codex
     /// (see --allow-codex-token-reuse). Also SANDCRAB_AGENT_PROVIDER. Default: the one of
-    /// anthropic, opencode, openrouter, subq whose key is set.
+    /// anthropic, opencode-go, openrouter, subq whose key is set.
     #[arg(long, value_parser = parse_provider)]
     pub provider: Option<ProviderArg>,
 
@@ -935,6 +942,7 @@ impl Cli {
             echo_reasoning: on(self.echo_reasoning, provider::ECHO_REASONING_ENV),
             cache_control: on(self.cache_control, provider::CACHE_CONTROL_ENV),
             reasoning_summary: on(None, provider::REASONING_SUMMARY_ENV),
+            session_id: None,
         }
     }
 }
@@ -1585,7 +1593,14 @@ mod tests {
             (Some(false), Some(false))
         );
         assert_eq!(c.prompt.as_deref(), Some("go"));
-        for p in ["anthropic", "opencode", "openrouter", "openai", "codex"] {
+        for p in [
+            "anthropic",
+            "opencode-go",
+            "opencode",
+            "openrouter",
+            "openai",
+            "codex",
+        ] {
             assert!(Cli::try_parse_from(["crab", "--provider", p]).is_ok());
         }
         assert!(Cli::try_parse_from(["crab", "--provider", "bedrock"]).is_err());

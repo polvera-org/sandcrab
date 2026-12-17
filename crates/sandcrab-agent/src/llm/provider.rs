@@ -2,7 +2,7 @@
 //!
 //! Three wire APIs are implemented, each behind [`LlmClient`]: the Anthropic Messages API
 //! ([`super::anthropic`]), OpenAI-compatible Chat Completions ([`super::openai_chat`]) and
-//! the OpenAI Responses API ([`super::openai_responses`]). A named preset (`opencode`,
+//! the OpenAI Responses API ([`super::openai_responses`]). A named preset (`opencode-go`,
 //! `openai`) is a wire API plus defaults. Nothing here is a fallback: the provider is
 //! named, or inferred from the single key that is set, and the choice is printed.
 //!
@@ -37,9 +37,9 @@ pub const OPENROUTER_KEY_ENV: &str = "OPENROUTER_API_KEY";
 pub const OPENAI_KEY_ENV: &str = "OPENAI_API_KEY";
 pub const SUBQ_KEY_ENV: &str = "SUBQ_API_KEY";
 
-/// OpenCode Console, pay-as-you-go, OpenAI Chat Completions (`<base>/chat/completions`).
-pub const OPENCODE_BASE_URL: &str = "https://opencode.ai/inference/openai/v1";
-/// OpenCode Console routes a conversation (and its prompt cache) by this header.
+/// OpenCode Go, OpenAI Chat Completions (`<base>/chat/completions`).
+pub const OPENCODE_GO_BASE_URL: &str = super::opencode_go::BASE_URL;
+/// OpenCode routes a conversation (and its prompt cache) by this header; Go requires it.
 pub const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
 
 /// OpenRouter, OpenAI Chat Completions.
@@ -186,8 +186,9 @@ pub enum ProviderArg {
     Anthropic,
     /// Any OpenAI-compatible Chat Completions server; needs a base URL and a model.
     OpenAiCompatible,
-    /// OpenCode Console: OpenAI-compatible, with its base URL, key variable and model.
-    Opencode,
+    /// OpenCode Go (the subscription): OpenAI-compatible, with its base URL, key variable
+    /// and default model.
+    OpencodeGo,
     /// OpenRouter: OpenAI-compatible, with its base URL and key variable; needs a model.
     Openrouter,
     /// SubQ: OpenAI-compatible, with its base URL and key variable; needs a model.
@@ -202,12 +203,12 @@ pub enum ProviderArg {
 /// The hosted providers a lone key can select, with the variable that selects each.
 const HOSTED: [(ProviderArg, &str); 4] = [
     (ProviderArg::Anthropic, ANTHROPIC_KEY_ENV),
-    (ProviderArg::Opencode, OPENCODE_KEY_ENV),
+    (ProviderArg::OpencodeGo, OPENCODE_KEY_ENV),
     (ProviderArg::Openrouter, OPENROUTER_KEY_ENV),
     (ProviderArg::Subq, SUBQ_KEY_ENV),
 ];
 
-const PROVIDER_NAMES: &str = "anthropic|openai-compatible|opencode|openrouter|subq|openai|codex";
+const PROVIDER_NAMES: &str = "anthropic|openai-compatible|opencode-go|openrouter|subq|openai|codex";
 
 impl ProviderArg {
     #[must_use]
@@ -215,7 +216,7 @@ impl ProviderArg {
         match self {
             Self::Anthropic => "anthropic",
             Self::OpenAiCompatible => "openai-compatible",
-            Self::Opencode => "opencode",
+            Self::OpencodeGo => super::opencode_go::NAME,
             Self::Openrouter => "openrouter",
             Self::Subq => "subq",
             Self::Openai => "openai",
@@ -229,10 +230,24 @@ impl ProviderArg {
     pub fn wire(self) -> WireApi {
         match self {
             Self::Anthropic => WireApi::AnthropicMessages,
-            Self::OpenAiCompatible | Self::Opencode | Self::Openrouter | Self::Subq => {
+            Self::OpenAiCompatible | Self::OpencodeGo | Self::Openrouter | Self::Subq => {
                 WireApi::OpenAiChat
             }
             Self::Openai | Self::Codex => WireApi::OpenAiResponses,
+        }
+    }
+
+    /// The provider's name as a person writes it (`/login` lists it next to the name).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Anthropic => "Anthropic",
+            Self::OpenAiCompatible => "OpenAI-compatible",
+            Self::OpencodeGo => "OpenCode Go",
+            Self::Openrouter => "OpenRouter",
+            Self::Subq => "SubQ",
+            Self::Openai => "OpenAI",
+            Self::Codex => "Codex",
         }
     }
 
@@ -243,7 +258,7 @@ impl ProviderArg {
             Self::Anthropic => ANTHROPIC_KEY_ENV,
             // `codex` reads no key at all (see `key_required`).
             Self::OpenAiCompatible | Self::Openai | Self::Codex => OPENAI_KEY_ENV,
-            Self::Opencode => OPENCODE_KEY_ENV,
+            Self::OpencodeGo => OPENCODE_KEY_ENV,
             Self::Openrouter => OPENROUTER_KEY_ENV,
             Self::Subq => SUBQ_KEY_ENV,
         }
@@ -254,7 +269,7 @@ impl ProviderArg {
         match self {
             Self::Anthropic => Some(anthropic::DEFAULT_BASE_URL),
             Self::OpenAiCompatible => None,
-            Self::Opencode => Some(OPENCODE_BASE_URL),
+            Self::OpencodeGo => Some(OPENCODE_GO_BASE_URL),
             Self::Openrouter => Some(OPENROUTER_BASE_URL),
             Self::Subq => Some(SUBQ_BASE_URL),
             Self::Openai => Some(OPENAI_BASE_URL),
@@ -266,12 +281,10 @@ impl ProviderArg {
     pub fn default_model(self) -> Option<&'static str> {
         match self {
             Self::Anthropic => Some(anthropic::DEFAULT_MODEL),
-            Self::OpenAiCompatible
-            | Self::Opencode
-            | Self::Openrouter
-            | Self::Subq
-            | Self::Openai
-            | Self::Codex => None,
+            Self::OpencodeGo => Some(super::opencode_go::DEFAULT_MODEL),
+            Self::OpenAiCompatible | Self::Openrouter | Self::Subq | Self::Openai | Self::Codex => {
+                None
+            }
         }
     }
 
@@ -289,7 +302,12 @@ pub fn parse_provider(s: &str) -> Result<ProviderArg, String> {
         "openai-compatible" | "openai_compatible" => Ok(ProviderArg::OpenAiCompatible),
         "openai" => Ok(ProviderArg::Openai),
         "codex" => Ok(ProviderArg::Codex),
-        "opencode" => Ok(ProviderArg::Opencode),
+        "opencode-go" | "opencode_go" => Ok(ProviderArg::OpencodeGo),
+        // The Console preset's name: read as Go, with one notice.
+        super::opencode_go::LEGACY_NAME => {
+            super::opencode_go::legacy_notice();
+            Ok(ProviderArg::OpencodeGo)
+        }
         "openrouter" => Ok(ProviderArg::Openrouter),
         "subq" => Ok(ProviderArg::Subq),
         other => Err(format!("unknown provider `{other}` ({PROVIDER_NAMES})")),
@@ -318,7 +336,7 @@ pub struct ProviderRequest<'a> {
 pub const LOGIN_PROVIDERS: [ProviderArg; 5] = [
     ProviderArg::Anthropic,
     ProviderArg::Openai,
-    ProviderArg::Opencode,
+    ProviderArg::OpencodeGo,
     ProviderArg::Openrouter,
     ProviderArg::Subq,
 ];
@@ -693,6 +711,11 @@ pub struct ClientOptions {
     pub cache_control: Option<bool>,
     /// Responses only: ask for reasoning summaries. `None`: on.
     pub reasoning_summary: Option<bool>,
+    /// The id of the session the client serves, where a provider wants one on every request
+    /// (OpenCode Go's `x-opencode-session`). A client rebuilt for a new model or key of the
+    /// same session is given the same id, so the provider's prompt cache keeps its entry.
+    /// `None`: a new id for each client built.
+    pub session_id: Option<String>,
 }
 
 /// OpenRouter documents that reasoning must be passed back unchanged for tool-calling
@@ -774,6 +797,19 @@ pub fn openai_responses_config(
     Ok(cfg)
 }
 
+/// A session id as a header value: letters, digits, `-` and `_` only.
+fn session_slug(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 /// The Chat Completions client configuration of a resolved provider: the preset's defaults,
 /// then what the options say.
 #[must_use]
@@ -793,11 +829,13 @@ pub fn openai_chat_config(p: &ResolvedProvider, opts: &ClientOptions) -> OpenAiC
         .cache_control
         .unwrap_or_else(|| cache_control_default(p.provider, &p.model));
     // The session id header is OpenCode's own: no other provider is sent it.
-    if p.provider == ProviderArg::Opencode {
-        cfg.extra_headers.push((
-            OPENCODE_SESSION_HEADER.to_owned(),
-            format!("ses_{}", uuid::Uuid::new_v4().simple()),
-        ));
+    if p.provider == ProviderArg::OpencodeGo {
+        let id = opts
+            .session_id
+            .as_deref()
+            .map_or_else(|| uuid::Uuid::new_v4().simple().to_string(), session_slug);
+        cfg.extra_headers
+            .push((OPENCODE_SESSION_HEADER.to_owned(), format!("ses_{id}")));
     }
     cfg
 }
@@ -831,48 +869,57 @@ mod tests {
         assert_eq!(p.base_url, anthropic::DEFAULT_BASE_URL);
         assert_eq!(p.model, anthropic::DEFAULT_MODEL);
 
-        // Only anthropic has a default model.
-        let e = resolve(&req(None), &env(&[(OPENCODE_KEY_ENV, KEY)]))
-            .unwrap_err()
-            .to_string()
-            .to_string();
-        assert!(e.contains("provider opencode has no default model"), "{e}");
+        // OPENCODE_API_KEY alone selects OpenCode Go, and it has a default model: no
+        // --model needed.
+        let p = resolve(&req(None), &env(&[(OPENCODE_KEY_ENV, KEY)])).unwrap();
+        assert_eq!(p.provider, ProviderArg::OpencodeGo);
+        assert!(p.inferred);
+        assert_eq!(p.base_url, "https://opencode.ai/inference/go/openai/v1");
+        assert_eq!(p.base_url, OPENCODE_GO_BASE_URL);
+        assert_eq!(p.model, "kimi-k3.1-pro");
+        assert_eq!(p.wire, WireApi::OpenAiChat);
+        let n = p.notice();
+        assert!(
+            n.contains("provider opencode-go")
+                && n.contains("only $OPENCODE_API_KEY is set")
+                && n.contains(OPENCODE_GO_BASE_URL)
+                && n.contains("model kimi-k3.1-pro"),
+            "{n}"
+        );
         let with_model = ProviderRequest {
             model: Some("kimi-k3"),
             ..ProviderRequest::default()
         };
         let p = resolve(&with_model, &env(&[(OPENCODE_KEY_ENV, KEY)])).unwrap();
-        assert_eq!(p.provider, ProviderArg::Opencode);
-        assert!(p.inferred);
-        assert_eq!(p.base_url, OPENCODE_BASE_URL);
         assert_eq!(p.model, "kimi-k3");
-        let n = p.notice();
+        // A model for another provider has no default: Anthropic's is the only other.
+        let e = resolve(&req(None), &env(&[(OPENROUTER_KEY_ENV, KEY)]))
+            .unwrap_err()
+            .to_string();
         assert!(
-            n.contains("provider opencode")
-                && n.contains("only $OPENCODE_API_KEY is set")
-                && n.contains(OPENCODE_BASE_URL),
-            "{n}"
+            e.contains("provider openrouter has no default model"),
+            "{e}"
         );
 
         let both = [(ANTHROPIC_KEY_ENV, "sk-ant-x"), (OPENCODE_KEY_ENV, KEY)];
         let e = resolve(&req(None), &env(&both)).unwrap_err().to_string();
         assert!(
-            e.contains("more than one API key") && e.contains("--provider anthropic|opencode"),
+            e.contains("more than one API key") && e.contains("--provider anthropic|opencode-go"),
             "{e}"
         );
         let opencode = ProviderRequest {
-            provider: Some(ProviderArg::Opencode),
+            provider: Some(ProviderArg::OpencodeGo),
             ..with_model
         };
         let p = resolve(&opencode, &env(&both)).unwrap();
-        assert_eq!(p.provider, ProviderArg::Opencode);
+        assert_eq!(p.provider, ProviderArg::OpencodeGo);
         assert!(!p.inferred);
         let with_env = [both[0], both[1], (PROVIDER_ENV, "anthropic")];
         let p = resolve(&req(None), &env(&with_env)).unwrap();
         assert_eq!(p.provider, ProviderArg::Anthropic);
         // The flag beats the variable.
         let p = resolve(&opencode, &env(&with_env)).unwrap();
-        assert_eq!(p.provider, ProviderArg::Opencode);
+        assert_eq!(p.provider, ProviderArg::OpencodeGo);
 
         // OpenRouter: its key selects it, and it has no default model.
         let or = [(OPENROUTER_KEY_ENV, KEY)];
@@ -994,7 +1041,7 @@ mod tests {
         ));
         // A provider without a saved key needs its variable, as before.
         let oc = ProviderRequest {
-            provider: Some(ProviderArg::Opencode),
+            provider: Some(ProviderArg::OpencodeGo),
             model: Some("m"),
             ..base
         };
@@ -1070,13 +1117,13 @@ mod tests {
             (MODEL_ENV, "env-model"),
             ("MY_KEY", "other-secret"),
         ];
-        let p = resolve(&req(Some(ProviderArg::Opencode)), &env(&vars)).unwrap();
+        let p = resolve(&req(Some(ProviderArg::OpencodeGo)), &env(&vars)).unwrap();
         assert_eq!(p.base_url, "https://env.example/v1");
         assert_eq!(p.model, "env-model");
         assert_eq!(p.key_env, OPENCODE_KEY_ENV);
 
         let r = ProviderRequest {
-            provider: Some(ProviderArg::Opencode),
+            provider: Some(ProviderArg::OpencodeGo),
             base_url: Some("https://flag.example/v1"),
             model: Some("flag-model"),
             api_key_env: Some("MY_KEY"),
@@ -1145,7 +1192,7 @@ mod tests {
                 .contains("http://")
         );
         // Hosted providers always need their key.
-        let e = resolve(&req(Some(ProviderArg::Opencode)), &none)
+        let e = resolve(&req(Some(ProviderArg::OpencodeGo)), &none)
             .unwrap_err()
             .to_string()
             .to_string();
@@ -1187,14 +1234,14 @@ mod tests {
 
     #[test]
     fn preset_defaults_for_reasoning_and_cache_breakpoints() {
-        use ProviderArg::{Anthropic, Codex, OpenAiCompatible, Openai, Opencode, Openrouter};
+        use ProviderArg::{Anthropic, Codex, OpenAiCompatible, Openai, OpencodeGo, Openrouter};
         assert!(echo_reasoning_default(Openrouter));
         assert!(cache_control_default(
             Openrouter,
             "anthropic/claude-haiku-5.5"
         ));
         assert!(!cache_control_default(Openrouter, "openai/gpt-5.4-nano"));
-        for p in [Anthropic, OpenAiCompatible, Opencode, Openai, Codex] {
+        for p in [Anthropic, OpenAiCompatible, OpencodeGo, Openai, Codex] {
             assert!(!echo_reasoning_default(p), "{p:?}");
             assert!(
                 !cache_control_default(p, "anthropic/claude-haiku-5.5"),
@@ -1203,7 +1250,7 @@ mod tests {
         }
         // The session id header is OpenCode's own: no other preset sends it.
         let vars = [(OPENROUTER_KEY_ENV, KEY), (OPENCODE_KEY_ENV, KEY)];
-        for (provider, id) in [(Openrouter, "openrouter"), (Opencode, "opencode")] {
+        for (provider, id) in [(Openrouter, "openrouter"), (OpencodeGo, "opencode-go")] {
             let r = ProviderRequest {
                 provider: Some(provider),
                 model: Some("anthropic/claude-haiku-5.5"),
@@ -1218,8 +1265,8 @@ mod tests {
                 .extra_headers
                 .iter()
                 .any(|(h, v)| h == OPENCODE_SESSION_HEADER && v.starts_with("ses_"));
-            assert_eq!(sends_session, provider == Opencode);
-            assert_eq!(cfg.extra_headers.len(), usize::from(provider == Opencode));
+            assert_eq!(sends_session, provider == OpencodeGo);
+            assert_eq!(cfg.extra_headers.len(), usize::from(provider == OpencodeGo));
             assert_eq!(cfg.cache_control, provider == Openrouter);
             assert_eq!(cfg.echo_reasoning, provider == Openrouter);
             // The flags override either way.
@@ -1277,7 +1324,7 @@ mod tests {
         for p in [
             ProviderArg::Anthropic,
             ProviderArg::OpenAiCompatible,
-            ProviderArg::Opencode,
+            ProviderArg::OpencodeGo,
             ProviderArg::Openrouter,
             ProviderArg::Subq,
             ProviderArg::Openai,
@@ -1292,6 +1339,13 @@ mod tests {
             parse_provider("openai_compatible").unwrap(),
             ProviderArg::OpenAiCompatible
         );
+        // The Console preset's name is an alias of the Go one.
+        assert_eq!(parse_provider("opencode").unwrap(), ProviderArg::OpencodeGo);
+        assert_eq!(
+            parse_provider("OpenCode-Go").unwrap(),
+            ProviderArg::OpencodeGo
+        );
+        assert_eq!(ProviderArg::OpencodeGo.name(), "opencode-go");
         assert!(parse_provider("rig").is_err());
         assert_eq!(
             parse_wire_api("Responses").unwrap(),
