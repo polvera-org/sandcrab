@@ -640,6 +640,10 @@ def step_models(rec, token, want):
              **({"error_body": summary.get("body") or summary.get("body_text")} if summary["status"] != 200 else {})})
     if want:
         return want
+    # Cheapest first: a probe must not spend the plan's usage on a frontier model.
+    for m in listed:
+        if "luna" in (m.get("slug") or ""):
+            return m.get("slug")
     return listed[0].get("slug") if listed else None
 
 
@@ -910,7 +914,7 @@ def self_test():
 
 def parse_args(argv):
     ap = argparse.ArgumentParser(description="Live probe for Sign in with ChatGPT (open-source token sharing), as agent crab.")
-    ap.add_argument("--model", help="model slug (default: the first model listed by GET /v1/models)")
+    ap.add_argument("--model", help="model slug (default: a luna model from GET /v1/models, else the first one listed)")
     ap.add_argument("--dry-run", action="store_true", help="print the planned requests with placeholders; no network")
     ap.add_argument("--self-test", action="store_true", help="test the sanitizer, PKCE and the callback listener; no network")
     ap.add_argument("--port", type=int, default=0, help="loopback port (default: ephemeral). The docs example uses 1455.")

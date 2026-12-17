@@ -70,7 +70,7 @@ Options:
 
 | Flag | Meaning |
 | --- | --- |
-| `--model SLUG` | Model to use. Default: the first entry `GET /v1/models` lists. |
+| `--model SLUG` | Model to use. Default: the first `luna` model `GET /v1/models` lists (cheapest), else the first entry. |
 | `--revoke` | Revoke the refresh token at the end. |
 | `--port N` | Fixed loopback port. Default: ephemeral. The docs' example is `1455`; try it if the authorize page rejects the redirect URI. |
 | `--no-browser` | Only print the URL. |
