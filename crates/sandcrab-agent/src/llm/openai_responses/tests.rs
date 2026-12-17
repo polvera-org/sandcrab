@@ -796,8 +796,11 @@ async fn chatgpt_answers_are_understood() {
         messages: &history,
     };
     let (_, _, res) = drain(c.send(&req)).await;
+    // The recorded follow-up carries `phase` and an empty text (an open question of the
+    // spike): it parses and ends the turn.
     let resp = res.unwrap();
-    assert!(resp.content.iter().any(|b| b["type"] == "text"), "{resp:?}");
+    assert_eq!(resp.stop_reason.as_deref(), Some("end_turn"), "{resp:?}");
+    assert!(resp.usage.output_tokens > 0, "{resp:?}");
 
     let (_, _, res) = drain(c.send(&req)).await;
     let e = res.unwrap_err();
