@@ -93,7 +93,7 @@ steps:
     title: "Replace the opencode preset with opencode-go: base https://opencode.ai/inference/go/openai/v1 (Chat Completions), OPENCODE_API_KEY, x-opencode-session on every request, user agent crab/<ver>, default model kimi-k3.1-pro; opencode kept as an alias with one notice; saved key and resumed sessions of provider opencode carried over"
     depends_on: [rename-crab]
     artifacts: [crates/sandcrab-agent/src/llm/provider.rs, crates/sandcrab-agent/src/login.rs, crates/sandcrab-agent/src/session.rs, crates/sandcrab-agent/src/cli.rs, crates/sandcrab-agent/src/acp/host.rs, crates/sandcrab-agent/src/catalog/]
-    status: doing
+    status: done
     notes: >-
       ProviderArg::Opencode -> ProviderArg::OpencodeGo, name opencode-go; OPENCODE_BASE_URL becomes the Go base; the
       Console pay-as-you-go base is removed (a user who needs it passes --provider openai-compatible --base-url).
@@ -104,6 +104,7 @@ steps:
       from the live list at implementation time (prices change: recorded with the date). Acceptance: unit tests on
       fixtures for request URL, headers (session id stable across turns of one session, new per session), the 403
       mapping, alias, credential and journal migration. Verify: cargo test -p sandcrab-agent llm:: login:: session::
+      Done in #145.
 
   - id: opencode-go-live
     phase: implement
@@ -117,6 +118,8 @@ steps:
       list is fetched on demand, cached for the process, and never blocks startup; the static catalog stays the
       fallback. Acceptance: fixtures for both endpoints; a failed fetch falls back with one line. Verify: cargo test
       -p sandcrab-agent
+      Status 2026-12-17: the model list and /usage are implemented and tested on fixtures (#145), and the Go model
+      list was read live without a key, but no live Go inference call is recorded yet, so this stays doing.
 
   - id: siwc-token
     phase: implement
@@ -124,7 +127,7 @@ steps:
     title: "Sign in with ChatGPT as a TokenSource of our own (llm/siwc.rs): registration through the authorize request (dynamic_agent_client, agent_name_hint=crab, issued oaiapp_ client id kept), loopback callback on 127.0.0.1 with PKCE, state and nonce, tokens in <state root>/agent/chatgpt.json (0600, locked write, never in Debug, errors, logs or events), refresh before expiry and once after a 401"
     depends_on: [siwc-spike, rename-crab]
     artifacts: [crates/sandcrab-agent/src/llm/siwc.rs, crates/sandcrab-agent/src/llm/mod.rs, crates/sandcrab-agent/src/settings.rs]
-    status: doing
+    status: done
     notes: >-
       Reuses from codex_auth.rs what is generic (JWT exp, the private-file check, the locked atomic write) by moving
       it to a shared module; no Codex client id, no Codex file, no chatgpt.com/backend-api. The loopback listener binds
@@ -133,6 +136,7 @@ steps:
       against a fake issuer on loopback (registration, authorize redirect, code exchange, refresh, 401 then refresh,
       refresh_token rotation, a wrong state refused, a second callback refused). Verify: cargo test -p sandcrab-agent
       siwc
+      Done in #146.
 
   - id: siwc-provider
     phase: implement
@@ -140,16 +144,18 @@ steps:
     title: "Provider chatgpt on the Responses client: base https://api.openai.com/v1, the SIWC token source, request options that drop the refused fields and system-role messages (instructions instead), /login chatgpt and `crab login chatgpt`, /logout; --provider codex removed"
     depends_on: [siwc-token]
     artifacts: [crates/sandcrab-agent/src/llm/provider.rs, crates/sandcrab-agent/src/llm/openai_responses/, crates/sandcrab-agent/src/login.rs, crates/sandcrab-agent/src/cli.rs, crates/sandcrab-agent/src/acp/, crates/sandcrab-agent/src/serve/]
-    status: doing
+    status: done
     notes: >-
       Never inferred from the environment. ACP uses a sign-in saved by the CLI and says how to make one when there is
       none (no device flow is documented). `serve` refuses provider chatgpt (SIWC Terms 3.1: no general-purpose API
       access for other tools). Models from GET /v1/models, entries with visibility "list"; store:false, stream:true. The session start line names the provider and
-      "ChatGPT plan (signed in as crab)". Plan-limit answers map to a clear message with the reset time when given.
+      "ChatGPT plan, sign-in in <file>". Plan-limit answers map to a clear message with the reset time when given.
       --provider codex and --allow-codex-token-reuse are removed, with an error that names --provider chatgpt;
       codex_auth.rs goes (Q6). Acceptance: request-shape tests on fixtures from the spike; resume of a chatgpt
       session; a codex session journal resumes onto chatgpt with one notice. Verify: cargo test -p sandcrab-agent &&
       cargo clippy -p sandcrab-agent --all-targets -- -D warnings
+      Done in #146. The start line now says "ChatGPT plan, sign-in in <file>" (no account name; "signed in as crab"
+      read as if the user were crab in the live run, reworded for 0.5.0).
 
   # ---- verify
   - id: live-checks
@@ -158,11 +164,16 @@ steps:
     title: "Live checks by the owner: crab zero-config start (libkrun on mac, Docker on dev-vps), one task each on opencode-go and on chatgpt, a resume on each, /usage, the alias binaries and variables, a Zed ACP session under the new name"
     depends_on: [rename-release, opencode-go-live, siwc-provider]
     artifacts: [docs/reviews/crab-providers-results.md]
-    status: todo
+    status: doing
     notes: >-
       Spends the owner's Go and ChatGPT allowances, a few cents' worth. No key, token, account id or email in the
       results file. Acceptance: each check has its command, host placeholder and result; anything not run is listed
       as not verified. Verify: grep -rEn 'oc_sk|eyJ|sk-|acct_' docs/reviews/crab-providers-results.md prints nothing.
+      Status 2026-12-17: the chatgpt part passed on mac-m2 (libkrun, ChatGPT Plus, gpt-6-luna): crab login chatgpt in
+      the browser, a one-shot task with file_write and file_read, --continue, crab logout chatgpt (token revoked, file
+      deleted); recorded in docs/design/agent-providers.md (Live run of crab 2026-12-17). Not yet run: the opencode-go
+      task and resume, /usage, the alias binaries and variables, a Zed ACP session under the new name, Docker on
+      dev-vps; no results file yet.
 
   - id: review
     phase: verify
@@ -174,6 +185,7 @@ steps:
     notes: >-
       Acceptance: each fixed finding has a test. Verify: cargo test --workspace && cargo clippy --workspace
       --all-targets -- -D warnings && cargo fmt --all -- --check
+      Status 2026-12-17: not done; no review file yet (#145 and #146 took fixes, but no review is recorded).
 
   # ---- document
   - id: docs
@@ -182,8 +194,9 @@ steps:
     title: "docs/sandcrab-agent.md -> docs/crab.md (old path a one-line pointer), README, docs/cli.md, docs/design/host-mode.md, docs/design/agent-providers.md (§C follow-up marked implemented, codex section historical), AGENTS.md crate map and handoff, ROADMAP, crate README; changes/ entries"
     depends_on: [review]
     artifacts: [docs/crab.md, docs/sandcrab-agent.md, README.md, docs/cli.md, docs/design/agent-providers.md, AGENTS.md, docs/ROADMAP.md, crates/sandcrab-agent/README.md, changes/]
-    status: todo
+    status: done
     notes: >-
       One changes/ file per PR: changes/140-rename-crab.md, changes/141-opencode-go.md, changes/142-chatgpt-sign-in.md.
       No private host name or path. Verify: node scripts/changelog.mjs check && git grep -n 'sandcrab-agent' -- docs
       README.md AGENTS.md shows only alias and history mentions.
+      Done in #147, ahead of live-checks and review; the live chatgpt run was added for 0.5.0.
