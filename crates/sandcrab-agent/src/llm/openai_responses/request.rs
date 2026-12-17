@@ -26,8 +26,8 @@ pub enum Instructions {
     /// The `instructions` field (the documented API).
     #[default]
     Field,
-    /// A first input message with `role: "developer"` (what the Codex client sends to the
-    /// ChatGPT-backed endpoint).
+    /// A first input message with `role: "developer"`, for a server that takes no
+    /// `instructions` field.
     DeveloperMessage,
 }
 
@@ -223,6 +223,44 @@ pub fn input(history: &[Value], echo_reasoning: bool) -> Vec<Value> {
     out
 }
 
+/// Request fields the ChatGPT plan endpoint refuses with HTTP 400 (`spikes/siwc/RESULTS.md`).
+/// [`body`] sends none of them; [`restrict_to_plan`] makes sure.
+pub const PLAN_REFUSED_FIELDS: [&str; 12] = [
+    "temperature",
+    "metadata",
+    "truncation",
+    "user",
+    "previous_response_id",
+    "background",
+    "conversation",
+    "max_tool_calls",
+    "prompt_cache_retention",
+    "safety_identifier",
+    "top_logprobs",
+    "top_p",
+];
+
+/// Make `body` what the ChatGPT plan endpoint accepts: streaming, `store: false`, none of
+/// [`PLAN_REFUSED_FIELDS`], and no `system` role (it refuses system messages: the system
+/// prompt goes to `instructions`, and any other system message becomes a developer one).
+pub fn restrict_to_plan(body: &mut Value) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    for f in PLAN_REFUSED_FIELDS {
+        obj.remove(f);
+    }
+    obj.insert("stream".into(), true.into());
+    obj.insert("store".into(), false.into());
+    if let Some(items) = obj.get_mut("input").and_then(Value::as_array_mut) {
+        for item in items {
+            if item["role"] == "system" {
+                item["role"] = "developer".into();
+            }
+        }
+    }
+}
+
 /// The request body. Streaming and stateless (`store: false`): the whole history is sent
 /// every time, as on the other clients.
 #[must_use]
@@ -276,6 +314,49 @@ pub fn body(req: &crate::llm::Request<'_>, o: &BodyOptions<'_>) -> Value {
 mod tests {
     use super::*;
     use crate::llm::Request;
+
+    #[test]
+    fn the_plan_body_has_no_refused_field_and_no_system_role() {
+        let mut b = json!({
+            "model": "m", "stream": false, "store": true, "instructions": "be brief",
+            "temperature": 0.2, "metadata": {"a": "b"}, "truncation": "auto", "user": "u",
+            "previous_response_id": "resp_1", "background": false, "conversation": "c",
+            "max_tool_calls": 3, "prompt_cache_retention": "24h", "safety_identifier": "s",
+            "top_logprobs": 2, "top_p": 0.9,
+            "max_output_tokens": 100, "tool_choice": "auto", "parallel_tool_calls": true,
+            "reasoning": {"effort": "low"}, "include": ["reasoning.encrypted_content"],
+            "prompt_cache_key": "k",
+            "input": [
+                {"type": "message", "role": "system", "content": [{"type": "input_text", "text": "s"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            ],
+        });
+        restrict_to_plan(&mut b);
+        for f in PLAN_REFUSED_FIELDS {
+            assert!(b.get(f).is_none(), "{f} is sent");
+        }
+        assert_eq!(b["stream"], true);
+        assert_eq!(b["store"], false);
+        // What the plan accepts stays.
+        for f in [
+            "instructions",
+            "max_output_tokens",
+            "tool_choice",
+            "parallel_tool_calls",
+            "reasoning",
+            "include",
+            "prompt_cache_key",
+        ] {
+            assert!(b.get(f).is_some(), "{f} is dropped");
+        }
+        let roles: Vec<&str> = b["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["role"].as_str())
+            .collect();
+        assert_eq!(roles, ["developer", "user"]);
+    }
 
     fn opts() -> BodyOptions<'static> {
         BodyOptions {

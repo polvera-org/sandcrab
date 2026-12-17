@@ -6,7 +6,6 @@
 //! policy they share.
 
 pub mod anthropic;
-pub mod codex_auth;
 pub mod fake;
 pub mod http;
 pub mod openai_chat;
@@ -14,7 +13,9 @@ pub mod openai_responses;
 pub mod opencode_go;
 pub mod provider;
 pub mod retry;
+pub mod siwc;
 pub mod sse;
+pub mod token_file;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -437,7 +438,7 @@ pub fn synthetic_call_id(block: usize) -> String {
 /// Which provider a client talks to, for the session record. Never a credential.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderId {
-    /// `anthropic`, `openai-compatible`, `opencode-go`, `openrouter`, `subq`, `openai`, `codex`; empty
+    /// `anthropic`, `openai-compatible`, `opencode-go`, `openrouter`, `subq`, `openai`, `chatgpt`; empty
     /// for a test double.
     pub name: String,
     pub base_url: String,

@@ -7,11 +7,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::request::REASONING_ITEM_KEY;
 use super::*;
-use crate::llm::codex_auth::tests::{
-    REFRESH_NEW, REFRESH_OLD, far, jwt, past, read_json, refreshed, token_endpoint, write_auth,
-};
-use crate::llm::codex_auth::{ACCOUNT_HEADER, CodexAuth};
 use crate::llm::provider::StaticKey;
+use crate::llm::siwc::SiwcAuth;
+use crate::llm::siwc::tests::{
+    FakeIssuer, REFRESH_NEW, REFRESH_OLD, read_json, token_answer, write_signed_in,
+};
 
 macro_rules! synthetic {
     ($path:literal) => {
@@ -554,13 +554,32 @@ fn an_in_stream_failure_is_retryable() {
     assert!(e.is_retryable());
 }
 
-/// The client set up as the `codex` preset sets it up, on a stored sign-in.
-fn codex_client(base_url: &str, auth: CodexAuth) -> OpenAiResponsesClient {
-    let mut cfg = OpenAiResponsesConfig::new(base_url, "gpt-example");
-    cfg.provider = "codex".into();
+macro_rules! siwc_fixture {
+    ($path:literal) => {
+        include_str!(concat!("../../../tests/fixtures/siwc/", $path))
+    };
+}
+
+/// The client set up as the `chatgpt` preset sets it up, on a stored sign-in.
+fn chatgpt_client(base_url: &str, auth: SiwcAuth) -> OpenAiResponsesClient {
+    let p = crate::llm::provider::ResolvedProvider {
+        provider: crate::llm::provider::ProviderArg::Chatgpt,
+        wire: crate::llm::provider::WireApi::OpenAiResponses,
+        base_url: base_url.to_owned(),
+        model: "gpt-example".to_owned(),
+        key_env: "OPENAI_API_KEY".to_owned(),
+        key: None,
+        chatgpt_file: None,
+        inferred: false,
+        provider_saved: false,
+        key_saved: false,
+    };
+    let mut cfg = crate::llm::provider::openai_responses_config(
+        &p,
+        &crate::llm::provider::ClientOptions::default(),
+    )
+    .unwrap();
     cfg.token = Some(Arc::new(auth));
-    cfg.instructions = Instructions::DeveloperMessage;
-    cfg.extra_headers = vec![("originator".into(), "sandcrab-agent".into())];
     OpenAiResponsesClient::new(cfg).unwrap()
 }
 
@@ -571,88 +590,120 @@ fn assert_no_tokens(shown: &str, tokens: &[&str]) {
     }
 }
 
-/// An expired sign-in is refreshed before the request, stored, and sent with the account.
+fn hi() -> [Value; 1] {
+    [json!({"role": "user", "content": "hi"})]
+}
+
+/// A sign-in near expiry is refreshed before the request and the rotation stored; the
+/// request carries the plan's headers and only the fields the plan endpoint takes.
 #[tokio::test]
-async fn an_expired_sign_in_is_refreshed_before_the_request() {
+async fn a_chatgpt_request_is_plan_shaped_and_refreshes_first() {
     let dir = tempfile::tempdir().unwrap();
-    let old = jwt(past(), "old");
-    let new = jwt(far(), "new");
-    let file = write_auth(dir.path(), &old, REFRESH_OLD);
-    let (token_url, refreshes) = token_endpoint(vec![(200, refreshed(&new))]).await;
+    let fake = FakeIssuer::bind().await;
+    let issuer = fake.issuer.clone();
+    let soon = chrono::Utc::now().timestamp() + 60;
+    let file = write_signed_in(dir.path(), &issuer, "at-plan-old", REFRESH_OLD, soon);
+    let refreshes = fake.serve(vec![(
+        200,
+        token_answer(
+            "refresh-response.json",
+            &issuer,
+            "n",
+            "at-plan-new",
+            REFRESH_NEW,
+        ),
+    )]);
     let (url, served) = serve(vec![sse(synthetic!("final_text.sse"))]).await;
-    let auth = CodexAuth::new(&file).unwrap().with_token_url(token_url);
-    let c = codex_client(&url, auth);
+    let c = chatgpt_client(&url, SiwcAuth::new(&file, issuer).unwrap());
+    let history = hi();
     let req = Request {
         system: SYSTEM,
-        tools: &[],
-        messages: &[json!({"role": "user", "content": "hi"})],
+        tools: &tool_defs(),
+        messages: &history,
     };
     let (debug, names, res) = drain(c.send(&req)).await;
     assert_eq!(res.unwrap().stop_reason.as_deref(), Some("end_turn"));
     assert_eq!(names[..2], ["sent", "first_byte"], "no retry: {names:?}");
-
     assert_eq!(refreshes.await.unwrap().len(), 1);
+
     let seen = served.await.unwrap();
     let (head, body) = &seen[0];
-    assert!(
-        head.contains(&format!(
-            "authorization: bearer {}",
-            new.to_ascii_lowercase()
-        )),
-        "{head}"
-    );
-    assert!(
-        head.contains(&format!("{ACCOUNT_HEADER}: acct-fixture-1")),
-        "{head}"
-    );
-    assert!(head.contains("originator: sandcrab-agent"), "{head}");
-    // The system prompt travels as a developer message on this endpoint.
-    assert!(body.get("instructions").is_none());
-    assert_eq!(body["input"][0]["role"], "developer");
-    assert_eq!(body["input"][0]["content"][0]["text"], SYSTEM);
+    assert!(head.contains("authorization: bearer at-plan-new"), "{head}");
+    assert!(head.contains("originator: crab"), "{head}");
+    assert_eq!(body["stream"], true);
     assert_eq!(body["store"], false);
+    assert_eq!(body["instructions"], SYSTEM);
+    for field in super::request::PLAN_REFUSED_FIELDS {
+        assert!(body.get(field).is_none(), "{field} sent: {body}");
+    }
+    let roles: Vec<&Value> = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| &i["role"])
+        .collect();
+    assert!(!roles.iter().any(|r| *r == "system"), "{body}");
 
     let doc = read_json(&file);
-    assert_eq!(doc["tokens"]["access_token"], new.as_str());
-    assert_eq!(doc["tokens"]["refresh_token"], REFRESH_NEW);
+    assert_eq!(doc["access_token"], "at-plan-new");
+    assert_eq!(doc["refresh_token"], REFRESH_NEW);
     let shown = format!("{debug}{c:?}{:?}", c.config());
-    assert_no_tokens(&shown, &[&old, &new, REFRESH_OLD, REFRESH_NEW]);
-    assert!(!body.to_string().contains(&new));
+    assert_no_tokens(
+        &shown,
+        &["at-plan-old", "at-plan-new", REFRESH_OLD, REFRESH_NEW],
+    );
 }
 
 /// A 401 refreshes the sign-in and the request is sent again, once per request: a second
-/// 401 is the answer.
+/// 401 is the answer, and it says to sign in again.
 #[tokio::test]
-async fn a_401_refreshes_the_sign_in_once() {
+async fn a_chatgpt_401_refreshes_the_sign_in_once() {
     let dir = tempfile::tempdir().unwrap();
-    let old = jwt(far(), "old");
-    let new = jwt(far(), "new");
-    let newer = jwt(far(), "newer");
-    let file = write_auth(dir.path(), &old, REFRESH_OLD);
-    let (token_url, refreshes) =
-        token_endpoint(vec![(200, refreshed(&new)), (200, refreshed(&newer))]).await;
-    let unauthorized = r#"{"error":{"message":"Provided authentication token is expired.","code":"token_expired"}}"#;
+    let fake = FakeIssuer::bind().await;
+    let issuer = fake.issuer.clone();
+    let later = chrono::Utc::now().timestamp() + 3000;
+    let file = write_signed_in(dir.path(), &issuer, "at-plan-1", REFRESH_OLD, later);
+    let refreshes = fake.serve(vec![
+        (
+            200,
+            token_answer(
+                "refresh-response.json",
+                &issuer,
+                "n",
+                "at-plan-2",
+                REFRESH_NEW,
+            ),
+        ),
+        (
+            200,
+            token_answer(
+                "refresh-response.json",
+                &issuer,
+                "n",
+                "at-plan-3",
+                "rt-third",
+            ),
+        ),
+    ]);
+    let unauthorized = siwc_fixture!("error-401-invalid-token.json");
     let (url, served) = serve(vec![
         error(401, "", unauthorized),
         sse(synthetic!("final_text.sse")),
-        // The next request: rejected, and rejected again with the renewed token, which
-        // the server echoes.
         error(401, "", unauthorized),
-        error(401, "", &format!(r#"{{"detail":"bad token {newer}"}}"#)),
+        error(401, "", r#"{"detail":"bad token at-plan-3"}"#),
     ])
     .await;
-    let auth = CodexAuth::new(&file).unwrap().with_token_url(token_url);
-    let c = codex_client(&url, auth);
+    let c = chatgpt_client(&url, SiwcAuth::new(&file, issuer).unwrap());
+    let history = hi();
     let req = Request {
         system: SYSTEM,
         tools: &[],
-        messages: &[json!({"role": "user", "content": "hi"})],
+        messages: &history,
     };
     let (debug1, names, res) = drain(c.send(&req)).await;
     assert_eq!(res.unwrap().stop_reason.as_deref(), Some("end_turn"));
     assert_eq!(names[..4], ["sent", "retry:1:0", "sent", "first_byte"]);
-    assert!(debug1.contains("it was renewed"), "{debug1}");
-    assert_eq!(read_json(&file)["tokens"]["access_token"], new.as_str());
+    assert_eq!(read_json(&file)["refresh_token"], REFRESH_NEW);
 
     let (debug2, names, res) = drain(c.send(&req)).await;
     let e = res.unwrap_err();
@@ -665,60 +716,106 @@ async fn a_401_refreshes_the_sign_in_once() {
         matches!(&e, LlmError::Api { status: 401, kind, .. } if kind == "authentication_error"),
         "{e}"
     );
-    assert!(e.to_string().contains("the Codex sign-in in"), "{e}");
+    assert!(e.to_string().contains("crab login chatgpt"), "{e}");
+    assert!(!e.is_retryable());
 
     let seen_refreshes = refreshes.await.unwrap();
-    assert_eq!(seen_refreshes.len(), 2);
-    assert_eq!(seen_refreshes[0]["refresh_reason"], "unauthorized_recovery");
-    assert_eq!(seen_refreshes[0]["refresh_token"], REFRESH_OLD);
-    assert_eq!(seen_refreshes[1]["refresh_token"], REFRESH_NEW);
+    assert_eq!(seen_refreshes[0].form["refresh_token"], REFRESH_OLD);
+    assert_eq!(seen_refreshes[1].form["refresh_token"], REFRESH_NEW);
     let seen = served.await.unwrap();
-    assert_eq!(seen.len(), 4);
-    for (request, token) in seen.iter().zip([&old, &new, &new, &newer]) {
-        assert!(
-            request.0.contains(&token.to_ascii_lowercase()),
-            "{}",
-            request.0
-        );
+    for (request, token) in seen
+        .iter()
+        .zip(["at-plan-1", "at-plan-2", "at-plan-2", "at-plan-3"])
+    {
+        assert!(request.0.contains(token), "{}", request.0);
     }
-    assert_eq!(seen[0].1, seen[1].1, "the same bytes are sent again");
-    let shown = format!("{debug1}{debug2}{e} {e:?}{c:?}{:?}", c.config());
-    assert_no_tokens(&shown, &[&old, &new, &newer, REFRESH_OLD, REFRESH_NEW]);
+    let shown = format!("{debug1}{debug2}{e} {e:?}{c:?}");
+    assert_no_tokens(
+        &shown,
+        &[
+            "at-plan-1",
+            "at-plan-2",
+            "at-plan-3",
+            REFRESH_OLD,
+            REFRESH_NEW,
+            "rt-third",
+        ],
+    );
 }
 
-/// A sign-in that cannot be refreshed: the request is not sent, the error says what to do.
+/// What the plan endpoint sends: an event stream without a content type, `response.metadata`
+/// and usage attribution, a `{"detail"}` 400, and a plan limit with its reset time.
 #[tokio::test]
-async fn a_dead_sign_in_fails_before_any_request() {
+async fn chatgpt_answers_are_understood() {
     let dir = tempfile::tempdir().unwrap();
-    let old = jwt(past(), "old");
-    let file = write_auth(dir.path(), &old, REFRESH_OLD);
-    let (token_url, refreshes) = token_endpoint(vec![(
-        400,
-        json!({"error": "invalid_grant", "error_description": format!("{REFRESH_OLD} expired")})
-            .to_string(),
-    )])
+    let issuer = crate::llm::siwc::Issuer::new("http://127.0.0.1:9").unwrap();
+    let later = chrono::Utc::now().timestamp() + 3000;
+    let file = write_signed_in(dir.path(), &issuer, "at-plan", REFRESH_OLD, later);
+    let untyped = |body: &str| Canned {
+        status: 200,
+        headers: "",
+        body: body.to_owned(),
+    };
+    let limit = json!({"error": {"type": "usage_limit_reached",
+        "code": "subscription_sharing_usage_limit_exceeded",
+        "message": "You have hit your usage limit.", "resets_in_seconds": 3600}})
+    .to_string();
+    let (url, served) = serve(vec![
+        untyped(siwc_fixture!("stream-function-call.sse")),
+        untyped(siwc_fixture!("stream-follow-up.sse")),
+        error(400, "", siwc_fixture!("error-400-temperature.json")),
+        error(429, "", &limit),
+    ])
     .await;
-    let auth = CodexAuth::new(&file).unwrap().with_token_url(token_url);
-    // Nothing listens here: a request would be a transport error, retried for seconds.
-    let c = codex_client("http://127.0.0.1:1/v1", auth);
+    let c = chatgpt_client(&url, SiwcAuth::new(&file, issuer).unwrap());
+    let mut history = hi().to_vec();
+    let tools = [
+        json!({"name": "get_time", "description": "Return the current time.",
+        "input_schema": {"type": "object", "properties": {"timezone": {"type": "string"}}}}),
+    ];
     let req = Request {
         system: SYSTEM,
-        tools: &[],
-        messages: &[json!({"role": "user", "content": "hi"})],
+        tools: &tools,
+        messages: &history,
     };
-    let (debug, names, res) = drain(c.send(&req)).await;
+    let (_, _, res) = drain(c.send(&req)).await;
+    let resp = res.unwrap();
+    let call = resp
+        .content
+        .iter()
+        .find(|b| b["type"] == "tool_use")
+        .unwrap();
+    assert_eq!(call["name"], "get_time");
+    assert_eq!(call["input"]["timezone"], "UTC");
+    assert!(resp.usage.input_tokens > 0, "{:?}", resp.usage);
+    answer_tools(&mut history, &resp, "12:00 UTC");
+    let req = Request {
+        system: SYSTEM,
+        tools: &tools,
+        messages: &history,
+    };
+    let (_, _, res) = drain(c.send(&req)).await;
+    // The recorded follow-up carries `phase` and an empty text (an open question of the
+    // spike): it parses and ends the turn.
+    let resp = res.unwrap();
+    assert_eq!(resp.stop_reason.as_deref(), Some("end_turn"), "{resp:?}");
+    assert!(resp.usage.output_tokens > 0, "{resp:?}");
+
+    let (_, _, res) = drain(c.send(&req)).await;
     let e = res.unwrap_err();
-    assert!(names.is_empty(), "{names:?}");
+    assert!(e.to_string().contains("temperature"), "{e}");
+    assert!(!e.is_retryable());
+
+    let (_, names, res) = drain(c.send(&req)).await;
+    let e = res.unwrap_err();
+    assert!(!names.iter().any(|n| n.starts_with("retry")), "{names:?}");
     assert!(
-        matches!(&e, LlmError::Api { status: 401, kind, .. } if kind == "authentication_error"),
+        matches!(&e, LlmError::Api { kind, .. } if kind == crate::llm::openai_chat::KIND_NO_CREDITS),
         "{e}"
     );
-    assert!(
-        e.to_string().contains("invalid_grant") && e.to_string().contains("codex login"),
-        "{e}"
-    );
-    assert_eq!(refreshes.await.unwrap().len(), 1);
-    assert_no_tokens(&format!("{debug}{e:?}"), &[&old, REFRESH_OLD]);
+    assert!(e.to_string().contains("usage limit"), "{e}");
+    assert!(e.to_string().contains("resets"), "{e}");
+    assert_eq!(served.await.unwrap().len(), 4);
 }
 
 #[test]

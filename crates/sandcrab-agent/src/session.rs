@@ -595,6 +595,20 @@ pub(crate) fn check_resumed_provider(
     } else {
         recorded
     };
+    // `codex` was removed: its sessions continue on `chatgpt`, the same models through
+    // crab's own sign-in (their reasoning items stay behind: [`move_codex_session`]).
+    if stored == REMOVED_CODEX {
+        if now.name == "chatgpt" {
+            return Ok(Some(format!(
+                "notice: session {id} ran on provider codex, which was removed; it continues \
+                 on provider chatgpt"
+            )));
+        }
+        bail!(
+            "session {id} ran on provider codex, which was removed: resume it with \
+             --provider chatgpt (sign in first with `crab login chatgpt`)"
+        );
+    }
     if stored != now.name {
         bail!(
             "session {id} ran on provider {stored}; this run uses {}. A history is not \
@@ -615,6 +629,60 @@ pub(crate) fn check_resumed_provider(
         )
     });
     Ok(moved)
+}
+
+/// The provider name of journals written by the removed `--provider codex`.
+pub(crate) const REMOVED_CODEX: &str = "codex";
+
+/// A `codex` session resumed on `chatgpt` (checked by [`check_resumed_provider`]): its
+/// reasoning items are dropped ([`drop_codex_reasoning`]) and the journal records the move,
+/// with the history as it now is. A later resume then reads a `chatgpt` session and keeps
+/// the reasoning of the turns run on `chatgpt`. Nothing to do for any other session.
+pub(crate) fn move_codex_session(
+    loaded: &mut LoadedSession,
+    writer: &mut SessionWriter,
+    now: &ProviderId,
+) -> Result<(), store::StoreError> {
+    if loaded.header.provider != REMOVED_CODEX || now.name.is_empty() {
+        return Ok(());
+    }
+    drop_codex_reasoning(&loaded.header, &mut loaded.messages);
+    writer.append(&Record::Step(store::StepRecord {
+        ts: store::now_ts(),
+        turn: loaded.turns,
+        step: 0,
+        model: loaded.model.clone(),
+        base: 0,
+        messages: std::borrow::Cow::Borrowed(&loaded.messages),
+        totals: loaded.totals.clone(),
+        compaction: None,
+        provider: Some(store::ProviderMove {
+            provider: now.name.clone(),
+            base_url: now.base_url.clone(),
+        }),
+    }))?;
+    loaded.header.provider.clone_from(&now.name);
+    loaded.header.base_url.clone_from(&now.base_url);
+    Ok(())
+}
+
+/// A `codex` session's stored reasoning items were encrypted for the ChatGPT-backed
+/// endpoint, not for the API `chatgpt` calls: they are not sent again. The visible history
+/// (text, tool calls, results) is kept.
+fn drop_codex_reasoning(header: &SessionHeader, messages: &mut [serde_json::Value]) {
+    if header.provider != REMOVED_CODEX {
+        return;
+    }
+    let key = crate::llm::openai_responses::request::REASONING_ITEM_KEY;
+    for m in messages {
+        if let Some(blocks) = m["content"].as_array_mut() {
+            for b in blocks {
+                if let Some(o) = b.as_object_mut() {
+                    o.remove(key);
+                }
+            }
+        }
+    }
 }
 
 /// A resumed session's workspaces must still be there: `-w` would otherwise quietly create
@@ -703,10 +771,10 @@ pub async fn run_session(
     // opened (and locked) before anything is spawned.
     let sessions = store::sessions_dir(sc.state_dir());
     let resumed = match resolve_resume(&sessions, &mut opts)? {
-        Some(loaded) => {
+        Some(mut loaded) => {
             let id = loaded.header.id.clone();
             check_resumed_workspaces(&ws, &id, &mount_specs(&opts))?;
-            let writer = SessionWriter::resume(&loaded.path, loaded.valid_len)?;
+            let mut writer = SessionWriter::resume(&loaded.path, loaded.valid_len)?;
             ui.info(&format!(
                 "resuming session {id}: {} turn(s), {} message(s)",
                 loaded.turns,
@@ -721,6 +789,7 @@ pub async fn run_session(
             check_resumed_provider(&id, &loaded.header, &llm.provider())?
                 .into_iter()
                 .for_each(|w| ui.line(&w));
+            move_codex_session(&mut loaded, &mut writer, &llm.provider())?;
             if loaded.model != llm.model() {
                 ui.line(&format!(
                     "warning: the session ran on model {}, this run uses {}",
@@ -1354,7 +1423,7 @@ impl Front {
                 }
                 cmd if login::command_arg(cmd, "/logout").is_some() => {
                     let arg = login::command_arg(cmd, "/logout").flatten();
-                    self.logout(&mut ed, arg);
+                    self.logout(&mut ed, arg).await;
                 }
                 cmd if login::command_arg(cmd, "/model").is_some() => {
                     let arg = login::command_arg(cmd, "/model").flatten();
@@ -1403,8 +1472,14 @@ impl Front {
             ));
             return;
         }
+        let Some(key) = done.key else {
+            // The ChatGPT sign-in: its token source reads the file on every request.
+            self.ui
+                .info("this session uses the new sign-in from the next request on");
+            return;
+        };
         let mut r = acc.resolved.clone();
-        r.key = Some(done.key);
+        r.key = Some(key);
         r.key_saved = true;
         r.model = acc.switch.model().to_owned();
         match provider::build_client(&r, &acc.options) {
@@ -1442,14 +1517,23 @@ impl Front {
         }
     }
 
-    /// `/logout [provider]`: remove a saved key.
-    fn logout(&mut self, ed: &mut rustyline::DefaultEditor, arg: Option<&str>) {
+    /// `/logout [provider]`: remove a saved key, or revoke the ChatGPT sign-in.
+    async fn logout(&mut self, ed: &mut rustyline::DefaultEditor, arg: Option<&str>) {
         let Some(acc) = &self.account else {
             self.ui.info(NO_ACCOUNT);
             return;
         };
         let mut p = login::TermPrompter { ed };
-        match login::logout(&mut p, &acc.store, arg) {
+        let issuer = crate::llm::siwc::Issuer::openai();
+        match login::logout(&mut p, &acc.store, &issuer, arg).await {
+            Ok(Some(provider::ProviderArg::Chatgpt))
+                if acc.resolved.provider == provider::ProviderArg::Chatgpt =>
+            {
+                self.ui.info(
+                    "this session has no ChatGPT sign-in any more: its next request needs \
+                     /login chatgpt",
+                );
+            }
             Ok(Some(gone)) if gone == acc.resolved.provider && acc.resolved.key_saved => {
                 self.ui
                     .info("this session keeps the key it holds until it ends");
@@ -1467,6 +1551,14 @@ impl Front {
             return;
         };
         let r = acc.resolved.clone();
+        let credential = match login::list_credential(&r).await {
+            Ok(c) => c,
+            Err(e) => {
+                self.ui
+                    .line(&format!("error: the model list could not be read: {e}"));
+                return;
+            }
+        };
         let mut p = login::TermPrompter { ed };
         let current = acc.switch.model().to_owned();
         let Some(id) = login::pick_model(
@@ -1474,7 +1566,7 @@ impl Front {
             acc.catalog.as_ref(),
             r.provider,
             &r.base_url,
-            r.key.as_ref(),
+            credential.as_ref(),
             &current,
             arg,
         )
@@ -2117,12 +2209,6 @@ pub fn config_command(
             value,
         }) => {
             let p = provider::parse_provider(value).map_err(anyhow::Error::msg)?;
-            if p == provider::ProviderArg::Codex {
-                bail!(
-                    "provider codex cannot be a default: it needs {} on each command line",
-                    provider::CODEX_OPT_IN_FLAG
-                );
-            }
             store.update(|s| s.provider = Some(p.name().to_owned()))?;
             return Ok(format!("default provider: {}\n", p.name()));
         }
@@ -2258,6 +2344,29 @@ fn context_report(owned: crate::host_mode::HostOwned) -> anyhow::Result<String> 
     ))
 }
 
+/// `crab login [provider]`: the same as `/login`, before any session. Exit 1 when nothing
+/// was saved.
+async fn login_command(
+    store: &crate::settings::SettingsStore,
+    args: &crate::cli::LoginArgs,
+) -> anyhow::Result<u8> {
+    let mut ed = rustyline::DefaultEditor::new().context("starting the line editor")?;
+    let mut p = login::TermPrompter { ed: &mut ed };
+    // `--no-browser` holds for `chatgpt` named here and picked from the list alike.
+    let catalog = login::HttpCatalog::new()?;
+    let base = |x: provider::ProviderArg| x.default_base_url().unwrap_or_default().to_owned();
+    let done = login::login_with_browser(
+        &mut p,
+        store,
+        &catalog,
+        &base,
+        args.provider.as_deref(),
+        !args.no_browser,
+    )
+    .await?;
+    Ok(u8::from(done.is_none()))
+}
+
 /// The `crab` command. `started` is when the process began (for the start-up marks).
 pub async fn main(mut cli: Cli, started: Instant) -> anyhow::Result<u8> {
     if cli.context_report {
@@ -2283,8 +2392,21 @@ pub async fn main(mut cli: Cli, started: Instant) -> anyhow::Result<u8> {
     }
     let state = state_root(&cli)?;
     let store = crate::settings::SettingsStore::new(&state);
-    if matches!(cli.command, Some(Command::Sessions(_) | Command::Config(_))) {
+    if matches!(
+        cli.command,
+        Some(Command::Sessions(_) | Command::Config(_) | Command::Login(_) | Command::Logout(_))
+    ) {
         say_removed_names(None);
+    }
+    if let Some(Command::Login(args)) = &cli.command {
+        return login_command(&store, args).await;
+    }
+    if let Some(Command::Logout(args)) = &cli.command {
+        let mut ed = rustyline::DefaultEditor::new().context("starting the line editor")?;
+        let mut p = login::TermPrompter { ed: &mut ed };
+        let issuer = crate::llm::siwc::Issuer::openai();
+        let gone = login::logout(&mut p, &store, &issuer, args.provider.as_deref()).await?;
+        return Ok(u8::from(gone.is_none()));
     }
     if let Some(Command::Sessions(args)) = &cli.command {
         let dir = store::sessions_dir(&state);
@@ -2336,9 +2458,29 @@ pub async fn main(mut cli: Cli, started: Instant) -> anyhow::Result<u8> {
     let interactive = cli.prompt.is_none()
         && std::io::IsTerminal::is_terminal(&std::io::stdin())
         && std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let chatgpt_file = store.chatgpt_path();
     let mut req = cli.provider_request();
     req.saved = Some(&saved);
+    req.chatgpt_file = Some(&chatgpt_file);
     let resolved = match provider::resolve_any_model(&req, &lookup) {
+        // Provider chatgpt without a sign-in: on a terminal, sign in now.
+        Err(e @ provider::ResolveError::NotSignedIn { .. }) if interactive => {
+            eprintln!("crab: {e}\nSigning in with ChatGPT now (Ctrl-C stops).");
+            let mut ed = rustyline::DefaultEditor::new().context("starting the line editor")?;
+            let mut p = login::TermPrompter { ed: &mut ed };
+            let issuer = crate::llm::siwc::Issuer::openai();
+            if login::login_chatgpt(&mut p, &store, &issuer, true)
+                .await?
+                .is_none()
+            {
+                return Err(anyhow::anyhow!("{e}"));
+            }
+            saved = store.saved()?;
+            let mut req = cli.provider_request();
+            req.saved = Some(&saved);
+            req.chatgpt_file = Some(&chatgpt_file);
+            provider::resolve_any_model(&req, &lookup)
+        }
         // No key anywhere: on a terminal, /login before the session.
         Err(e @ (provider::ResolveError::NoKey | provider::ResolveError::MissingKey { .. }))
             if interactive =>
@@ -2371,6 +2513,7 @@ pub async fn main(mut cli: Cli, started: Instant) -> anyhow::Result<u8> {
             saved = store.saved()?;
             let mut req = cli.provider_request();
             req.saved = Some(&saved);
+            req.chatgpt_file = Some(&chatgpt_file);
             provider::resolve_any_model(&req, &lookup)
         }
         other => other,
@@ -2379,6 +2522,9 @@ pub async fn main(mut cli: Cli, started: Instant) -> anyhow::Result<u8> {
         let hint = match e {
             provider::ResolveError::NoKey | provider::ResolveError::MissingKey { .. } => {
                 "; or run crab in a terminal and save a key with /login"
+            }
+            provider::ResolveError::NotSignedIn { .. } => {
+                "; or run crab in a terminal, which signs in"
             }
             provider::ResolveError::Invalid(_) => "",
         };
@@ -2529,6 +2675,72 @@ pub async fn main(mut cli: Cli, started: Instant) -> anyhow::Result<u8> {
 mod tests {
     use super::*;
 
+    /// A `codex` session resumed on `chatgpt` loses its `codex` reasoning once; the reasoning
+    /// of the turns run on `chatgpt` after that is kept by the next resume.
+    #[test]
+    fn a_codex_session_moves_to_chatgpt_once() {
+        let key = crate::llm::openai_responses::request::REASONING_ITEM_KEY;
+        let reply = |reasoning: &str, text: &str| {
+            serde_json::json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "", key: {"type": "reasoning", "encrypted_content": reasoning}},
+                {"type": "text", "text": text},
+            ]})
+        };
+        let step = |base: usize, messages: Vec<serde_json::Value>| {
+            Record::Step(store::StepRecord {
+                ts: store::now_ts(),
+                turn: 1,
+                step: 1,
+                model: "m".into(),
+                base,
+                messages: std::borrow::Cow::Owned(messages),
+                totals: UsageTotals::default(),
+                compaction: None,
+                provider: None,
+            })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = store::journal_path(dir.path(), "s1");
+        let header = SessionHeader::new("s1", "m", "sys", store::SessionSpec::default())
+            .with_provider("codex", "https://chatgpt.com/backend-api/codex");
+        let mut w = SessionWriter::create(&path, header);
+        w.append(&step(0, vec![reply("codex-enc", "one")])).unwrap();
+        drop(w);
+        let chatgpt = ProviderId {
+            name: "chatgpt".into(),
+            base_url: "https://api.openai.com/v1".into(),
+        };
+
+        // First resume: the codex reasoning goes, the move is recorded.
+        let mut loaded = store::load(&path).unwrap();
+        let mut w = SessionWriter::resume(&path, loaded.valid_len).unwrap();
+        move_codex_session(&mut loaded, &mut w, &chatgpt).unwrap();
+        assert!(loaded.messages[0]["content"][0].get(key).is_none());
+        assert_eq!(loaded.messages[0]["content"][1]["text"], "one");
+        assert_eq!(loaded.header.provider, "chatgpt");
+        // A turn on chatgpt, with its own reasoning.
+        let mut next = loaded.messages.clone();
+        next.push(reply("chatgpt-enc", "two"));
+        w.append(&step(0, next)).unwrap();
+        drop(w);
+
+        // Second resume: a chatgpt session, its reasoning kept.
+        let mut loaded = store::load(&path).unwrap();
+        assert_eq!(loaded.header.provider, "chatgpt");
+        assert_eq!(loaded.header.base_url, "https://api.openai.com/v1");
+        assert_eq!(
+            check_resumed_provider("s1", &loaded.header, &chatgpt).unwrap(),
+            None
+        );
+        let mut w = SessionWriter::resume(&path, loaded.valid_len).unwrap();
+        move_codex_session(&mut loaded, &mut w, &chatgpt).unwrap();
+        assert!(loaded.messages[0]["content"][0].get(key).is_none());
+        assert_eq!(
+            loaded.messages[1]["content"][0][key]["encrypted_content"],
+            "chatgpt-enc"
+        );
+    }
+
     #[test]
     fn a_resume_stays_on_its_provider() {
         let header = |provider: &str, url: &str| {
@@ -2573,6 +2785,25 @@ mod tests {
         assert!(e.to_string().contains("--provider anthropic"), "{e}");
         // A test double has no provider: not checked.
         assert!(check_resumed_provider("s1", &header("openrouter", or), &now("", "")).is_ok());
+        // A session of the removed `codex` continues on `chatgpt`, with one notice, and
+        // without the reasoning items encrypted for the other endpoint.
+        let codex = header("codex", "https://chatgpt.com/backend-api/codex");
+        let n = check_resumed_provider("s1", &codex, &now("chatgpt", "https://api.openai.com/v1"))
+            .unwrap()
+            .unwrap();
+        assert!(n.contains("codex") && n.contains("chatgpt"), "{n}");
+        let e = check_resumed_provider("s1", &codex, &now("openai", "x")).unwrap_err();
+        assert!(e.to_string().contains("--provider chatgpt"), "{e}");
+        let key = crate::llm::openai_responses::request::REASONING_ITEM_KEY;
+        let mut history = vec![serde_json::json!({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "", key: {"type": "reasoning", "encrypted_content": "e"}},
+            {"type": "text", "text": "ok"},
+        ]})];
+        drop_codex_reasoning(&header("openai", "x"), &mut history);
+        assert!(history[0]["content"][0].get(key).is_some());
+        drop_codex_reasoning(&codex, &mut history);
+        assert!(history[0]["content"][0].get(key).is_none());
+        assert_eq!(history[0]["content"][1]["text"], "ok");
 
         // A journal written under the old `opencode` name resumes on `opencode-go`; the
         // other direction is a different provider.

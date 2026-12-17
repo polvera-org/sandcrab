@@ -686,7 +686,10 @@ impl Shared {
         let mut prior = UsageTotals::default();
         let mut history: Vec<Value> = Vec::new();
         match loaded {
-            Some((l, mut writer)) => {
+            Some((mut l, mut writer)) => {
+                if let Err(e) = crate::session::move_codex_session(&mut l, &mut writer, &provider) {
+                    tracing::warn!(session = %id, "{e}");
+                }
                 if l.spec != spec {
                     let record = Record::Spec {
                         ts: store::now_ts(),

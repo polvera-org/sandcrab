@@ -950,6 +950,7 @@ async fn step_journaling_stays_inside_the_per_step_budget() {
             messages: std::borrow::Cow::Borrowed(std::slice::from_ref(&message)),
             totals: UsageTotals::default(),
             compaction: None,
+            provider: None,
         });
         let at = Instant::now();
         w.append_unsynced(&record).unwrap();

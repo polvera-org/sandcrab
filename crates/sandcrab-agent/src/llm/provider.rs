@@ -7,19 +7,19 @@
 //! named, or inferred from the single key that is set, and the choice is printed.
 //!
 //! Credentials go through [`TokenSource`], so a client never holds a bare string, and a
-//! source that refreshes ([`super::codex_auth::CodexAuth`]) plugs in without touching the
+//! source that refreshes ([`super::siwc::SiwcAuth`]) plugs in without touching the
 //! clients' callers or the engine.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 
 use super::anthropic::{self, AnthropicClient, AnthropicConfig};
-use super::codex_auth::{self, CodexAuth};
 use super::openai_chat::{OpenAiChatClient, OpenAiChatConfig};
 use super::openai_responses::request::Instructions;
 use super::openai_responses::{OpenAiResponsesClient, OpenAiResponsesConfig};
+use super::siwc::{Issuer, SiwcAuth};
 use super::{LlmClient, LlmError};
 
 pub const PROVIDER_ENV: &str = "SANDCRAB_AGENT_PROVIDER";
@@ -50,19 +50,18 @@ pub const SUBQ_BASE_URL: &str = "https://api.subq.ai/v1";
 
 /// The OpenAI API, Responses (`<base>/responses`).
 pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
-/// The ChatGPT-backed endpoint the Codex CLI calls with a ChatGPT sign-in (Responses).
-pub const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
+/// What `--provider codex` says: it was removed in favour of `chatgpt`.
+pub const CODEX_REMOVED: &str = "provider codex was removed: it reused the Codex CLI's \
+stored sign-in, which OpenAI's terms do not allow. Use --provider chatgpt (crab's own Sign in \
+with ChatGPT: `crab login chatgpt`)";
 
-/// The flag that allows `--provider codex`.
-pub const CODEX_OPT_IN_FLAG: &str = "--allow-codex-token-reuse";
-/// Why `--provider codex` needs [`CODEX_OPT_IN_FLAG`]: the finding of the terms research
-/// (`docs/design/agent-providers.md`), in one paragraph.
-pub const CODEX_TERMS_FINDING: &str = "OpenAI's published terms do not allow it: the route \
-they offer to other clients is Sign in with ChatGPT with the client's own registration \
-(tokens obtained \"only through OpenAI's supported sign-in flow\", no impersonating \
-\"another application\", and \"do not point it at ChatGPT's backend-api endpoints\"), and \
-the Terms of Use forbid circumventing restrictions. The account holder risks rate limits, \
-suspension or loss of the ChatGPT account";
+/// Why `crab serve` refuses provider `chatgpt`: serve gives other programs a Responses API,
+/// and the Sign in with ChatGPT terms do not allow that with the person's plan.
+pub const CHATGPT_SERVE_REFUSAL: &str = "provider chatgpt is not available in `crab serve`: \
+the Sign in with ChatGPT terms (section 3.1) say \"do not provide general-purpose API access \
+for other tools or unrelated requests\" and \"use the user's plan only for the application \
+they connected\", and serve gives other programs an API. Use the ChatGPT plan in `crab` or \
+`crab acp`, and another provider for serve";
 
 const REDACTED: &str = "<redacted>";
 
@@ -195,9 +194,9 @@ pub enum ProviderArg {
     Subq,
     /// The OpenAI API over Responses, with a static API key; needs a model.
     Openai,
-    /// The ChatGPT-backed Responses endpoint with the sign-in the Codex CLI stored. Only
-    /// behind [`CODEX_OPT_IN_FLAG`].
-    Codex,
+    /// The OpenAI API over Responses on the person's ChatGPT plan, with crab's own Sign in
+    /// with ChatGPT ([`super::siwc`]); needs a model.
+    Chatgpt,
 }
 
 /// The hosted providers a lone key can select, with the variable that selects each.
@@ -208,7 +207,8 @@ const HOSTED: [(ProviderArg, &str); 4] = [
     (ProviderArg::Subq, SUBQ_KEY_ENV),
 ];
 
-const PROVIDER_NAMES: &str = "anthropic|openai-compatible|opencode-go|openrouter|subq|openai|codex";
+const PROVIDER_NAMES: &str =
+    "anthropic|openai-compatible|opencode-go|openrouter|subq|openai|chatgpt";
 
 impl ProviderArg {
     #[must_use]
@@ -220,7 +220,7 @@ impl ProviderArg {
             Self::Openrouter => "openrouter",
             Self::Subq => "subq",
             Self::Openai => "openai",
-            Self::Codex => "codex",
+            Self::Chatgpt => "chatgpt",
         }
     }
 
@@ -233,7 +233,7 @@ impl ProviderArg {
             Self::OpenAiCompatible | Self::OpencodeGo | Self::Openrouter | Self::Subq => {
                 WireApi::OpenAiChat
             }
-            Self::Openai | Self::Codex => WireApi::OpenAiResponses,
+            Self::Openai | Self::Chatgpt => WireApi::OpenAiResponses,
         }
     }
 
@@ -247,7 +247,7 @@ impl ProviderArg {
             Self::Openrouter => "OpenRouter",
             Self::Subq => "SubQ",
             Self::Openai => "OpenAI",
-            Self::Codex => "Codex",
+            Self::Chatgpt => "ChatGPT",
         }
     }
 
@@ -256,8 +256,8 @@ impl ProviderArg {
     pub fn default_key_env(self) -> &'static str {
         match self {
             Self::Anthropic => ANTHROPIC_KEY_ENV,
-            // `codex` reads no key at all (see `key_required`).
-            Self::OpenAiCompatible | Self::Openai | Self::Codex => OPENAI_KEY_ENV,
+            // `chatgpt` reads no key at all (see `key_required`).
+            Self::OpenAiCompatible | Self::Openai | Self::Chatgpt => OPENAI_KEY_ENV,
             Self::OpencodeGo => OPENCODE_KEY_ENV,
             Self::Openrouter => OPENROUTER_KEY_ENV,
             Self::Subq => SUBQ_KEY_ENV,
@@ -272,8 +272,7 @@ impl ProviderArg {
             Self::OpencodeGo => Some(OPENCODE_GO_BASE_URL),
             Self::Openrouter => Some(OPENROUTER_BASE_URL),
             Self::Subq => Some(SUBQ_BASE_URL),
-            Self::Openai => Some(OPENAI_BASE_URL),
-            Self::Codex => Some(CODEX_BASE_URL),
+            Self::Openai | Self::Chatgpt => Some(OPENAI_BASE_URL),
         }
     }
 
@@ -282,17 +281,19 @@ impl ProviderArg {
         match self {
             Self::Anthropic => Some(anthropic::DEFAULT_MODEL),
             Self::OpencodeGo => Some(super::opencode_go::DEFAULT_MODEL),
-            Self::OpenAiCompatible | Self::Openrouter | Self::Subq | Self::Openai | Self::Codex => {
-                None
-            }
+            Self::OpenAiCompatible
+            | Self::Openrouter
+            | Self::Subq
+            | Self::Openai
+            | Self::Chatgpt => None,
         }
     }
 
-    /// A local server may need no key and `codex` uses a stored sign-in; the other hosted
+    /// A local server may need no key, `chatgpt` uses its sign-in; the other hosted
     /// providers always need theirs.
     #[must_use]
     pub fn key_required(self) -> bool {
-        !matches!(self, Self::OpenAiCompatible | Self::Codex)
+        !matches!(self, Self::OpenAiCompatible | Self::Chatgpt)
     }
 }
 
@@ -301,7 +302,8 @@ pub fn parse_provider(s: &str) -> Result<ProviderArg, String> {
         "anthropic" => Ok(ProviderArg::Anthropic),
         "openai-compatible" | "openai_compatible" => Ok(ProviderArg::OpenAiCompatible),
         "openai" => Ok(ProviderArg::Openai),
-        "codex" => Ok(ProviderArg::Codex),
+        "codex" => Err(CODEX_REMOVED.to_owned()),
+        "chatgpt" => Ok(ProviderArg::Chatgpt),
         "opencode-go" | "opencode_go" => Ok(ProviderArg::OpencodeGo),
         // The Console preset's name: read as Go, with one notice.
         super::opencode_go::LEGACY_NAME => {
@@ -323,16 +325,16 @@ pub struct ProviderRequest<'a> {
     pub api_key_env: Option<&'a str>,
     /// `--wire-api`: only `openai-compatible` has a choice.
     pub wire_api: Option<WireApi>,
-    /// [`CODEX_OPT_IN_FLAG`] was given.
-    pub allow_codex_token_reuse: bool,
+    /// Where the Sign in with ChatGPT tokens are (`<state root>/agent/chatgpt.json`), for
+    /// provider `chatgpt`.
+    pub chatgpt_file: Option<&'a Path>,
     /// What `/login` and `/model` saved, used after the flags and the variables. `None`
     /// where only the environment counts (`crab acp`).
     pub saved: Option<&'a Saved>,
 }
 
 /// The providers `/login` saves a key for: hosted ones, each with its own address.
-/// (`openai-compatible` has no address of its own; `codex` reads another program's
-/// sign-in.)
+/// (`openai-compatible` has no address of its own; `chatgpt` signs in instead.)
 pub const LOGIN_PROVIDERS: [ProviderArg; 5] = [
     ProviderArg::Anthropic,
     ProviderArg::Openai,
@@ -376,10 +378,10 @@ pub struct ResolvedProvider {
     pub model: String,
     /// The variable the key was read from.
     pub key_env: String,
-    /// `None` only for `openai-compatible` without a key (a local server) and for `codex`.
+    /// `None` only for `openai-compatible` without a key (a local server) and for `chatgpt`.
     pub key: Option<Secret>,
-    /// `codex` only: the file the Codex CLI stored its sign-in in. Not read here.
-    pub codex_auth_file: Option<PathBuf>,
+    /// `chatgpt` only: the file of crab's own ChatGPT sign-in. Only checked to exist here.
+    pub chatgpt_file: Option<PathBuf>,
     /// The provider was not named: it follows from the one key that is set (or saved).
     pub inferred: bool,
     /// The provider comes from the saved settings (their default, or their only key).
@@ -392,8 +394,12 @@ impl ResolvedProvider {
     /// One line for the start of a session. Never contains the key.
     #[must_use]
     pub fn notice(&self) -> String {
-        let key = if let Some(f) = &self.codex_auth_file {
-            format!("the Codex CLI's ChatGPT sign-in from {}", f.display())
+        let key = if let Some(f) = &self.chatgpt_file {
+            format!(
+                "ChatGPT plan, signed in as {} ({})",
+                crate::names::NAME,
+                f.display()
+            )
         } else if self.key_saved {
             "key saved by /login".to_owned()
         } else if self.key.is_some() {
@@ -434,6 +440,8 @@ pub enum ResolveError {
         provider: ProviderArg,
         key_env: String,
     },
+    /// Provider `chatgpt` and no sign-in in `file`.
+    NotSignedIn { file: PathBuf },
     /// Everything else: an unknown provider, two keys and no choice, no base URL, no model.
     Invalid(String),
 }
@@ -452,6 +460,12 @@ impl std::fmt::Display for ResolveError {
                 "{key_env} is not set (the key for provider {}): export it or put it in a \
                  .env file",
                 provider.name()
+            ),
+            Self::NotSignedIn { file } => write!(
+                f,
+                "provider chatgpt: not signed in ({} does not exist): run `{} login chatgpt`",
+                file.display(),
+                crate::names::NAME
             ),
             Self::Invalid(m) => f.write_str(m),
         }
@@ -473,8 +487,8 @@ impl From<String> for ResolveError {
 /// settings (`req.saved`), then the provider's default. Without a named provider: the one
 /// of `ANTHROPIC_API_KEY` / `OPENCODE_API_KEY` / `OPENROUTER_API_KEY` / `SUBQ_API_KEY` that is set; more
 /// than one set is an error, never a silent pick; none set: the saved default provider, or
-/// the provider of the only saved key. `openai` and `codex` are never inferred from a
-/// variable: `OPENAI_API_KEY` is set on many machines for other tools. A saved key is used
+/// the provider of the only saved key. `openai` and `chatgpt` are never inferred
+/// from a variable: `OPENAI_API_KEY` is set on many machines for other tools. A saved key is used
 /// only when no key variable is named and the provider's own variable is unset.
 pub fn resolve(
     req: &ProviderRequest<'_>,
@@ -594,36 +608,41 @@ pub fn resolve_any_model(
     };
 
     let key_env_named = flag(req.api_key_env).or_else(|| get(API_KEY_ENV_ENV));
-    let mut codex_auth_file = None;
-    if provider == ProviderArg::Codex {
-        if !req.allow_codex_token_reuse {
-            return Err(format!(
-                "provider codex reuses the ChatGPT sign-in that the Codex CLI stored. \
-                 {CODEX_TERMS_FINDING}. To use it anyway, pass {CODEX_OPT_IN_FLAG}; otherwise \
-                 use --provider openai with an API key"
-            )
-            .into());
-        }
+    let mut chatgpt_file = None;
+    if provider == ProviderArg::Chatgpt {
         if key_env_named.is_some() {
             return Err(format!(
-                "provider codex reads the Codex CLI's sign-in, not a key variable: drop \
+                "provider chatgpt uses the ChatGPT sign-in, not a key variable: drop \
                  --api-key-env / {API_KEY_ENV_ENV}"
             )
             .into());
         }
-        codex_auth_file = Some(codex_auth::auth_file(lookup).ok_or_else(|| {
-            format!(
-                "provider codex: neither {} nor HOME is set, so the Codex sign-in cannot be \
-                 found",
-                codex_auth::CODEX_HOME_ENV
+        // The tokens are issued for this API only: they go nowhere else.
+        if let Some(u) = &base_url_given
+            && u.trim_end_matches('/') != OPENAI_BASE_URL
+        {
+            return Err(format!(
+                "provider chatgpt always uses {OPENAI_BASE_URL}: drop --base-url / {BASE_URL_ENV}"
             )
-        })?);
+            .into());
+        }
+        let file = req.chatgpt_file.ok_or_else(|| {
+            "provider chatgpt: the agent's state directory is unknown, so the sign-in cannot be \
+             found"
+                .to_owned()
+        })?;
+        if !super::siwc::signed_in(file) {
+            return Err(ResolveError::NotSignedIn {
+                file: file.to_path_buf(),
+            });
+        }
+        chatgpt_file = Some(file.to_path_buf());
     }
     let key_env = key_env_named
         .clone()
         .unwrap_or_else(|| provider.default_key_env().to_owned());
     let mut key_saved = false;
-    let key = if provider == ProviderArg::Codex {
+    let key = if provider == ProviderArg::Chatgpt {
         None
     } else {
         get(&key_env).map(Secret::new).or_else(|| {
@@ -680,7 +699,7 @@ pub fn resolve_any_model(
         model,
         key_env,
         key,
-        codex_auth_file,
+        chatgpt_file,
         inferred,
         provider_saved,
         key_saved,
@@ -766,8 +785,10 @@ pub fn openai_responses_config(
 ) -> Result<OpenAiResponsesConfig, LlmError> {
     let mut cfg = OpenAiResponsesConfig::new(&p.base_url, &p.model);
     cfg.provider = p.provider.name().to_owned();
-    cfg.token = match &p.codex_auth_file {
-        Some(file) => Some(Arc::new(CodexAuth::new(file)?) as Arc<dyn TokenSource>),
+    cfg.token = match &p.chatgpt_file {
+        Some(file) => {
+            Some(Arc::new(SiwcAuth::new(file, Issuer::openai())?) as Arc<dyn TokenSource>)
+        }
         None => p.key.clone().map(|k| {
             Arc::new(StaticKey::new(k, format!("${}", p.key_env))) as Arc<dyn TokenSource>
         }),
@@ -780,15 +801,11 @@ pub fn openai_responses_config(
     let session = uuid::Uuid::new_v4().to_string();
     match p.provider {
         ProviderArg::Openai => cfg.prompt_cache_key = Some(session),
-        ProviderArg::Codex => {
-            // What the Codex client sends there, under this client's own name: the prompt
-            // as a developer message, no output limit, the session in headers.
-            cfg.instructions = Instructions::DeveloperMessage;
-            cfg.max_output_tokens = None;
-            cfg.extra_headers = vec![
-                ("originator".to_owned(), "sandcrab-agent".to_owned()),
-                ("session-id".to_owned(), session.clone()),
-            ];
+        ProviderArg::Chatgpt => {
+            // The plan endpoint takes the documented fields only, the system prompt in
+            // `instructions`; `originator` comes with the token (`SiwcAuth::headers`).
+            cfg.plan_restricted = true;
+            cfg.instructions = Instructions::Field;
             cfg.prompt_cache_key = Some(session);
         }
         // A compatible server is sent nothing it may not know.
@@ -1234,14 +1251,14 @@ mod tests {
 
     #[test]
     fn preset_defaults_for_reasoning_and_cache_breakpoints() {
-        use ProviderArg::{Anthropic, Codex, OpenAiCompatible, Openai, OpencodeGo, Openrouter};
+        use ProviderArg::{Anthropic, Chatgpt, OpenAiCompatible, Openai, OpencodeGo, Openrouter};
         assert!(echo_reasoning_default(Openrouter));
         assert!(cache_control_default(
             Openrouter,
             "anthropic/claude-haiku-5.5"
         ));
         assert!(!cache_control_default(Openrouter, "openai/gpt-5.4-nano"));
-        for p in [Anthropic, OpenAiCompatible, OpencodeGo, Openai, Codex] {
+        for p in [Anthropic, OpenAiCompatible, OpencodeGo, Openai, Chatgpt] {
             assert!(!echo_reasoning_default(p), "{p:?}");
             assert!(
                 !cache_control_default(p, "anthropic/claude-haiku-5.5"),
@@ -1328,7 +1345,7 @@ mod tests {
             ProviderArg::Openrouter,
             ProviderArg::Subq,
             ProviderArg::Openai,
-            ProviderArg::Codex,
+            ProviderArg::Chatgpt,
         ] {
             assert_eq!(parse_provider(p.name()).unwrap(), p);
         }
@@ -1379,7 +1396,7 @@ mod tests {
         let p = resolve(&r, &env(&vars)).unwrap();
         assert_eq!(p.wire, WireApi::OpenAiResponses);
         assert_eq!(p.base_url, OPENAI_BASE_URL);
-        assert!(p.codex_auth_file.is_none());
+        assert!(p.chatgpt_file.is_none());
         let n = p.notice();
         assert!(
             n.contains("provider openai:") && n.contains("key from $OPENAI_API_KEY"),
@@ -1490,82 +1507,94 @@ mod tests {
     }
 
     #[test]
-    fn codex_needs_the_opt_in_and_reads_no_key() {
-        let vars = [("HOME", "/home/dev"), (OPENAI_KEY_ENV, KEY)];
+    fn chatgpt_uses_the_sign_in_and_is_never_inferred() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("chatgpt.json");
         let r = ProviderRequest {
-            provider: Some(ProviderArg::Codex),
-            model: Some("gpt-example"),
+            provider: Some(ProviderArg::Chatgpt),
+            chatgpt_file: Some(&file),
             ..ProviderRequest::default()
         };
-        // Without the flag: refused, with the finding and the way on.
-        let e = resolve(&r, &env(&vars)).unwrap_err().to_string();
+        // Not signed in: its own error, which names the way to sign in.
+        let e = resolve_any_model(&r, &env(&[])).unwrap_err();
+        assert_eq!(e, ResolveError::NotSignedIn { file: file.clone() });
+        assert!(e.to_string().contains("crab login chatgpt"), "{e}");
+
+        std::fs::write(&file, "{}").unwrap();
+        let vars = [(OPENAI_KEY_ENV, KEY)];
+        let p = resolve_any_model(&r, &env(&vars)).unwrap();
+        assert_eq!(p.wire, WireApi::OpenAiResponses);
+        assert_eq!(p.base_url, OPENAI_BASE_URL);
+        assert_eq!(p.model, "", "no default model");
         assert!(
-            e.contains("published terms do not allow")
-                && e.contains(CODEX_OPT_IN_FLAG)
-                && e.contains("--provider openai"),
-            "{e}"
+            p.key.is_none(),
+            "the API key in the environment is not read"
         );
-        let allowed = ProviderRequest {
-            allow_codex_token_reuse: true,
+        assert_eq!(p.chatgpt_file.as_deref(), Some(file.as_path()));
+        assert!(resolve(&r, &env(&vars)).is_err(), "a model is needed");
+
+        // Never inferred from a key, and never from the sign-in alone.
+        assert!(matches!(
+            resolve(&req(None), &env(&vars)),
+            Err(ResolveError::NoKey)
+        ));
+        let other = ProviderRequest {
+            base_url: Some("https://proxy.example/v1"),
             ..r
         };
-        let p = resolve(&allowed, &env(&vars)).unwrap();
-        assert_eq!(p.wire, WireApi::OpenAiResponses);
-        assert_eq!(p.base_url, CODEX_BASE_URL);
-        // The API key in the environment is not read on this path.
-        assert!(p.key.is_none());
-        assert_eq!(
-            p.codex_auth_file.as_deref(),
-            Some(std::path::Path::new("/home/dev/.codex/auth.json"))
-        );
-        let n = p.notice();
-        assert!(
-            n.contains("provider codex:") && n.contains("/home/dev/.codex/auth.json"),
-            "{n}"
-        );
-        let with_home = [
-            ("HOME", "/home/dev"),
-            (codex_auth::CODEX_HOME_ENV, "/srv/codex"),
-        ];
-        let p2 = resolve(&allowed, &env(&with_home)).unwrap();
-        assert_eq!(
-            p2.codex_auth_file.as_deref(),
-            Some(std::path::Path::new("/srv/codex/auth.json"))
-        );
-        assert!(
-            resolve(&allowed, &env(&[]))
-                .unwrap_err()
-                .to_string()
-                .contains("HOME")
-        );
+        let e = resolve_any_model(&other, &env(&[]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("always uses"), "{e}");
         let keyed = ProviderRequest {
-            api_key_env: Some("OPENAI_API_KEY"),
-            ..allowed
+            api_key_env: Some(OPENAI_KEY_ENV),
+            ..r
         };
-        let e = resolve(&keyed, &env(&vars)).unwrap_err().to_string();
+        let e = resolve_any_model(&keyed, &env(&vars))
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("not a key variable"), "{e}");
 
-        // Built without touching the file; what the preset sends is fixed here.
+        let named = ProviderRequest {
+            model: Some("gpt-6-luna"),
+            ..r
+        };
+        let p = resolve(&named, &env(&[])).unwrap();
+        let n = p.notice();
+        assert!(
+            n.starts_with("provider chatgpt: https://api.openai.com/v1, model gpt-6-luna, ")
+                && n.contains("ChatGPT plan, signed in as crab"),
+            "{n}"
+        );
         let opts = ClientOptions {
             max_tokens: Some(4096),
             ..ClientOptions::default()
         };
         let cfg = openai_responses_config(&p, &opts).unwrap();
-        assert_eq!(cfg.provider, "codex");
-        assert_eq!(cfg.instructions, Instructions::DeveloperMessage);
-        assert_eq!(cfg.max_output_tokens, None, "not a field of this endpoint");
-        let header = |name: &str| {
-            cfg.extra_headers
-                .iter()
-                .find(|(h, _)| h == name)
-                .map(|(_, v)| v.clone())
-        };
-        assert_eq!(header("originator").as_deref(), Some("sandcrab-agent"));
-        assert_eq!(header("session-id"), cfg.prompt_cache_key);
-        let origin = cfg.token.as_ref().unwrap().origin();
-        assert!(origin.contains("/home/dev/.codex/auth.json"), "{origin}");
-        let c = build_client(&p, &ClientOptions::default()).unwrap();
-        assert_eq!(c.provider().name, "codex");
-        assert_eq!(c.provider().base_url, CODEX_BASE_URL);
+        assert_eq!(cfg.provider, "chatgpt");
+        assert!(cfg.plan_restricted);
+        assert_eq!(cfg.instructions, Instructions::Field);
+        assert_eq!(cfg.max_output_tokens, Some(4096), "accepted by the plan");
+        assert!(cfg.prompt_cache_key.is_some());
+        assert!(cfg.extra_headers.is_empty());
+        let t = cfg.token.as_ref().unwrap();
+        assert!(t.origin().contains("chatgpt.json"), "{}", t.origin());
+        assert_eq!(t.headers(), [("originator".to_owned(), "crab".to_owned())]);
+    }
+
+    #[test]
+    fn codex_is_gone_and_names_chatgpt() {
+        let e = parse_provider("codex").unwrap_err();
+        assert!(
+            e.contains("--provider chatgpt") && e.contains("removed"),
+            "{e}"
+        );
+        let e = resolve(
+            &req(None),
+            &env(&[(PROVIDER_ENV, "codex"), (OPENAI_KEY_ENV, KEY)]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("--provider chatgpt"), "{e}");
     }
 }

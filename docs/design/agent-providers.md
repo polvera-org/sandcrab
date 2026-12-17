@@ -1,7 +1,9 @@
 # sandcrab-agent providers: the OpenAI Responses API and the ChatGPT sign-in
 
 Research behind the `openai` and `codex` providers of `sandcrab-agent` (issue #7), and the design
-that follows from it. User-facing reference: [`docs/sandcrab-agent.md`](../sandcrab-agent.md#model-providers).
+that follows from it. **`codex` is removed** (issue #142): provider `chatgpt`, crab's own Sign in
+with ChatGPT, replaces it ([D. Provider `chatgpt` as built](#d-provider-chatgpt-as-built)). The
+parts about `codex` below are kept as the record of why. User-facing reference: [`docs/sandcrab-agent.md`](../sandcrab-agent.md#model-providers).
 
 **Status of every statement about the live service: not verified live.** Everything here was
 read from public documentation and public source on 2026-12-03. No request was sent to
@@ -23,12 +25,12 @@ Exception: the Sign in with ChatGPT route was checked live on 2026-12-17, see
 3. **Reusing the Codex CLI's stored ChatGPT sign-in from another client is, on our reading
    of OpenAI's published terms, prohibited.** No sentence names the Codex token file, but
    the terms and the Sign in with ChatGPT documentation read together leave no room for it.
-   `--provider codex` is therefore refused unless `--allow-codex-token-reuse` is given, and
-   the flag's help text states the finding.
+   `--provider codex` was therefore refused unless `--allow-codex-token-reuse` was given
+   (historical: both are removed, see item 4).
 4. The route OpenAI does offer to other clients, Sign in with ChatGPT with the client's own
-   registration against `https://api.openai.com/v1/responses`, is **permitted**. It needs a
-   browser sign-in of our own, which was out of scope here. The Responses client built here
-   is the one that route needs. This is the recommended follow-up.
+   registration against `https://api.openai.com/v1/responses`, is **permitted**. It is
+   implemented as provider `chatgpt` (issue #142, [section D](#d-provider-chatgpt-as-built)),
+   on the Responses client built here, and `--provider codex` is gone.
 
 ## A. The Responses API wire format
 
@@ -151,9 +153,9 @@ storage and model client sources). Nothing below was observed on a machine or on
   instructions travel as the first `developer` message rather than in `instructions`, and
   neither `max_output_tokens` nor `temperature` is sent.
 
-### What `--provider codex` does with this
+### What `--provider codex` did with this (historical, removed in #142)
 
-`llm/codex_auth.rs` is a `TokenSource` that reads the file store only (not the keyring),
+`llm/codex_auth.rs` was a `TokenSource` that reads the file store only (not the keyring),
 never signs in by itself, and otherwise follows the above: the file is read again for every
 request, refused when it is readable by group or others, refreshed on expiry and once after
 a 401, and written back the way described under "Persisting". A file it cannot replace
@@ -252,7 +254,7 @@ can invalidate each other (`refresh_token_reused`), which signs the Codex CLI ou
 locked re-read before writing narrows this window; it does not close it against a client
 that holds tokens in memory.
 
-### Consequence in the code
+### Consequence in the code (historical, removed in #142)
 
 - `--provider codex` without `--allow-codex-token-reuse` is an error that states the finding
   and names `--provider openai` as the alternative.
@@ -261,7 +263,7 @@ that holds tokens in memory.
 - `codex` is never inferred from the environment, and neither is `openai`.
 - The session start line names the provider and the file the sign-in comes from.
 
-### Recommended follow-up
+### Recommended follow-up (implemented in #142: [section D](#d-provider-chatgpt-as-built))
 
 Implement Sign in with ChatGPT for open-source applications as its own token source:
 registration under the name `crab` (the agent was renamed from `sandcrab-agent`; the name hint
@@ -426,8 +428,7 @@ With an API key (`--provider openai`):
 6. Image input, in a user message and in a `function_call_output`.
 7. One real `sandcrab-agent` run end to end, and a resume.
 
-With a ChatGPT sign-in (`--provider codex`, only by an account holder who accepts the risk
-above). For the permitted route (Sign in with ChatGPT), the equivalents of items 8 to 10 are
+With a ChatGPT sign-in (`--provider codex`, historical: the provider is removed). For the permitted route (Sign in with ChatGPT), the equivalents of items 8 to 10 are
 recorded by `spikes/siwc/`, not by this list:
 
 8. That the endpoint accepts the request at all from a client that is not Codex, with
@@ -435,3 +436,61 @@ recorded by `spikes/siwc/`, not by this list:
 9. Refresh on expiry and after a 401 against the real token endpoint, and that the Codex
    CLI still works afterwards with the file this client wrote.
 10. The 401 body of an expired token and the body of a plan-limit answer.
+
+## D. Provider `chatgpt` as built
+
+Issue #142. Tested against a fake issuer and a fake Responses server on loopback, with the fixtures of
+the live check; **the code itself has not signed in live yet** (the account holder checks that).
+
+**Sign-in** (`crates/sandcrab-agent/src/llm/siwc.rs`; `crab login chatgpt`, `/login chatgpt`, and the
+interactive start when `chatgpt` is chosen without a sign-in):
+
+- Every sign-in is a dynamic registration: `client_id=dynamic_agent_client`, `agent_name_hint=crab`,
+  `ext_agent_host_id=urn:uuid:<v4>` (generated once, kept in `<state root>/agent/chatgpt-host-id`, kept
+  across sign-outs), the six scopes, `resource=https://api.openai.com/v1`, PKCE S256, `state`, `nonce`.
+  Reauthorization with the saved `client_id` is not used: it is not verified live.
+- The listener binds `127.0.0.1:0` before the browser opens (`open` / `xdg-open`; the address is always
+  printed, `--no-browser` prints only). It answers 404 to other paths and 400 to a wrong `state`
+  (compared in constant time) and keeps waiting; the first callback with the right `state` closes it,
+  so a second callback is refused at the socket. Nothing arrives within 5 minutes: the sign-in fails.
+  The callback must carry `iss` equal to the issuer (RFC 9207), `code` and the issued `client_id`.
+- The code exchange and every refresh are form-encoded POSTs to
+  `https://auth.openai.com/api/accounts/oauth/token` with the issued `client_id` and `resource`. The
+  answer must hold a refresh token and the `chatgpt.tokens.use.direct` scope. The ID token's `iss`,
+  `aud`, `nonce` and `exp` are checked; its signature is not (it comes straight from the token endpoint
+  over TLS, OIDC Core 3.1.3.7).
+- Tokens live in `<state root>/agent/chatgpt.json`, mode 0600 in a 0700 directory, written by a temporary
+  file and a rename under a lock (`chatgpt.lock`, `File::lock`) shared with other crab processes. A file
+  readable by group or others is refused with the `chmod 600` to run.
+- Refresh when the access token is within 5 minutes of expiry, and once after a 401 (the request is then
+  sent again once). Before refreshing, the file is read again under the lock: tokens another process
+  refreshed meanwhile are used as they are, so the rotating refresh token is spent once. A refused
+  refresh says to run `crab login chatgpt`; a server failure is retried like any request.
+- `crab logout chatgpt` / `/logout chatgpt` revokes the refresh token at the discovery document's
+  `revocation_endpoint` (only on the issuer's origin) and deletes the file; it is deleted even when the
+  revocation fails, and the message says so.
+- No token appears in `Debug`, errors, logs, events or the session journal (`Secret`, hand-written
+  `Debug`, error bodies never quoted); the tests assert it.
+
+**Requests** (`openai_responses` with `plan_restricted`): base `https://api.openai.com/v1` only (another
+`--base-url` is refused: the tokens are issued for this API), `stream: true` and `store: false` always,
+none of the twelve refused fields, the system prompt in `instructions` and no `system` role item (one
+would be sent as `developer`), `prompt_cache_key` per session, `originator: crab`. Answers: an event
+stream without `Content-Type`, `response.metadata`, `phase`, `attribution` and `cache_write_tokens` are
+read; a `{"detail"}` 400 names the refused parameter; a 401 says to sign in again; a plan usage limit
+(`subscription_sharing_*`, `usage_limit_reached`, `usage_not_included`) is not retried and gives the
+reset time when the answer has one. Models: `GET /v1/models`, entries with `visibility == "list"`, by
+`slug`; there is no default model, and a terminal start asks for one.
+
+**Front ends.** The start line says `provider chatgpt: ... ChatGPT plan, signed in as crab (<file>)`.
+`crab acp` uses a saved sign-in and otherwise says to run `crab login chatgpt` as the user the agent runs
+as; with `--host-sandbox` it refuses `chatgpt`, since the tools would run as the process that can read
+the sign-in file. `crab serve` refuses `chatgpt`, signed in or not (Terms 3.1, see the re-read above).
+`chatgpt` is never inferred from the environment.
+
+**Codex removed.** `--provider codex` (flag, variable or saved setting) is an error that names
+`--provider chatgpt`; `--allow-codex-token-reuse`, `codex_auth.rs` and the `originator: sandcrab-agent`
+header are gone. A stored session that ran on `codex` resumes on `chatgpt` with one notice, without its
+stored reasoning items (they were encrypted for the other endpoint). The first such resume records the move
+in the journal (a `step` record with `provider`), so later resumes are `chatgpt` sessions and keep the
+reasoning of the turns run on `chatgpt`.

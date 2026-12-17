@@ -715,6 +715,7 @@ mod tests {
                     messages: Cow::Borrowed(messages),
                     totals: UsageTotals::default(),
                     compaction: None,
+                    provider: None,
                 }))
                 .unwrap();
         }

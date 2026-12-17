@@ -110,6 +110,18 @@ impl SettingsStore {
         self.dir.join(CREDENTIALS_FILE)
     }
 
+    /// The agent's state directory (`<state root>/agent`).
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The Sign in with ChatGPT tokens (`crate::llm::siwc`).
+    #[must_use]
+    pub fn chatgpt_path(&self) -> PathBuf {
+        crate::llm::siwc::file_in(&self.dir)
+    }
+
     /// The defaults; none saved yet: all unset. A saved `host_owned` that does not parse
     /// is an error naming the file and the command that removes it.
     pub fn load(&self) -> anyhow::Result<Settings> {

@@ -32,6 +32,39 @@ fn refuses_non_loopback_even_with_token() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("loopback"));
 }
 
+/// `chatgpt` is refused, signed in or not (Sign in with ChatGPT terms, section 3.1), before
+/// any listener opens or any token is read.
+#[test]
+fn refuses_provider_chatgpt() {
+    let state = tempfile::tempdir().unwrap();
+    let agent = state.path().join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    for signed_in in [false, true] {
+        if signed_in {
+            // Only its existence counts here: it is never read.
+            let file = agent.join("chatgpt.json");
+            std::fs::write(&file, "{}").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_crab"))
+            .env_clear()
+            .args(["--state-dir"])
+            .arg(state.path())
+            .args(["--provider", "chatgpt", "--model", "gpt-example", "serve"])
+            .args(["--fake-executor", "--no-orphan-watch"])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{error}");
+        assert!(
+            error.contains("not available in `crab serve`") && error.contains("3.1"),
+            "{error}"
+        );
+        assert!(!error.contains("listening on"), "{error}");
+    }
+}
+
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Stdio};
