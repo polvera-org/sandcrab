@@ -686,7 +686,8 @@ impl Shared {
         let mut prior = UsageTotals::default();
         let mut history: Vec<Value> = Vec::new();
         match loaded {
-            Some((l, mut writer)) => {
+            Some((mut l, mut writer)) => {
+                crate::session::drop_codex_reasoning(&l.header, &mut l.messages);
                 if l.spec != spec {
                     let record = Record::Spec {
                         ts: store::now_ts(),

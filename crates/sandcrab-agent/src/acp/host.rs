@@ -174,8 +174,7 @@ impl SandboxHost {
     /// `.env` file is looked for.
     ///
     /// A provider that cannot be settled for another reason than a missing key (an unknown
-    /// name, no base URL, no model) is an error here: no session could ever work. So is
-    /// `codex`.
+    /// name, no base URL, no model) is an error here: no session could ever work.
     pub fn new(cli: Cli, args: &AcpArgs) -> anyhow::Result<Self> {
         if args.host_sandbox {
             if !cfg!(feature = "host-sandbox") {
@@ -210,21 +209,9 @@ impl SandboxHost {
             check_sessions_dir(dir)?;
         }
         let allowed_roots = allowed_roots(&args.allowed_roots)?;
-        // `codex` reuses the ChatGPT sign-in the Codex CLI stored, behind an opt-in that a
-        // person gives on a command line, run by run. A host program that starts this
-        // process is not that person: refused here, whatever the flags say.
         let named = cli.provider.or_else(|| {
             env(provider::PROVIDER_ENV).and_then(|v| provider::parse_provider(&v).ok())
         });
-        if named == Some(ProviderArg::Codex) {
-            anyhow::bail!(
-                "provider codex is not available in ACP mode: it reuses the Codex CLI's \
-                 ChatGPT sign-in, which is an opt-in for interactive use of the command line \
-                 only. Use provider openai with an API key ({}=openai, {})",
-                provider::PROVIDER_ENV,
-                provider::OPENAI_KEY_ENV
-            );
-        }
         // `chatgpt` reads the sign-in `crab login chatgpt` saved. Not with --host-sandbox:
         // there the tools run as this process, and the sign-in file would be theirs to read.
         if named == Some(ProviderArg::Chatgpt) && args.host_sandbox {

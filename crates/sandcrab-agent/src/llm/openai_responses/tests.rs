@@ -569,7 +569,6 @@ fn chatgpt_client(base_url: &str, auth: SiwcAuth) -> OpenAiResponsesClient {
         model: "gpt-example".to_owned(),
         key_env: "OPENAI_API_KEY".to_owned(),
         key: None,
-        codex_auth_file: None,
         chatgpt_file: None,
         inferred: false,
         provider_saved: false,

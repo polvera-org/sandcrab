@@ -58,7 +58,7 @@ pub struct OpenAiResponsesConfig {
     pub model: String,
     /// `None`: no `Authorization` header (a local server).
     pub token: Option<Arc<dyn TokenSource>>,
-    /// Provider name for messages and the session record (`openai`, `codex`,
+    /// Provider name for messages and the session record (`openai`, `chatgpt`,
     /// `openai-compatible`).
     pub provider: String,
     /// Sent as `max_output_tokens` when set; otherwise the server's default applies.

@@ -707,9 +707,10 @@ pub struct Cli {
 
     /// Model provider: anthropic | openai-compatible (any Chat Completions or Responses
     /// server; needs --base-url and --model) | opencode | openrouter | subq (presets of
-    /// openai-compatible) | openai (the OpenAI Responses API with OPENAI_API_KEY) | codex
-    /// (see --allow-codex-token-reuse). Also SANDCRAB_AGENT_PROVIDER. Default: the one of
-    /// anthropic, opencode, openrouter, subq whose key is set.
+    /// openai-compatible) | openai (the OpenAI Responses API with OPENAI_API_KEY) | chatgpt
+    /// (the OpenAI API on your ChatGPT plan, after `crab login chatgpt`; not in `crab
+    /// serve`). Also SANDCRAB_AGENT_PROVIDER. Default: the one of anthropic, opencode,
+    /// openrouter, subq whose key is set.
     #[arg(long, value_parser = parse_provider)]
     pub provider: Option<ProviderArg>,
 
@@ -718,17 +719,6 @@ pub struct Cli {
     #[arg(long, value_name = "API", value_parser = parse_wire_api)]
     pub wire_api: Option<WireApi>,
 
-    /// Allow `--provider codex`: reuse the ChatGPT sign-in that the Codex CLI stored
-    /// (`codex login`, file store) on the ChatGPT-backed endpoint, refreshing it as Codex
-    /// does. NOT ALLOWED by OpenAI's published terms as read on 2026-12-03: the route they
-    /// offer to other clients is Sign in with ChatGPT with the client's own registration,
-    /// its tokens obtained "only through OpenAI's supported sign-in flow", and their docs
-    /// say "do not point it at ChatGPT's backend-api endpoints". The account holder risks
-    /// rate limits, suspension or loss of the ChatGPT account. Not verified against the
-    /// live service. Without this flag `--provider codex` is refused.
-    #[arg(long)]
-    pub allow_codex_token_reuse: bool,
-
     /// API base URL. Also SANDCRAB_AGENT_BASE_URL. Default: the provider's. For
     /// openai-compatible it ends with the version segment (`.../v1`). Needs a provider.
     #[arg(long, value_name = "URL")]
@@ -736,7 +726,7 @@ pub struct Cli {
 
     /// Name of the variable that holds the API key. Also SANDCRAB_AGENT_API_KEY_ENV. Default:
     /// ANTHROPIC_API_KEY, OPENCODE_API_KEY, OPENROUTER_API_KEY, SUBQ_API_KEY or OPENAI_API_KEY, by provider
-    /// (codex reads no key).
+    /// (chatgpt reads no key).
     #[arg(long, value_name = "VAR")]
     pub api_key_env: Option<String>,
 
@@ -764,7 +754,7 @@ pub struct Cli {
     pub effort: Option<String>,
 
     /// max_tokens per model response. Default: 64000 for anthropic; the server's own limit
-    /// on the OpenAI paths (not sent unless given; never sent for codex).
+    /// on the OpenAI paths (not sent unless given).
     #[arg(long)]
     pub max_tokens: Option<u32>,
 
@@ -942,7 +932,6 @@ impl Cli {
             model: self.model.as_deref(),
             api_key_env: self.api_key_env.as_deref(),
             wire_api: self.wire_api,
-            allow_codex_token_reuse: self.allow_codex_token_reuse,
             chatgpt_file: None,
             saved: None,
         }
@@ -1627,12 +1616,12 @@ mod tests {
             (Some(false), Some(false))
         );
         assert_eq!(c.prompt.as_deref(), Some("go"));
-        for p in ["anthropic", "opencode", "openrouter", "openai", "codex"] {
+        for p in ["anthropic", "opencode", "openrouter", "openai", "chatgpt"] {
             assert!(Cli::try_parse_from(["crab", "--provider", p]).is_ok());
         }
         assert!(Cli::try_parse_from(["crab", "--provider", "bedrock"]).is_err());
 
-        assert_eq!((c.wire_api, c.allow_codex_token_reuse), (None, false));
+        assert_eq!(c.wire_api, None);
         let c = Cli::try_parse_from([
             "crab",
             "--provider",
@@ -1643,19 +1632,12 @@ mod tests {
         .unwrap();
         assert_eq!(c.wire_api, Some(WireApi::OpenAiResponses));
         assert!(Cli::try_parse_from(["crab", "--wire-api", "grpc"]).is_err());
-        let c = Cli::try_parse_from(["crab", "--provider", "codex", "--allow-codex-token-reuse"])
-            .unwrap();
-        assert_eq!(c.provider, Some(ProviderArg::Codex));
-        assert!(c.allow_codex_token_reuse);
-        // The flag's help states the finding, so nobody opts in unaware.
-        let help = <Cli as clap::CommandFactory>::command()
-            .render_long_help()
+        // `codex` was removed: the error names its successor, and its flag is gone.
+        let e = Cli::try_parse_from(["crab", "--provider", "codex"])
+            .unwrap_err()
             .to_string();
-        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            help.contains("NOT ALLOWED by OpenAI's published terms"),
-            "{help}"
-        );
+        assert!(e.contains("--provider chatgpt"), "{e}");
+        assert!(Cli::try_parse_from(["crab", "--allow-codex-token-reuse"]).is_err());
     }
 
     #[test]

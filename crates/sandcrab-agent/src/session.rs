@@ -587,6 +587,20 @@ pub(crate) fn check_resumed_provider(
     } else {
         header.provider.as_str()
     };
+    // `codex` was removed: its sessions continue on `chatgpt`, the same models through
+    // crab's own sign-in (their reasoning items stay behind: [`drop_codex_reasoning`]).
+    if stored == REMOVED_CODEX {
+        if now.name == "chatgpt" {
+            return Ok(Some(format!(
+                "notice: session {id} ran on provider codex, which was removed; it continues \
+                 on provider chatgpt"
+            )));
+        }
+        bail!(
+            "session {id} ran on provider codex, which was removed: resume it with \
+             --provider chatgpt (sign in first with `crab login chatgpt`)"
+        );
+    }
     if stored != now.name {
         bail!(
             "session {id} ran on provider {stored}; this run uses {}. A history is not \
@@ -608,6 +622,28 @@ pub(crate) fn check_resumed_provider(
             )
         }),
     )
+}
+
+/// The provider name of journals written by the removed `--provider codex`.
+pub(crate) const REMOVED_CODEX: &str = "codex";
+
+/// A `codex` session's stored reasoning items were encrypted for the ChatGPT-backed
+/// endpoint, not for the API `chatgpt` calls: they are not sent again. The visible history
+/// (text, tool calls, results) is kept.
+pub(crate) fn drop_codex_reasoning(header: &SessionHeader, messages: &mut [serde_json::Value]) {
+    if header.provider != REMOVED_CODEX {
+        return;
+    }
+    let key = crate::llm::openai_responses::request::REASONING_ITEM_KEY;
+    for m in messages {
+        if let Some(blocks) = m["content"].as_array_mut() {
+            for b in blocks {
+                if let Some(o) = b.as_object_mut() {
+                    o.remove(key);
+                }
+            }
+        }
+    }
 }
 
 /// A resumed session's workspaces must still be there: `-w` would otherwise quietly create
@@ -696,7 +732,7 @@ pub async fn run_session(
     // opened (and locked) before anything is spawned.
     let sessions = store::sessions_dir(sc.state_dir());
     let resumed = match resolve_resume(&sessions, &mut opts)? {
-        Some(loaded) => {
+        Some(mut loaded) => {
             let id = loaded.header.id.clone();
             check_resumed_workspaces(&ws, &id, &mount_specs(&opts))?;
             let writer = SessionWriter::resume(&loaded.path, loaded.valid_len)?;
@@ -714,6 +750,7 @@ pub async fn run_session(
             check_resumed_provider(&id, &loaded.header, &llm.provider())?
                 .into_iter()
                 .for_each(|w| ui.line(&w));
+            drop_codex_reasoning(&loaded.header, &mut loaded.messages);
             if loaded.model != llm.model() {
                 ui.line(&format!(
                     "warning: the session ran on model {}, this run uses {}",
@@ -2110,12 +2147,6 @@ pub fn config_command(
             value,
         }) => {
             let p = provider::parse_provider(value).map_err(anyhow::Error::msg)?;
-            if p == provider::ProviderArg::Codex {
-                bail!(
-                    "provider codex cannot be a default: it needs {} on each command line",
-                    provider::CODEX_OPT_IN_FLAG
-                );
-            }
             store.update(|s| s.provider = Some(p.name().to_owned()))?;
             return Ok(format!("default provider: {}\n", p.name()));
         }
@@ -2603,6 +2634,25 @@ mod tests {
         assert!(e.to_string().contains("--provider anthropic"), "{e}");
         // A test double has no provider: not checked.
         assert!(check_resumed_provider("s1", &header("openrouter", or), &now("", "")).is_ok());
+        // A session of the removed `codex` continues on `chatgpt`, with one notice, and
+        // without the reasoning items encrypted for the other endpoint.
+        let codex = header("codex", "https://chatgpt.com/backend-api/codex");
+        let n = check_resumed_provider("s1", &codex, &now("chatgpt", "https://api.openai.com/v1"))
+            .unwrap()
+            .unwrap();
+        assert!(n.contains("codex") && n.contains("chatgpt"), "{n}");
+        let e = check_resumed_provider("s1", &codex, &now("openai", "x")).unwrap_err();
+        assert!(e.to_string().contains("--provider chatgpt"), "{e}");
+        let key = crate::llm::openai_responses::request::REASONING_ITEM_KEY;
+        let mut history = vec![serde_json::json!({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "", key: {"type": "reasoning", "encrypted_content": "e"}},
+            {"type": "text", "text": "ok"},
+        ]})];
+        drop_codex_reasoning(&header("openai", "x"), &mut history);
+        assert!(history[0]["content"][0].get(key).is_some());
+        drop_codex_reasoning(&codex, &mut history);
+        assert!(history[0]["content"][0].get(key).is_none());
+        assert_eq!(history[0]["content"][1]["text"], "ok");
 
         // The header round-trips, and an old one still loads.
         let json = serde_json::to_string(&header("openrouter", or)).unwrap();

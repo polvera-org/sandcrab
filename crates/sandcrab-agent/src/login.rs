@@ -186,11 +186,6 @@ impl Catalog for HttpCatalog {
         let base = base_url.trim_end_matches('/');
         let mut out = Vec::new();
         match provider {
-            ProviderArg::Codex => {
-                return Err(CatalogError::Failed(
-                    "the codex endpoint has no model list".into(),
-                ));
-            }
             ProviderArg::Chatgpt => {
                 let list = self.get(provider, &format!("{base}/models"), key).await?;
                 out.extend(plan_slugs(&list));
@@ -1093,7 +1088,6 @@ mod tests {
             model: String::new(),
             key_env: "OPENAI_API_KEY".into(),
             key: Some(Secret::new(GOOD)),
-            codex_auth_file: None,
             chatgpt_file: None,
             inferred: false,
             provider_saved: false,
@@ -1258,7 +1252,6 @@ mod tests {
             model: String::new(),
             key_env: "OPENAI_API_KEY".into(),
             key: None,
-            codex_auth_file: None,
             chatgpt_file: Some(file),
             inferred: false,
             provider_saved: false,

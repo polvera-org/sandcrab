@@ -168,13 +168,13 @@ fn config_saves_and_shows_the_defaults() {
     let text = std::fs::read_to_string(dirs.state().join("agent/settings.json")).unwrap();
     assert!(text.contains(r#""backend": "docker""#), "{text}");
 
-    // Refused: an unknown backend, the codex opt-in as a default.
+    // Refused: an unknown backend, the removed codex.
     let (code, stderr, _) = dirs.run(&[], &["config", "set", "backend", "qemu"]);
     assert_eq!(code, Some(1));
     assert!(stderr.contains("unknown backend"), "{stderr}");
     let (code, stderr, _) = dirs.run(&[], &["config", "set", "provider", "codex"]);
     assert_eq!(code, Some(1));
-    assert!(stderr.contains("cannot be a default"), "{stderr}");
+    assert!(stderr.contains("--provider chatgpt"), "{stderr}");
 
     let (code, _, _) = dirs.run(&[], &["config", "unset", "backend"]);
     assert_eq!(code, Some(0));

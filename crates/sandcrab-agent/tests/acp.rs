@@ -2773,13 +2773,10 @@ fn a_provider_that_cannot_be_settled_ends_the_process_with_the_reason() {
             vec![("SANDCRAB_AGENT_PROVIDER", "bedrock")],
             "unknown provider",
         ),
-        // Its opt-in is a flag for a person at a command line; a host cannot give it.
+        // Removed: the reason names its successor.
         (
-            vec![
-                ("SANDCRAB_AGENT_PROVIDER", "codex"),
-                ("HOME", "/nonexistent"),
-            ],
-            "provider codex is not available in ACP mode",
+            vec![("SANDCRAB_AGENT_PROVIDER", "codex")],
+            "--provider chatgpt",
         ),
         (
             vec![

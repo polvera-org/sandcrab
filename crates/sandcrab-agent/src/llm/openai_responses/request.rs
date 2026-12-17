@@ -26,8 +26,8 @@ pub enum Instructions {
     /// The `instructions` field (the documented API).
     #[default]
     Field,
-    /// A first input message with `role: "developer"` (what the Codex client sends to the
-    /// ChatGPT-backed endpoint).
+    /// A first input message with `role: "developer"`, for a server that takes no
+    /// `instructions` field.
     DeveloperMessage,
 }
 

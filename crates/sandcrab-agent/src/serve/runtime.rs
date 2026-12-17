@@ -374,10 +374,6 @@ impl ServeCore {
             other => other?,
         };
         anyhow::ensure!(
-            provider.provider != provider::ProviderArg::Codex,
-            "provider codex requires interactive use"
-        );
-        anyhow::ensure!(
             provider.provider != provider::ProviderArg::Chatgpt,
             "{}",
             provider::CHATGPT_SERVE_REFUSAL
