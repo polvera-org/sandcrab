@@ -920,16 +920,33 @@ impl SiwcAuth {
             .map_err(|e| config(format!("locking the sign-in: {e}")))?
             .map_err(|e| config(format!("{name}: cannot lock the sign-in: {e}")))?;
 
-        // Under the lock: the file may hold newer tokens than `from`.
-        if let Some(theirs) = read_doc(&self.file)?
-            && theirs.refresh_token != from.refresh_token
-        {
-            let usable = !theirs.needs_refresh(Utc::now().timestamp())
-                && !(rejected && theirs.access_token == from.access_token);
-            if usable {
-                st.unsaved = None;
-                return Ok(theirs);
+        // Under the lock: the file may hold newer tokens than `from`. Then `from`'s refresh
+        // token has been rotated away: when theirs cannot be used as they are, the refresh
+        // starts from theirs (using `from`'s again would be refused as reused). The one
+        // exception is a file that still holds what an unsaved refresh replaced: `from` is
+        // the newer one there.
+        let from = match read_doc(&self.file)? {
+            Some(theirs)
+                if theirs.refresh_token != from.refresh_token
+                    && !st
+                        .unsaved
+                        .as_ref()
+                        .is_some_and(|u| u.replaced == theirs.refresh_token) =>
+            {
+                let usable = !theirs.needs_refresh(Utc::now().timestamp())
+                    && !(rejected && theirs.access_token == from.access_token);
+                if usable {
+                    st.unsaved = None;
+                    return Ok(theirs);
+                }
+                theirs
             }
+            _ => from,
+        };
+        if from.issuer.trim_end_matches('/') != self.issuer.as_str() {
+            return Err(sign_in_error(format!(
+                "the sign-in in {name} is from another issuer: run `crab login chatgpt` again"
+            )));
         }
         check_replaceable(&self.file).map_err(|e| {
             config(format!(

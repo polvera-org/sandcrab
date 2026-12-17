@@ -420,6 +420,33 @@ async fn a_token_near_expiry_is_refreshed_and_the_rotation_stored() {
     assert_eq!(mode(&file), 0o600);
 }
 
+/// Another process refreshed after this one read the file, and its tokens are near expiry
+/// too: the refresh starts from the newer refresh token, never from the rotated one.
+#[tokio::test]
+async fn a_refresh_after_another_process_rotated_starts_from_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeIssuer::bind().await;
+    let issuer = fake.issuer.clone();
+    let soon = Utc::now().timestamp() + 120;
+    // What this process read before the other one refreshed.
+    let file = write_signed_in(dir.path(), &issuer, "at-stale", "rt-rotated-away", soon);
+    let read = read_doc(&file).unwrap().unwrap();
+    // What the other process stored: newer, and also inside the expiry window.
+    write_signed_in(dir.path(), &issuer, "at-old", REFRESH_OLD, soon);
+    let served = fake.serve(vec![(
+        200,
+        token_answer("refresh-response.json", &issuer, "n", "at-new", REFRESH_NEW),
+    )]);
+    let auth = SiwcAuth::new(&file, issuer).unwrap();
+    let mut st = State::default();
+    let new = auth.refresh(&mut st, read, false).await.unwrap();
+    assert_eq!(new.access_token, "at-new");
+    let seen = served.await.unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].form["refresh_token"], REFRESH_OLD);
+    assert_eq!(read_json(&file)["refresh_token"], REFRESH_NEW);
+}
+
 #[tokio::test]
 async fn a_fresh_token_is_used_as_is() {
     let dir = tempfile::tempdir().unwrap();
