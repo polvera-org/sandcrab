@@ -40,6 +40,36 @@ pub struct Settings {
     pub models: BTreeMap<String, String>,
 }
 
+/// Move the entry of the retired provider name to its new one, unless the new one has an
+/// entry of its own (that one wins). `true` when there was an entry to move.
+fn rename_legacy<V>(map: &mut BTreeMap<String, V>) -> bool {
+    use crate::llm::opencode_go::{LEGACY_NAME, NAME};
+    match map.remove(LEGACY_NAME) {
+        Some(v) => {
+            map.entry(NAME.to_owned()).or_insert(v);
+            true
+        }
+        None => false,
+    }
+}
+
+impl Settings {
+    /// Read a file's `opencode` as `opencode-go` (the Console preset became Go): the
+    /// default provider and the default model. The file itself is rewritten with the new
+    /// name the next time it is saved. One notice per process, from the first read.
+    fn migrate_legacy(&mut self) {
+        use crate::llm::opencode_go::{LEGACY_NAME, NAME, legacy_notice};
+        let mut moved = rename_legacy(&mut self.models);
+        if self.provider.as_deref() == Some(LEGACY_NAME) {
+            self.provider = Some(NAME.to_owned());
+            moved = true;
+        }
+        if moved {
+            legacy_notice();
+        }
+    }
+}
+
 /// The saved keys, by provider name. `Debug` names the providers only.
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Credentials {
@@ -83,7 +113,7 @@ impl SettingsStore {
     /// The defaults; none saved yet: all unset. A saved `host_owned` that does not parse
     /// is an error naming the file and the command that removes it.
     pub fn load(&self) -> anyhow::Result<Settings> {
-        let settings: Settings = read_json(&self.settings_path())?;
+        let settings = self.read_settings()?;
         crate::host_mode::HostOwned::parse_startup_names(settings.host_owned.iter().flatten())
             .with_context(|| {
                 format!(
@@ -98,16 +128,29 @@ impl SettingsStore {
     /// is, without [`Self::load`]'s checks, so `config set` and `config unset` can repair a
     /// value that `load` refuses.
     pub fn update(&self, change: impl FnOnce(&mut Settings)) -> anyhow::Result<Settings> {
-        let mut s: Settings = read_json(&self.settings_path())?;
+        let mut s = self.read_settings()?;
         change(&mut s);
         write_json(&self.settings_path(), &s)?;
+        Ok(s)
+    }
+
+    /// The defaults file as it is, with the retired provider name read as its new one.
+    fn read_settings(&self) -> anyhow::Result<Settings> {
+        let mut s: Settings = read_json(&self.settings_path())?;
+        s.migrate_legacy();
         Ok(s)
     }
 
     fn credentials(&self) -> anyhow::Result<Credentials> {
         let path = self.credentials_path();
         check_private(&path)?;
-        read_json(&path)
+        let mut c: Credentials = read_json(&path)?;
+        // A key saved under `opencode` is the same key, now `opencode-go`'s; it is written
+        // under the new name the next time a key is saved or removed.
+        if rename_legacy(&mut c.keys) {
+            crate::llm::opencode_go::legacy_notice();
+        }
+        Ok(c)
     }
 
     /// The providers a key is saved for, by name.
@@ -398,5 +441,88 @@ mod tests {
         std::fs::write(store.settings_path(), "{not json").unwrap();
         let e = format!("{:#}", store.load().unwrap_err());
         assert!(e.contains("parsing"), "{e}");
+    }
+
+    /// The Console preset `opencode` is now `opencode-go`: a saved default, model and key are
+    /// read under the new name, and the files hold the new name after the next save.
+    #[test]
+    fn the_old_opencode_name_is_read_as_opencode_go_and_rewritten_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path());
+        std::fs::create_dir_all(store.settings_path().parent().unwrap()).unwrap();
+        std::fs::write(
+            store.settings_path(),
+            r#"{"provider":"opencode","models":{"opencode":"some-model","openrouter":"m2"}}"#,
+        )
+        .unwrap();
+        write_json(
+            &store.credentials_path(),
+            &Credentials {
+                keys: BTreeMap::from([
+                    ("opencode".to_owned(), "old-key".to_owned()),
+                    ("openrouter".to_owned(), "or-key".to_owned()),
+                ]),
+            },
+        )
+        .unwrap();
+
+        let saved = store.saved().unwrap();
+        assert_eq!(saved.provider, Some(ProviderArg::OpencodeGo));
+        assert!(
+            saved
+                .models
+                .contains(&(ProviderArg::OpencodeGo, "some-model".to_owned()))
+        );
+        assert_eq!(
+            saved.key(ProviderArg::OpencodeGo).unwrap().expose(),
+            "old-key"
+        );
+        assert_eq!(
+            store.saved_key_providers().unwrap(),
+            ["opencode-go", "openrouter"]
+        );
+        // Nothing is rewritten by reading.
+        let raw = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+        assert!(raw(store.credentials_path()).contains("\"opencode\""));
+
+        // The next save writes the new name only.
+        store
+            .set_key(ProviderArg::Openrouter, &Secret::new("or-key-2"))
+            .unwrap();
+        store.update(|s| s.backend = Some("docker".into())).unwrap();
+        let c = raw(store.credentials_path());
+        assert!(c.contains("\"opencode-go\": \"old-key\""), "{c}");
+        assert!(!c.contains("\"opencode\""), "{c}");
+        let st = raw(store.settings_path());
+        assert!(st.contains("\"provider\": \"opencode-go\""), "{st}");
+        assert!(!st.contains("\"opencode\""), "{st}");
+        assert_eq!(
+            store
+                .saved()
+                .unwrap()
+                .key(ProviderArg::OpencodeGo)
+                .unwrap()
+                .expose(),
+            "old-key"
+        );
+
+        // A key already saved under the new name wins over the old one.
+        write_json(
+            &store.credentials_path(),
+            &Credentials {
+                keys: BTreeMap::from([
+                    ("opencode".to_owned(), "old-key".to_owned()),
+                    ("opencode-go".to_owned(), "go-key".to_owned()),
+                ]),
+            },
+        )
+        .unwrap();
+        let saved = store.saved().unwrap();
+        assert_eq!(
+            saved.key(ProviderArg::OpencodeGo).unwrap().expose(),
+            "go-key"
+        );
+        assert!(store.remove_key(ProviderArg::OpencodeGo).unwrap());
+        assert!(store.saved_key_providers().unwrap().is_empty());
     }
 }

@@ -30,6 +30,9 @@ use super::{EventSink, LlmClient, LlmError, LlmEvent, LlmStream, ProviderId, Req
 /// The error kind of an account without credits or over its budget. Never retried.
 pub const KIND_NO_CREDITS: &str = "insufficient_credits";
 pub const KIND_MODEL: &str = "model_not_available";
+/// The error kind of a key whose workspace has no subscription to the plan (OpenCode Go).
+/// Never retried.
+pub const KIND_ENTITLEMENT: &str = "entitlement_error";
 
 #[derive(Debug, Clone)]
 pub struct OpenAiChatConfig {
@@ -39,7 +42,7 @@ pub struct OpenAiChatConfig {
     pub model: String,
     /// `None`: no `Authorization` header (a local server).
     pub token: Option<Arc<dyn TokenSource>>,
-    /// Provider name for messages (`opencode`, `openai-compatible`).
+    /// Provider name for messages (`opencode-go`, `openai-compatible`).
     pub provider: String,
     /// Sent as `max_tokens` when set; otherwise the server's default applies.
     pub max_tokens: Option<u32>,
@@ -209,8 +212,19 @@ pub fn api_error(
                 ],
             ));
 
+    // OpenCode Go answers a key of a workspace without a subscription with 403 and an
+    // `EntitlementError`: not a bad key, and nothing to retry.
+    let entitlement = status == 403
+        && ctx.provider == super::opencode_go::NAME
+        && body.to_ascii_lowercase().contains("entitlementerror");
+
     let key = ctx.key_origin;
-    let (kind, hint) = if no_credits {
+    let (kind, hint) = if entitlement {
+        (
+            KIND_ENTITLEMENT.to_owned(),
+            super::opencode_go::ENTITLEMENT_MESSAGE.to_owned(),
+        )
+    } else if no_credits {
         (
             KIND_NO_CREDITS.to_owned(),
             format!(

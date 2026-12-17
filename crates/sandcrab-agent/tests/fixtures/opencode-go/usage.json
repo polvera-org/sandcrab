@@ -1,0 +1,6 @@
+{
+  "rolling": { "percent": 37.5, "resetsAt": "2099-12-17T05:00:00Z", "windowHours": 5 },
+  "weekly": { "percent": 12, "resetsAt": "2099-12-20T01:48:00Z" },
+  "monthly": { "percent": 3, "resetsAt": "2100-01-01T00:00:00Z" },
+  "plan": "go"
+}
