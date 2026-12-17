@@ -646,6 +646,36 @@ async fn sign_out_revokes_the_refresh_token_and_deletes_the_file() {
     served.await.unwrap();
 }
 
+/// Sign-out reads the file under the lock: a refresh that holds the lock stores its rotated
+/// token first, and that token is the one revoked.
+#[tokio::test]
+async fn sign_out_waits_for_a_refresh_and_revokes_its_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeIssuer::bind().await;
+    let issuer = fake.issuer.clone();
+    let file = write_signed_in(dir.path(), &issuer, "at", REFRESH_OLD, 0);
+    let discovery = json!({
+        "revocation_endpoint": format!("{}/oauth/revoke", issuer.as_str()),
+    })
+    .to_string();
+    let served = fake.serve(vec![(200, discovery), (200, String::new())]);
+    // A refresh in another process, holding the lock.
+    let held = lock(&dir.path().join(LOCK_FILE)).unwrap();
+    let out = {
+        let (issuer, file) = (issuer.clone(), file.clone());
+        tokio::spawn(async move { sign_out(&issuer, &file).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!out.is_finished() && !served.is_finished());
+    // It stores the rotated token, then lets go.
+    write_signed_in(dir.path(), &issuer, "at-new", REFRESH_NEW, 0);
+    drop(held);
+    assert_eq!(out.await.unwrap().unwrap(), SignOut::Revoked);
+    assert!(!file.exists());
+    let seen = served.await.unwrap();
+    assert_eq!(seen[1].form["token"], REFRESH_NEW);
+}
+
 #[test]
 fn issuers_are_https_or_loopback() {
     assert!(Issuer::new("http://example.com").is_err());

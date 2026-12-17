@@ -24,7 +24,8 @@
 //! - **Refresh** when the access token is at most five minutes from expiry, and once after a
 //!   401. The refresh token rotates; the new one is stored before it is used.
 //! - **Sign-out** revokes the refresh token at the `revocation_endpoint` of the issuer's
-//!   discovery document, then deletes the file even when revocation fails.
+//!   discovery document, then deletes the file even when revocation fails, all under the
+//!   lock (a refresh cannot store a token that is never revoked).
 //!
 //! No token reaches `Debug`, an error, a log line, an event or a journal: errors name the
 //! file, the HTTP status and the OAuth error code only.
@@ -842,11 +843,22 @@ pub enum SignOut {
 }
 
 /// Revoke the refresh token and delete the sign-in file (also when revocation fails).
+///
+/// All of it under the sign-in lock: a refresh in another process either stored its rotated
+/// token before (that one is revoked) or finds no sign-in after.
 pub async fn sign_out(issuer: &Issuer, file: &Path) -> Result<SignOut, LlmError> {
     let dir = file
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
+    if !dir.is_dir() {
+        return Ok(SignOut::NotSignedIn);
+    }
+    let lock_file = dir.join(LOCK_FILE);
+    let guard = tokio::task::spawn_blocking(move || lock(&lock_file))
+        .await
+        .map_err(|e| config(format!("locking the sign-in: {e}")))?
+        .map_err(|e| config(format!("{}: cannot lock the sign-in: {e}", file.display())))?;
     let doc = match read_doc(file) {
         Ok(Some(d)) => Some(d),
         Ok(None) => return Ok(SignOut::NotSignedIn),
@@ -862,11 +874,12 @@ pub async fn sign_out(issuer: &Issuer, file: &Path) -> Result<SignOut, LlmError>
     };
     let file_owned = file.to_path_buf();
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        let _lock = lock(&dir.join(LOCK_FILE))?;
-        match std::fs::remove_file(&file_owned) {
+        let res = match std::fs::remove_file(&file_owned) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
-        }
+        };
+        drop(guard);
+        res
     })
     .await
     .map_err(|e| config(format!("deleting the sign-in: {e}")))?
