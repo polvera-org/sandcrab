@@ -183,8 +183,9 @@ describe("readSections", () => {
 
   test("this repository's list holds every section CHANGELOG.md's last releases use", () => {
     const real = readSections(readFileSync(path.join(HERE, "..", "changes", "README.md"), "utf8"));
-    // `crabagent` became `sandcrab-agent (formerly crabagent)` with the rename (#23).
-    const agent = "sandcrab-agent (formerly crabagent)";
+    // `crabagent` became `sandcrab-agent (formerly crabagent)` with the rename (#23), then
+    // `crab (formerly sandcrab-agent)` with the rename to `crab` (#140).
+    const agent = "crab (formerly sandcrab-agent)";
     for (const s of ["Release", agent, "Rootfs (libkrun, Firecracker)", "Benchmarks"]) {
       assert.ok(real.includes(s), s);
     }
