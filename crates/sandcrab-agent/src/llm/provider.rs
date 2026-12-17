@@ -395,11 +395,7 @@ impl ResolvedProvider {
     #[must_use]
     pub fn notice(&self) -> String {
         let key = if let Some(f) = &self.chatgpt_file {
-            format!(
-                "ChatGPT plan, signed in as {} ({})",
-                crate::names::NAME,
-                f.display()
-            )
+            format!("ChatGPT plan, sign-in in {}", f.display())
         } else if self.key_saved {
             "key saved by /login".to_owned()
         } else if self.key.is_some() {
@@ -1563,7 +1559,7 @@ mod tests {
         let n = p.notice();
         assert!(
             n.starts_with("provider chatgpt: https://api.openai.com/v1, model gpt-6-luna, ")
-                && n.contains("ChatGPT plan, signed in as crab"),
+                && n.contains("ChatGPT plan, sign-in in "),
             "{n}"
         );
         let opts = ClientOptions {

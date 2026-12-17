@@ -482,7 +482,8 @@ read; a `{"detail"}` 400 names the refused parameter; a 401 says to sign in agai
 reset time when the answer has one. Models: `GET /v1/models`, entries with `visibility == "list"`, by
 `slug`; there is no default model, and a terminal start asks for one.
 
-**Front ends.** The start line says `provider chatgpt: ... ChatGPT plan, signed in as crab (<file>)`.
+**Front ends.** The start line says `provider chatgpt: ... ChatGPT plan, sign-in in <file>` (no account
+name: that is printed only by `crab login chatgpt`).
 `crab acp` uses a saved sign-in and otherwise says to run `crab login chatgpt` as the user the agent runs
 as; with `--host-sandbox` it refuses `chatgpt`, since the tools would run as the process that can read
 the sign-in file. `crab serve` refuses `chatgpt`, signed in or not (Terms 3.1, see the re-read above).
