@@ -48,10 +48,45 @@ pub fn resolve_mounts(
     Ok(mounts)
 }
 
+/// The saved settings as `crab serve` reads them. `crab login chatgpt` makes `chatgpt` the
+/// saved default, which `crab serve` never runs: that default is passed over as if none
+/// were saved (a saved key still counts). A `chatgpt` named by a flag or a variable is still
+/// refused.
+fn saved_for_serve(mut saved: provider::Saved) -> provider::Saved {
+    if saved.provider == Some(provider::ProviderArg::Chatgpt) {
+        saved.provider = None;
+    }
+    saved
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sandcrab_sdk::MountRoot;
+
+    #[test]
+    fn serve_passes_over_a_saved_chatgpt_default() {
+        use provider::{ProviderArg, ProviderRequest, Saved, Secret};
+        let saved = saved_for_serve(Saved {
+            provider: Some(ProviderArg::Chatgpt),
+            keys: vec![(ProviderArg::Anthropic, Secret::new("ant-saved"))],
+            ..Saved::default()
+        });
+        assert_eq!(saved.provider, None);
+        let req = ProviderRequest {
+            saved: Some(&saved),
+            ..ProviderRequest::default()
+        };
+        let none = |_: &str| None;
+        let p = provider::resolve(&req, &none).unwrap();
+        assert_eq!(p.provider, ProviderArg::Anthropic);
+        // Another saved default is kept.
+        let other = saved_for_serve(Saved {
+            provider: Some(ProviderArg::Openrouter),
+            ..Saved::default()
+        });
+        assert_eq!(other.provider, Some(ProviderArg::Openrouter));
+    }
 
     #[test]
     fn libkrun_refuses_remapping_before_spawn() {
@@ -360,7 +395,7 @@ impl ServeCore {
             vec![state.clone(), dir.clone()],
         )?;
         let settings = SettingsStore::new(&state);
-        let saved = settings.saved()?;
+        let saved = saved_for_serve(settings.saved()?);
         let mut pr = cli.provider_request();
         pr.saved = Some(&saved);
         // Given so that a `chatgpt` choice resolves, and is then refused for what it is.
