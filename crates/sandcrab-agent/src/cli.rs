@@ -593,8 +593,8 @@ pub struct AcpArgs {
 #[command(
     name = "crab",
     version,
-    about = "Minimal coding agent: Claude working inside a Sandcrab sandbox",
-    long_about = "Minimal coding agent: Claude working inside a Sandcrab sandbox.\n\n\
+    about = "Minimal coding agent working inside a Sandcrab sandbox",
+    long_about = "Minimal coding agent working inside a Sandcrab sandbox.\n\n\
         One ephemeral sandbox per session; persistent workspaces survive across sessions. \
         Without -p: interactive REPL (/exit, /reset, /compact, /ports, /cost, /login, \
         /logout, /model, /help). \
@@ -737,8 +737,8 @@ pub struct Cli {
     #[arg(long, value_name = "VAR")]
     pub api_key_env: Option<String>,
 
-    /// Model id. Default: claude-sonnet-5-5 for anthropic; required for every other
-    /// provider.
+    /// Model id. Default: claude-sonnet-5-5 for anthropic, kimi-k3.1-pro for opencode-go;
+    /// required for every other provider.
     #[arg(long, env = "SANDCRAB_AGENT_MODEL")]
     pub model: Option<String>,
 
@@ -1161,6 +1161,34 @@ mod tests {
             "SANDCRAB_AGENT_CONTEXT_WINDOW",
         ] {
             assert!(names.iter().any(|(_, e)| e == env), "no flag reads {env}");
+        }
+    }
+
+    /// The help names no single model vendor, and the defaults it gives are the real ones.
+    #[test]
+    fn the_help_is_provider_neutral_and_names_the_default_models() {
+        use clap::CommandFactory as _;
+        let mut cmd = Cli::command();
+        let help = cmd.render_long_help().to_string();
+        assert!(!help.contains("Claude working"), "{help}");
+        assert!(
+            help.contains("Minimal coding agent working inside a Sandcrab sandbox"),
+            "{help}"
+        );
+        let model = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "model")
+            .and_then(|a| a.get_long_help().or_else(|| a.get_help()))
+            .unwrap()
+            .to_string();
+        for (default, provider) in [
+            (crate::llm::anthropic::DEFAULT_MODEL, "anthropic"),
+            (crate::llm::opencode_go::DEFAULT_MODEL, "opencode-go"),
+        ] {
+            assert!(
+                model.contains(&format!("{default} for {provider}")),
+                "{model}"
+            );
         }
     }
 

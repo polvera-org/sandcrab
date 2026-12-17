@@ -212,7 +212,7 @@ Each setting is settled on its own, in this order:
 | Wire API | `--wire-api chat\|responses` | `SANDCRAB_AGENT_WIRE_API` | | The provider's. Only `openai-compatible` has a choice; naming another API for any other provider is an error |
 | Base URL | `--base-url` | `SANDCRAB_AGENT_BASE_URL` (then `ANTHROPIC_BASE_URL`, for `anthropic` only) | | The provider's |
 | Key | `--api-key-env <VAR>` names the variable | `SANDCRAB_AGENT_API_KEY_ENV` names it; else the provider's own variable | The key `/login` saved for the provider; never when a key variable is named | An error (`openai-compatible`: no key) |
-| Model | `--model` | `SANDCRAB_AGENT_MODEL` | The provider's model saved by `/model` | `claude-sonnet-5-5` for `anthropic`; required for every other provider |
+| Model | `--model` | `SANDCRAB_AGENT_MODEL` | The provider's model saved by `/model` | `claude-sonnet-5-5` for `anthropic`, `kimi-k3.1-pro` for `opencode-go`; required for every other provider |
 
 Variables are read from the process environment, then from the `.env` file; an empty value
 counts as unset. A base URL without a provider is an error: the URL does not say which API
