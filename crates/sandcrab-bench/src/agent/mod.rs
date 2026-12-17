@@ -1,7 +1,7 @@
-//! `sandcrab-bench agent`: context and resource baselines of `sandcrab-agent` (issue #21;
-//! named `crabagent` before 0.4.0).
+//! `sandcrab-bench agent`: context and resource baselines of `crab` (issue #21; named
+//! `sandcrab-agent` in 0.4.x and `crabagent` before 0.4.0).
 //!
-//! The agent under test is the real binary, run as `sandcrab-agent acp --host-sandbox` (tools in
+//! The agent under test is the real binary, run as `crab acp --host-sandbox` (tools in
 //! its own process: no backend, the same on Linux and macOS), against a fake Anthropic model
 //! and a fake MCP server on loopback. Tokens are counted locally ([`tokens::TOKENIZER`]); no
 //! provider is called and nothing is spent. See `docs/bench/agent-baseline.md`.
@@ -34,15 +34,16 @@ use self::script::Script;
 
 /// The scratch directory's name under `--work-dir` (or the temp dir); removed before and
 /// after a run.
-const WORK_DIR_NAME: &str = "sandcrab-agent-bench";
+const WORK_DIR_NAME: &str = "crab-bench";
 
 /// Results format of `sandcrab-bench agent`.
 pub const SCHEMA: &str = "sandcrab-bench.agent/1";
 
 #[derive(Debug, Args)]
 pub struct AgentArgs {
-    /// The agent binary to measure (default: <target dir>/release/sandcrab-agent, target dir
-    /// $CARGO_TARGET_DIR or target/). Any release's works, a 0.3.x `crabagent` too.
+    /// The agent binary to measure (default: <target dir>/release/crab, target dir
+    /// $CARGO_TARGET_DIR or target/). Any 0.4.x or later release's works (`sandcrab-agent`
+    /// before 0.5.0).
     #[arg(long, alias = "crabagent", env = "SANDCRAB_BENCH_AGENT")]
     agent: Option<PathBuf>,
     /// Fake MCP tool counts to measure the fixed prefix with.
@@ -201,11 +202,11 @@ pub struct Start {
     pub session_ready: Timing,
 }
 
-/// `<target dir>/release/sandcrab-agent`.
+/// `<target dir>/release/crab`.
 fn default_bin() -> PathBuf {
     let target =
         std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| PathBuf::from("target"), PathBuf::from);
-    target.join("release").join("sandcrab-agent")
+    target.join("release").join("crab")
 }
 
 pub fn run(a: AgentArgs) -> anyhow::Result<()> {

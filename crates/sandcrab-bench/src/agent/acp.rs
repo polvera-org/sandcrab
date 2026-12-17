@@ -1,4 +1,4 @@
-//! `sandcrab-agent acp --host-sandbox` driven over its stdin and stdout, as a host program
+//! `crab acp --host-sandbox` driven over its stdin and stdout, as a host program
 //! drives it: the tools run in the agent's own process, so no backend is needed and the
 //! same run works on Linux and on macOS.
 
@@ -47,8 +47,6 @@ pub fn command(bin: &Path, place: &Place, model_url: &str) -> Command {
         .env("ANTHROPIC_BASE_URL", model_url)
         .env("ANTHROPIC_API_KEY", "bench-not-a-key")
         .env("SANDCRAB_AGENT_ACP_MODE", "auto")
-        // A 0.3.x `crabagent` knows only the old name (0.4.x reads both, and says so).
-        .env("CRABAGENT_ACP_MODE", "auto")
         .current_dir(&place.work)
         .args(["acp", "--host-sandbox"]);
     cmd
