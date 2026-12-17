@@ -582,10 +582,18 @@ pub(crate) fn check_resumed_provider(
     if now.name.is_empty() {
         return Ok(None); // a test double
     }
-    let stored = if header.provider.is_empty() {
+    let recorded = if header.provider.is_empty() {
         "anthropic"
     } else {
         header.provider.as_str()
+    };
+    // The Console preset's name, in journals written before OpenCode Go: the same provider
+    // now (one notice per process, shared with the settings and the flag).
+    let stored = if recorded == crate::llm::opencode_go::LEGACY_NAME {
+        crate::llm::opencode_go::legacy_notice();
+        crate::llm::opencode_go::NAME
+    } else {
+        recorded
     };
     // `codex` was removed: its sessions continue on `chatgpt`, the same models through
     // crab's own sign-in (their reasoning items stay behind: [`drop_codex_reasoning`]).
@@ -614,14 +622,13 @@ pub(crate) fn check_resumed_provider(
             }
         );
     }
-    Ok(
-        (!header.base_url.is_empty() && header.base_url != now.base_url).then(|| {
-            format!(
-                "warning: the session used {} at {}, this run uses {}",
-                stored, header.base_url, now.base_url
-            )
-        }),
-    )
+    let moved = (!header.base_url.is_empty() && header.base_url != now.base_url).then(|| {
+        format!(
+            "warning: the session used {} at {}, this run uses {}",
+            recorded, header.base_url, now.base_url
+        )
+    });
+    Ok(moved)
 }
 
 /// The provider name of journals written by the removed `--provider codex`.
@@ -1377,6 +1384,7 @@ impl Front {
                         }
                     }
                 },
+                "/usage" => self.plan_usage().await,
                 cmd if login::command_arg(cmd, "/login").is_some() => {
                     let arg = login::command_arg(cmd, "/login").flatten();
                     self.login(&mut ed, arg).await;
@@ -1453,6 +1461,27 @@ impl Front {
             Err(e) => self.ui.line(&format!(
                 "warning: the new key is saved, but this session keeps the old one: {e}"
             )),
+        }
+    }
+
+    /// `/usage`: the plan's usage meters (OpenCode Go); other providers have none.
+    async fn plan_usage(&mut self) {
+        let Some(acc) = self.account.clone() else {
+            self.ui.info(NO_ACCOUNT);
+            return;
+        };
+        let r = &acc.resolved;
+        match login::usage_report(
+            "/usage",
+            acc.catalog.as_ref(),
+            r.provider,
+            &r.base_url,
+            r.key.as_ref(),
+        )
+        .await
+        {
+            Ok(text) => self.ui.info(&text),
+            Err(e) => self.ui.line(&e),
         }
     }
 
@@ -1541,7 +1570,7 @@ impl Front {
     }
 }
 
-const NO_ACCOUNT: &str = "not available here: /login, /logout and /model belong to the \
+const NO_ACCOUNT: &str = "not available here: /login, /logout, /model and /usage belong to the \
                           crab command line";
 
 /// Look for skills in the mounted host directories and in the user's skills directory.
@@ -1899,6 +1928,7 @@ const HELP: &str = "/exit  quit (destroys the sandbox; the workspace persists)\n
                     /compact  replace the older part of the conversation by a summary\n\
                     /ports  published ports\n\
                     /cost   token usage, cost and context window so far\n\
+                    /usage  the plan's usage meters (OpenCode Go)\n\
                     /login [provider]  save an API key (checked first; mode 0600)\n\
                     /logout [provider]  remove a saved key\n\
                     /model [text]  pick the model from the provider's list\n\
@@ -2482,6 +2512,26 @@ pub async fn main(mut cli: Cli, started: Instant) -> anyhow::Result<u8> {
     ) {
         bail!("{e}");
     }
+    if matches!(cli.command, Some(Command::Usage)) {
+        let report = login::usage_report(
+            "usage",
+            catalog.as_ref(),
+            chosen.provider,
+            &chosen.base_url,
+            chosen.key.as_ref(),
+        )
+        .await;
+        return Ok(match report {
+            Ok(text) => {
+                println!("{text}");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        });
+    }
     if chosen.model.is_empty() {
         // No default model, and none chosen anywhere. On a terminal the person picks one,
         // as with /model; the pick is saved. Otherwise the same error as ever.
@@ -2506,7 +2556,10 @@ pub async fn main(mut cli: Cli, started: Instant) -> anyhow::Result<u8> {
     {
         eprintln!("crab: {}", chosen.notice());
     }
-    let options = cli.client_options(&lookup);
+    let mut options = cli.client_options(&lookup);
+    // One command-line process is one session: /login and /model rebuild the client, and
+    // the provider's session id (OpenCode Go's) stays the same through them.
+    options.session_id = Some(uuid::Uuid::new_v4().simple().to_string());
     let switch = Arc::new(crate::acp::llm::SwitchLlm::new(provider::build_client(
         &chosen, &options,
     )?));
@@ -2630,7 +2683,7 @@ mod tests {
         // A journal from before providers were recorded ran on Anthropic.
         let old = header("", "");
         assert!(check_resumed_provider("s1", &old, &now("anthropic", "x")).is_ok());
-        let e = check_resumed_provider("s1", &old, &now("opencode", "x")).unwrap_err();
+        let e = check_resumed_provider("s1", &old, &now("openrouter", "x")).unwrap_err();
         assert!(e.to_string().contains("--provider anthropic"), "{e}");
         // A test double has no provider: not checked.
         assert!(check_resumed_provider("s1", &header("openrouter", or), &now("", "")).is_ok());
@@ -2653,6 +2706,20 @@ mod tests {
         drop_codex_reasoning(&codex, &mut history);
         assert!(history[0]["content"][0].get(key).is_none());
         assert_eq!(history[0]["content"][1]["text"], "ok");
+
+        // A journal written under the old `opencode` name resumes on `opencode-go`; the
+        // other direction is a different provider.
+        let go = "https://opencode.ai/inference/go/openai/v1";
+        let w = check_resumed_provider("s1", &header("opencode", go), &now("opencode-go", go));
+        assert_eq!(w.unwrap(), None);
+        let w = check_resumed_provider("s1", &header("opencode", "x"), &now("opencode-go", go))
+            .unwrap()
+            .unwrap();
+        assert!(w.contains("the session used opencode at x"), "{w}");
+        let e = check_resumed_provider("s1", &header("opencode", go), &now("openrouter", or))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("ran on provider opencode-go"), "{e}");
 
         // The header round-trips, and an old one still loads.
         let json = serde_json::to_string(&header("openrouter", or)).unwrap();

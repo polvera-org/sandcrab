@@ -9,13 +9,15 @@
 //! ([`crate::llm::siwc`]), where `/login chatgpt` opens the browser and `/logout chatgpt`
 //! revokes the sign-in (`docs/design/agent-providers.md`, part C).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 
 use crate::llm::anthropic;
 use crate::llm::http::{client_builder, cut_message, error_body};
+use crate::llm::opencode_go::{self, GoModel, GoUsage};
 use crate::llm::provider::{
     ClientOptions, LOGIN_PROVIDERS, ProviderArg, ResolvedProvider, Secret, TokenSource,
     parse_provider,
@@ -67,6 +69,37 @@ pub trait Catalog: Send + Sync + std::fmt::Debug {
         base_url: &str,
         key: Option<&Secret>,
     ) -> Result<Vec<String>, CatalogError>;
+
+    /// A short description of each model of the last [`Catalog::models`] answer (or of the
+    /// built-in list, when that failed), by id: window and prices where the provider says.
+    /// Empty for a provider that says nothing.
+    async fn model_notes(
+        &self,
+        _provider: ProviderArg,
+        _base_url: &str,
+        _key: Option<&Secret>,
+    ) -> HashMap<String, String> {
+        HashMap::new()
+    }
+
+    /// The ids to offer when [`Catalog::models`] fails: a built-in list. `None`: there is
+    /// none, and the failure ends the command.
+    fn fallback_models(&self, _provider: ProviderArg) -> Option<Vec<String>> {
+        None
+    }
+
+    /// The plan's usage meters (OpenCode Go).
+    async fn usage(
+        &self,
+        provider: ProviderArg,
+        _base_url: &str,
+        _key: Option<&Secret>,
+    ) -> Result<GoUsage, CatalogError> {
+        Err(CatalogError::Failed(format!(
+            "not available for {}",
+            provider.name()
+        )))
+    }
 }
 
 /// Largest model list read.
@@ -80,13 +113,54 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone)]
 pub struct HttpCatalog {
     http: reqwest::Client,
+    /// The last live list of OpenCode Go models (fetched on demand, kept for the process).
+    go: Arc<Mutex<Option<GoCache>>>,
+}
+
+/// The live Go list, with what it was read with: a list read with another key or from
+/// another address is not reused.
+#[derive(Debug)]
+struct GoCache {
+    url: String,
+    key: Option<Secret>,
+    models: Vec<GoModel>,
 }
 
 impl HttpCatalog {
     pub fn new() -> anyhow::Result<Self> {
         Ok(Self {
             http: client_builder().timeout(REQUEST_TIMEOUT).build()?,
+            go: Arc::default(),
         })
+    }
+
+    /// The Go models of the key: the cached live list, else `GET /v1/models` (cached when
+    /// it answers with models).
+    async fn go_models(
+        &self,
+        base_url: &str,
+        key: Option<&Secret>,
+    ) -> Result<Vec<GoModel>, CatalogError> {
+        let url = opencode_go::models_url(base_url);
+        if let Some(c) = self.go.lock().unwrap().as_ref()
+            && c.url == url
+            && c.key.as_ref() == key
+        {
+            return Ok(c.models.clone());
+        }
+        let list = self.get(ProviderArg::OpencodeGo, &url, key).await?;
+        let models = opencode_go::parse_models(&list);
+        if models.is_empty() {
+            return Err(CatalogError::Failed(format!(
+                "{url}: no chat models in the answer"
+            )));
+        }
+        *self.go.lock().unwrap() = Some(GoCache {
+            url,
+            key: key.cloned(),
+            models: models.clone(),
+        });
+        Ok(models)
     }
 
     async fn get(
@@ -115,6 +189,14 @@ impl HttpCatalog {
         let status = resp.status();
         if !status.is_success() {
             let body = cut_message(&redact(error_body(&mut resp).await));
+            if status.as_u16() == 403
+                && provider == ProviderArg::OpencodeGo
+                && body.to_ascii_lowercase().contains("entitlementerror")
+            {
+                return Err(CatalogError::Rejected(
+                    opencode_go::ENTITLEMENT_MESSAGE.to_owned(),
+                ));
+            }
             let m = format!("{url} answered {status}: {}", body.trim());
             return Err(match status.as_u16() {
                 401 | 403 => CatalogError::Rejected(m),
@@ -171,6 +253,14 @@ impl Catalog for HttpCatalog {
             // SubQ's model list returns 200 even with an invalid key. The files
             // list requires authentication and costs no generation tokens.
             ProviderArg::Subq => "/files?limit=1",
+            // Go's model list is public (it answers without a key); the usage meters are
+            // the key's own.
+            ProviderArg::OpencodeGo => {
+                return self
+                    .get(provider, &opencode_go::usage_url(base_url), Some(key))
+                    .await
+                    .map(|_| ());
+            }
             _ => return self.models(provider, base_url, Some(key)).await.map(|_| ()),
         };
         let url = format!("{}{path}", base_url.trim_end_matches('/'));
@@ -205,6 +295,14 @@ impl Catalog for HttpCatalog {
                     }
                 }
             }
+            ProviderArg::OpencodeGo => {
+                out.extend(
+                    self.go_models(base_url, key)
+                        .await?
+                        .into_iter()
+                        .map(|m| m.id),
+                );
+            }
             _ => {
                 let list = self.get(provider, &format!("{base}/models"), key).await?;
                 out.extend(ids(&list));
@@ -213,6 +311,83 @@ impl Catalog for HttpCatalog {
         out.sort();
         out.dedup();
         Ok(out)
+    }
+
+    async fn model_notes(
+        &self,
+        provider: ProviderArg,
+        base_url: &str,
+        key: Option<&Secret>,
+    ) -> HashMap<String, String> {
+        if provider != ProviderArg::OpencodeGo {
+            return HashMap::new();
+        }
+        // The live list when `models` has just read it (no request here); else the
+        // built-in one.
+        let url = opencode_go::models_url(base_url);
+        let live = self
+            .go
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|c| c.url == url && c.key.as_ref() == key)
+            .map(|c| c.models.clone());
+        let models = live.unwrap_or_else(opencode_go::static_models);
+        models
+            .into_iter()
+            .map(|m| {
+                let note = m.describe();
+                (m.id, note)
+            })
+            .collect()
+    }
+
+    fn fallback_models(&self, provider: ProviderArg) -> Option<Vec<String>> {
+        (provider == ProviderArg::OpencodeGo).then(|| {
+            let mut ids: Vec<String> = opencode_go::static_models()
+                .into_iter()
+                .map(|m| m.id)
+                .collect();
+            ids.sort();
+            ids
+        })
+    }
+
+    async fn usage(
+        &self,
+        provider: ProviderArg,
+        base_url: &str,
+        key: Option<&Secret>,
+    ) -> Result<GoUsage, CatalogError> {
+        if provider != ProviderArg::OpencodeGo {
+            return Err(CatalogError::Failed(format!(
+                "not available for {}",
+                provider.name()
+            )));
+        }
+        let v = self
+            .get(provider, &opencode_go::usage_url(base_url), key)
+            .await?;
+        Ok(opencode_go::parse_usage(&v))
+    }
+}
+
+/// What `/usage` and `crab usage` (`command`) print for `provider`: the plan's meters
+/// (OpenCode Go). `Err`: the text to report as a failure, also for a provider that has no
+/// plan meters.
+pub async fn usage_report(
+    command: &str,
+    catalog: &dyn Catalog,
+    provider: ProviderArg,
+    base_url: &str,
+    key: Option<&Secret>,
+) -> Result<String, String> {
+    if provider != ProviderArg::OpencodeGo {
+        return Err(format!("{command}: not available for {}", provider.name()));
+    }
+    match catalog.usage(provider, base_url, key).await {
+        Ok(u) => Ok(opencode_go::format_usage(&u, chrono::Utc::now())),
+        Err(e) => Err(format!("{command}: could not be read: {e}")),
     }
 }
 
@@ -315,7 +490,12 @@ fn pick_provider(
                 } else {
                     ""
                 };
-                p.say(&format!("  {}  {}{mark}", i + 1, c.name()));
+                let label = if c.label().eq_ignore_ascii_case(c.name()) {
+                    String::new()
+                } else {
+                    format!("  ({})", c.label())
+                };
+                p.say(&format!("  {}  {}{label}{mark}", i + 1, c.name()));
             }
             p.ask("provider (number or name; empty cancels)› ")?
         }
@@ -482,11 +662,23 @@ pub async fn pick_model(
             p.say(&format!("{} lists no models", provider.name()));
             return None;
         }
-        Err(e) => {
-            p.say(&format!("the model list could not be read: {e}"));
-            return None;
-        }
+        Err(e) => match catalog.fallback_models(provider) {
+            // One line, then the built-in list: the live one is only an improvement.
+            Some(built_in) => {
+                p.say(&format!(
+                    "the live model list could not be read ({e}); showing the built-in list of \
+                     {} (ids and prices change: try /model again later)",
+                    provider.name()
+                ));
+                built_in
+            }
+            None => {
+                p.say(&format!("the model list could not be read: {e}"));
+                return None;
+            }
+        },
     };
+    let notes = catalog.model_notes(provider, base_url, key).await;
     let filter = filter.map(str::trim).filter(|f| !f.is_empty());
     if let Some(f) = filter
         && all.iter().any(|m| m == f)
@@ -512,7 +704,8 @@ pub async fn pick_model(
     }
     for (i, m) in shown.iter().take(MODELS_SHOWN).enumerate() {
         let mark = if *m == current { "  (current)" } else { "" };
-        p.say(&format!("  {:>2}  {m}{mark}", i + 1));
+        let note = notes.get(*m).map_or(String::new(), |n| format!("  {n}"));
+        p.say(&format!("  {:>2}  {m}{note}{mark}", i + 1));
     }
     if shown.len() > MODELS_SHOWN {
         p.say(&format!(
@@ -799,7 +992,7 @@ mod tests {
         assert_eq!(done.provider, ProviderArg::Openai);
         assert_eq!(p.asked_secret, 1);
         let text = p.text();
-        for name in ["anthropic", "openai", "opencode", "openrouter"] {
+        for name in ["anthropic", "openai", "opencode-go", "openrouter"] {
             assert!(text.contains(name), "{text}");
         }
         assert!(text.contains("key saved in"), "{text}");
@@ -922,6 +1115,7 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains(&format!("authorization: bearer {GOOD}"))
         );
+        drop(requests);
         assert_eq!(
             logout(&mut prompt, &store, &Issuer::openai(), Some("subq"))
                 .await
@@ -943,7 +1137,7 @@ mod tests {
         let base = format!("{url}/v1");
         let base_url = |_: ProviderArg| base.clone();
         let mut p = Script::new(&[Some("sk-bad-key")]);
-        let done = login(&mut p, &store, &cat, &base_url, Some("opencode"))
+        let done = login(&mut p, &store, &cat, &base_url, Some("openrouter"))
             .await
             .unwrap();
         assert!(done.is_none());
@@ -1194,6 +1388,175 @@ mod tests {
         );
         assert_eq!(command_arg("/loginx", "/login"), None);
         assert_eq!(command_arg("/model", "/login"), None);
+    }
+
+    /// OpenCode Go's two answers, as `GET /inference/go/v1/models` and `/v1/usage` give them.
+    /// `models.json` is recorded from the live list (a subset); `usage.json` is written from
+    /// the documented shape (no key was available to read the real one).
+    const GO_MODELS: &str = include_str!("../tests/fixtures/opencode-go/models.json");
+    const GO_USAGE: &str = include_str!("../tests/fixtures/opencode-go/usage.json");
+
+    fn go_like(path: &str, head: &str) -> (u16, String) {
+        match path {
+            "/inference/go/v1/models" => (200, GO_MODELS.into()),
+            "/inference/go/v1/usage" if head.contains(&format!("authorization: bearer {GOOD}")) => {
+                (200, GO_USAGE.into())
+            }
+            "/inference/go/v1/usage" => (401, r#"{"error":"no key"}"#.into()),
+            _ => (404, "{}".into()),
+        }
+    }
+
+    fn go_down(_: &str, _: &str) -> (u16, String) {
+        (500, "boom".into())
+    }
+
+    fn go_no_subscription(_: &str, _: &str) -> (u16, String) {
+        (
+            403,
+            r#"{"type":"error","error":{"type":"EntitlementError","message":"x"}}"#.into(),
+        )
+    }
+
+    #[tokio::test]
+    async fn go_models_and_usage_come_from_the_go_endpoints_and_models_are_cached() {
+        let (url, seen) = provider(go_like).await;
+        let base = format!("{url}/inference/go/openai/v1");
+        let cat = HttpCatalog::new().unwrap();
+        let key = Secret::new(GOOD);
+
+        let ids = cat
+            .models(ProviderArg::OpencodeGo, &base, Some(&key))
+            .await
+            .unwrap();
+        // Chat models with a price; no embedding, decision or free contributor model.
+        for id in ["kimi-k3.1-pro", "deepseek-v4.1-flash", "grok-4.7"] {
+            assert!(ids.iter().any(|i| i == id), "{id} in {ids:?}");
+        }
+        for id in [
+            "text-embedding-3-small",
+            "gemini-decision-1",
+            "iceman-contributor-free",
+        ] {
+            assert!(!ids.iter().any(|i| i == id), "{id} in {ids:?}");
+        }
+        {
+            let first = seen.lock().unwrap();
+            assert_eq!(first.len(), 1, "{first:?}");
+            assert_eq!(first[0].line, "GET /inference/go/v1/models HTTP/1.1");
+            assert!(
+                first[0]
+                    .head
+                    .to_ascii_lowercase()
+                    .contains(&format!("authorization: bearer {GOOD}")),
+                "{:?}",
+                first[0]
+            );
+        }
+        // Kept for the process: another call, and the notes, make no request.
+        cat.models(ProviderArg::OpencodeGo, &base, Some(&key))
+            .await
+            .unwrap();
+        let notes = cat
+            .model_notes(ProviderArg::OpencodeGo, &base, Some(&key))
+            .await;
+        assert!(notes["kimi-k3.1-pro"].contains('$'), "{notes:?}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        let u = cat
+            .usage(ProviderArg::OpencodeGo, &base, Some(&key))
+            .await
+            .unwrap();
+        assert_eq!(u.rolling.as_ref().unwrap().percent, Some(37.5));
+        assert_eq!(u.weekly.as_ref().unwrap().percent, Some(12.0));
+        assert_eq!(
+            u.monthly.as_ref().unwrap().resets_at.as_deref(),
+            Some("2100-01-01T00:00:00Z")
+        );
+        let report = usage_report("/usage", &cat, ProviderArg::OpencodeGo, &base, Some(&key))
+            .await
+            .unwrap();
+        assert!(
+            report.contains("37.5% used") && report.contains("2099-12-17T05:00:00Z"),
+            "{report}"
+        );
+        // The key is the caller's own: a wrong one is refused, not shown.
+        let bad = Secret::new("sk-other");
+        let e = usage_report("usage", &cat, ProviderArg::OpencodeGo, &base, Some(&bad))
+            .await
+            .unwrap_err();
+        assert!(e.starts_with("usage:") && !e.contains("sk-other"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn usage_is_for_opencode_go_only() {
+        let cat = HttpCatalog::new().unwrap();
+        for provider in [ProviderArg::Anthropic, ProviderArg::Openrouter] {
+            let e = usage_report("/usage", &cat, provider, "http://127.0.0.1:9/v1", None)
+                .await
+                .unwrap_err();
+            assert_eq!(e, format!("/usage: not available for {}", provider.name()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_go_list_that_cannot_be_read_falls_back_to_the_built_in_one_with_one_line() {
+        let (url, _) = provider(go_down).await;
+        let (_d, _store) = store();
+        let cat = HttpCatalog::new().unwrap();
+        let key = Secret::new(GOOD);
+        let base = format!("{url}/inference/go/openai/v1");
+        let mut p = Script::new(&[Some("kimi-k3.1-pro")]);
+        let picked = pick_model(
+            &mut p,
+            &cat,
+            ProviderArg::OpencodeGo,
+            &base,
+            Some(&key),
+            "x",
+            None,
+        )
+        .await;
+        assert_eq!(picked.as_deref(), Some("kimi-k3.1-pro"));
+        let text = p.text();
+        assert_eq!(text.matches("could not be read").count(), 1, "{text}");
+        assert!(text.contains("built-in list"), "{text}");
+        // The built-in list is on offer, with its notes.
+        assert!(
+            text.contains("deepseek-v4.1-flash") && text.contains('$'),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_go_subscription_error_is_named_by_the_catalog_too() {
+        let (url, _) = provider(go_no_subscription).await;
+        let cat = HttpCatalog::new().unwrap();
+        let key = Secret::new(GOOD);
+        let e = cat
+            .usage(
+                ProviderArg::OpencodeGo,
+                &format!("{url}/inference/go/openai/v1"),
+                Some(&key),
+            )
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("no OpenCode Go subscription"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn login_lists_the_provider_by_its_label() {
+        let (url, _) = provider(go_like).await;
+        let (_d, store) = store();
+        let cat = HttpCatalog::new().unwrap();
+        let base = format!("{url}/inference/go/openai/v1");
+        let base_url = |_: ProviderArg| base.clone();
+        let mut p = Script::new(&[None]);
+        let _ = login(&mut p, &store, &cat, &base_url, None).await.unwrap();
+        let text = p.text();
+        assert!(text.contains("opencode-go  (OpenCode Go)"), "{text}");
+        // A name that is its own label is not repeated.
+        assert!(!text.contains("openrouter  (openrouter)"), "{text}");
     }
 
     fn plan_like(path: &str, head: &str) -> (u16, String) {

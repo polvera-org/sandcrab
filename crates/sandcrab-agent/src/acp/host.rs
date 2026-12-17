@@ -531,7 +531,7 @@ impl Host for SandboxHost {
 
     /// The settled provider with `model` in place of the configured one: a switch of model
     /// keeps the provider, its base URL and its key.
-    fn llm(&self, model: &str) -> Result<Arc<dyn LlmClient>, RpcError> {
+    fn llm(&self, session: &str, model: &str) -> Result<Arc<dyn LlmClient>, RpcError> {
         let chosen = match &self.provider {
             Ok(p) => ResolvedProvider {
                 model: model.to_owned(),
@@ -539,7 +539,12 @@ impl Host for SandboxHost {
             },
             Err(e) => return Err(RpcError::auth_required(auth_message(e))),
         };
-        provider::build_client(&chosen, &self.options)
+        // The session's own id, kept through a switch of model.
+        let options = ClientOptions {
+            session_id: Some(session.to_owned()),
+            ..self.options.clone()
+        };
+        provider::build_client(&chosen, &options)
             .map_err(|e| RpcError::internal(format!("cannot set up the model client: {e}")))
     }
 

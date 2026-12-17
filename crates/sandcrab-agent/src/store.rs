@@ -218,7 +218,7 @@ pub struct SessionHeader {
     /// When the session was created.
     pub ts: String,
     pub model: String,
-    /// The provider the session runs on (`anthropic`, `opencode`, ...). Empty in journals
+    /// The provider the session runs on (`anthropic`, `opencode-go`, ...; `opencode` in older journals). Empty in journals
     /// written before it was recorded (those ran on Anthropic) and for test doubles.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub provider: String,

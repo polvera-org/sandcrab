@@ -713,3 +713,107 @@ fn config_is_checked_and_shows_no_key() {
     assert!(!shown.contains(KEY), "{shown}");
     assert!(shown.contains("<redacted>") && shown.contains("$OPENROUTER_API_KEY"));
 }
+
+/// OpenCode Go, through the real preset: the model it names, the user agent, and the
+/// session header (stable inside a session, new for another one).
+#[tokio::test]
+async fn opencode_go_sends_its_session_header_and_default_model() {
+    use crate::llm::provider::{
+        ClientOptions, OPENCODE_KEY_ENV, ProviderRequest, ResolvedProvider, openai_chat_config,
+        resolve,
+    };
+    let env = |k: &str| (k == OPENCODE_KEY_ENV).then(|| KEY.to_owned());
+    let (url, served) = serve(vec![
+        sse(recorded!("gpt/tool_call.sse")),
+        sse(recorded!("gpt/tool_call.sse")),
+        sse(recorded!("gpt/tool_call.sse")),
+        sse(recorded!("gpt/tool_call.sse")),
+    ])
+    .await;
+    // A lone OpenCode key decides the provider and the model; only the address is ours.
+    let mut p: ResolvedProvider = resolve(&ProviderRequest::default(), &env).unwrap();
+    assert_eq!(p.model, "kimi-k3.1-pro");
+    assert_eq!(p.provider.name(), "opencode-go");
+    p.base_url = url;
+    let history = vec![json!({"role": "user", "content": "hi"})];
+    let req = Request {
+        system: "s",
+        tools: &[],
+        messages: &history,
+    };
+    let with = |p: &ResolvedProvider, session: Option<&str>| {
+        let opts = ClientOptions {
+            session_id: session.map(str::to_owned),
+            ..ClientOptions::default()
+        };
+        OpenAiChatClient::new(openai_chat_config(p, &opts)).unwrap()
+    };
+    let one = with(&p, Some("abc123"));
+    drain(one.send(&req)).await.2.unwrap();
+    drain(one.send(&req)).await.2.unwrap();
+    // The same session again (a client rebuilt by /model): the same header.
+    drain(with(&p, Some("abc123")).send(&req)).await.2.unwrap();
+    // Another session.
+    drain(with(&p, Some("other-session")).send(&req))
+        .await
+        .2
+        .unwrap();
+
+    let seen = served.await.unwrap();
+    let header = |head: &str| {
+        head.lines()
+            .find_map(|l| l.strip_prefix("x-opencode-session:"))
+            .map(|v| v.trim().to_owned())
+            .unwrap_or_default()
+    };
+    assert_eq!(header(&seen[0].0), "ses_abc123");
+    assert_eq!(header(&seen[1].0), header(&seen[0].0));
+    assert_eq!(header(&seen[2].0), header(&seen[0].0));
+    assert_eq!(header(&seen[3].0), "ses_other-session");
+    for (head, body) in &seen {
+        assert!(
+            head.contains(&format!("user-agent: crab/{}", env!("CARGO_PKG_VERSION"))),
+            "{head}"
+        );
+        assert!(head.contains(&format!("authorization: bearer {}", KEY.to_lowercase())));
+        assert_eq!(body["model"], "kimi-k3.1-pro");
+    }
+    // No id given (a bare client): a fresh one each time.
+    let (url, served) = serve(vec![
+        sse(recorded!("gpt/tool_call.sse")),
+        sse(recorded!("gpt/tool_call.sse")),
+    ])
+    .await;
+    p.base_url = url;
+    drain(with(&p, None).send(&req)).await.2.unwrap();
+    drain(with(&p, None).send(&req)).await.2.unwrap();
+    let seen = served.await.unwrap();
+    assert!(header(&seen[0].0).starts_with("ses_"));
+    assert_ne!(header(&seen[0].0), header(&seen[1].0));
+}
+
+/// A 403 `EntitlementError`: the workspace has no Go subscription, which is neither a bad
+/// key nor worth a retry.
+#[tokio::test]
+async fn opencode_go_entitlement_error_says_what_is_missing() {
+    let body =
+        r#"{"type":"error","error":{"type":"EntitlementError","message":"no subscription"}}"#;
+    let go = ErrorContext {
+        provider: "opencode-go",
+        ..ctx()
+    };
+    let e = api_error(403, body, None, &go);
+    let shown = e.to_string();
+    assert!(
+        shown.contains("this key's workspace has no OpenCode Go subscription"),
+        "{shown}"
+    );
+    assert!(matches!(&e, LlmError::Api { status: 403, kind, .. } if kind == KIND_ENTITLEMENT));
+    assert_eq!(e.class(), crate::llm::ErrorClass::Auth);
+    assert!(!e.is_retryable());
+    // Another provider's 403 with that word is not remapped; nor is another 403 of Go.
+    let other = api_error(403, body, None, &ctx());
+    assert!(!other.to_string().contains("OpenCode Go subscription"));
+    let e = api_error(403, r#"{"error":"forbidden"}"#, None, &go);
+    assert!(!e.to_string().contains("OpenCode Go subscription"), "{e}");
+}

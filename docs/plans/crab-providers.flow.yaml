@@ -42,8 +42,10 @@ steps:
     title: "Spike, live, by the account holder: SIWC dynamic registration with agent_name_hint=crab, loopback PKCE sign-in, one streamed call to api.openai.com/v1/responses with the access token, one refresh; record which request fields are refused and the error bodies (sanitized)"
     depends_on: [cp-approve]
     artifacts: [spikes/siwc/RESULTS.md, crates/sandcrab-agent/tests/fixtures/siwc/]
-    status: todo
+    status: done
     notes: >-
+      Done 2026-12-17, PR #143: live on a Plus plan; registration of crab accepted, full loop incl. refresh and
+      revoke; results in spikes/siwc/RESULTS.md. Probes default to a luna model (owner: spare plan usage).
       Gate for the whole SIWC track: the feature is a preview and "try" is the owner's word. Re-read the four SIWC
       doc pages first and update docs/design/agent-providers.md §C if anything moved since 2026-12-03. Answers:
       registration endpoint and body, authorize and token endpoints, scopes, whether a device-code flow exists (for
@@ -57,10 +59,11 @@ steps:
   - id: rename-crab
     phase: implement
     agent: ada
+    # Done: PR #144 (feat/crab-rename), green on dev-vps.
     title: "Rename sandcrab-agent to crab: names.rs (NAME=crab, OLD_NAME=sandcrab-agent, ENV_PREFIX stays SANDCRAB_AGENT_, CRABAGENT_ dropped), [[bin]] crab plus the sandcrab-agent alias binary (crabagent binary removed), ACP agentInfo.name, user agent, stderr prefix, help texts, clap command name, every test that spells the name"
     depends_on: [cp-approve]
     artifacts: [crates/sandcrab-agent/src/names.rs, crates/sandcrab-agent/Cargo.toml, crates/sandcrab-agent/src/bin/, crates/sandcrab-agent/src/cli.rs, crates/sandcrab-agent/src/entry.rs, crates/sandcrab-agent/src/acp/, crates/sandcrab-agent/tests/]
-    status: todo
+    status: done
     notes: >-
       names.rs: OLD_NAME becomes sandcrab-agent (the binary alias, through 0.5.x); the CRABAGENT_ old-spelling path and
       the crabagent binary are removed, as promised for 0.5.0 (a CRABAGENT_ variable that is set gets one stderr line
@@ -76,7 +79,7 @@ steps:
     title: "Release and packaging under the new name: scripts/package-sandcrab-agent-musl.sh -> package-crab-musl.sh, release.yml archives crab-* plus the alias archive names, e2e.yml step names, sandcrab-bench agent driving the crab binary, tests/packaging.rs"
     depends_on: [rename-crab]
     artifacts: [scripts/, .github/workflows/release.yml, .github/workflows/e2e.yml, crates/sandcrab-bench/, crates/sandcrab-agent/tests/packaging.rs]
-    status: todo
+    status: done
     notes: >-
       Archives crab-* and sandcrab-agent-* (through 0.5.x); crabagent-* stop at 0.5.0. Downstream (Polvo) pins
       crabagent-*: it must move to crab-* before 0.5.0, said in the release notes and on #140. Acceptance: a dry run of the packaging script produces crab-<ver>-<target>.tar.gz with
@@ -90,7 +93,7 @@ steps:
     title: "Replace the opencode preset with opencode-go: base https://opencode.ai/inference/go/openai/v1 (Chat Completions), OPENCODE_API_KEY, x-opencode-session on every request, user agent crab/<ver>, default model kimi-k3.1-pro; opencode kept as an alias with one notice; saved key and resumed sessions of provider opencode carried over"
     depends_on: [rename-crab]
     artifacts: [crates/sandcrab-agent/src/llm/provider.rs, crates/sandcrab-agent/src/login.rs, crates/sandcrab-agent/src/session.rs, crates/sandcrab-agent/src/cli.rs, crates/sandcrab-agent/src/acp/host.rs, crates/sandcrab-agent/src/catalog/]
-    status: todo
+    status: doing
     notes: >-
       ProviderArg::Opencode -> ProviderArg::OpencodeGo, name opencode-go; OPENCODE_BASE_URL becomes the Go base; the
       Console pay-as-you-go base is removed (a user who needs it passes --provider openai-compatible --base-url).
@@ -108,7 +111,7 @@ steps:
     title: "OpenCode Go extras: /model lists the workspace's Go models from GET /inference/go/v1/models (key-scoped), /usage (and `crab usage`) prints the rolling, weekly and monthly meters from GET /inference/go/v1/usage"
     depends_on: [opencode-go]
     artifacts: [crates/sandcrab-agent/src/llm/provider.rs, crates/sandcrab-agent/src/login.rs, crates/sandcrab-agent/src/cli.rs]
-    status: todo
+    status: doing
     notes: >-
       Overlaps #107 (preset policy and /v1/models hydration): implement the Go part only and link it there. The model
       list is fetched on demand, cached for the process, and never blocks startup; the static catalog stays the
@@ -118,10 +121,10 @@ steps:
   - id: siwc-token
     phase: implement
     agent: ada
-    title: "Sign in with ChatGPT as a TokenSource of our own (llm/siwc.rs): dynamic registration as crab, loopback callback with PKCE and state, tokens in <state root>/agent/chatgpt.json (0600, locked write, never in Debug, errors, logs or events), refresh before expiry and once after a 401"
+    title: "Sign in with ChatGPT as a TokenSource of our own (llm/siwc.rs): registration through the authorize request (dynamic_agent_client, agent_name_hint=crab, issued oaiapp_ client id kept), loopback callback on 127.0.0.1 with PKCE, state and nonce, tokens in <state root>/agent/chatgpt.json (0600, locked write, never in Debug, errors, logs or events), refresh before expiry and once after a 401"
     depends_on: [siwc-spike, rename-crab]
     artifacts: [crates/sandcrab-agent/src/llm/siwc.rs, crates/sandcrab-agent/src/llm/mod.rs, crates/sandcrab-agent/src/settings.rs]
-    status: todo
+    status: doing
     notes: >-
       Reuses from codex_auth.rs what is generic (JWT exp, the private-file check, the locked atomic write) by moving
       it to a shared module; no Codex client id, no Codex file, no chatgpt.com/backend-api. The loopback listener binds
@@ -137,10 +140,11 @@ steps:
     title: "Provider chatgpt on the Responses client: base https://api.openai.com/v1, the SIWC token source, request options that drop the refused fields and system-role messages (instructions instead), /login chatgpt and `crab login chatgpt`, /logout; --provider codex removed"
     depends_on: [siwc-token]
     artifacts: [crates/sandcrab-agent/src/llm/provider.rs, crates/sandcrab-agent/src/llm/openai_responses/, crates/sandcrab-agent/src/login.rs, crates/sandcrab-agent/src/cli.rs, crates/sandcrab-agent/src/acp/, crates/sandcrab-agent/src/serve/]
-    status: todo
+    status: doing
     notes: >-
-      Never inferred from the environment. ACP and serve use a sign-in saved by the CLI and say how to make one when
-      there is none (a device flow only if the spike found one). The session start line names the provider and
+      Never inferred from the environment. ACP uses a sign-in saved by the CLI and says how to make one when there is
+      none (no device flow is documented). `serve` refuses provider chatgpt (SIWC Terms 3.1: no general-purpose API
+      access for other tools). Models from GET /v1/models, entries with visibility "list"; store:false, stream:true. The session start line names the provider and
       "ChatGPT plan (signed in as crab)". Plan-limit answers map to a clear message with the reset time when given.
       --provider codex and --allow-codex-token-reuse are removed, with an error that names --provider chatgpt;
       codex_auth.rs goes (Q6). Acceptance: request-shape tests on fixtures from the spike; resume of a chatgpt

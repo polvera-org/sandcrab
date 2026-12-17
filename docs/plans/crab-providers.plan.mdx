@@ -80,16 +80,21 @@ calls `chatgpt.com/backend-api/codex`, behind `--allow-codex-token-reuse`. Our t
 
 The route OpenAI does permit, and the one this plan builds, is the design doc's own recommended follow-up:
 
-- **Dynamic registration** per user (`client_id=dynamic_agent_client`, `agent_name_hint=crab`)
-- **Browser sign-in** with a loopback callback and PKCE
+- **Registration happens in the authorize request** (no separate endpoint): `client_id=dynamic_agent_client`,
+  `agent_name_hint=crab`, and the issued `oaiapp_…` client id comes back with the callback. The browser sign-in uses
+  PKCE and a loopback callback on `http://127.0.0.1:<port>/auth/callback`. Access tokens last 1 h and refresh tokens
+  30 days, rotated on each refresh (re-read 2026-12-16, PR #143).
 - **Tokens stored by us** in `<state root>/agent/chatgpt.json` (mode 0600)
 - **Inference** on the public `https://api.openai.com/v1/responses`. We already have the Responses client.
 - **Request limits:** that endpoint refuses some fields (`max_output_tokens`, `temperature`, `metadata`,
-  `truncation`, `user`, `previous_response_id`, the `system` role), so the preset gets its own request options.
+  `truncation`, `user`, `previous_response_id`, the `system` role, and more; the full list is in the design doc), so
+  the preset gets its own request options.
+- **Not offered through `serve`.** SIWC Terms §3.1: "Do not provide general-purpose API access for other tools".
+  `crab serve` refuses provider `chatgpt`; the CLI and ACP (one session per user, for that user) use it.
 
 The feature is a **preview**, so a live spike gates the whole track. If OpenAI refuses our registration, the track
-stops and the other two still ship. The spike also checks whether a device-code flow exists. Without one, ACP and
-`serve` can only use a sign-in that was first made in the interactive CLI.
+stops and the other two still ship. No device-code flow is documented, so ACP can only use a sign-in first made in the
+interactive CLI on a machine with a browser. The docs' answer for remote machines is to copy the credential file.
 
 ## Decisions of the owner (2026-12-16)
 
