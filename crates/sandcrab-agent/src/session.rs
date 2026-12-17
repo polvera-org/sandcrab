@@ -596,7 +596,7 @@ pub(crate) fn check_resumed_provider(
         recorded
     };
     // `codex` was removed: its sessions continue on `chatgpt`, the same models through
-    // crab's own sign-in (their reasoning items stay behind: [`drop_codex_reasoning`]).
+    // crab's own sign-in (their reasoning items stay behind: [`move_codex_session`]).
     if stored == REMOVED_CODEX {
         if now.name == "chatgpt" {
             return Ok(Some(format!(
@@ -634,10 +634,42 @@ pub(crate) fn check_resumed_provider(
 /// The provider name of journals written by the removed `--provider codex`.
 pub(crate) const REMOVED_CODEX: &str = "codex";
 
+/// A `codex` session resumed on `chatgpt` (checked by [`check_resumed_provider`]): its
+/// reasoning items are dropped ([`drop_codex_reasoning`]) and the journal records the move,
+/// with the history as it now is. A later resume then reads a `chatgpt` session and keeps
+/// the reasoning of the turns run on `chatgpt`. Nothing to do for any other session.
+pub(crate) fn move_codex_session(
+    loaded: &mut LoadedSession,
+    writer: &mut SessionWriter,
+    now: &ProviderId,
+) -> Result<(), store::StoreError> {
+    if loaded.header.provider != REMOVED_CODEX || now.name.is_empty() {
+        return Ok(());
+    }
+    drop_codex_reasoning(&loaded.header, &mut loaded.messages);
+    writer.append(&Record::Step(store::StepRecord {
+        ts: store::now_ts(),
+        turn: loaded.turns,
+        step: 0,
+        model: loaded.model.clone(),
+        base: 0,
+        messages: std::borrow::Cow::Borrowed(&loaded.messages),
+        totals: loaded.totals.clone(),
+        compaction: None,
+        provider: Some(store::ProviderMove {
+            provider: now.name.clone(),
+            base_url: now.base_url.clone(),
+        }),
+    }))?;
+    loaded.header.provider.clone_from(&now.name);
+    loaded.header.base_url.clone_from(&now.base_url);
+    Ok(())
+}
+
 /// A `codex` session's stored reasoning items were encrypted for the ChatGPT-backed
 /// endpoint, not for the API `chatgpt` calls: they are not sent again. The visible history
 /// (text, tool calls, results) is kept.
-pub(crate) fn drop_codex_reasoning(header: &SessionHeader, messages: &mut [serde_json::Value]) {
+fn drop_codex_reasoning(header: &SessionHeader, messages: &mut [serde_json::Value]) {
     if header.provider != REMOVED_CODEX {
         return;
     }
@@ -742,7 +774,7 @@ pub async fn run_session(
         Some(mut loaded) => {
             let id = loaded.header.id.clone();
             check_resumed_workspaces(&ws, &id, &mount_specs(&opts))?;
-            let writer = SessionWriter::resume(&loaded.path, loaded.valid_len)?;
+            let mut writer = SessionWriter::resume(&loaded.path, loaded.valid_len)?;
             ui.info(&format!(
                 "resuming session {id}: {} turn(s), {} message(s)",
                 loaded.turns,
@@ -757,7 +789,7 @@ pub async fn run_session(
             check_resumed_provider(&id, &loaded.header, &llm.provider())?
                 .into_iter()
                 .for_each(|w| ui.line(&w));
-            drop_codex_reasoning(&loaded.header, &mut loaded.messages);
+            move_codex_session(&mut loaded, &mut writer, &llm.provider())?;
             if loaded.model != llm.model() {
                 ui.line(&format!(
                     "warning: the session ran on model {}, this run uses {}",
@@ -2642,6 +2674,72 @@ pub async fn main(mut cli: Cli, started: Instant) -> anyhow::Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `codex` session resumed on `chatgpt` loses its `codex` reasoning once; the reasoning
+    /// of the turns run on `chatgpt` after that is kept by the next resume.
+    #[test]
+    fn a_codex_session_moves_to_chatgpt_once() {
+        let key = crate::llm::openai_responses::request::REASONING_ITEM_KEY;
+        let reply = |reasoning: &str, text: &str| {
+            serde_json::json!({"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "", key: {"type": "reasoning", "encrypted_content": reasoning}},
+                {"type": "text", "text": text},
+            ]})
+        };
+        let step = |base: usize, messages: Vec<serde_json::Value>| {
+            Record::Step(store::StepRecord {
+                ts: store::now_ts(),
+                turn: 1,
+                step: 1,
+                model: "m".into(),
+                base,
+                messages: std::borrow::Cow::Owned(messages),
+                totals: UsageTotals::default(),
+                compaction: None,
+                provider: None,
+            })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = store::journal_path(dir.path(), "s1");
+        let header = SessionHeader::new("s1", "m", "sys", store::SessionSpec::default())
+            .with_provider("codex", "https://chatgpt.com/backend-api/codex");
+        let mut w = SessionWriter::create(&path, header);
+        w.append(&step(0, vec![reply("codex-enc", "one")])).unwrap();
+        drop(w);
+        let chatgpt = ProviderId {
+            name: "chatgpt".into(),
+            base_url: "https://api.openai.com/v1".into(),
+        };
+
+        // First resume: the codex reasoning goes, the move is recorded.
+        let mut loaded = store::load(&path).unwrap();
+        let mut w = SessionWriter::resume(&path, loaded.valid_len).unwrap();
+        move_codex_session(&mut loaded, &mut w, &chatgpt).unwrap();
+        assert!(loaded.messages[0]["content"][0].get(key).is_none());
+        assert_eq!(loaded.messages[0]["content"][1]["text"], "one");
+        assert_eq!(loaded.header.provider, "chatgpt");
+        // A turn on chatgpt, with its own reasoning.
+        let mut next = loaded.messages.clone();
+        next.push(reply("chatgpt-enc", "two"));
+        w.append(&step(0, next)).unwrap();
+        drop(w);
+
+        // Second resume: a chatgpt session, its reasoning kept.
+        let mut loaded = store::load(&path).unwrap();
+        assert_eq!(loaded.header.provider, "chatgpt");
+        assert_eq!(loaded.header.base_url, "https://api.openai.com/v1");
+        assert_eq!(
+            check_resumed_provider("s1", &loaded.header, &chatgpt).unwrap(),
+            None
+        );
+        let mut w = SessionWriter::resume(&path, loaded.valid_len).unwrap();
+        move_codex_session(&mut loaded, &mut w, &chatgpt).unwrap();
+        assert!(loaded.messages[0]["content"][0].get(key).is_none());
+        assert_eq!(
+            loaded.messages[1]["content"][0][key]["encrypted_content"],
+            "chatgpt-enc"
+        );
+    }
 
     #[test]
     fn a_resume_stays_on_its_provider() {

@@ -373,6 +373,7 @@ impl Session {
             messages: std::borrow::Cow::Borrowed(messages),
             totals: self.usage.clone(),
             compaction,
+            provider: None,
         }));
         let sync_file = res.is_ok().then(|| store.sync_file()).flatten();
         drop(store);

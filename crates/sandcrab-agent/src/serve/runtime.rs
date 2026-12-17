@@ -948,6 +948,7 @@ impl ServeCore {
                                 messages: std::borrow::Cow::Borrowed(&cfg.history),
                                 totals: Default::default(),
                                 compaction: None,
+                                provider: None,
                             }))
                             .map_err(stored)?;
                         (writer, 0)

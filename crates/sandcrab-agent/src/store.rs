@@ -300,6 +300,19 @@ pub struct StepRecord<'a> {
     /// compacted conversation without asking a model again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<Compaction>,
+    /// Set when the session moved to another provider here (a `codex` session resumed on
+    /// `chatgpt`): from this record on, the session is the provider's, as if its header
+    /// named it. `messages` is then the history as the new provider is sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderMove>,
+}
+
+/// A session's move to another provider ([`StepRecord::provider`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderMove {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_url: String,
 }
 
 /// What a compaction did, for the record.
@@ -1041,6 +1054,7 @@ pub(crate) fn read_events_between(
 #[derive(Debug, Clone)]
 pub struct LoadedSession {
     pub path: PathBuf,
+    /// The first record, with the provider of the last [`StepRecord::provider`] move.
     pub header: SessionHeader,
     /// What the sandbox was last built from: the header's, or the last `spec` record's.
     pub spec: SessionSpec,
@@ -1141,6 +1155,10 @@ pub fn load(path: &Path) -> Result<LoadedSession, StoreError> {
                 totals = t.totals;
                 model = t.model;
                 last_ts = t.ts;
+                if let (Some(moved), Some(h)) = (t.provider, header.as_mut()) {
+                    h.provider = moved.provider;
+                    h.base_url = moved.base_url;
+                }
                 // Step 0 is written between turns (a compaction on request).
                 if t.step > 0 {
                     cut_turn = Some(t.turn);
@@ -1756,6 +1774,7 @@ mod tests {
             messages: Cow::Owned(messages),
             totals,
             compaction: None,
+            provider: None,
         })
     }
 

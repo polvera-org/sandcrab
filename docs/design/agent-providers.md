@@ -491,4 +491,6 @@ the sign-in file. `crab serve` refuses `chatgpt`, signed in or not (Terms 3.1, s
 **Codex removed.** `--provider codex` (flag, variable or saved setting) is an error that names
 `--provider chatgpt`; `--allow-codex-token-reuse`, `codex_auth.rs` and the `originator: sandcrab-agent`
 header are gone. A stored session that ran on `codex` resumes on `chatgpt` with one notice, without its
-stored reasoning items (they were encrypted for the other endpoint).
+stored reasoning items (they were encrypted for the other endpoint). The first such resume records the move
+in the journal (a `step` record with `provider`), so later resumes are `chatgpt` sessions and keep the
+reasoning of the turns run on `chatgpt`.
