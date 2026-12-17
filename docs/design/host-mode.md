@@ -1,16 +1,16 @@
 # Host mode contract: declaring host-owned features
 
-Design note for [polvera-org/sandcrab#102](https://github.com/polvera-org/sandcrab/issues/102) (parent epic [#34](https://github.com/polvera-org/sandcrab/issues/34), informed by the [#99](https://github.com/polvera-org/sandcrab/issues/99) audit and the ACP v1 specification at [`agentclientprotocol.com/protocol/initialization`](https://agentclientprotocol.com/protocol/initialization) and [`agentclientprotocol.com/protocol/extensibility`](https://agentclientprotocol.com/protocol/extensibility), checked 2026-12-09). User-facing reference for today's host-sandbox mode: [`docs/sandcrab-agent.md`](../sandcrab-agent.md#host-sandbox-mode---host-sandbox).
+Design note for [polvera-org/sandcrab#102](https://github.com/polvera-org/sandcrab/issues/102) (parent epic [#34](https://github.com/polvera-org/sandcrab/issues/34), informed by the [#99](https://github.com/polvera-org/sandcrab/issues/99) audit and the ACP v1 specification at [`agentclientprotocol.com/protocol/initialization`](https://agentclientprotocol.com/protocol/initialization) and [`agentclientprotocol.com/protocol/extensibility`](https://agentclientprotocol.com/protocol/extensibility), checked 2026-12-09). User-facing reference for today's host-sandbox mode: [`docs/crab.md`](../crab.md#host-sandbox-mode---host-sandbox).
 
 - **Status:** Approved design (2026-12-10; contract frozen for implementation; no code changed in this PR).
 - **Context Scope:** `crates/sandcrab-agent` (CLI/REPL, `acp`, planned `serve` [#31](https://github.com/polvera-org/sandcrab/issues/31)) and the CI context-prefix budget in `crates/sandcrab-bench`.
-- **Decision:** Build directly on ACP's own capability-negotiation mechanism: map onto standard ACP capabilities wherever one matches (`agentCapabilities.loadSession`/`sessionCapabilities`, `mcpCapabilities`, `session/request_permission` + `mode`, `mcpServers`, `systemPrompt`/`additionalDirectories`, and v1 client display capabilities when features are agent-owned), and declare host-owned feature suppression via a namespaced capability in `clientCapabilities._meta` (`clientCapabilities._meta.sandcrab.hostOwned`, echoed in `agentCapabilities._meta.sandcrab.hostOwned`) backed by one shared startup `HostOwned` surface (`--host-owned` / `SANDCRAB_AGENT_HOST_OWNED` / `settings.json`) for REPL, `serve`, and `acp`. `isolation` is **not** part of that surface: it is set only by `sandcrab-agent acp --host-sandbox` (the one opt-in named in `AGENTS.md` invariant 2) and is only echoed, never accepted, by the shared surface.
+- **Decision:** Build directly on ACP's own capability-negotiation mechanism: map onto standard ACP capabilities wherever one matches (`agentCapabilities.loadSession`/`sessionCapabilities`, `mcpCapabilities`, `session/request_permission` + `mode`, `mcpServers`, `systemPrompt`/`additionalDirectories`, and v1 client display capabilities when features are agent-owned), and declare host-owned feature suppression via a namespaced capability in `clientCapabilities._meta` (`clientCapabilities._meta.sandcrab.hostOwned`, echoed in `agentCapabilities._meta.sandcrab.hostOwned`) backed by one shared startup `HostOwned` surface (`--host-owned` / `SANDCRAB_AGENT_HOST_OWNED` / `settings.json`) for REPL, `serve`, and `acp`. `isolation` is **not** part of that surface: it is set only by `crab acp --host-sandbox` (the one opt-in named in `AGENTS.md` invariant 2) and is only echoed, never accepted, by the shared surface.
 
 ---
 
 ## 1. Problem & Today's Fragmented Mechanisms
 
-When an embedding host (an orchestrator, editor, or application server) runs `sandcrab-agent`, the host often already owns pieces of the runtime: container/sandbox isolation, the workspace image and headless browser, skill staging or injection, thread history and search, compaction, approval UI, MCP servers, or subagent delegation. Without one contract, every new agent feature grows its own disable flag or silently duplicates what the host already provides, wasting fixed-prefix tokens and creating conflicting behaviour.
+When an embedding host (an orchestrator, editor, or application server) runs `crab`, the host often already owns pieces of the runtime: container/sandbox isolation, the workspace image and headless browser, skill staging or injection, thread history and search, compaction, approval UI, MCP servers, or subagent delegation. Without one contract, every new agent feature grows its own disable flag or silently duplicates what the host already provides, wasting fixed-prefix tokens and creating conflicting behaviour.
 
 Today, host ownership is inferred or toggled through five unrelated mechanisms:
 
@@ -34,9 +34,9 @@ ACP v1 `initialize` exchanges `clientCapabilities` and `agentCapabilities` ([`pr
 
 | ACP v1 `clientCapabilities` field | Stability (v1 / v2) | Actual ACP meaning | Maps to "host owns feature X"? |
 | --- | --- | --- | --- |
-| `fs.readTextFile`, `fs.writeTextFile` | **Stable** in v1 (removed in v2) | Client serves `fs/read_text_file` and `fs/write_text_file` RPC callbacks so the agent can delegate file I/O to the client. | **No** (not `isolation`). `sandcrab-agent` runs tools in a Sandcrab sandbox or in-process `LocalExecutor`, never over `fs/*` (`docs/sandcrab-agent.md:1356`). Standard editors advertise `fs` while expecting Sandcrab isolation; treating `fs` as "disable sandbox" would silently downgrade security (`AGENTS.md` §1–§2). |
-| `terminal` | **Stable** in v1 (removed in v2) | Client serves `terminal/*` RPC callbacks so the agent can run shell commands on the client. | **No** (not `isolation`). Same reason: `sandcrab-agent` never uses `terminal/*`, and standard editors advertising `terminal: true` must stay sandboxed. |
-| `auth.terminal` | **Stable** (v1 & v2) | Client can re-invoke the agent in an interactive terminal for `type: "terminal"` auth methods. | **No.** `sandcrab-agent acp` advertises `authMethods: []` and takes provider keys from the environment. |
+| `fs.readTextFile`, `fs.writeTextFile` | **Stable** in v1 (removed in v2) | Client serves `fs/read_text_file` and `fs/write_text_file` RPC callbacks so the agent can delegate file I/O to the client. | **No** (not `isolation`). `crab` runs tools in a Sandcrab sandbox or in-process `LocalExecutor`, never over `fs/*` ([crab.md](../crab.md#what-is-and-is-not-implemented)). Standard editors advertise `fs` while expecting Sandcrab isolation; treating `fs` as "disable sandbox" would silently downgrade security (`AGENTS.md` §1–§2). |
+| `terminal` | **Stable** in v1 (removed in v2) | Client serves `terminal/*` RPC callbacks so the agent can run shell commands on the client. | **No** (not `isolation`). Same reason: `crab` never uses `terminal/*`, and standard editors advertising `terminal: true` must stay sandboxed. |
+| `auth.terminal` | **Stable** (v1 & v2) | Client can re-invoke the agent in an interactive terminal for `type: "terminal"` auth methods. | **No.** `crab acp` advertises `authMethods: []` and takes provider keys from the environment. |
 | `elicitation` (`form`, `url`) | **Stable** (v1 & v2) | Client can render `elicitation/create` structured forms or out-of-band URL flows. | **No.** Structured user input, not tool approval (`session/request_permission`) and not a feature-ownership disable switch. |
 | `plan` (`{}`) | **Stable** in v1 (baseline / no cap in v2) | Client can render ID-addressed `plan_update` and `plan_removed` notifications from the agent. | **No.** Display capability for agent-owned plans, not host ownership. |
 | `session.configOptions.boolean` (`{}`) | **Stable** in v1 (baseline / no cap in v2) | Client can render `type: "boolean"` session config options. | **No.** UI control capability. |
@@ -63,7 +63,7 @@ Per ACP's Extensibility specification ([`protocol/extensibility#advertising-cust
 | Rendering agent-owned compaction / subagents / notices / plans | `clientCapabilities.session.compaction`, `clientCapabilities.subagents`, `clientCapabilities.session.notices`, `clientCapabilities.plan` (when those features are **not** host-owned) | **Standard ACP** (v1 display capabilities) |
 | Declaring which features the host owns (suppress agent's copy) | `clientCapabilities._meta.sandcrab.hostOwned` (input) and `agentCapabilities._meta.sandcrab.hostOwned` (echoed active set) | **Sandcrab extension** (namespaced under `_meta.sandcrab`, matching `acp/server.rs:500` and `acp/map.rs:309`) |
 | Process-start declaration of non-isolation features for REPL, `serve`, and `acp` | `--host-owned` / `SANDCRAB_AGENT_HOST_OWNED` / `settings.json` `host_owned` (never accepts `isolation`) | **Sandcrab CLI / config** |
-| Process-start `isolation` (security-boundary startup gate) | `sandcrab-agent acp --host-sandbox` only (a flag of `acp`, no environment variable, no settings key) | **Sandcrab CLI** (`AGENTS.md` invariant 2: "Add no other.") |
+| Process-start `isolation` (security-boundary startup gate) | `crab acp --host-sandbox` only (a flag of `acp`, no environment variable, no settings key) | **Sandcrab CLI** (`AGENTS.md` invariant 2: "Add no other.") |
 | Marking read-only session directories | `session/new\|load\|resume` `params._meta.sandcrab.readOnlyDirectories` | **Existing Sandcrab extension** (`acp/server.rs:500`) |
 
 ---
@@ -127,7 +127,7 @@ All 9 feature identifiers are frozen as lowercase ASCII strings. When a feature 
 
 ### Detailed Per-Feature Semantics
 
-1. **`isolation`** *(set only by `sandcrab-agent acp --host-sandbox`; requires cargo feature `host-sandbox`)*
+1. **`isolation`** *(set only by `crab acp --host-sandbox`; requires cargo feature `host-sandbox`)*
    - **Behaviour:** Runs tools in-process through `LocalExecutor` (`crates/sandcrab-agent/src/acp/local.rs`) using `sandcrab-guest` tool code directly. Skips sandbox creation, `crabd`, orphan sweep (`acp/host.rs:273`), and Docker `reap-on-exit` (`acp/host.rs:300`). Enforces `_meta.sandcrab.readOnlyDirectories` on mutating file tools and scrubs only the active provider's model key variable from `bash`/`process_start` environments (aligned with [#103](https://github.com/polvera-org/sandcrab/issues/103), keeping other providers' proxied keys intact).
    - **Prompt:** Uses the host-environment wording in `prompt.rs:42–48,69–89,129–133`; omits sandbox-only lines (`noexec /tmp`, ephemeral `$HOME`, template name, and template browser note at `prompt.rs:150`). Also suppresses or adjusts the "Leave a requested dev server running when you finish" guidance (`prompt.rs:185`, tracked in [#104](https://github.com/polvera-org/sandcrab/issues/104)).
    - **Only opt-in:** `--host-sandbox` stays a flag of `acp` with no `env =` (`cli.rs:481`, pinned by `host_sandbox_is_a_flag_of_acp_only`), so a variable inherited from a shell can never turn the sandbox off. `--host-owned`, `SANDCRAB_AGENT_HOST_OWNED` and `settings.json` `host_owned` reject the name `isolation` with exit 1 (`isolation is set only by \`acp --host-sandbox\``), on every front end including `acp`. `isolation` appears in `agentCapabilities._meta.sandcrab.hostOwned` as output only.
@@ -141,7 +141,7 @@ All 9 feature identifiers are frozen as lowercase ASCII strings. When a feature 
 3. **`skills`**
    - **ACP ambient-files invariant (always on in ACP, even when `skills` is *not* host-owned):** Matching `acp/host.rs:174` (which ignores `.env`, `settings.json`, and `credentials.json`), ACP mode **never** scans ambient user skill directories under `$HOME`. When `skills` is agent-owned in ACP, `#38` discovers skills *only* from the directories explicitly handed to the session (`cwd`, `additionalDirectories`, or an explicit skill-root parameter added by `#38`), reads them without requiring `crabd` (using host-side safe file I/O like `instructions.rs` or the active `ToolExecutor`), and injects no bundled skills for features that are host-owned (such as `browser`).
    - **When `skills` is host-owned:** The agent turns `#38` off completely — zero `SKILL.md` discovery (neither `$HOME` nor session directories), zero bundled skills, no skill index in `EngineConfig::preamble` or the system prompt, no skill-loading tool in `Prefix.tools`, and no skill entries in `availableCommands` (even if a client advertises RFD `session.commands.skill`). The host delivers skills itself (for example via standard `systemPrompt` append and `file_read`, or via MCP).
-   - **Guidance for hosts that stage `SKILL.md` files for the agent to load:** A host that stages skill directories into the session and wants `sandcrab-agent` to build the on-demand index over those staged files does **not** put `skills` in `hostOwned`; ACP's ambient-files invariant already prevents a second `$HOME` skill set from leaking in.
+   - **Guidance for hosts that stage `SKILL.md` files for the agent to load:** A host that stages skill directories into the session and wants `crab` to build the on-demand index over those staged files does **not** put `skills` in `hostOwned`; ACP's ambient-files invariant already prevents a second `$HOME` skill set from leaking in.
 
 4. **`delegation`**
    - **Behaviour:** Forward-compatible in v0.5.0 (accepted and echoed, no-op until subagents exist). Once subagent/delegation features are added, host-owned `delegation` removes all agent delegation/subagent tool definitions from `Prefix.tools`, drops delegation guidance from the system prompt, and refuses any internal subagent spawn — even if the client advertised standard `clientCapabilities.subagents: {}`. Hosts continue to expose their own delegation tools over MCP or `caller_tools`.
@@ -194,7 +194,7 @@ All 9 feature identifiers are frozen as lowercase ASCII strings. When a feature 
 One pure, transport-free module with zero I/O or backend dependencies:
 
 ```rust
-/// Features an embedding host can declare as host-owned so sandcrab-agent
+/// Features an embedding host can declare as host-owned so crab
 /// turns its own copy off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -281,13 +281,13 @@ Following ACP's Extensibility specification (`Advertising custom capabilities`),
         }
       }
     },
-    "agentInfo": { "name": "sandcrab-agent", "title": "Sandcrab coding agent", "version": "0.5.0" },
+    "agentInfo": { "name": "crab", "title": "Sandcrab coding agent", "version": "0.5.0" },
     "authMethods": []
   }
 }
 ```
 
-*(Note on ACP v2 forward compatibility: when `sandcrab-agent` adopts ACP v2, the same `_meta` object moves cleanly into `capabilities._meta` without changing its schema.)*
+*(Note on ACP v2 forward compatibility: when `crab` adopts ACP v2, the same `_meta` object moves cleanly into `capabilities._meta` without changing its schema.)*
 
 **Wire rules:**
 1. **Optional input:** If `clientCapabilities`, `clientCapabilities._meta`, `_meta.sandcrab`, or `_meta.sandcrab.hostOwned` is absent or `null`, the wire set is `HostOwned::NONE` (standard ACP clients keep working with zero changes). Standard `clientCapabilities` fields (`fs`, `terminal`, `elicitation`, `plan`, `session`, `subagents`) are accepted and never misinterpreted as `hostOwned`.
@@ -310,7 +310,7 @@ Top-level flag on `Cli` (`crates/sandcrab-agent/src/cli.rs`), shared across REPL
     Comma-separated features owned by the embedding host (agent turns its own
     copy off): browser, skills, delegation, memory, compaction, sessions,
     approvals, mcp; or `none` to clear saved/env defaults. `isolation` is not
-    accepted here: it is set only by `sandcrab-agent acp --host-sandbox`.
+    accepted here: it is set only by `crab acp --host-sandbox`.
 ```
 
 *(Because the env var starts with `SANDCRAB_AGENT_`, `cli::with_old_env` in `cli.rs:881` handles it with zero special casing.)*
@@ -319,9 +319,9 @@ Top-level flag on `Cli` (`crates/sandcrab-agent/src/cli.rs`), shared across REPL
 
 **Config file (`settings.json`, `crates/sandcrab-agent/src/settings.rs`):**
 - Add optional field `#[serde(default, skip_serializing_if = "Option::is_none")] pub host_owned: Option<Vec<String>>` to `Settings`.
-- Validated via `HostOwned::parse_startup_names` when loaded (an unknown feature name, or `isolation`, returns an error naming `settings.json`, matching `settings.rs:124`). `sandcrab-agent config set host-owned isolation` is refused the same way.
-- Managed by `sandcrab-agent config set host-owned <f1,f2>` / `sandcrab-agent config unset host-owned`.
-- **Never read by `sandcrab-agent acp`** (preserving `acp/host.rs:174`).
+- Validated via `HostOwned::parse_startup_names` when loaded (an unknown feature name, or `isolation`, returns an error naming `settings.json`, matching `settings.rs:124`). `crab config set host-owned isolation` is refused the same way.
+- Managed by `crab config set host-owned <f1,f2>` / `crab config unset host-owned`.
+- **Never read by `crab acp`** (preserving `acp/host.rs:174`).
 
 **Precedence by front end:**
 
@@ -338,11 +338,11 @@ Top-level flag on `Cli` (`crates/sandcrab-agent/src/cli.rs`), shared across REPL
 - `--host-sandbox` on `AcpArgs` (`cli.rs:482`) remains a first-class, non-deprecated flag in 0.4.x and 0.5.x.
 - Semantics: `--host-sandbox` is the **only** way to add `HostFeature::Isolation` to the ACP startup `HostOwned` set. It keeps no `env =` and stays a flag of `acp` only (`host_sandbox_is_a_flag_of_acp_only`, `cli.rs:1072`).
 - Composition:
-  - `sandcrab-agent acp --host-sandbox` ⇒ `HostOwned { isolation: true, ..false }`.
-  - `sandcrab-agent acp --host-sandbox --host-owned browser,memory,delegation` ⇒ `{ isolation, browser, memory, delegation }`.
-  - `sandcrab-agent acp --host-sandbox --host-owned none` ⇒ refused at startup (contradiction).
-  - `sandcrab-agent --host-owned isolation acp`, `sandcrab-agent acp --host-sandbox --host-owned isolation`, and `SANDCRAB_AGENT_HOST_OWNED=isolation sandcrab-agent acp` ⇒ all refused at startup with exit 1 (`isolation is set only by \`acp --host-sandbox\``), never treated as an equivalent spelling.
-- **Byte-for-byte prompt compatibility:** `prompt.rs` replaces `ctx.host_sandbox: bool` with `ctx.host_owned: HostOwned` (or keeps `host_sandbox` as a helper method `ctx.host_owned.isolation`). The template browser lines (`prompt.rs:150–165`) are skipped when `ctx.host_owned.isolation || ctx.host_owned.browser`. Therefore a 0.4.x caller running `sandcrab-agent acp --host-sandbox` with no new flags gets the **exact same system prompt and tool list** as today.
+  - `crab acp --host-sandbox` ⇒ `HostOwned { isolation: true, ..false }`.
+  - `crab acp --host-sandbox --host-owned browser,memory,delegation` ⇒ `{ isolation, browser, memory, delegation }`.
+  - `crab acp --host-sandbox --host-owned none` ⇒ refused at startup (contradiction).
+  - `crab --host-owned isolation acp`, `crab acp --host-sandbox --host-owned isolation`, and `SANDCRAB_AGENT_HOST_OWNED=isolation crab acp` ⇒ all refused at startup with exit 1 (`isolation is set only by \`acp --host-sandbox\``), never treated as an equivalent spelling.
+- **Byte-for-byte prompt compatibility:** `prompt.rs` replaces `ctx.host_sandbox: bool` with `ctx.host_owned: HostOwned` (or keeps `host_sandbox` as a helper method `ctx.host_owned.isolation`). The template browser lines (`prompt.rs:150–165`) are skipped when `ctx.host_owned.isolation || ctx.host_owned.browser`. Therefore a 0.4.x caller running `crab acp --host-sandbox` with no new flags gets the **exact same system prompt and tool list** as today.
 
 ### 5.5 Context Prefix Budget Contract (`prefix.rs` & `budget.rs`)
 
@@ -358,7 +358,7 @@ Top-level flag on `Cli` (`crates/sandcrab-agent/src/cli.rs`), shared across REPL
 - Extension namespace: `crates/sandcrab-agent/src/acp/server.rs:500` (`params["_meta"]["sandcrab"]`), `crates/sandcrab-agent/src/acp/map.rs:309,455,663,694`.
 - Startup validation & fail-closed conflict errors: `crates/sandcrab-agent/src/cli.rs:911` (`check_host_sandbox`), `crates/sandcrab-agent/src/acp/host.rs:180–226` (`SandboxHost::new`).
 - Settings JSON validation: `crates/sandcrab-agent/src/settings.rs:28,123` (`Settings`, `SettingsStore::saved`).
-- Env var naming & 0.4.x aliasing: `crates/sandcrab-agent/src/names.rs:42`, `crates/sandcrab-agent/src/cli.rs:881` (`with_old_env`).
+- Names, and the removed `CRABAGENT_*` variables: `crates/sandcrab-agent/src/names.rs`.
 - Compaction config & overflow path: `crates/sandcrab-agent/src/engine/context.rs:65,113` (`ContextConfig`), `crates/sandcrab-agent/src/engine/turn.rs:774`.
 - Fixed prefix assembly & CI ratchet: `crates/sandcrab-agent/src/acp/prefix.rs:64,137` (`session_prefix`, `session_system_prompt`), `crates/sandcrab-bench/src/agent/budget.rs:31–42`.
 
@@ -382,7 +382,7 @@ Top-level flag on `Cli` (`crates/sandcrab-agent/src/cli.rs`), shared across REPL
 | `sessions` host-owned + `session/load` or `session/resume` | Returns error (`-32002`, matching `acp/server.rs:533`) |
 
 **Invariants that must never break:**
-1. **No silent security downgrade (`AGENTS.md` §1–§2):** `isolation` is never a default, never a fallback, set only by `sandcrab-agent acp --host-sandbox` (never by `--host-owned`, an environment variable, `settings.json`, ACP or HTTP, and never implied by standard `clientCapabilities.fs` or `clientCapabilities.terminal`), and always prints `HOST_SANDBOX_NOTICE` to stderr at start.
+1. **No silent security downgrade (`AGENTS.md` §1–§2):** `isolation` is never a default, never a fallback, set only by `crab acp --host-sandbox` (never by `--host-owned`, an environment variable, `settings.json`, ACP or HTTP, and never implied by standard `clientCapabilities.fs` or `clientCapabilities.terminal`), and always prints `HOST_SANDBOX_NOTICE` to stderr at start.
 2. **ACP never reads ambient user files (`acp/host.rs:174`):** Even with `HostOwned::NONE`, `acp` never reads `.env`, `settings.json`, `credentials.json`, saved MCP servers (`#37`), or `$HOME` skills (`#38`).
 3. **Standard ACP clients require zero changes:** Standard `clientCapabilities` with no `_meta.sandcrab` yields `HostOwned::NONE` (or `HOST_SANDBOX` if started with `--host-sandbox`).
 4. **Idempotency:** Repeating a feature name across `--host-owned` and `initialize` (or `isolation` across `--host-sandbox` and `initialize`) produces the same `HostOwned` set without error.
@@ -394,7 +394,7 @@ Top-level flag on `Cli` (`crates/sandcrab-agent/src/cli.rs`), shared across REPL
 
 ### Mandatory Ticket Rule
 
-Every new `sandcrab-agent` feature issue (and every PR implementing one) must include an **`In host mode:`** section specifying:
+Every new `crab` feature issue (and every PR implementing one) must include an **`In host mode:`** section specifying:
 
 1. **Standard ACP vs. `HostFeature`:** Whether a standard ACP capability governs it (e.g. a v1 client display capability when agent-owned), and which of the 9 canonical `HostFeature` names suppresses it when the host owns it (or an explicit statement that none applies and why; new `HostFeature` variants require updating this design note first).
 2. **Suppression when host-owned:** Exact tools omitted from `Prefix.tools`, prompt/preamble sections omitted (must add `0` tokens to the fixed prefix), runtime side effects skipped (daemons, disk scans, startup checks, settings reads), and any capability/CLI conflict behaviour.
@@ -414,7 +414,7 @@ Every new `sandcrab-agent` feature issue (and every PR implementing one) must in
 | [#36](https://github.com/polvera-org/sandcrab/issues/36) Terminal UI *(v0.6.0)* | Standalone client front end only — not used under `acp` (where the host owns the UI); when connected to `serve`, reflects the daemon's startup `HostOwned` settings (e.g. hides `/compact` when `compaction` is host-owned and session list/resume when `sessions` is host-owned). |
 | [#41](https://github.com/polvera-org/sandcrab/issues/41) Browser in sandbox *(v0.6.0)* | Governed by `browser`: when `browser` is host-owned, inject no browser skill/prompt lines, register no browser tools (`0` prefix tokens), start no browser daemon, and refuse any browser-enable flag. Under `isolation` alone, sandbox-template browser features are unavailable (`file_read` image viewing stays on). |
 | [#42](https://github.com/polvera-org/sandcrab/issues/42) Fork and search sessions *(v0.6.0)* | Split: journal-search tool is governed by `memory` (and hidden automatically when `sessions` is host-owned, `0` prefix tokens); `session/fork` and `session/list` are governed by `sessions` (omitted from standard `agentCapabilities.sessionCapabilities` and refused when `sessions` is host-owned). |
-| [#43](https://github.com/polvera-org/sandcrab/issues/43) One-command install *(v0.6.0)* | Standalone install only — hosts that own `isolation` (such as `acp --host-sandbox` on the static musl binary) ship their own runtime image and do not need rootfs downloads or backend setup; `sandcrab-agent doctor` skips backend/rootfs checks when `isolation` is host-owned. |
+| [#43](https://github.com/polvera-org/sandcrab/issues/43) One-command install *(v0.6.0)* | Standalone install only — hosts that own `isolation` (such as `acp --host-sandbox` on the static musl binary) ship their own runtime image and do not need rootfs downloads or backend setup; `crab doctor` skips backend/rootfs checks when `isolation` is host-owned. |
 | [#104](https://github.com/polvera-org/sandcrab/issues/104) Host-mode follow-ups *(v0.6.0)* | Part of `isolation` (adjust dev-server persistence line in `prompt.rs:185` when `isolation` is host-owned) and standard ACP capabilities (`promptCapabilities.image`, `untrusted`). |
 
 ---
@@ -434,7 +434,7 @@ Once this design is approved, implementation splits cleanly into four minimal sl
    - *Shared-file warning:* `cli.rs`, `acp/host.rs`, and `acp/server.rs` are touched here; keep Slice 3 serialized rather than splitting across parallel writers.
 4. **Slice 4 — Prefix budget tests & user docs (depends on Slice 3):**
    - `crates/sandcrab-bench/src/agent/budget.rs`: add `HostOwned` prefix monotonicity / zero-leak test alongside existing `CEILINGS` and `SANDBOX_CEILINGS`.
-   - `docs/sandcrab-agent.md` + `changes/102-host-mode-contract.md`: document `--host-owned`, `SANDCRAB_AGENT_HOST_OWNED`, and ACP `clientCapabilities._meta.sandcrab.hostOwned` / `agentCapabilities._meta.sandcrab.hostOwned`.
+   - `docs/crab.md` + `changes/102-host-mode-contract.md`: document `--host-owned`, `SANDCRAB_AGENT_HOST_OWNED`, and ACP `clientCapabilities._meta.sandcrab.hostOwned` / `agentCapabilities._meta.sandcrab.hostOwned`.
 
 ### Verification Surface
 
@@ -463,7 +463,7 @@ Once this design is approved, implementation splits cleanly into four minimal sl
 
 All five design decisions below were confirmed by the owner on [#105](https://github.com/polvera-org/sandcrab/pull/105):
 
-1. **Namespace key inside `clientCapabilities._meta` / `agentCapabilities._meta`:** `"sandcrab"` (`_meta.sandcrab.hostOwned`), matching every existing ACP extension in `sandcrab-agent` (`acp/server.rs:500`, `acp/map.rs:309,455,663,694`).
+1. **Namespace key inside `clientCapabilities._meta` / `agentCapabilities._meta`:** `"sandcrab"` (`_meta.sandcrab.hostOwned`), matching every existing ACP extension in `crab` (`acp/server.rs:500`, `acp/map.rs:309,455,663,694`).
 2. **`skills` ownership granularity:** One all-or-nothing `skills` feature. ACP already never scans ambient `$HOME` skills (matching `acp/host.rs:174`), so hosts that stage `SKILL.md` directories for `#38` to load on demand simply omit `skills` from `hostOwned`, while listing `skills` turns `#38` completely off.
 3. **`approvals` semantics in ACP:** Preserves standard ACP `ask` mode (`session/request_permission` remains active so an embedding host can auto-approve calls allowed by its own policy or folder rules and escalate the rest to the user) and keeps `# Approvals` in the ACP system prompt; `# Approvals` is dropped only in `serve`/REPL. *(Revised in review of #105: the confirmed wording dropped `# Approvals` in ACP `auto` mode, but `mode` changes mid-session through `session/set_mode` while the system prompt is built once at session open and must stay stable for the prompt cache (`prompt.rs:1–2`), so the ACP prompt now depends on `HostOwned` only.)*
 4. **Unknown feature names on ACP `initialize`:** Fail closed with JSON-RPC `-32602` (`Invalid params`) rather than ignoring unknown entries.

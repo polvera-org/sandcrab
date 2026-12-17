@@ -10,7 +10,7 @@ State at release 0.2.0: Phase 1 (V1) is done, Phase 2 is partly done (the
 libkrun backend, plus the Firecracker backend validated on real KVM), the server and
 TypeScript SDK milestone, pulled ahead from Phase 3, is done, the first cloud backend
 (Vercel Sandbox, issue #3) is built and verified live in upload and image mode, and
-`sandcrab-agent` (named `crabagent` before 0.4.0) is a coding agent with several model providers,
+`crab` (the coding agent; `sandcrab-agent` in 0.4.x and `crabagent` before) has several model providers,
 an ACP mode and MCP tools.
 Execution flows:
 [`plans/phase-1-mvp.flow.yaml`](plans/phase-1-mvp.flow.yaml),
@@ -35,10 +35,10 @@ Execution flows:
   fallback; reports `hardware_isolated = false`, `multi_tenant_safe = false`).
 - `sandcrab-backend-firecracker`: owned API client, pinned kernel/binary, vsock, block-volume
   workspaces with sync-back, tap pool + nftables networking.
-- `sandcrab-sdk`, `sandcrab` CLI ([cli.md](cli.md)), `sandcrab-agent` harness
-  ([sandcrab-agent.md](sandcrab-agent.md)), `sandcrab-bench`.
+- `sandcrab-sdk`, `sandcrab` CLI ([cli.md](cli.md)), `crab` coding agent
+  ([crab.md](crab.md); crate `sandcrab-agent`), `sandcrab-bench`.
 - Templates `base`, `python-dev`, `ts-dev` (with `python3`), `render`.
-- Verification: QA + security review (3 rounds, PASS), live sandcrab-agent run
+- Verification: QA + security review (3 rounds, PASS), live crab run (then `crabagent`)
   ([bench/live-check.md](bench/live-check.md)) and its fixes, Docker benchmark
   ([site/bench-report.html](site/bench-report.html)).
 
@@ -53,7 +53,7 @@ Final review verdict: **ship with follow-ups** (no critical, high or open medium
   with fd-pinned share roots, published ports over vsock tunnels, TSI never implicit,
   `unrestricted` network through a pinned userspace netstack (gvproxy on macOS, passt on Linux)
   behind the helper's default-deny egress filter, cgroup v2 leaves on Linux.
-  `sandcrab libkrun install`, `doctor` `lk:*` checks, sandcrab-agent `--backend libkrun`. Reports
+  `sandcrab libkrun install`, `doctor` `lk:*` checks, crab `--backend libkrun`. Reports
   `hardware_isolated = true`, `multi_tenant_safe = false`.
 - **`sandcrab-rootfs`**: the OCI → ext4 pipeline extracted from Firecracker and made
   arch-aware (amd64 and arm64 templates).
@@ -141,18 +141,24 @@ ran on the integrated branch, and what was not verified:
   on GitHub), and
   `soak` (deferred: it needs a paid plan; nothing is measured at scale).
 
-### Coding agent (`sandcrab-agent`): done
+### Coding agent (`crab`): done
 
-Guide: [sandcrab-agent.md](sandcrab-agent.md). Provider design and terms research:
+Guide: [crab.md](crab.md). Provider design and terms research:
 [design/agent-providers.md](design/agent-providers.md). QA and security review:
 [reviews/agent-harness-review.md](reviews/agent-harness-review.md).
 
 - **Model providers** through owned clients behind one `LlmClient` boundary: Anthropic
-  Messages, OpenAI Chat Completions (OpenRouter, OpenCode and any compatible server) and the
-  OpenAI Responses API (`openai`; `codex` refused without an explicit opt-in).
+  Messages, OpenAI Chat Completions (OpenRouter, SubQ, OpenCode Go and any compatible server) and the
+  OpenAI Responses API (`openai`, and `chatgpt`: your ChatGPT plan through crab's own Sign in with
+  ChatGPT, a preview, not available in `crab serve`).
+- **Rename and providers (0.5.0, epic "molting", #140 to #142):** the agent is `crab` (`sandcrab-agent`
+  stays an alias binary through 0.5.x, `crabagent` and the `CRABAGENT_*` variables are gone, the crate and
+  the `SANDCRAB_AGENT_*` variables keep their names); the `opencode` preset (Console, pay as you go) became
+  `opencode-go` (the Go subscription, with a live `/model` list and `/usage`); provider `chatgpt` replaced
+  `codex`, which reused the Codex CLI's token against OpenAI's terms and is removed.
 - **Session engine** (operations in, ordered events out), a per-session journal written every
   step, `--resume` / `--continue`, project instruction files from mounted host directories.
-- **`sandcrab-agent acp`**: an Agent Client Protocol server on stdio, bounded exit, an orphan
+- **`crab acp`**: an Agent Client Protocol server on stdio, bounded exit, an orphan
   watcher for a killed agent's Docker sandboxes; MCP tools from the host over streamable HTTP
   (run on the host, not through `crabd`: a documented exception to invariant 2).
 - **Cancellation reaches the sandbox** (`bash` through `crabd`'s process API), context window
@@ -249,7 +255,7 @@ what `review-fixes` left open:
   vercel (memory is 2048 MiB per vCPU), so every caller passes resources: decide between a
   per-backend default and a clearer hint; `[vercel] default_vcpu` is read and validated but
   never used, and is the natural place for that default (with memory following from it).
-  `sandcrab-agent` has no `--backend vercel`. The self-test
+  `crab` has no `--backend vercel`. The self-test
   cannot run on vercel (it needs forwards). The risks the soak would have retired are open:
   R1 (real drops), R5 (quotas, cost), R6 (a connection older than 40 minutes), R9 (a long
   process and a network blip), R14 (a real `429` body).
