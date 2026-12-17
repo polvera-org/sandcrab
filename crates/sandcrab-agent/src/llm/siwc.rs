@@ -179,7 +179,7 @@ fn sign_in_error(msg: String) -> LlmError {
     }
 }
 
-fn transport(what: &str, e: &reqwest::Error) -> LlmError {
+fn transport(what: &str, e: reqwest::Error) -> LlmError {
     LlmError::Transport(format!("{what}: {}", e.without_url()))
 }
 
@@ -275,12 +275,12 @@ async fn token_request(
         .form(form)
         .send()
         .await
-        .map_err(|e| (0, None, transport(what, &e)))?;
+        .map_err(|e| (0, None, transport(what, e)))?;
     let status = resp.status().as_u16();
     let body = resp
         .text()
         .await
-        .map_err(|e| (status, None, transport(what, &e)))?;
+        .map_err(|e| (status, None, transport(what, e)))?;
     if !(200..300).contains(&status) {
         let code = oauth_error_code(&body);
         let shown = code.as_deref().unwrap_or("no error code");
