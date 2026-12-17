@@ -533,6 +533,19 @@ pub async fn login(
     base_url: &(dyn Fn(ProviderArg) -> String + Sync),
     given: Option<&str>,
 ) -> anyhow::Result<Option<LoggedIn>> {
+    login_with_browser(p, store, catalog, base_url, given, true).await
+}
+
+/// [`login`], where a `chatgpt` sign-in, named or picked from the list, opens the browser
+/// only when `open_browser` (`crab login --no-browser` prints the URL alone).
+pub async fn login_with_browser(
+    p: &mut dyn Prompter,
+    store: &SettingsStore,
+    catalog: &dyn Catalog,
+    base_url: &(dyn Fn(ProviderArg) -> String + Sync),
+    given: Option<&str>,
+    open_browser: bool,
+) -> anyhow::Result<Option<LoggedIn>> {
     let mut saved = store.saved_key_providers()?;
     if store.chatgpt_path().exists() {
         saved.push(ProviderArg::Chatgpt.name().to_owned());
@@ -541,7 +554,7 @@ pub async fn login(
         return Ok(None);
     };
     if provider == ProviderArg::Chatgpt {
-        return login_chatgpt(p, store, &Issuer::openai(), true).await;
+        return login_chatgpt(p, store, &Issuer::openai(), open_browser).await;
     }
     let Some(key) = p.ask_secret(&format!(
         "paste the {} API key (not shown; empty cancels)› ",
@@ -1699,6 +1712,24 @@ mod tests {
         fn ask_secret(&mut self, prompt: &str) -> Option<String> {
             self.script.ask_secret(prompt)
         }
+    }
+
+    /// `crab login --no-browser`: `chatgpt` picked from the list does not open the browser
+    /// either.
+    #[tokio::test]
+    async fn chatgpt_picked_from_the_list_keeps_no_browser() {
+        let (_d, store) = store();
+        let cat = HttpCatalog::new().unwrap();
+        let base_url = |_: ProviderArg| String::new();
+        let mut p = AtTheBrowser::new(&[Some("chatgpt")]);
+        let done = login_with_browser(&mut p, &store, &cat, &base_url, None, false)
+            .await
+            .unwrap();
+        assert!(done.is_none());
+        let text = p.script.text();
+        assert!(text.contains("/api/accounts/authorize?"), "{text}");
+        assert!(text.contains("access_denied"), "{text}");
+        assert!(!text.contains("opening it in your browser"), "{text}");
     }
 
     #[tokio::test]

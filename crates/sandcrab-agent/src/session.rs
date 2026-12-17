@@ -2352,18 +2352,18 @@ async fn login_command(
 ) -> anyhow::Result<u8> {
     let mut ed = rustyline::DefaultEditor::new().context("starting the line editor")?;
     let mut p = login::TermPrompter { ed: &mut ed };
-    let chatgpt = args.provider.as_deref().is_some_and(|x| {
-        x.trim()
-            .eq_ignore_ascii_case(provider::ProviderArg::Chatgpt.name())
-    });
-    let done = if chatgpt {
-        let issuer = crate::llm::siwc::Issuer::openai();
-        login::login_chatgpt(&mut p, store, &issuer, !args.no_browser).await?
-    } else {
-        let catalog = login::HttpCatalog::new()?;
-        let base = |x: provider::ProviderArg| x.default_base_url().unwrap_or_default().to_owned();
-        login::login(&mut p, store, &catalog, &base, args.provider.as_deref()).await?
-    };
+    // `--no-browser` holds for `chatgpt` named here and picked from the list alike.
+    let catalog = login::HttpCatalog::new()?;
+    let base = |x: provider::ProviderArg| x.default_base_url().unwrap_or_default().to_owned();
+    let done = login::login_with_browser(
+        &mut p,
+        store,
+        &catalog,
+        &base,
+        args.provider.as_deref(),
+        !args.no_browser,
+    )
+    .await?;
     Ok(u8::from(done.is_none()))
 }
 

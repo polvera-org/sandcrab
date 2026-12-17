@@ -859,6 +859,7 @@ pub async fn sign_in(
         pending.url()
     ));
     if browser {
+        say("opening it in your browser…");
         open_browser(pending.url());
     }
     pending.finish(&file_in(agent_dir), SIGN_IN_TIMEOUT).await
