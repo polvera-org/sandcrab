@@ -225,7 +225,20 @@ impl SandboxHost {
                 provider::OPENAI_KEY_ENV
             );
         }
-        let provider = match provider::resolve(&cli.provider_request(), &env) {
+        // `chatgpt` reads the sign-in `crab login chatgpt` saved. Not with --host-sandbox:
+        // there the tools run as this process, and the sign-in file would be theirs to read.
+        if named == Some(ProviderArg::Chatgpt) && args.host_sandbox {
+            anyhow::bail!(
+                "provider chatgpt is not available with --host-sandbox: the tools would run \
+                 as the agent's user and could read the ChatGPT sign-in"
+            );
+        }
+        let chatgpt_file = state_root
+            .as_deref()
+            .map(|r| crate::llm::siwc::file_in(&r.join("agent")));
+        let mut request = cli.provider_request();
+        request.chatgpt_file = chatgpt_file.as_deref();
+        let provider = match provider::resolve(&request, &env) {
             Err(ResolveError::Invalid(e)) => anyhow::bail!("{e}"),
             other => other,
         };
@@ -487,6 +500,11 @@ fn auth_message(e: &ResolveError) -> String {
             provider::OPENROUTER_KEY_ENV,
             provider::SUBQ_KEY_ENV,
             provider::PROVIDER_ENV
+        ),
+        ResolveError::NotSignedIn { file } => format!(
+            "provider chatgpt: not signed in ({} does not exist): run `crab login chatgpt` \
+             as the user the agent runs as, then start the agent again",
+            file.display()
         ),
         ResolveError::Invalid(m) => m.clone(),
     }

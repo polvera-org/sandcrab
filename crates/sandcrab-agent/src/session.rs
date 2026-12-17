@@ -1346,7 +1346,7 @@ impl Front {
                 }
                 cmd if login::command_arg(cmd, "/logout").is_some() => {
                     let arg = login::command_arg(cmd, "/logout").flatten();
-                    self.logout(&mut ed, arg);
+                    self.logout(&mut ed, arg).await;
                 }
                 cmd if login::command_arg(cmd, "/model").is_some() => {
                     let arg = login::command_arg(cmd, "/model").flatten();
@@ -1395,8 +1395,14 @@ impl Front {
             ));
             return;
         }
+        let Some(key) = done.key else {
+            // The ChatGPT sign-in: its token source reads the file on every request.
+            self.ui
+                .info("this session uses the new sign-in from the next request on");
+            return;
+        };
         let mut r = acc.resolved.clone();
-        r.key = Some(done.key);
+        r.key = Some(key);
         r.key_saved = true;
         r.model = acc.switch.model().to_owned();
         match provider::build_client(&r, &acc.options) {
@@ -1413,14 +1419,23 @@ impl Front {
         }
     }
 
-    /// `/logout [provider]`: remove a saved key.
-    fn logout(&mut self, ed: &mut rustyline::DefaultEditor, arg: Option<&str>) {
+    /// `/logout [provider]`: remove a saved key, or revoke the ChatGPT sign-in.
+    async fn logout(&mut self, ed: &mut rustyline::DefaultEditor, arg: Option<&str>) {
         let Some(acc) = &self.account else {
             self.ui.info(NO_ACCOUNT);
             return;
         };
         let mut p = login::TermPrompter { ed };
-        match login::logout(&mut p, &acc.store, arg) {
+        let issuer = crate::llm::siwc::Issuer::openai();
+        match login::logout(&mut p, &acc.store, &issuer, arg).await {
+            Ok(Some(provider::ProviderArg::Chatgpt))
+                if acc.resolved.provider == provider::ProviderArg::Chatgpt =>
+            {
+                self.ui.info(
+                    "this session has no ChatGPT sign-in any more: its next request needs \
+                     /login chatgpt",
+                );
+            }
             Ok(Some(gone)) if gone == acc.resolved.provider && acc.resolved.key_saved => {
                 self.ui
                     .info("this session keeps the key it holds until it ends");
@@ -1438,6 +1453,14 @@ impl Front {
             return;
         };
         let r = acc.resolved.clone();
+        let credential = match login::list_credential(&r).await {
+            Ok(c) => c,
+            Err(e) => {
+                self.ui
+                    .line(&format!("error: the model list could not be read: {e}"));
+                return;
+            }
+        };
         let mut p = login::TermPrompter { ed };
         let current = acc.switch.model().to_owned();
         let Some(id) = login::pick_model(
@@ -1445,7 +1468,7 @@ impl Front {
             acc.catalog.as_ref(),
             r.provider,
             &r.base_url,
-            r.key.as_ref(),
+            credential.as_ref(),
             &current,
             arg,
         )
@@ -2228,6 +2251,29 @@ fn context_report(owned: crate::host_mode::HostOwned) -> anyhow::Result<String> 
     ))
 }
 
+/// `crab login [provider]`: the same as `/login`, before any session. Exit 1 when nothing
+/// was saved.
+async fn login_command(
+    store: &crate::settings::SettingsStore,
+    args: &crate::cli::LoginArgs,
+) -> anyhow::Result<u8> {
+    let mut ed = rustyline::DefaultEditor::new().context("starting the line editor")?;
+    let mut p = login::TermPrompter { ed: &mut ed };
+    let chatgpt = args.provider.as_deref().is_some_and(|x| {
+        x.trim()
+            .eq_ignore_ascii_case(provider::ProviderArg::Chatgpt.name())
+    });
+    let done = if chatgpt {
+        let issuer = crate::llm::siwc::Issuer::openai();
+        login::login_chatgpt(&mut p, store, &issuer, !args.no_browser).await?
+    } else {
+        let catalog = login::HttpCatalog::new()?;
+        let base = |x: provider::ProviderArg| x.default_base_url().unwrap_or_default().to_owned();
+        login::login(&mut p, store, &catalog, &base, args.provider.as_deref()).await?
+    };
+    Ok(u8::from(done.is_none()))
+}
+
 /// The `crab` command. `started` is when the process began (for the start-up marks).
 pub async fn main(mut cli: Cli, started: Instant) -> anyhow::Result<u8> {
     if cli.context_report {
@@ -2253,8 +2299,21 @@ pub async fn main(mut cli: Cli, started: Instant) -> anyhow::Result<u8> {
     }
     let state = state_root(&cli)?;
     let store = crate::settings::SettingsStore::new(&state);
-    if matches!(cli.command, Some(Command::Sessions(_) | Command::Config(_))) {
+    if matches!(
+        cli.command,
+        Some(Command::Sessions(_) | Command::Config(_) | Command::Login(_) | Command::Logout(_))
+    ) {
         say_removed_names(None);
+    }
+    if let Some(Command::Login(args)) = &cli.command {
+        return login_command(&store, args).await;
+    }
+    if let Some(Command::Logout(args)) = &cli.command {
+        let mut ed = rustyline::DefaultEditor::new().context("starting the line editor")?;
+        let mut p = login::TermPrompter { ed: &mut ed };
+        let issuer = crate::llm::siwc::Issuer::openai();
+        let gone = login::logout(&mut p, &store, &issuer, args.provider.as_deref()).await?;
+        return Ok(u8::from(gone.is_none()));
     }
     if let Some(Command::Sessions(args)) = &cli.command {
         let dir = store::sessions_dir(&state);
@@ -2306,9 +2365,29 @@ pub async fn main(mut cli: Cli, started: Instant) -> anyhow::Result<u8> {
     let interactive = cli.prompt.is_none()
         && std::io::IsTerminal::is_terminal(&std::io::stdin())
         && std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let chatgpt_file = store.chatgpt_path();
     let mut req = cli.provider_request();
     req.saved = Some(&saved);
+    req.chatgpt_file = Some(&chatgpt_file);
     let resolved = match provider::resolve_any_model(&req, &lookup) {
+        // Provider chatgpt without a sign-in: on a terminal, sign in now.
+        Err(e @ provider::ResolveError::NotSignedIn { .. }) if interactive => {
+            eprintln!("crab: {e}\nSigning in with ChatGPT now (Ctrl-C stops).");
+            let mut ed = rustyline::DefaultEditor::new().context("starting the line editor")?;
+            let mut p = login::TermPrompter { ed: &mut ed };
+            let issuer = crate::llm::siwc::Issuer::openai();
+            if login::login_chatgpt(&mut p, &store, &issuer, true)
+                .await?
+                .is_none()
+            {
+                return Err(anyhow::anyhow!("{e}"));
+            }
+            saved = store.saved()?;
+            let mut req = cli.provider_request();
+            req.saved = Some(&saved);
+            req.chatgpt_file = Some(&chatgpt_file);
+            provider::resolve_any_model(&req, &lookup)
+        }
         // No key anywhere: on a terminal, /login before the session.
         Err(e @ (provider::ResolveError::NoKey | provider::ResolveError::MissingKey { .. }))
             if interactive =>
@@ -2341,6 +2420,7 @@ pub async fn main(mut cli: Cli, started: Instant) -> anyhow::Result<u8> {
             saved = store.saved()?;
             let mut req = cli.provider_request();
             req.saved = Some(&saved);
+            req.chatgpt_file = Some(&chatgpt_file);
             provider::resolve_any_model(&req, &lookup)
         }
         other => other,
@@ -2349,6 +2429,9 @@ pub async fn main(mut cli: Cli, started: Instant) -> anyhow::Result<u8> {
         let hint = match e {
             provider::ResolveError::NoKey | provider::ResolveError::MissingKey { .. } => {
                 "; or run crab in a terminal and save a key with /login"
+            }
+            provider::ResolveError::NotSignedIn { .. } => {
+                "; or run crab in a terminal, which signs in"
             }
             provider::ResolveError::Invalid(_) => "",
         };

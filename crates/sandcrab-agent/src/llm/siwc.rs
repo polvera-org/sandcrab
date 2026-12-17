@@ -1037,4 +1037,4 @@ impl TokenSource for SiwcAuth {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

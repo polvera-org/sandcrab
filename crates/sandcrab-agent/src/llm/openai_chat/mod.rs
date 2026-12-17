@@ -174,6 +174,18 @@ pub fn api_error(
     )
     .to_ascii_lowercase();
 
+    // A ChatGPT plan's usage limit (Sign in with ChatGPT): waiting for the reset is the
+    // only cure, so it is not retried either.
+    let plan_limit = matches!(status, 403 | 429)
+        && contains_any(
+            &words,
+            &[
+                "subscription_sharing_usage_limit_exceeded",
+                "subscription_sharing_usage_unavailable",
+                "usage_limit_reached",
+                "usage_not_included",
+            ],
+        );
     let no_credits = status == 402
         || matches!(status, 400 | 403 | 429)
             && contains_any(
@@ -210,7 +222,29 @@ pub fn api_error(
             ));
 
     let key = ctx.key_origin;
-    let (kind, hint) = if no_credits {
+    let chatgpt = ctx.provider == "chatgpt";
+    let (kind, hint) = if plan_limit {
+        (
+            KIND_NO_CREDITS.to_owned(),
+            format!(
+                "the ChatGPT plan's usage limit is reached{}: wait for the reset or change the \
+                 plan (not retried)",
+                reset_time(&v, retry_after)
+                    .map(|t| format!(" (it resets {t})"))
+                    .unwrap_or_default()
+            ),
+        )
+    } else if chatgpt && status == 401 {
+        // The server's text speaks of API keys; the sign-in is what to renew.
+        return LlmError::Api {
+            status,
+            kind: "authentication_error".to_owned(),
+            message: "the ChatGPT sign-in was not accepted: sign in again with `crab login \
+                      chatgpt`"
+                .to_owned(),
+            retry_after,
+        };
+    } else if no_credits {
         (
             KIND_NO_CREDITS.to_owned(),
             format!(
@@ -273,13 +307,19 @@ pub fn api_error(
             "the conversation no longer fits the model's context window".to_owned(),
         )
     } else if matches!(status, 400 | 422) {
-        // Name what was refused: the server's `param`, or a field of ours it mentions.
-        let named = b.param.clone().map(|p| (p, None)).or_else(|| {
-            ctx.optional_fields
-                .iter()
-                .find(|(f, _)| words.contains(f))
-                .map(|(f, advice)| ((*f).to_owned(), Some(*advice)))
-        });
+        // Name what was refused: the server's `param`, the parameter of an `Unsupported
+        // parameter: <name>` message, or a field of ours it mentions.
+        let named = b
+            .param
+            .clone()
+            .or_else(|| unsupported_parameter(&server))
+            .map(|p| (p, None))
+            .or_else(|| {
+                ctx.optional_fields
+                    .iter()
+                    .find(|(f, _)| words.contains(f))
+                    .map(|(f, advice)| ((*f).to_owned(), Some(*advice)))
+            });
         let hint = match named {
             Some((field, advice)) => {
                 let advice = advice
@@ -317,6 +357,37 @@ pub fn api_error(
         message,
         retry_after,
     }
+}
+
+/// `temperature` from `Unsupported parameter: temperature` (the ChatGPT plan endpoint's
+/// `{"detail": ...}`).
+fn unsupported_parameter(message: &str) -> Option<String> {
+    let lower = message.to_ascii_lowercase();
+    let at = lower.find("unsupported parameter")? + "unsupported parameter".len();
+    let name: String = message[at..]
+        .trim_start_matches([':', ' ', '\'', '"', '`'])
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '[' | ']'))
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// When a usage limit resets, when the answer says so: `resets_at` (Unix seconds),
+/// `resets_in_seconds` (in the error object or at the top), else `Retry-After`. Never
+/// guessed.
+fn reset_time(v: &Value, retry_after: Option<Duration>) -> Option<String> {
+    let field = |k: &str| v["error"][k].as_i64().or_else(|| v[k].as_i64());
+    if let Some(at) = field("resets_at").and_then(|t| chrono::DateTime::from_timestamp(t, 0)) {
+        return Some(format!("at {}", at.format("%Y-%m-%d %H:%M UTC")));
+    }
+    let secs = field("resets_in_seconds")
+        .and_then(|s| u64::try_from(s).ok())
+        .or_else(|| retry_after.map(|d| d.as_secs()))?;
+    Some(match secs {
+        0..=89 => format!("in {secs} s"),
+        90..=5399 => format!("in about {} min", secs.div_ceil(60)),
+        _ => format!("in about {} h", secs.div_ceil(3600)),
+    })
 }
 
 /// An `{"error": ...}` chunk inside a stream. Kinds are normalized so that overloads and

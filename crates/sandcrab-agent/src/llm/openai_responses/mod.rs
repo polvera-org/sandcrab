@@ -74,6 +74,9 @@ pub struct OpenAiResponsesConfig {
     pub instructions: Instructions,
     /// Extra request headers (never credentials).
     pub extra_headers: Vec<(String, String)>,
+    /// The ChatGPT plan endpoint (provider `chatgpt`): the body is cut to what it accepts
+    /// ([`request::restrict_to_plan`]).
+    pub plan_restricted: bool,
 }
 
 impl OpenAiResponsesConfig {
@@ -91,6 +94,7 @@ impl OpenAiResponsesConfig {
             prompt_cache_key: None,
             instructions: Instructions::Field,
             extra_headers: Vec::new(),
+            plan_restricted: false,
         }
     }
 }
@@ -137,7 +141,7 @@ impl OpenAiResponsesClient {
     /// The JSON request body (see [`request`] for the translation).
     #[must_use]
     pub fn build_body(&self, req: &Request<'_>) -> Value {
-        request::body(
+        let mut body = request::body(
             req,
             &BodyOptions {
                 model: &self.cfg.model,
@@ -148,7 +152,11 @@ impl OpenAiResponsesClient {
                 prompt_cache_key: self.cfg.prompt_cache_key.as_deref(),
                 instructions: self.cfg.instructions,
             },
-        )
+        );
+        if self.cfg.plan_restricted {
+            request::restrict_to_plan(&mut body);
+        }
+        body
     }
 
     async fn send_once(

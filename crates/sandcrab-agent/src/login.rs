@@ -5,9 +5,9 @@
 //! [`Catalog`], so they run the same in the REPL, before a session when no key is set at
 //! all, and in tests. Keys are saved by [`SettingsStore`] (mode 0600 under the state root).
 //!
-//! Only pasted keys: none of these providers offers a sign-in that a third-party client may
-//! use for this, and reusing another program's stored sign-in (the Codex CLI's) is not
-//! allowed by its terms (`docs/design/agent-providers.md`, part C).
+//! Pasted keys, and one sign-in: `chatgpt`, crab's own Sign in with ChatGPT
+//! ([`crate::llm::siwc`]), where `/login chatgpt` opens the browser and `/logout chatgpt`
+//! revokes the sign-in (`docs/design/agent-providers.md`, part C).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,8 +17,10 @@ use async_trait::async_trait;
 use crate::llm::anthropic;
 use crate::llm::http::{client_builder, cut_message, error_body};
 use crate::llm::provider::{
-    ClientOptions, LOGIN_PROVIDERS, ProviderArg, ResolvedProvider, Secret, parse_provider,
+    ClientOptions, LOGIN_PROVIDERS, ProviderArg, ResolvedProvider, Secret, TokenSource,
+    parse_provider,
 };
+use crate::llm::siwc::{self, Issuer, SignOut, SiwcAuth};
 use crate::settings::SettingsStore;
 
 /// How the flows ask and tell. `None` from an `ask`: the person cancelled (end of input,
@@ -103,6 +105,9 @@ impl HttpCatalog {
                 req.bearer_auth(k.expose())
             };
         }
+        if provider == ProviderArg::Chatgpt {
+            req = req.header("originator", crate::names::NAME);
+        }
         let mut resp = req
             .send()
             .await
@@ -132,6 +137,17 @@ impl HttpCatalog {
         serde_json::from_slice(&bytes)
             .map_err(|e| CatalogError::Failed(format!("{url}: not JSON: {e}")))
     }
+}
+
+/// The ChatGPT plan's list: `{"models": [{"slug", "visibility", ...}]}`, the ones shown in a
+/// picker (`visibility: "list"`).
+fn plan_slugs(v: &serde_json::Value) -> impl Iterator<Item = String> + '_ {
+    v["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["visibility"] == "list")
+        .filter_map(|m| m["slug"].as_str().map(str::to_owned))
 }
 
 fn ids(v: &serde_json::Value) -> impl Iterator<Item = String> + '_ {
@@ -174,6 +190,10 @@ impl Catalog for HttpCatalog {
                 return Err(CatalogError::Failed(
                     "the codex endpoint has no model list".into(),
                 ));
+            }
+            ProviderArg::Chatgpt => {
+                let list = self.get(provider, &format!("{base}/models"), key).await?;
+                out.extend(plan_slugs(&list));
             }
             ProviderArg::Anthropic => {
                 let mut after: Option<String> = None;
@@ -226,11 +246,63 @@ impl Account {
     }
 }
 
-/// A key `/login` checked and saved.
+/// A key `/login` checked and saved, or a ChatGPT sign-in (no key: the tokens stay in
+/// their file).
 #[derive(Debug, Clone)]
 pub struct LoggedIn {
     pub provider: ProviderArg,
-    pub key: Secret,
+    pub key: Option<Secret>,
+}
+
+/// What `/login` offers: the providers with a key, and `chatgpt`, which signs in.
+fn login_choices() -> Vec<ProviderArg> {
+    let mut c = LOGIN_PROVIDERS.to_vec();
+    c.push(ProviderArg::Chatgpt);
+    c
+}
+
+/// The credential a model list is read with: the key, or for `chatgpt` the access token
+/// of the sign-in (refreshed when due).
+pub async fn list_credential(r: &ResolvedProvider) -> Result<Option<Secret>, String> {
+    match (&r.chatgpt_file, &r.key) {
+        (Some(file), _) => {
+            let auth = SiwcAuth::new(file, Issuer::openai()).map_err(|e| e.to_string())?;
+            auth.token().await.map(Some).map_err(|e| e.to_string())
+        }
+        (None, key) => Ok(key.clone()),
+    }
+}
+
+/// `/login chatgpt` and `crab login chatgpt`: Sign in with ChatGPT in the browser, then make
+/// `chatgpt` the default provider. `Ok(None)`: not signed in (said why).
+pub async fn login_chatgpt(
+    p: &mut dyn Prompter,
+    store: &SettingsStore,
+    issuer: &Issuer,
+    open_browser: bool,
+) -> anyhow::Result<Option<LoggedIn>> {
+    let res = {
+        let mut say = |t: &str| p.say(t);
+        siwc::sign_in(issuer, store.dir(), open_browser, &mut say).await
+    };
+    match res {
+        Ok(done) => {
+            store.update(|s| s.provider = Some(ProviderArg::Chatgpt.name().to_owned()))?;
+            p.say(&format!(
+                "signed in with ChatGPT; the sign-in is saved in {} (readable by you only); \
+                 chatgpt is the default provider",
+                done.file.display()
+            ));
+            Ok(Some(LoggedIn {
+                provider: ProviderArg::Chatgpt,
+                key: None,
+            }))
+        }
+        Err(e) => {
+            p.say(&format!("not signed in: {e}"));
+            Ok(None)
+        }
+    }
 }
 
 fn pick_provider(
@@ -281,10 +353,16 @@ pub async fn login(
     base_url: &(dyn Fn(ProviderArg) -> String + Sync),
     given: Option<&str>,
 ) -> anyhow::Result<Option<LoggedIn>> {
-    let saved = store.saved_key_providers()?;
-    let Some(provider) = pick_provider(p, given, &LOGIN_PROVIDERS, &saved) else {
+    let mut saved = store.saved_key_providers()?;
+    if store.chatgpt_path().exists() {
+        saved.push(ProviderArg::Chatgpt.name().to_owned());
+    }
+    let Some(provider) = pick_provider(p, given, &login_choices(), &saved) else {
         return Ok(None);
     };
+    if provider == ProviderArg::Chatgpt {
+        return login_chatgpt(p, store, &Issuer::openai(), true).await;
+    }
     let Some(key) = p.ask_secret(&format!(
         "paste the {} API key (not shown; empty cancels)› ",
         provider.name()
@@ -327,24 +405,31 @@ pub async fn login(
             provider.default_key_env()
         ));
     }
-    Ok(Some(LoggedIn { provider, key }))
+    Ok(Some(LoggedIn {
+        provider,
+        key: Some(key),
+    }))
 }
 
-/// `/logout [provider]`: remove a saved key (and the default provider, when it was that
-/// one). `Ok(None)`: nothing was removed.
-pub fn logout(
+/// `/logout [provider]`: remove a saved key, or for `chatgpt` revoke the sign-in and delete
+/// it (and the default provider, when it was that one). `Ok(None)`: nothing was removed.
+pub async fn logout(
     p: &mut dyn Prompter,
     store: &SettingsStore,
+    issuer: &Issuer,
     given: Option<&str>,
 ) -> anyhow::Result<Option<ProviderArg>> {
-    let saved = store.saved_key_providers()?;
+    let mut saved = store.saved_key_providers()?;
+    if store.chatgpt_path().exists() {
+        saved.push(ProviderArg::Chatgpt.name().to_owned());
+    }
     let choices: Vec<ProviderArg> = saved
         .iter()
         .filter_map(|s| parse_provider(s).ok())
         .collect();
     if choices.is_empty() {
         p.say(&format!(
-            "no key is saved ({})",
+            "no key is saved ({}) and there is no ChatGPT sign-in",
             store.credentials_path().display()
         ));
         return Ok(None);
@@ -352,6 +437,25 @@ pub fn logout(
     let Some(provider) = pick_provider(p, given, &choices, &saved) else {
         return Ok(None);
     };
+    if provider == ProviderArg::Chatgpt {
+        match siwc::sign_out(issuer, &store.chatgpt_path()).await? {
+            SignOut::NotSignedIn => {
+                p.say("there is no ChatGPT sign-in");
+                return Ok(None);
+            }
+            SignOut::Revoked => p.say("the ChatGPT sign-in is revoked and deleted"),
+            SignOut::NotRevoked(why) => p.say(&format!(
+                "the ChatGPT sign-in is deleted here, but could not be revoked ({why}); it \
+                 expires on its own, or remove crab's access in your ChatGPT settings"
+            )),
+        }
+        store.update(|s| {
+            if s.provider.as_deref() == Some(provider.name()) {
+                s.provider = None;
+            }
+        })?;
+        return Ok(Some(provider));
+    }
     store.remove_key(provider)?;
     store.update(|s| {
         if s.provider.as_deref() == Some(provider.name()) {
@@ -462,6 +566,13 @@ pub async fn choose_start_model(
     let Some(first) = p.ask("filter the list (text, or Enter for all)› ") else {
         return Ok(None);
     };
+    let credential = match list_credential(r).await {
+        Ok(c) => c,
+        Err(e) => {
+            p.say(&format!("the model list could not be read: {e}"));
+            return Ok(None);
+        }
+    };
     let mut filter = Some(first.trim().to_owned());
     let id = loop {
         if let Some(id) = pick_model(
@@ -469,7 +580,7 @@ pub async fn choose_start_model(
             catalog,
             r.provider,
             &r.base_url,
-            r.key.as_ref(),
+            credential.as_ref(),
             "",
             filter.as_deref(),
         )
@@ -817,7 +928,9 @@ mod tests {
                 .contains(&format!("authorization: bearer {GOOD}"))
         );
         assert_eq!(
-            logout(&mut prompt, &store, Some("subq")).unwrap(),
+            logout(&mut prompt, &store, &Issuer::openai(), Some("subq"))
+                .await
+                .unwrap(),
             Some(logged.provider)
         );
         assert!(store.saved().unwrap().key(logged.provider).is_none());
@@ -915,11 +1028,16 @@ mod tests {
         assert!(matches!(e, CatalogError::Rejected(_)), "{e:?}");
     }
 
-    #[test]
-    fn logout_removes_a_saved_key() {
+    #[tokio::test]
+    async fn logout_removes_a_saved_key() {
         let (_d, store) = store();
         let mut p = Script::new(&[]);
-        assert!(logout(&mut p, &store, None).unwrap().is_none());
+        assert!(
+            logout(&mut p, &store, &Issuer::openai(), None)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(p.text().contains("no key is saved"), "{}", p.text());
 
         store
@@ -934,7 +1052,9 @@ mod tests {
         // Asked which; the list holds the saved ones only.
         let mut p = Script::new(&[Some("2")]);
         assert_eq!(
-            logout(&mut p, &store, None).unwrap(),
+            logout(&mut p, &store, &Issuer::openai(), None)
+                .await
+                .unwrap(),
             Some(ProviderArg::Openrouter)
         );
         assert!(!p.text().contains("opencode"), "{}", p.text());
@@ -945,9 +1065,16 @@ mod tests {
         assert_eq!(saved.provider, None);
         // By name; one without a saved key is refused.
         let mut p = Script::new(&[]);
-        assert!(logout(&mut p, &store, Some("openai")).unwrap().is_none());
+        assert!(
+            logout(&mut p, &store, &Issuer::openai(), Some("openai"))
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
-            logout(&mut p, &store, Some("anthropic")).unwrap(),
+            logout(&mut p, &store, &Issuer::openai(), Some("anthropic"))
+                .await
+                .unwrap(),
             Some(ProviderArg::Anthropic)
         );
         assert!(store.saved_key_providers().unwrap().is_empty());
@@ -967,6 +1094,7 @@ mod tests {
             key_env: "OPENAI_API_KEY".into(),
             key: Some(Secret::new(GOOD)),
             codex_auth_file: None,
+            chatgpt_file: None,
             inferred: false,
             provider_saved: false,
             key_saved: false,
@@ -1072,5 +1200,112 @@ mod tests {
         );
         assert_eq!(command_arg("/loginx", "/login"), None);
         assert_eq!(command_arg("/model", "/login"), None);
+    }
+
+    fn plan_like(path: &str, head: &str) -> (u16, String) {
+        if !head.contains("authorization: bearer at-plan") || !head.contains("originator: crab") {
+            return (
+                401,
+                crate::llm::siwc::tests::fixture("error-401-invalid-token.json").to_string(),
+            );
+        }
+        match path {
+            "/v1/models" => {
+                let mut list = crate::llm::siwc::tests::fixture("models-list.json");
+                // An entry a picker does not show.
+                list["models"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({"slug": "hidden-model", "visibility": "hide"}));
+                (200, list.to_string())
+            }
+            _ => (404, "{}".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_chatgpt_list_is_read_with_the_sign_in() {
+        let (url, seen) = provider(plan_like).await;
+        let cat = HttpCatalog::new().unwrap();
+        let base = format!("{url}/v1");
+        let ids = cat
+            .models(ProviderArg::Chatgpt, &base, Some(&Secret::new("at-plan")))
+            .await
+            .unwrap();
+        assert!(ids.contains(&"gpt-6-luna".to_owned()), "{ids:?}");
+        assert!(!ids.contains(&"hidden-model".to_owned()));
+        let expected = crate::llm::siwc::tests::fixture("models-list.json")["models"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(ids.len(), expected);
+        assert_eq!(seen.lock().unwrap()[0].line, "GET /v1/models HTTP/1.1");
+
+        // A start without a model reads the list with the sign-in's access token.
+        let (_d, store) = store();
+        std::fs::create_dir_all(store.dir()).unwrap();
+        let file = crate::llm::siwc::tests::write_signed_in(
+            store.dir(),
+            &Issuer::openai(),
+            "at-plan",
+            "rt-plan",
+            chrono::Utc::now().timestamp() + 3000,
+        );
+        let r = ResolvedProvider {
+            provider: ProviderArg::Chatgpt,
+            wire: crate::llm::provider::WireApi::OpenAiResponses,
+            base_url: base.clone(),
+            model: String::new(),
+            key_env: "OPENAI_API_KEY".into(),
+            key: None,
+            codex_auth_file: None,
+            chatgpt_file: Some(file),
+            inferred: false,
+            provider_saved: false,
+            key_saved: false,
+        };
+        let mut p = Script::new(&[Some("luna"), Some("1")]);
+        let picked = choose_start_model(&mut p, &cat, &store, &r).await.unwrap();
+        assert!(
+            picked.as_deref().unwrap_or_default().contains("luna"),
+            "{}",
+            p.text()
+        );
+        let shown = p.text();
+        assert!(
+            !shown.contains("at-plan") && !shown.contains("rt-plan"),
+            "{shown}"
+        );
+    }
+
+    #[tokio::test]
+    async fn logout_chatgpt_revokes_and_deletes_the_sign_in() {
+        use crate::llm::siwc::tests::{FakeIssuer, write_signed_in};
+        let (_d, store) = store();
+        std::fs::create_dir_all(store.dir()).unwrap();
+        let fake = FakeIssuer::bind().await;
+        let issuer = fake.issuer.clone();
+        write_signed_in(store.dir(), &issuer, "at", "rt-plan", 0);
+        store
+            .update(|s| s.provider = Some("chatgpt".into()))
+            .unwrap();
+        let discovery = serde_json::json!({
+            "revocation_endpoint": format!("{}/oauth/revoke", issuer.as_str()),
+        })
+        .to_string();
+        let served = fake.serve(vec![(200, discovery), (200, String::new())]);
+        // Offered with the saved keys, and chosen by name.
+        let mut p = Script::new(&[]);
+        assert_eq!(
+            logout(&mut p, &store, &issuer, Some("chatgpt"))
+                .await
+                .unwrap(),
+            Some(ProviderArg::Chatgpt)
+        );
+        assert!(p.text().contains("revoked and deleted"), "{}", p.text());
+        assert!(!store.chatgpt_path().exists());
+        assert_eq!(store.saved().unwrap().provider, None);
+        let seen = served.await.unwrap();
+        assert_eq!(seen[1].form["token"], "rt-plan");
     }
 }

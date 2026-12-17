@@ -363,11 +363,24 @@ impl ServeCore {
         let saved = settings.saved()?;
         let mut pr = cli.provider_request();
         pr.saved = Some(&saved);
+        // Given so that a `chatgpt` choice resolves, and is then refused for what it is.
+        let chatgpt_file = crate::llm::siwc::file_in(&state.join("agent"));
+        pr.chatgpt_file = Some(&chatgpt_file);
         let lookup = |k: &str| std::env::var(k).ok();
-        let provider = provider::resolve(&pr, &lookup)?;
+        let provider = match provider::resolve(&pr, &lookup) {
+            Err(provider::ResolveError::NotSignedIn { .. }) => {
+                anyhow::bail!("{}", provider::CHATGPT_SERVE_REFUSAL)
+            }
+            other => other?,
+        };
         anyhow::ensure!(
             provider.provider != provider::ProviderArg::Codex,
             "provider codex requires interactive use"
+        );
+        anyhow::ensure!(
+            provider.provider != provider::ProviderArg::Chatgpt,
+            "{}",
+            provider::CHATGPT_SERVE_REFUSAL
         );
         let (backend, source) =
             crate::cli::choose_backend(cli.backend, settings.load()?.backend.as_deref())

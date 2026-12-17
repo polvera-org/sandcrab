@@ -398,6 +398,30 @@ pub enum Command {
     /// Show the saved defaults of the command line (backend, provider, model per provider,
     /// the providers with a saved key), or change one. `crab acp` does not use them.
     Config(ConfigArgs),
+    /// Save a provider's key, or for `chatgpt` sign in with ChatGPT in the browser (the
+    /// address is printed too). Like `/login` in a session.
+    Login(LoginArgs),
+    /// Remove a saved key, or for `chatgpt` revoke the ChatGPT sign-in and delete it. Like
+    /// `/logout` in a session.
+    Logout(LogoutArgs),
+}
+
+/// Flags of `crab login`.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct LoginArgs {
+    /// The provider (asked when not given): one with a key, or `chatgpt`.
+    pub provider: Option<String>,
+    /// `chatgpt`: only print the sign-in address, do not open a browser (for example over
+    /// SSH: the browser must reach this machine's 127.0.0.1).
+    #[arg(long)]
+    pub no_browser: bool,
+}
+
+/// Flags of `crab logout`.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct LogoutArgs {
+    /// The provider (asked when not given).
+    pub provider: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
@@ -919,6 +943,7 @@ impl Cli {
             api_key_env: self.api_key_env.as_deref(),
             wire_api: self.wire_api,
             allow_codex_token_reuse: self.allow_codex_token_reuse,
+            chatgpt_file: None,
             saved: None,
         }
     }
@@ -1492,6 +1517,23 @@ mod tests {
             }))
         );
         assert!(Cli::try_parse_from(["crab", "config", "set", "colour", "x"]).is_err());
+    }
+
+    #[test]
+    fn login_and_logout_subcommands_parse() {
+        let c = Cli::try_parse_from(["crab", "login", "chatgpt", "--no-browser"]).unwrap();
+        assert_eq!(
+            c.command,
+            Some(Command::Login(LoginArgs {
+                provider: Some("chatgpt".into()),
+                no_browser: true
+            }))
+        );
+        let c = Cli::try_parse_from(["crab", "logout"]).unwrap();
+        assert_eq!(
+            c.command,
+            Some(Command::Logout(LogoutArgs { provider: None }))
+        );
     }
 
     #[test]
