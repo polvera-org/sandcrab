@@ -12,6 +12,7 @@
 //! - **The listener** binds `127.0.0.1` only, answers a wrong path with 404 and a wrong
 //!   `state` with 400 and keeps waiting, takes exactly one callback with the right `state`,
 //!   then closes (a second callback finds nothing listening). It gives up after five minutes.
+//!   Each connection is read in its own task, so an idle one does not hold up the callback.
 //! - **Code exchange and refresh** are form-encoded `POST`s to the token endpoint with the
 //!   issued `client_id` and `resource`. The ID token's `iss`, `aud` and `nonce` are checked;
 //!   its signature is not (it comes straight from the token endpoint over TLS, and nothing
@@ -29,6 +30,7 @@
 //! file, the HTTP status and the OAuth error code only.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -74,6 +76,11 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(45);
 /// [`MAX_REQUEST`].
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REQUEST: usize = 16 * 1024;
+/// Connections to the listener read at once; one more waits for a free slot (an idle one
+/// frees its slot after [`CONNECTION_TIMEOUT`]).
+const MAX_CONNECTIONS: usize = 16;
+/// The pause after a failed `accept`, so that a lasting failure is not a busy loop.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const FILE_VERSION: u32 = 1;
 
 /// The sign-in file in the agent's state directory (`<state root>/agent`).
@@ -481,76 +488,152 @@ impl PendingSignIn {
 
     /// Wait for the callback (at most `timeout`), exchange the code, store the tokens in
     /// `file`. The listener is closed when this returns.
+    ///
+    /// Each connection is read in its own task (a bounded number at once), so a
+    /// connection that sends nothing (a browser's preconnect, an idle local client) does not
+    /// hold up the callback. The first callback with the right `state` is the only one taken.
     pub async fn finish(self, file: &Path, timeout: Duration) -> Result<SignedIn, LlmError> {
+        let Self {
+            listener,
+            redirect_uri,
+            state,
+            nonce,
+            verifier,
+            issuer,
+            ..
+        } = self;
         let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let accepted = tokio::time::timeout_at(deadline, self.listener.accept()).await;
-            let Ok(accepted) = accepted else {
-                return Err(sign_in_error(format!(
-                    "the sign-in timed out: no answer from the browser within {} minutes",
-                    timeout.as_secs().div_ceil(60)
-                )));
-            };
-            let Ok((mut stream, _)) = accepted else {
-                continue;
-            };
-            let Some(target) = read_target(&mut stream).await else {
-                reply(&mut stream, 405, "Not a sign-in", "Nothing here.").await;
-                continue;
-            };
-            let Ok(url) = reqwest::Url::parse(&format!("http://127.0.0.1{target}")) else {
-                reply(&mut stream, 400, "Not a sign-in", "Nothing here.").await;
-                continue;
-            };
-            if url.path() != CALLBACK_PATH {
-                reply(&mut stream, 404, "Not found", "Nothing here.").await;
-                continue;
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let tx: CallbackSlot = Arc::new(std::sync::Mutex::new(Some(tx)));
+        let state: Arc<str> = state.into();
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+        let mut connections = tokio::task::JoinSet::new();
+        let callback = loop {
+            tokio::select! {
+                cb = &mut rx => break cb.ok(),
+                () = tokio::time::sleep_until(deadline) => break None,
+                accepted = accept(&listener, &slots) => match accepted {
+                    Ok((stream, slot)) => {
+                        connections.spawn(serve_connection(
+                            stream,
+                            slot,
+                            state.clone(),
+                            tx.clone(),
+                        ));
+                    }
+                    // Out of descriptors, or a connection reset before it was accepted: not
+                    // retried in a busy loop.
+                    Err(_) => tokio::time::sleep(ACCEPT_BACKOFF).await,
+                },
             }
-            let q: std::collections::HashMap<String, String> =
-                url.query_pairs().into_owned().collect();
-            let state_ok = q
-                .get("state")
-                .is_some_and(|s| bool::from(s.as_bytes().ct_eq(self.state.as_bytes())));
-            if !state_ok {
-                // Not this sign-in's callback (a stale tab, another page): keep waiting.
+            while connections.try_join_next().is_some() {}
+        };
+        // The listener closes now, whatever the callback says, and every other connection
+        // with it.
+        drop(listener);
+        connections.abort_all();
+        let Some((mut stream, q)) = callback else {
+            return Err(sign_in_error(format!(
+                "the sign-in timed out: no answer from the browser within {} minutes",
+                timeout.as_secs().div_ceil(60)
+            )));
+        };
+        let res = complete(&q, &issuer, &redirect_uri, &verifier, &nonce, file).await;
+        match &res {
+            Ok(_) => {
                 reply(
                     &mut stream,
-                    400,
-                    "Sign-in not recognized",
-                    "This answer does not belong to the sign-in that crab is waiting for.",
+                    200,
+                    "Signed in to crab",
+                    "crab can now use your ChatGPT plan. You can close this tab and go back to \
+                     the terminal.",
                 )
                 .await;
-                continue;
             }
-            // The one callback of this sign-in: the listener closes after it, whatever it
-            // says.
-            drop(self.listener);
-            let res = complete(
-                &q,
-                &self.issuer,
-                &self.redirect_uri,
-                &self.verifier,
-                &self.nonce,
-                file,
+            Err(e) => {
+                let msg = html(&e.to_string());
+                reply(&mut stream, 400, "Sign-in failed", &msg).await;
+            }
+        }
+        res
+    }
+}
+
+/// Where the one callback of a sign-in goes: taken by the first connection that has it.
+type CallbackSlot = Arc<
+    std::sync::Mutex<
+        Option<
+            tokio::sync::oneshot::Sender<(
+                tokio::net::TcpStream,
+                std::collections::HashMap<String, String>,
+            )>,
+        >,
+    >,
+>;
+
+/// The next connection, once one of the [`MAX_CONNECTIONS`] slots is free.
+async fn accept(
+    listener: &TcpListener,
+    slots: &Arc<tokio::sync::Semaphore>,
+) -> std::io::Result<(tokio::net::TcpStream, tokio::sync::OwnedSemaphorePermit)> {
+    let slot = slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(std::io::Error::other)?;
+    let (stream, _) = listener.accept().await?;
+    Ok((stream, slot))
+}
+
+/// One connection to the listener: answered here, unless it is the callback with the right
+/// `state`, which goes to [`PendingSignIn::finish`] through `callback`.
+async fn serve_connection(
+    mut stream: tokio::net::TcpStream,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+    state: Arc<str>,
+    callback: CallbackSlot,
+) {
+    let Some(target) = read_target(&mut stream).await else {
+        reply(&mut stream, 405, "Not a sign-in", "Nothing here.").await;
+        return;
+    };
+    let Ok(url) = reqwest::Url::parse(&format!("http://127.0.0.1{target}")) else {
+        reply(&mut stream, 400, "Not a sign-in", "Nothing here.").await;
+        return;
+    };
+    if url.path() != CALLBACK_PATH {
+        reply(&mut stream, 404, "Not found", "Nothing here.").await;
+        return;
+    }
+    let q: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
+    let state_ok = q
+        .get("state")
+        .is_some_and(|s| bool::from(s.as_bytes().ct_eq(state.as_bytes())));
+    if !state_ok {
+        // Not this sign-in's callback (a stale tab, another page): keep waiting.
+        reply(
+            &mut stream,
+            400,
+            "Sign-in not recognized",
+            "This answer does not belong to the sign-in that crab is waiting for.",
+        )
+        .await;
+        return;
+    }
+    let taken = callback.lock().ok().and_then(|mut slot| slot.take());
+    match taken {
+        Some(tx) => {
+            // A send that fails: the sign-in ended meanwhile (timed out); the stream closes.
+            let _ = tx.send((stream, q));
+        }
+        None => {
+            reply(
+                &mut stream,
+                400,
+                "Sign-in already answered",
+                "crab has already received the answer to this sign-in.",
             )
             .await;
-            match &res {
-                Ok(_) => {
-                    reply(
-                        &mut stream,
-                        200,
-                        "Signed in to crab",
-                        "crab can now use your ChatGPT plan. You can close this tab and go \
-                         back to the terminal.",
-                    )
-                    .await;
-                }
-                Err(e) => {
-                    let msg = html(&e.to_string());
-                    reply(&mut stream, 400, "Sign-in failed", &msg).await;
-                }
-            }
-            return res;
         }
     }
 }

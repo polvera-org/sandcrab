@@ -303,6 +303,57 @@ async fn sign_in_takes_one_callback_with_the_right_state_and_stores_the_tokens()
     assert!(b.get(url).send().await.is_err());
 }
 
+/// Connections that send nothing (a browser's preconnect, an idle local client) do not hold
+/// up the callback.
+#[tokio::test]
+async fn idle_connections_do_not_hold_up_the_callback() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = start(&Issuer::openai(), dir.path()).await.unwrap();
+    let (state, redirect) = (p.state.clone(), p.redirect_uri().to_owned());
+    let addr = redirect
+        .strip_prefix("http://")
+        .and_then(|r| r.strip_suffix(CALLBACK_PATH))
+        .unwrap()
+        .to_owned();
+    let file = file_in(dir.path());
+    let waiting = {
+        let file = file.clone();
+        tokio::spawn(async move { p.finish(&file, Duration::from_secs(60)).await })
+    };
+    let mut idle = Vec::new();
+    for _ in 0..3 {
+        idle.push(tokio::net::TcpStream::connect(&addr).await.unwrap());
+    }
+    // A declined sign-in ends without a token request: enough to see the callback taken.
+    let url = reqwest::Url::parse_with_params(
+        &redirect,
+        [("state", state.as_str()), ("error", "access_denied")],
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let r = tokio::time::timeout(Duration::from_secs(5), browser().get(url).send())
+        .await
+        .expect("the callback waited behind the idle connections")
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    let e = waiting.await.unwrap().unwrap_err().to_string();
+    assert!(e.contains("access_denied"), "{e}");
+    assert!(
+        started.elapsed() < CONNECTION_TIMEOUT,
+        "{:?}",
+        started.elapsed()
+    );
+    // The idle connections are closed with the listener.
+    for mut s in idle {
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+    }
+}
+
 #[tokio::test]
 async fn a_sign_in_without_callback_times_out() {
     let dir = tempfile::tempdir().unwrap();
