@@ -538,6 +538,7 @@ pub fn format_usage(u: &GoUsage, now: chrono::DateTime<chrono::Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::LlmClient as _;
     use chrono::TimeZone as _;
 
     /// Recorded from `GET https://opencode.ai/inference/go/v1/models` (no key) on
