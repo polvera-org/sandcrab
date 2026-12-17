@@ -569,11 +569,18 @@ impl Session {
         (TurnOutcome::MaxTurns, None)
     }
 
+    /// The window of the model now: the operator's, the provider's, the family's, or the
+    /// smaller one this session learned.
+    fn window(&self) -> u64 {
+        self.meter
+            .window(&self.ctx, self.llm.model(), self.llm.context_window())
+    }
+
     /// How full the context window is with the conversation as it is.
     fn context_usage(&self) -> ContextUsage {
         ContextUsage {
             used: self.meter.used(self.history.as_slice()),
-            window: self.meter.window(&self.ctx, self.llm.model()),
+            window: self.window(),
         }
     }
 
@@ -947,7 +954,8 @@ impl Session {
                     }
                     compacted = true;
                     let used = self.meter.used(self.history.as_slice());
-                    self.meter.learn_overflow(&self.ctx, &model, used);
+                    let stated = self.llm.context_window();
+                    self.meter.learn_overflow(&self.ctx, &model, stated, used);
                     match self.compact(CompactReason::Overflow, stop, step).await {
                         Ok(()) => continue,
                         Err(CompactFail::Cancelled) => break Reply::Cancelled { blocks: 0 },
@@ -1411,7 +1419,7 @@ impl Session {
         });
 
         // What one result of this round may take of the room the conversation has left.
-        let window = self.meter.window(&self.ctx, self.llm.model());
+        let window = self.window();
         let used = self.meter.used(self.history.as_slice());
         let cap = self.ctx.result_cap(window, used, calls.len());
         let mut set = JoinSet::new();

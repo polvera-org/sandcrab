@@ -764,9 +764,15 @@ pub fn build_client(
             cfg.base_url.clone_from(&p.base_url);
             Ok(Arc::new(AnthropicClient::new(cfg)?))
         }
-        WireApi::OpenAiChat => Ok(Arc::new(OpenAiChatClient::new(openai_chat_config(
-            p, opts,
-        ))?)),
+        WireApi::OpenAiChat => {
+            let client = OpenAiChatClient::new(openai_chat_config(p, opts))?;
+            // The session's context window comes from Go's model list: read it once, in
+            // the background (the static table answers until then, or if it fails).
+            if p.provider == ProviderArg::OpencodeGo {
+                super::opencode_go::prefetch_windows(&p.base_url);
+            }
+            Ok(Arc::new(client))
+        }
         WireApi::OpenAiResponses => Ok(Arc::new(OpenAiResponsesClient::new(
             openai_responses_config(p, opts)?,
         )?)),

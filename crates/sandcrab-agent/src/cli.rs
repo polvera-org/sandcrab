@@ -791,7 +791,8 @@ pub struct Cli {
     #[arg(long, env = "SANDCRAB_AGENT_LOOP_LIMIT", default_value_t = 8)]
     pub loop_limit: u32,
 
-    /// The model's context window in tokens. Default: known per model family, else 128000.
+    /// The model's context window in tokens. Default: the window OpenCode Go's model list
+    /// gives the model (provider opencode-go), else known per model family, else 128000.
     #[arg(long, env = "SANDCRAB_AGENT_CONTEXT_WINDOW")]
     pub context_window: Option<u64>,
 

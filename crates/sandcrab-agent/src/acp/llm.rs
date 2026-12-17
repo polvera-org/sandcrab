@@ -63,6 +63,10 @@ impl LlmClient for SwitchLlm {
         self.current.read().expect("lock").client.provider()
     }
 
+    fn context_window(&self) -> Option<u64> {
+        self.current.read().expect("lock").client.context_window()
+    }
+
     fn send(&self, req: &Request<'_>) -> LlmStream {
         let client = self.current.read().expect("lock").client.clone();
         client.send(req)

@@ -155,6 +155,8 @@ impl HttpCatalog {
                 "{url}: no chat models in the answer"
             )));
         }
+        // The session's context window reads the same list.
+        opencode_go::remember_windows(&url, &models);
         *self.go.lock().unwrap() = Some(GoCache {
             url,
             key: key.cloned(),

@@ -2406,3 +2406,45 @@ async fn continue_uses_the_existing_user_message() {
     r.until(|e| matches!(e, EventKind::Error { .. })).await;
     r.close().await;
 }
+
+// ---- The window a provider states (OpenCode Go's model list) ----
+
+/// A model client that says what window its model has, as the OpenCode Go client does.
+struct Stated {
+    inner: ScriptedLlm,
+    window: Option<u64>,
+}
+
+impl LlmClient for Stated {
+    fn model(&self) -> &str {
+        "kimi-k3"
+    }
+    fn context_window(&self) -> Option<u64> {
+        self.window
+    }
+    fn send(&self, req: &Request<'_>) -> LlmStream {
+        self.inner.send(req)
+    }
+}
+
+#[tokio::test]
+async fn the_window_a_provider_states_is_the_one_the_session_reports() {
+    for (stated, expected) in [(Some(1_048_576), 1_048_576), (None, 128_000)] {
+        let llm = Arc::new(Stated {
+            inner: ScriptedLlm::new(vec![reply(vec![text("ok")], "end_turn")]),
+            window: stated,
+        });
+        let mut r = rig(llm, Arc::new(FakeExecutor::new()));
+        r.engine.prompt("q").unwrap();
+        let ev = r
+            .until(|k| matches!(k, EventKind::Usage { .. }))
+            .await
+            .kind;
+        let EventKind::Usage { context, .. } = ev else {
+            unreachable!()
+        };
+        assert_eq!(context.window, expected, "stated {stated:?}");
+        r.finish().await;
+        r.close().await;
+    }
+}
