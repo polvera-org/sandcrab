@@ -328,7 +328,7 @@ fn cut_middle_with(s: &str, keep: usize, hint: &str) -> String {
     let tail = ceil_boundary(s, s.len() - keep / 3);
     let omitted = tail - head;
     format!(
-        "{}{MARKER}{omitted} bytes omitted here by sandcrab-agent to protect the context \
+        "{}{MARKER}{omitted} bytes omitted here by crab to protect the context \
          window. {hint}]\n{}",
         &s[..head],
         &s[tail..]
@@ -416,7 +416,7 @@ pub fn cap_result(tool: &str, output: &mut Value, max: usize) -> Option<usize> {
                 "truncated": true,
                 "note": format!(
                     "truncated: this tool result was {size} bytes and {omitted} bytes of it \
-                     were omitted by sandcrab-agent to protect the context window. What follows \
+                     were omitted by crab to protect the context window. What follows \
                      in `head` is the start of its JSON, cut off. {hint}"
                 ),
                 "head": head,

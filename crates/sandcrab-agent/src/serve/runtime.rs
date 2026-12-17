@@ -852,7 +852,7 @@ impl ServeCore {
             None => req
                 .model
                 .as_deref()
-                .filter(|m| *m != DEFAULT_MODEL_ALIAS)
+                .filter(|m| *m != DEFAULT_MODEL_ALIAS && *m != OLD_MODEL_ALIAS)
                 .unwrap_or(self.host.model())
                 .to_owned(),
         };

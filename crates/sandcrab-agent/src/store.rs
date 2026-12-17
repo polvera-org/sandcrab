@@ -38,7 +38,7 @@
 //! Listings use a bounded summary sidecar (`<id>.meta.json`, mode `0600`), rewritten with
 //! every record but `step` and stamped with the journal's length. The journal remains
 //! authoritative: a missing or unreadable summary, or one written for a journal of another
-//! length (steps of a turn that was killed, records of an older sandcrab-agent), falls back
+//! length (steps of a turn that was killed, records of an older crab), falls back
 //! to reading the journal, and resuming the session rewrites it.
 //!
 //! The session's events ([`crate::engine::Event`]) are kept beside the journal, in
@@ -362,10 +362,10 @@ pub enum StoreError {
         line: usize,
         message: String,
     },
-    #[error("session journal {} is in use by another sandcrab-agent", path.display())]
+    #[error("session journal {} is in use by another crab", path.display())]
     Locked { path: PathBuf },
     #[error(
-        "session journal {} was written by another sandcrab-agent while it was being resumed; try again",
+        "session journal {} was written by another crab while it was being resumed; try again",
         path.display()
     )]
     Changed { path: PathBuf },
@@ -574,7 +574,7 @@ impl SessionWriter {
     }
 
     /// Lock the journal, then read it: what is returned is what the file holds while no
-    /// other `sandcrab-agent` can write it. Only an incomplete last line (a write cut by a crash)
+    /// other `crab` can write it. Only an incomplete last line (a write cut by a crash)
     /// is removed. A complete last line that does not parse is not a torn write (a record is
     /// one write that ends with its newline): it is a record of a newer version, or damage,
     /// and the session is refused rather than cut.
@@ -592,7 +592,7 @@ impl SessionWriter {
                     path: path.to_owned(),
                     line: loaded.records + 1,
                     message: "the last record is complete but not understood (written by a \
-                              newer sandcrab-agent, or damaged); the session is not continued, so \
+                              newer crab, or damaged); the session is not continued, so \
                               that nothing is cut off"
                         .into(),
                 });
@@ -611,7 +611,7 @@ impl SessionWriter {
             dup: None,
         };
         // A summary written before steps (a killed turn) or before another writer appended
-        // (an older sandcrab-agent) describes a shorter journal: replace it.
+        // (an older crab) describes a shorter journal: replace it.
         let journal_len = len.min(loaded.valid_len);
         if read_summary(
             &meta_path_for_journal(path),
@@ -1284,7 +1284,7 @@ impl SessionSummary {
 
 /// What `<id>.meta.json` holds: the summary, and the length of the journal it describes.
 /// A journal of another length has records the summary has not seen (steps of a turn
-/// that was killed, or records of an older sandcrab-agent), so it is not used then.
+/// that was killed, or records of an older crab), so it is not used then.
 #[derive(Serialize, Deserialize)]
 struct MetaFile<S> {
     journal_len: u64,
@@ -1917,7 +1917,7 @@ mod tests {
     }
 
     /// A summary written before the journal grew (steps of a killed turn, records of an
-    /// older sandcrab-agent) is not listed; resuming the session writes a current one.
+    /// older crab) is not listed; resuming the session writes a current one.
     #[test]
     fn a_summary_older_than_its_journal_falls_back_and_resume_replaces_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1941,7 +1941,7 @@ mod tests {
         assert_eq!(listed.last_active, step_ts);
         assert_ne!(listed.last_active, before.last_active);
 
-        // An older sandcrab-agent appends without touching the summary.
+        // An older crab appends without touching the summary.
         std::thread::sleep(Duration::from_millis(5));
         let old_ts = now_ts();
         let mut line = serde_json::to_vec(&Record::Reset { ts: old_ts.clone() }).unwrap();

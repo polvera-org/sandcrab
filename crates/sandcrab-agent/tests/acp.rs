@@ -1,4 +1,4 @@
-//! `sandcrab-agent acp` as a host program sees it: the built binary on pipes, a loopback model
+//! `crab acp` as a host program sees it: the built binary on pipes, a loopback model
 //! (the real Anthropic and Chat Completions clients talk to it) and the scripted tool
 //! executor (`--fake-executor`). No network, no API key, no sandbox.
 #![cfg(unix)]
@@ -270,7 +270,7 @@ impl Agent {
 
     /// The agent with exactly `env`, as a host gives it: nothing inherited.
     fn spawn_env(dirs: &Dirs, env: &[(&str, &str)], args: &[&str]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sandcrab-agent"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_crab"));
         cmd.env_clear()
             .env("SANDCRAB_HOME", dirs.root.join("state"))
             // Everything the process can log, so the tests see what would leak.
@@ -523,6 +523,7 @@ fn a_host_run_from_initialize_to_the_prompt_result() {
 
     let init = a.initialize();
     assert_eq!(init["protocolVersion"], 1);
+    assert_eq!(init["agentInfo"]["name"], "crab");
     let caps = &init["agentCapabilities"];
     assert_eq!(caps["_meta"]["sandcrab"]["hostOwned"], json!([]));
     assert_eq!(caps["loadSession"], true);
@@ -1046,7 +1047,7 @@ fn sign_in_problems_are_authentication_required() {
 }
 
 /// ACP takes everything from its host's environment: the command line's saved defaults
-/// and keys (`/login`, `sandcrab-agent config`) are not read.
+/// and keys (`/login`, `crab config`) are not read.
 #[test]
 fn saved_settings_are_ignored_in_acp_mode() {
     let dirs = Dirs::new();
@@ -1084,7 +1085,7 @@ fn saved_settings_are_ignored_in_acp_mode() {
     assert!(!stderr.contains("ant-saved-secret"), "{stderr}");
 
     // The saved backend is not used either: none given, none picked.
-    let out = Command::new(env!("CARGO_BIN_EXE_sandcrab-agent"))
+    let out = Command::new(env!("CARGO_BIN_EXE_crab"))
         .env_clear()
         .env("SANDCRAB_HOME", dirs.root.join("state"))
         .env("ANTHROPIC_API_KEY", "k")
@@ -1882,7 +1883,7 @@ fn eof_in_the_middle_of_a_turn_ends_the_process() {
 mod docker {
     use super::*;
 
-    /// `sandcrab-agent acp` on the Docker backend, in `dirs`' work directory.
+    /// `crab acp` on the Docker backend, in `dirs`' work directory.
     ///
     /// With `state`, that is the state root, and only the template pins come from the
     /// default one. Orphans are looked for per state root, so a
@@ -1907,7 +1908,7 @@ mod docker {
         assert!(crabd.is_file(), "crabd not found at {}", crabd.display());
         let template =
             std::env::var("SANDCRAB_AGENT_E2E_TEMPLATE").unwrap_or_else(|_| "base".into());
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sandcrab-agent"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_crab"));
         cmd.env_clear()
             .env("ANTHROPIC_API_KEY", "k")
             .env("ANTHROPIC_BASE_URL", model_url)
@@ -2224,7 +2225,7 @@ fn sigterm_then_sigkill_soon_after_still_removes_the_container() {
 }
 
 /// M1 of the review. SIGKILL of the whole process group, as a host does it: the process can
-/// destroy nothing, and no other `sandcrab-agent` is started. Its sandbox, which mounts the
+/// destroy nothing, and no other `crab` is started. Its sandbox, which mounts the
 /// session's directory read-write, is removed all the same, by the orphan watcher the
 /// process started; the sandbox of a process that is alive on the same state root stays.
 #[cfg(feature = "docker")]
@@ -2379,7 +2380,7 @@ fn a_termination_sweep_after_the_kill_does_not_stop_the_watcher() {
 }
 
 /// SIGKILL: the process can destroy nothing, and its container stays. The next
-/// `sandcrab-agent acp` on the same state root removes it as it starts, before any session, and
+/// `crab acp` on the same state root removes it as it starts, before any session, and
 /// leaves the sandboxes of processes that are alive.
 #[cfg(feature = "docker")]
 #[test]
@@ -2860,8 +2861,8 @@ fn a_null_host_ownership_is_not_sent() {
 }
 
 #[test]
-fn wire_compaction_respects_explicit_threshold_from_either_env_spelling() {
-    for key in ["SANDCRAB_AGENT_COMPACT_AT", "CRABAGENT_COMPACT_AT"] {
+fn wire_compaction_respects_explicit_threshold_from_its_env_variable() {
+    for key in ["SANDCRAB_AGENT_COMPACT_AT"] {
         let dirs = Dirs::new();
         let mut agent = Agent::spawn_env(
             &dirs,

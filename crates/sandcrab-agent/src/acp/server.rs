@@ -983,7 +983,7 @@ impl Server {
                 "sessionCapabilities": session_caps,
             },
             "agentInfo": {
-                "name": "sandcrab-agent",
+                "name": crate::names::NAME,
                 "title": "Sandcrab coding agent",
                 "version": env!("CARGO_PKG_VERSION"),
             },

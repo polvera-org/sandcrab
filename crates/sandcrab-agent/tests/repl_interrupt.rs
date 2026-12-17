@@ -274,7 +274,7 @@ impl Drop for Repl {
 }
 
 /// The REPL process (only with [`CHILD`] set; a no-op otherwise). Installs the signal
-/// handlers, then runs the session, in the order `sandcrab-agent` does.
+/// handlers, then runs the session, in the order `crab` does.
 #[test]
 fn repl_child() {
     let Some(dir) = std::env::var_os(CHILD) else {

@@ -1,6 +1,6 @@
 //! Cancellation and exit paths against a real Docker sandbox (real `crabd`): a cancelled turn
 //! stops the command's whole process tree in the guest within the engine's bound, `bash`
-//! through the process API answers like the `bash` tool, and no exit path of `sandcrab-agent`
+//! through the process API answers like the `bash` tool, and no exit path of `crab`
 //! leaves a container behind. Needs Docker, the template image and a musl crabd:
 //!
 //! ```sh
@@ -441,7 +441,7 @@ async fn fake_model(command: &str) -> (String, tokio::task::JoinHandle<()>) {
     (url, server)
 }
 
-/// A running `sandcrab-agent` and what is needed to check on it.
+/// A running `crab` and what is needed to check on it.
 struct Agent {
     child: tokio::process::Child,
     state: tempfile::TempDir,
@@ -449,11 +449,11 @@ struct Agent {
 }
 
 impl Agent {
-    /// Start `sandcrab-agent` (the REPL without `prompt`) and wait until its sandbox is up.
+    /// Start `crab` (the REPL without `prompt`) and wait until its sandbox is up.
     async fn start(model_url: Option<&str>, prompt: Option<&str>) -> Self {
         let before = containers();
         let state = tempfile::tempdir().unwrap();
-        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_sandcrab-agent"));
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_crab"));
         cmd.arg("--state-dir")
             .arg(state.path())
             .arg("--templates-dir")
@@ -479,7 +479,7 @@ impl Agent {
         if let Some(p) = prompt {
             cmd.args(["--prompt", p]);
         }
-        let child = cmd.spawn().expect("start sandcrab-agent");
+        let child = cmd.spawn().expect("start crab");
         let me = Self {
             child,
             state,
@@ -509,7 +509,7 @@ impl Agent {
         let asked = Instant::now();
         let status = tokio::time::timeout(DEADLINE, self.child.wait())
             .await
-            .unwrap_or_else(|_| panic!("{what}: sandcrab-agent did not exit"))
+            .unwrap_or_else(|_| panic!("{what}: crab did not exit"))
             .unwrap();
         let took = asked.elapsed();
         eprintln!("EXIT-PATH {what}: exited ({status}) after {took:?}");

@@ -108,7 +108,7 @@ pub fn parse_backend(s: &str) -> Result<BackendArg, String> {
             compiled_backends()
         )),
         "cloud-hypervisor" => Err(format!(
-            "backend `{s}` is not available in sandcrab-agent yet (available: {})",
+            "backend `{s}` is not available in crab yet (available: {})",
             compiled_backends()
         )),
         other => Err(format!(
@@ -155,7 +155,7 @@ pub fn platform_default_backend() -> Result<BackendArg, String> {
 pub enum BackendSource {
     /// `--backend` or `SANDCRAB_BACKEND`.
     Flag,
-    /// `sandcrab-agent config set backend`.
+    /// `crab config set backend`.
     Saved,
     /// [`platform_default_backend`].
     PlatformDefault,
@@ -167,9 +167,9 @@ impl BackendSource {
     pub fn describe(self) -> &'static str {
         match self {
             Self::Flag => "chosen with --backend / SANDCRAB_BACKEND",
-            Self::Saved => "saved default; `sandcrab-agent config unset backend` drops it",
+            Self::Saved => "saved default; `crab config unset backend` drops it",
             Self::PlatformDefault => {
-                "the default on this platform; --backend or `sandcrab-agent config set backend` \
+                "the default on this platform; --backend or `crab config set backend` \
                  changes it"
             }
         }
@@ -390,13 +390,13 @@ pub enum Command {
     /// sandbox per session, mounts from the session's directories. Backend, template, model
     /// and state root come from the top-level flags or their environment variables.
     Acp(AcpArgs),
-    /// Internal: started by `sandcrab-agent acp` on the Docker backend. Waits until the process
+    /// Internal: started by `crab acp` on the Docker backend. Waits until the process
     /// that started it is gone (the end of the pipe on stdin), then removes the sandboxes
     /// that process left.
     #[command(name = "reap-on-exit", hide = true)]
     ReapOnExit(ReaperArgs),
     /// Show the saved defaults of the command line (backend, provider, model per provider,
-    /// the providers with a saved key), or change one. `sandcrab-agent acp` does not use them.
+    /// the providers with a saved key), or change one. `crab acp` does not use them.
     Config(ConfigArgs),
 }
 
@@ -444,7 +444,7 @@ fn parse_serve_token(value: &str) -> Result<provider::Secret, String> {
     Ok(provider::Secret::new(value))
 }
 
-/// Flags of `sandcrab-agent sessions`.
+/// Flags of `crab sessions`.
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
 pub struct SessionsArgs {
     #[command(subcommand)]
@@ -467,14 +467,14 @@ pub enum SessionsAction {
     Delete { id: String },
 }
 
-/// Flags of `sandcrab-agent config`.
+/// Flags of `crab config`.
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
 pub struct ConfigArgs {
     #[command(subcommand)]
     pub action: Option<ConfigAction>,
 }
 
-/// `sandcrab-agent config set|unset`.
+/// `crab config set|unset`.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum ConfigAction {
     /// Save a default: `backend <docker|libkrun|firecracker>` or `provider <name>`.
@@ -483,7 +483,7 @@ pub enum ConfigAction {
     Unset { key: ConfigKey },
 }
 
-/// What `sandcrab-agent config set` can save (models: `/model`; keys: `/login`).
+/// What `crab config set` can save (models: `/model`; keys: `/login`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum ConfigKey {
     HostOwned,
@@ -491,7 +491,7 @@ pub enum ConfigKey {
     Provider,
 }
 
-/// Flags of the internal `sandcrab-agent reap-on-exit`.
+/// Flags of the internal `crab reap-on-exit`.
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
 pub struct ReaperArgs {
     /// Pid of the process whose sandboxes are removed once it is gone.
@@ -502,7 +502,7 @@ pub struct ReaperArgs {
     pub owner_start: u64,
 }
 
-/// Flags of `sandcrab-agent acp`.
+/// Flags of `crab acp`.
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
 pub struct AcpArgs {
     /// The mode a session starts in: `ask` (the client approves commands and file changes)
@@ -545,7 +545,7 @@ pub struct AcpArgs {
     pub allowed_roots: Vec<PathBuf>,
 
     /// Run tools in this process, on this machine, instead of in a Sandcrab sandbox: for a
-    /// host program that already isolates sandcrab-agent (a container or sandbox of its own).
+    /// host program that already isolates crab (a container or sandbox of its own).
     /// Isolation then comes entirely from that host. Never a default and never a fallback;
     /// refused together with --backend / SANDCRAB_BACKEND, --template, --network and --env.
     #[arg(long)]
@@ -563,7 +563,7 @@ pub struct AcpArgs {
 
 #[derive(Debug, Clone, Parser)]
 #[command(
-    name = "sandcrab-agent",
+    name = "crab",
     version,
     about = "Minimal coding agent: Claude working inside a Sandcrab sandbox",
     long_about = "Minimal coding agent: Claude working inside a Sandcrab sandbox.\n\n\
@@ -572,33 +572,33 @@ pub struct AcpArgs {
         /logout, /model, /help). \
         With -p: run one task to completion (exit 0 = done, 1 = not done, 130 = Ctrl-C). \
         Every session is saved: --continue or --resume <id> picks one up again in a new \
-        sandbox with the same mounts; `sandcrab-agent sessions` lists them.",
+        sandbox with the same mounts; `crab sessions` lists them.",
     after_help = "Zero config (the current directory, read-write; the platform's backend, \
         libkrun on Apple Silicon macOS, Docker elsewhere; with no key, /login saves one):\n  \
-        sandcrab-agent\n\n\
-        Example (landing page):\n  sandcrab-agent --workspace landing --template ts-dev \
+        crab\n\n\
+        Example (landing page):\n  crab --workspace landing --template ts-dev \
         --mount-host docs/site:/kit:ro --network unrestricted --port 5173 \
         --backend docker\n\n\
         Hardware-isolated microVM (libkrun on Apple Silicon / Linux; `sandcrab libkrun install` \
-        first):\n  sandcrab-agent --template base --mount-host .:/workspace:rw --network disabled \
+        first):\n  crab --template base --mount-host .:/workspace:rw --network disabled \
         --backend libkrun\n\n\
         Work on host directories (mounted at /work/<name>; the first --rw is the working \
-        directory):\n  sandcrab-agent --backend libkrun --rw ~/code/app --rw ~/code/lib \
+        directory):\n  crab --backend libkrun --rw ~/code/app --rw ~/code/lib \
         --ro ~/code/design-system\n\n\
         Pick up the last session of this directory (or of these mounts):\n  \
-        sandcrab-agent --backend libkrun --continue\n\n\
+        crab --backend libkrun --continue\n\n\
         Model provider: --provider, else SANDCRAB_AGENT_PROVIDER, else the one of ANTHROPIC_API_KEY / \
         OPENCODE_API_KEY / OPENROUTER_API_KEY / SUBQ_API_KEY that is set (more than one: an error, name the \
-        provider), else the saved default (/login, `sandcrab-agent config`). Base URL, key variable \
+        provider), else the saved default (/login, `crab config`). Base URL, key variable \
         and model each: the flag, else its SANDCRAB_AGENT_* variable, else (key, model) what /login \
         and /model saved, else the provider's default. Variables are read from the environment, then \
-        a .env file (cwd up to the repo root). The names before 0.4.0 (CRABAGENT_*) still \
-        work in 0.4.x.\n\n\
-        One OpenCode Console key:\n  OPENCODE_API_KEY=... sandcrab-agent --provider opencode \
+        a .env file (cwd up to the repo root). The names before 0.4.0 (CRABAGENT_*) are no \
+        longer read.\n\n\
+        One OpenCode Console key:\n  OPENCODE_API_KEY=... crab --provider opencode \
         --model <id> --backend docker\n\
-        Any OpenAI-compatible server:\n  sandcrab-agent --provider openai-compatible --base-url \
+        Any OpenAI-compatible server:\n  crab --provider openai-compatible --base-url \
         http://127.0.0.1:11434/v1 --model <id> --backend docker\n\
-        The OpenAI API (Responses):\n  OPENAI_API_KEY=... sandcrab-agent --provider openai \
+        The OpenAI API (Responses):\n  OPENAI_API_KEY=... crab --provider openai \
         --model <id> --backend docker"
 )]
 pub struct Cli {
@@ -607,7 +607,7 @@ pub struct Cli {
 
     /// A host directory to work in, mounted read-write as the working directory, like a
     /// first `--rw`: `<dir>[:<guest_path>]`. With no mount, workspace or resume at all, the
-    /// current directory is mounted this way (`sandcrab-agent` alone is `sandcrab-agent .`).
+    /// current directory is mounted this way (`crab` alone is `crab .`).
     #[arg(value_name = "DIR", value_parser = parse_dir_mount)]
     pub dir: Option<DirMount>,
 
@@ -807,7 +807,7 @@ pub struct Cli {
     pub no_fallback: bool,
 
     /// Resume the stored session ID in a new sandbox with the mounts it was started with
-    /// (`sandcrab-agent sessions` lists ids).
+    /// (`crab sessions` lists ids).
     #[arg(long, value_name = "ID", conflicts_with = "continue_last")]
     pub resume: Option<String>,
 
@@ -909,7 +909,7 @@ impl Cli {
 
     /// What the flags say about the provider. The variables are read by
     /// [`provider::resolve`]; saved settings are not part of it (the command line adds
-    /// them, `sandcrab-agent acp` does not).
+    /// them, `crab acp` does not).
     #[must_use]
     pub fn provider_request(&self) -> ProviderRequest<'_> {
         ProviderRequest {
@@ -941,15 +941,12 @@ impl Cli {
 
 impl Cli {
     /// Parse the process's command line, `name` being the program's name for `--version`
-    /// and `--help` ([`crate::names::program_name`]). An agent variable read by a flag that
-    /// is not set by its name (`SANDCRAB_AGENT_*`) is read by its old one (`SANDCRAB_AGENT_*`),
-    /// with the same parsing and the same errors ([`with_old_env`]). Exits on a usage error,
-    /// as `Parser::parse` does.
+    /// and `--help` ([`crate::names::program_name`]). Exits on a usage error, as
+    /// `Parser::parse` does.
     #[must_use]
     pub fn parse_as(name: &'static str) -> Self {
         use clap::CommandFactory as _;
-        let set = |k: &str| crate::names::is_set(std::env::var(k).ok().as_deref());
-        let cmd = with_old_env(Self::command().name(name), &set);
+        let cmd = Self::command().name(name);
         Self::parse_matches(cmd.get_matches()).unwrap_or_else(|e| e.exit())
     }
 
@@ -990,35 +987,9 @@ impl Cli {
     }
 }
 
-/// `cmd` (and its subcommands) with every argument read from a `SANDCRAB_AGENT_*` variable
-/// that `set` says is unset, while its `SANDCRAB_AGENT_*` spelling is set, read from the old
-/// spelling instead. `set`: whether a variable of the process environment is set.
-#[must_use]
-pub fn with_old_env(mut cmd: clap::Command, set: &dyn Fn(&str) -> bool) -> clap::Command {
-    let swaps: Vec<(clap::Id, String)> = cmd
-        .get_arguments()
-        .filter_map(|a| {
-            let new = a.get_env()?.to_str()?;
-            let old = crate::names::old_spelling(new)?;
-            (!set(new) && set(&old)).then(|| (a.get_id().clone(), old))
-        })
-        .collect();
-    for (id, old) in swaps {
-        cmd = cmd.mut_arg(id, |a| a.env(old));
-    }
-    let subs: Vec<String> = cmd
-        .get_subcommands()
-        .map(|c| c.get_name().to_owned())
-        .collect();
-    for sub in subs {
-        cmd = cmd.mut_subcommand(sub, |c| with_old_env(c, set));
-    }
-    cmd
-}
-
-/// What `sandcrab-agent acp --host-sandbox` prints to stderr at every start.
+/// What `crab acp --host-sandbox` prints to stderr at every start.
 pub const HOST_SANDBOX_NOTICE: &str =
-    "sandcrab-agent: host-sandbox mode (tools run in this process; caller owns isolation)";
+    "crab: host-sandbox mode (tools run in this process; caller owns isolation)";
 
 /// `--host-sandbox` with anything that asks for a sandbox, or for what only a sandbox can
 /// do, is refused rather than half honoured: the mode never mixes with a backend
@@ -1079,7 +1050,7 @@ mod tests {
             let expected: u8 = expected.parse().unwrap();
             for acp in [false, true] {
                 let args = |flags: &[&'static str]| {
-                    let mut argv = vec!["sandcrab-agent"];
+                    let mut argv = vec!["crab"];
                     argv.extend_from_slice(flags);
                     if acp {
                         argv.push("acp");
@@ -1153,7 +1124,7 @@ mod tests {
         assert!(!names.is_empty());
         for (arg, env) in &names {
             assert!(
-                !env.starts_with(crate::names::OLD_ENV_PREFIX),
+                !env.starts_with(crate::names::REMOVED_ENV_PREFIX),
                 "{arg} still reads {env}"
             );
         }
@@ -1172,44 +1143,6 @@ mod tests {
     }
 
     #[test]
-    fn a_flag_variable_set_only_by_its_old_name_is_read_by_it() {
-        use clap::CommandFactory as _;
-        let set = |k: &str| {
-            matches!(
-                k,
-                "CRABAGENT_MODEL"
-                    | "CRABAGENT_ACP_MODE"
-                    | "CRABAGENT_ALLOWED_ROOTS"
-                    | "SANDCRAB_AGENT_ALLOWED_ROOTS"
-                    | "CRABAGENT_HOME"
-            )
-        };
-        let cmd = with_old_env(Cli::command(), &set);
-        let names = env_names(&cmd);
-        let env_of = |arg: &str| {
-            names
-                .iter()
-                .find(|(a, _)| a == arg)
-                .map(|(_, e)| e.as_str())
-                .unwrap()
-        };
-        // Old name only: read by it.
-        assert_eq!(env_of("sandcrab-agent model"), "CRABAGENT_MODEL");
-        // In a subcommand too.
-        assert_eq!(env_of("acp mode"), "CRABAGENT_ACP_MODE");
-        // Both set: the new name.
-        assert_eq!(env_of("acp allowed_roots"), "SANDCRAB_AGENT_ALLOWED_ROOTS");
-        // Neither set: the new name.
-        assert_eq!(env_of("acp sessions_dir"), "SANDCRAB_AGENT_SESSIONS_DIR");
-        assert_eq!(
-            env_of("sandcrab-agent max_turns"),
-            "SANDCRAB_AGENT_MAX_TURNS"
-        );
-        // Not an agent variable: untouched.
-        assert_eq!(env_of("sandcrab-agent state_dir"), "SANDCRAB_HOME");
-    }
-
-    #[test]
     fn startup_host_feature_conflicts() {
         use clap::CommandFactory as _;
         for (args, accepted) in [
@@ -1223,7 +1156,7 @@ mod tests {
             ("--host-owned compaction --compact-at 0", true),
             ("--host-owned compaction --compact-at 40", false),
         ] {
-            let args_iter = std::iter::once("sandcrab-agent").chain(args.split_whitespace());
+            let args_iter = std::iter::once("crab").chain(args.split_whitespace());
             let cli = Cli::parse_matches(Cli::command().try_get_matches_from(args_iter).unwrap())
                 .unwrap();
             let acp = match &cli.command {
@@ -1236,7 +1169,7 @@ mod tests {
 
     #[test]
     fn context_report_takes_no_task_or_session() {
-        assert!(Cli::try_parse_from(["sandcrab-agent", "--context-report"]).is_ok());
+        assert!(Cli::try_parse_from(["crab", "--context-report"]).is_ok());
         for extra in [
             &["-p", "fix the build"][..],
             &["--resume", "abc"],
@@ -1251,7 +1184,7 @@ mod tests {
             &["--mount-host", "../lib:/lib"],
             &["--network", "disabled"],
         ] {
-            let argv = [&["sandcrab-agent", "--context-report"][..], extra].concat();
+            let argv = [&["crab", "--context-report"][..], extra].concat();
             let e = Cli::try_parse_from(argv).unwrap_err();
             assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict, "{e}");
         }
@@ -1259,15 +1192,15 @@ mod tests {
 
     #[test]
     fn host_sandbox_is_a_flag_of_acp_only() {
-        let e = Cli::try_parse_from(["sandcrab-agent", "--host-sandbox"]).unwrap_err();
+        let e = Cli::try_parse_from(["crab", "--host-sandbox"]).unwrap_err();
         assert_eq!(e.kind(), clap::error::ErrorKind::UnknownArgument, "{e}");
-        let e = Cli::try_parse_from(["sandcrab-agent", "--host-sandbox", "acp"]).unwrap_err();
+        let e = Cli::try_parse_from(["crab", "--host-sandbox", "acp"]).unwrap_err();
         assert_eq!(e.kind(), clap::error::ErrorKind::UnknownArgument, "{e}");
-        let (cli, args) = acp_of(&["sandcrab-agent", "acp", "--host-sandbox"]).unwrap();
+        let (cli, args) = acp_of(&["crab", "acp", "--host-sandbox"]).unwrap();
         assert!(args.host_sandbox);
         assert_eq!(check_host_sandbox(&cli, &args), Ok(()));
         // Off unless given: never a default.
-        let (cli, args) = acp_of(&["sandcrab-agent", "acp"]).unwrap();
+        let (cli, args) = acp_of(&["crab", "acp"]).unwrap();
         assert!(!args.host_sandbox);
         assert_eq!(check_host_sandbox(&cli, &args), Ok(()));
     }
@@ -1283,12 +1216,12 @@ mod tests {
             );
         };
         refused(
-            &["sandcrab-agent", "acp", "--host-sandbox", "--fake-executor"],
+            &["crab", "acp", "--host-sandbox", "--fake-executor"],
             "--fake-executor",
         );
         refused(
             &[
-                "sandcrab-agent",
+                "crab",
                 "--template",
                 "base",
                 "acp",
@@ -1298,7 +1231,7 @@ mod tests {
         );
         refused(
             &[
-                "sandcrab-agent",
+                "crab",
                 "--network",
                 "disabled",
                 "acp",
@@ -1307,13 +1240,13 @@ mod tests {
             "--network",
         );
         refused(
-            &["sandcrab-agent", "--env", "A=b", "acp", "--host-sandbox"],
+            &["crab", "--env", "A=b", "acp", "--host-sandbox"],
             "--env",
         );
         #[cfg(feature = "docker")]
         refused(
             &[
-                "sandcrab-agent",
+                "crab",
                 "--backend",
                 "docker",
                 "acp",
@@ -1324,7 +1257,7 @@ mod tests {
         // The same backend without the flag is the ordinary ACP mode.
         #[cfg(feature = "docker")]
         {
-            let (cli, args) = acp_of(&["sandcrab-agent", "--backend", "docker", "acp"]).unwrap();
+            let (cli, args) = acp_of(&["crab", "--backend", "docker", "acp"]).unwrap();
             assert_eq!(check_host_sandbox(&cli, &args), Ok(()));
         }
     }
@@ -1361,7 +1294,7 @@ mod tests {
         assert!(parse_dir_mount("").is_err());
 
         let c = Cli::try_parse_from([
-            "sandcrab-agent",
+            "crab",
             "--rw",
             "a",
             "--ro",
@@ -1375,7 +1308,7 @@ mod tests {
         assert_eq!(c.rw[1].host, PathBuf::from("c"));
         assert_eq!(c.ro[0].guest, Some(PathBuf::from("/kit")));
         assert!(c.timings);
-        assert!(Cli::try_parse_from(["sandcrab-agent", "--rw", "a:rel"]).is_err());
+        assert!(Cli::try_parse_from(["crab", "--rw", "a:rel"]).is_err());
     }
 
     #[test]
@@ -1460,27 +1393,27 @@ mod tests {
             mode: MountMode::ReadWrite,
         }];
         for args in [
-            &["sandcrab-agent"][..],
-            &["sandcrab-agent", "."],
-            &["sandcrab-agent", "-p", "go"],
+            &["crab"][..],
+            &["crab", "."],
+            &["crab", "-p", "go"],
         ] {
             let c = Cli::try_parse_from(args).unwrap();
             assert_eq!(c.host_mounts().unwrap(), only_cwd, "{args:?}");
             assert!(c.mounts.is_empty() && c.workspace.is_none(), "{args:?}");
         }
         // `.` next to other mounts: the current directory comes first.
-        let c = Cli::try_parse_from(["sandcrab-agent", ".", "--ro", "src:/kit"]).unwrap();
+        let c = Cli::try_parse_from(["crab", ".", "--ro", "src:/kit"]).unwrap();
         let m = c.host_mounts().unwrap();
         assert_eq!(m[0], only_cwd[0]);
         assert_eq!((m.len(), m[1].mode), (2, MountMode::ReadOnly));
         // Any mount, a workspace or a resume: nothing is added.
         for args in [
-            &["sandcrab-agent", "--ro", "src"][..],
-            &["sandcrab-agent", "-w", "site"],
-            &["sandcrab-agent", "-m", "lib:/lib"],
-            &["sandcrab-agent", "--mount-host", "src:/src"],
-            &["sandcrab-agent", "--continue"],
-            &["sandcrab-agent", "--resume", "x"],
+            &["crab", "--ro", "src"][..],
+            &["crab", "-w", "site"],
+            &["crab", "-m", "lib:/lib"],
+            &["crab", "--mount-host", "src:/src"],
+            &["crab", "--continue"],
+            &["crab", "--resume", "x"],
         ] {
             let c = Cli::try_parse_from(args).unwrap();
             assert!(
@@ -1492,12 +1425,12 @@ mod tests {
             );
         }
         // The subcommands are still subcommands.
-        let c = Cli::try_parse_from(["sandcrab-agent", "sessions"]).unwrap();
+        let c = Cli::try_parse_from(["crab", "sessions"]).unwrap();
         assert_eq!(
             (c.command, c.dir),
             (Some(Command::Sessions(SessionsArgs { action: None })), None)
         );
-        assert!(Cli::try_parse_from(["sandcrab-agent", ".", "..", "x"]).is_err());
+        assert!(Cli::try_parse_from(["crab", ".", "..", "x"]).is_err());
     }
 
     #[test]
@@ -1559,13 +1492,13 @@ mod tests {
 
     #[test]
     fn config_subcommand_parses() {
-        let c = Cli::try_parse_from(["sandcrab-agent", "config"]).unwrap();
+        let c = Cli::try_parse_from(["crab", "config"]).unwrap();
         assert_eq!(
             c.command,
             Some(Command::Config(ConfigArgs { action: None }))
         );
         let c =
-            Cli::try_parse_from(["sandcrab-agent", "config", "set", "backend", "docker"]).unwrap();
+            Cli::try_parse_from(["crab", "config", "set", "backend", "docker"]).unwrap();
         assert_eq!(
             c.command,
             Some(Command::Config(ConfigArgs {
@@ -1575,7 +1508,7 @@ mod tests {
                 })
             }))
         );
-        let c = Cli::try_parse_from(["sandcrab-agent", "config", "unset", "provider"]).unwrap();
+        let c = Cli::try_parse_from(["crab", "config", "unset", "provider"]).unwrap();
         assert_eq!(
             c.command,
             Some(Command::Config(ConfigArgs {
@@ -1584,7 +1517,7 @@ mod tests {
                 })
             }))
         );
-        assert!(Cli::try_parse_from(["sandcrab-agent", "config", "set", "colour", "x"]).is_err());
+        assert!(Cli::try_parse_from(["crab", "config", "set", "colour", "x"]).is_err());
     }
 
     #[test]
@@ -1632,21 +1565,21 @@ mod tests {
 
     #[test]
     fn keep_alive_needs_one_shot() {
-        let c = Cli::try_parse_from(["sandcrab-agent", "-p", "go", "--keep-alive", "300"]).unwrap();
+        let c = Cli::try_parse_from(["crab", "-p", "go", "--keep-alive", "300"]).unwrap();
         assert_eq!(c.keep_alive, 300);
         assert_eq!(
-            Cli::try_parse_from(["sandcrab-agent", "-p", "go"])
+            Cli::try_parse_from(["crab", "-p", "go"])
                 .unwrap()
                 .keep_alive,
             0
         );
-        assert!(Cli::try_parse_from(["sandcrab-agent", "--keep-alive", "5"]).is_err());
+        assert!(Cli::try_parse_from(["crab", "--keep-alive", "5"]).is_err());
     }
 
     #[test]
     fn provider_flags_parse() {
         let c = Cli::try_parse_from([
-            "sandcrab-agent",
+            "crab",
             "--provider",
             "openai-compatible",
             "--base-url",
@@ -1666,7 +1599,7 @@ mod tests {
         assert_eq!(c.max_tokens, Some(4096));
         assert_eq!((c.echo_reasoning, c.cache_control), (Some(true), None));
         let c = Cli::try_parse_from([
-            "sandcrab-agent",
+            "crab",
             "--cache-control=false",
             "--echo-reasoning=false",
             "-p",
@@ -1679,13 +1612,13 @@ mod tests {
         );
         assert_eq!(c.prompt.as_deref(), Some("go"));
         for p in ["anthropic", "opencode", "openrouter", "openai", "codex"] {
-            assert!(Cli::try_parse_from(["sandcrab-agent", "--provider", p]).is_ok());
+            assert!(Cli::try_parse_from(["crab", "--provider", p]).is_ok());
         }
-        assert!(Cli::try_parse_from(["sandcrab-agent", "--provider", "bedrock"]).is_err());
+        assert!(Cli::try_parse_from(["crab", "--provider", "bedrock"]).is_err());
 
         assert_eq!((c.wire_api, c.allow_codex_token_reuse), (None, false));
         let c = Cli::try_parse_from([
-            "sandcrab-agent",
+            "crab",
             "--provider",
             "openai-compatible",
             "--wire-api",
@@ -1693,9 +1626,9 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(c.wire_api, Some(WireApi::OpenAiResponses));
-        assert!(Cli::try_parse_from(["sandcrab-agent", "--wire-api", "grpc"]).is_err());
+        assert!(Cli::try_parse_from(["crab", "--wire-api", "grpc"]).is_err());
         let c = Cli::try_parse_from([
-            "sandcrab-agent",
+            "crab",
             "--provider",
             "codex",
             "--allow-codex-token-reuse",
@@ -1717,12 +1650,12 @@ mod tests {
     #[test]
     fn resume_flags_and_the_sessions_command() {
         let c =
-            Cli::try_parse_from(["sandcrab-agent", "--resume", "20261202-101500-ab12cd"]).unwrap();
+            Cli::try_parse_from(["crab", "--resume", "20261202-101500-ab12cd"]).unwrap();
         assert_eq!(c.resume.as_deref(), Some("20261202-101500-ab12cd"));
         assert!(!c.continue_last && !c.override_mounts);
         assert_eq!(c.template, None, "no default: a resume uses the stored one");
         let c = Cli::try_parse_from([
-            "sandcrab-agent",
+            "crab",
             "--continue",
             "--rw",
             "a",
@@ -1730,17 +1663,17 @@ mod tests {
         ])
         .unwrap();
         assert!(c.continue_last && c.override_mounts && c.resume.is_none());
-        assert!(Cli::try_parse_from(["sandcrab-agent", "--continue", "--resume", "x"]).is_err());
+        assert!(Cli::try_parse_from(["crab", "--continue", "--resume", "x"]).is_err());
 
-        let c = Cli::try_parse_from(["sandcrab-agent", "sessions"]).unwrap();
+        let c = Cli::try_parse_from(["crab", "sessions"]).unwrap();
         assert_eq!(
             c.command,
             Some(Command::Sessions(SessionsArgs { action: None }))
         );
-        let c = Cli::try_parse_from(["sandcrab-agent", "sessions", "--state-dir", "/s"]).unwrap();
+        let c = Cli::try_parse_from(["crab", "sessions", "--state-dir", "/s"]).unwrap();
         assert_eq!(c.state_dir, Some(PathBuf::from("/s")));
         // A task that happens to be the word is still a task.
-        let c = Cli::try_parse_from(["sandcrab-agent", "-p", "sessions"]).unwrap();
+        let c = Cli::try_parse_from(["crab", "-p", "sessions"]).unwrap();
         assert_eq!(c.command, None);
         assert_eq!(c.prompt.as_deref(), Some("sessions"));
     }
@@ -1759,7 +1692,7 @@ mod tests {
     #[test]
     fn landing_page_command_parses() {
         let cli = Cli::try_parse_from([
-            "sandcrab-agent",
+            "crab",
             "--workspace",
             "landing",
             "--template",
@@ -1793,7 +1726,7 @@ mod tests {
     #[test]
     fn one_shot_and_options() {
         let cli = Cli::try_parse_from([
-            "sandcrab-agent",
+            "crab",
             "-p",
             "build it",
             "-m",
@@ -1815,7 +1748,7 @@ mod tests {
         assert_eq!(cli.mounts[0].mode, MountMode::ReadOnly);
         assert_eq!(cli.max_turns, 7);
         let limited = Cli::try_parse_from([
-            "sandcrab-agent",
+            "crab",
             "--context-window",
             "32000",
             "--compact-at",
@@ -1849,10 +1782,10 @@ mod tests {
         assert_eq!(cli.env, [("A".to_owned(), "1".to_owned())]);
         assert_eq!(cli.cwd.as_deref(), Some("/src"));
 
-        assert!(Cli::try_parse_from(["sandcrab-agent", "--effort", "extreme"]).is_err());
-        assert!(Cli::try_parse_from(["sandcrab-agent", "--backend", "qemu"]).is_err());
-        assert!(Cli::try_parse_from(["sandcrab-agent", "--network", "open"]).is_err());
-        assert!(Cli::try_parse_from(["sandcrab-agent", "--mount-host", "x"]).is_err());
+        assert!(Cli::try_parse_from(["crab", "--effort", "extreme"]).is_err());
+        assert!(Cli::try_parse_from(["crab", "--backend", "qemu"]).is_err());
+        assert!(Cli::try_parse_from(["crab", "--network", "open"]).is_err());
+        assert!(Cli::try_parse_from(["crab", "--mount-host", "x"]).is_err());
         assert!(truthy("YES") && !truthy("0"));
     }
 }

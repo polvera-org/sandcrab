@@ -1,12 +1,12 @@
-//! Zero-config start of the `sandcrab-agent` command line: the backend it picks, says and
+//! Zero-config start of the `crab` command line: the backend it picks, says and
 //! checks (never a fallback), the saved defaults and keys it uses after flags and
-//! variables, and `sandcrab-agent config`. Runs the binary; needs no Docker, no VM and no
+//! variables, and `crab config`. Runs the binary; needs no Docker, no VM and no
 //! network: every run here stops at the backend check, before a sandbox.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const BIN: &str = env!("CARGO_BIN_EXE_sandcrab-agent");
+const BIN: &str = env!("CARGO_BIN_EXE_crab");
 
 struct Dirs {
     _tmp: tempfile::TempDir,
@@ -26,7 +26,7 @@ impl Dirs {
         self.root.join("state")
     }
 
-    /// Write a file of the saved settings, as `/login` and `sandcrab-agent config` do.
+    /// Write a file of the saved settings, as `/login` and `crab config` do.
     fn save(&self, name: &str, json: &str, mode: u32) {
         let dir = self.state().join("agent");
         std::fs::create_dir_all(&dir).unwrap();
@@ -82,7 +82,7 @@ fn the_default_backend_is_said_and_one_that_is_not_ready_ends_the_run() {
     let name = platform_default();
     assert!(
         stderr.contains(&format!(
-            "sandcrab-agent: backend {name} (the default on this platform"
+            "crab: backend {name} (the default on this platform"
         )),
         "{stderr}"
     );
@@ -118,7 +118,7 @@ fn a_saved_default_backend_is_used_and_the_flag_overrides_it() {
     let (code, stderr, _) = dirs.run(&KEY, &["-p", "hi"]);
     assert_eq!(code, Some(1), "{stderr}");
     assert!(
-        stderr.contains("sandcrab-agent: backend libkrun (saved default")
+        stderr.contains("crab: backend libkrun (saved default")
             && stderr.contains("backend libkrun (saved default")
             && stderr.contains("is not ready"),
         "{stderr}"
@@ -127,7 +127,7 @@ fn a_saved_default_backend_is_used_and_the_flag_overrides_it() {
 
     let (_, stderr, _) = dirs.run(&KEY, &["--backend", "docker", "-p", "hi"]);
     assert!(
-        stderr.contains("sandcrab-agent: backend docker (chosen with --backend"),
+        stderr.contains("crab: backend docker (chosen with --backend"),
         "{stderr}"
     );
     assert!(!stderr.contains("backend libkrun"), "{stderr}");

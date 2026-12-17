@@ -1,6 +1,6 @@
 //! The fixed prefix of a session: the system prompt and the tool definitions that start
 //! every model request of the session, built here and only here. `session/new` sends what
-//! [`session_prefix`] builds, `sandcrab-agent --context-report` prints it part by part
+//! [`session_prefix`] builds, `crab --context-report` prints it part by part
 //! ([`report`]), and the context budget test (`sandcrab-bench`, issue #25) counts it.
 
 use std::collections::HashMap;
@@ -253,7 +253,7 @@ impl Prefix {
     }
 }
 
-/// `sandcrab-agent --context-report`: the prefix part by part, with bytes and the agent's own
+/// `crab --context-report`: the prefix part by part, with bytes and the agent's own
 /// token estimate (the one its context accounting uses).
 #[must_use]
 pub fn report(prefix: &Prefix, cwd: &str) -> String {

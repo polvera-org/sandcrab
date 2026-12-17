@@ -1,17 +1,25 @@
-//! The process entry point of both binaries, `sandcrab-agent` and `crabagent` (its name
-//! before 0.4.0, kept during 0.4.x): one program, whose `--version` and `--help` follow the
-//! name it was started by ([`crate::names::program_name`]).
+//! The process entry point of both binaries, `crab` and `sandcrab-agent` (its name in 0.4.x,
+//! kept during 0.5.x): one program, whose `--version` and `--help` follow the name it was
+//! started by ([`crate::names::program_name`]).
 
 use std::process::ExitCode;
 
 use crate::cli::{Cli, Command};
 
-/// Parse the command line (old `CRABAGENT_*` variables included, [`Cli::parse_as`]) and run.
+/// Parse the command line ([`Cli::parse_as`]) and run.
 pub fn main() -> ExitCode {
     let started = std::time::Instant::now();
-    let name = crate::names::program_name(std::env::args_os().next().as_deref());
+    let mut args = std::env::args_os();
+    let name = crate::names::program_name(args.next().as_deref());
+    // Started by the old name: said once, before anything else (`--version` and `--help`
+    // included, on stderr). Not by the orphan watcher, which this process starts itself.
+    if let Some(n) = crate::names::old_name_notice(name)
+        && !args.any(|a| a == crate::acp::reaper::COMMAND)
+    {
+        eprintln!("{n}");
+    }
     let cli = Cli::parse_as(name);
-    // The orphan watcher of `sandcrab-agent acp`: no logging, and it sets up its own runtime.
+    // The orphan watcher of `crab acp`: no logging, and it sets up its own runtime.
     if let Some(Command::ReapOnExit(args)) = &cli.command {
         return ExitCode::from(crate::acp::reaper::run(&cli, args));
     }
