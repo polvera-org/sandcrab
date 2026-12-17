@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 
 use crate::llm::Usage;
 
-/// The window assumed for a model that is not in [`known_window`]: conservative, so that an
+/// The window assumed for a model the provider says nothing about and that is not in
+/// [`known_window`]: conservative, so that an
 /// unknown model is compacted too early rather than too late. If it is still too large for
 /// the model, the first "context too long" answer teaches the session a smaller one.
 pub const DEFAULT_WINDOW: u64 = 128_000;
@@ -38,7 +39,8 @@ pub(super) const BYTES_PER_TOKEN: u64 = 3;
 ///
 /// Claude models are listed with their standard 200k window. The others are conservative
 /// figures for the family, not a catalogue: where one is wrong, `SANDCRAB_AGENT_CONTEXT_WINDOW`
-/// (or [`ContextConfig::window`]) says what it is.
+/// (or [`ContextConfig::window`]) says what it is. A window the provider states
+/// ([`crate::llm::LlmClient::context_window`], OpenCode Go's model list) comes first.
 #[must_use]
 pub fn known_window(model: &str) -> Option<u64> {
     let id = model
@@ -64,7 +66,7 @@ pub fn known_window(model: &str) -> Option<u64> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextConfig {
     /// The window in tokens, when the operator says what it is (`SANDCRAB_AGENT_CONTEXT_WINDOW`);
-    /// else [`known_window`], else [`DEFAULT_WINDOW`].
+    /// else what the provider states, else [`known_window`], else [`DEFAULT_WINDOW`].
     pub window: Option<u64>,
     /// Tokens of the window kept free for the answer.
     pub reserve_output: u64,
@@ -94,10 +96,19 @@ impl Default for ContextConfig {
 }
 
 impl ContextConfig {
-    /// The window of `model`.
+    /// The window of `model`, when its provider states none.
     #[must_use]
     pub fn window_for(&self, model: &str) -> u64 {
+        self.window_stated(model, None)
+    }
+
+    /// The window of `model`: the operator's, else `stated` (what the provider says the
+    /// model has, [`crate::llm::LlmClient::context_window`]), else [`known_window`], else
+    /// [`DEFAULT_WINDOW`].
+    #[must_use]
+    pub fn window_stated(&self, model: &str, stated: Option<u64>) -> u64 {
         self.window
+            .or(stated.filter(|w| *w > 0))
             .or_else(|| known_window(model))
             .unwrap_or(DEFAULT_WINDOW)
             .max(MIN_WINDOW)
@@ -242,10 +253,10 @@ impl Meter {
         self.fixed + messages.iter().map(estimate_tokens).sum::<u64>()
     }
 
-    /// The window of `model`: the configured or known one, or the smaller one this session
-    /// learned from a "context too long" answer.
-    pub(crate) fn window(&self, cfg: &ContextConfig, model: &str) -> u64 {
-        let w = cfg.window_for(model);
+    /// The window of `model`: the configured, stated (`stated`, by the provider) or known
+    /// one, or the smaller one this session learned from a "context too long" answer.
+    pub(crate) fn window(&self, cfg: &ContextConfig, model: &str, stated: Option<u64>) -> u64 {
+        let w = cfg.window_stated(model, stated);
         match &self.learned {
             Some((m, learned)) if m == model => w.min(*learned),
             _ => w,
@@ -254,8 +265,14 @@ impl Meter {
 
     /// The provider refused a request of about `used` tokens as too long, although the
     /// window was believed to be larger: believe the provider from now on.
-    pub(crate) fn learn_overflow(&mut self, cfg: &ContextConfig, model: &str, used: u64) {
-        if used < self.window(cfg, model) {
+    pub(crate) fn learn_overflow(
+        &mut self,
+        cfg: &ContextConfig,
+        model: &str,
+        stated: Option<u64>,
+        used: u64,
+    ) {
+        if used < self.window(cfg, model, stated) {
             self.learned = Some((model.to_owned(), used.max(MIN_WINDOW)));
         }
     }
@@ -436,6 +453,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_window_the_provider_states_beats_the_family_figure() {
+        let c = ContextConfig::default();
+        // OpenCode Go's list says 1M for kimi-k3; the family figure is 128k.
+        assert_eq!(c.window_stated("kimi-k3", Some(1_048_576)), 1_048_576);
+        assert_eq!(c.window_stated("kimi-k3", None), 128_000);
+        // A stated 0 (a list entry without a window) says nothing.
+        assert_eq!(c.window_stated("kimi-k3", Some(0)), 128_000);
+        assert_eq!(c.window_stated("unknown", Some(500_000)), 500_000);
+        assert_eq!(c.window_stated("unknown", Some(10)), MIN_WINDOW);
+        // The compaction threshold follows: 40% of the usable window.
+        let w = c.window_stated("kimi-k3.1-pro", Some(1_048_576));
+        assert_eq!(c.compact_at(w), Some((1_048_576 - 20_000) * 40 / 100));
+    }
+
+    #[test]
     fn windows_come_from_the_override_the_table_or_the_default() {
         let c = ContextConfig::default();
         assert_eq!(c.window_for("claude-sonnet-5-5"), 200_000);
@@ -448,6 +480,8 @@ mod tests {
             ..ContextConfig::default()
         };
         assert_eq!(c.window_for("claude-sonnet-5-5"), 32_000);
+        // The operator's window also beats one the provider states.
+        assert_eq!(c.window_stated("kimi-k3.1-pro", Some(1_048_576)), 32_000);
         // 40% of the window less the reserve (which takes at most half of a small
         // window); a quarter of that is kept verbatim.
         assert_eq!(c.compact_at(32_000), Some(6_400));
@@ -629,12 +663,19 @@ mod tests {
         assert_eq!(m.used(&h), all);
         // A window the provider refused is believed over the table, for that model.
         let c = ContextConfig::default();
-        assert_eq!(m.window(&c, "kimi-k3"), 128_000);
-        m.learn_overflow(&c, "kimi-k3", 60_000);
-        assert_eq!(m.window(&c, "kimi-k3"), 60_000);
-        assert_eq!(m.window(&c, "claude-sonnet-5-5"), 200_000);
-        m.learn_overflow(&c, "claude-sonnet-5-5", 250_000);
-        assert_eq!(m.window(&c, "claude-sonnet-5-5"), 200_000);
+        assert_eq!(m.window(&c, "kimi-k3", None), 128_000);
+        m.learn_overflow(&c, "kimi-k3", None, 60_000);
+        assert_eq!(m.window(&c, "kimi-k3", None), 60_000);
+        // Also over a window the provider states.
+        assert_eq!(m.window(&c, "kimi-k3", Some(1_048_576)), 60_000);
+        assert_eq!(m.window(&c, "claude-sonnet-5-5", None), 200_000);
+        m.learn_overflow(&c, "claude-sonnet-5-5", None, 250_000);
+        assert_eq!(m.window(&c, "claude-sonnet-5-5", None), 200_000);
+        // A stated window is believed over the family figure, and learning works below it.
+        let mut m = Meter::new("", &[]);
+        assert_eq!(m.window(&c, "kimi-k3.1-pro", Some(1_048_576)), 1_048_576);
+        m.learn_overflow(&c, "kimi-k3.1-pro", Some(1_048_576), 700_000);
+        assert_eq!(m.window(&c, "kimi-k3.1-pro", Some(1_048_576)), 700_000);
     }
 
     #[test]

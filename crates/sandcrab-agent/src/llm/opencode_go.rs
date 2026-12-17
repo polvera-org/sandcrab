@@ -7,10 +7,17 @@
 //! JSON answers (`GET /v1/models`, `GET /v1/usage`), and the message of the one error that
 //! only Go gives (`403 EntitlementError`, a key of a workspace without a Go subscription).
 //!
+//! The context window of a Go session comes from the same list ([`window`]): the live list
+//! when this process has read it ([`prefetch_windows`] reads it once, in the background, when
+//! a Go client is built; `/model` reads it too), else the static table.
+//!
 //! `opencode` was the OpenCode Console (pay as you go) preset until 0.5.0; it is read as
 //! `opencode-go` wherever a name is read ([`LEGACY_NAME`], [`legacy_notice`]).
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -290,6 +297,102 @@ pub fn window_of(id: &str) -> Option<u64> {
     STATIC_MODELS.iter().find(|s| s.id == id).map(|s| s.context)
 }
 
+/// Context windows of the live lists this process has read, by list address, then by
+/// model id. A list read from another address (a proxy, a test server) is its own.
+static LIVE_WINDOWS: Mutex<BTreeMap<String, BTreeMap<String, u64>>> = Mutex::new(BTreeMap::new());
+/// List addresses a background read was started for (once per address and process).
+static PREFETCHED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// The background read of the list gives up after this long: the static table stands in.
+const PREFETCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Largest list the background read takes.
+const PREFETCH_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Keep the windows of a live list read from `models_url` for the rest of the process.
+/// A model without a window (`0`) is left to the static table.
+pub fn remember_windows(models_url: &str, models: &[GoModel]) {
+    let windows: BTreeMap<String, u64> = models
+        .iter()
+        .filter(|m| m.context > 0)
+        .map(|m| (m.id.clone(), m.context))
+        .collect();
+    if windows.is_empty() {
+        return;
+    }
+    LIVE_WINDOWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(models_url.to_owned(), windows);
+}
+
+/// The context window of `model` on a Go client whose chat base is `base_url`: the live
+/// list of that address when this process has read it, else the static table. `None`: the
+/// model is in neither (the engine's family default applies).
+#[must_use]
+pub fn window(base_url: &str, model: &str) -> Option<u64> {
+    let live = LIVE_WINDOWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&models_url(base_url))
+        .and_then(|w| w.get(model).copied());
+    live.or_else(|| window_of(model))
+}
+
+/// Read the model list at `models_url` (no key: the list is public) and keep its windows.
+/// Bounded in time and size; the number of models with a window, or why not.
+pub async fn fetch_windows(models_url: &str) -> Result<usize, String> {
+    let http = crate::llm::http::client_builder()
+        .connect_timeout(PREFETCH_TIMEOUT)
+        .timeout(PREFETCH_TIMEOUT)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut resp = http
+        .get(models_url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("{models_url} answered {}", resp.status()));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if bytes.len() + chunk.len() > PREFETCH_MAX_BYTES {
+            return Err(format!("{models_url}: the answer is too large"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let v: Value = serde_json::from_slice(&bytes).map_err(|e| format!("not JSON: {e}"))?;
+    let models = parse_models(&v);
+    let n = models.iter().filter(|m| m.context > 0).count();
+    if n == 0 {
+        return Err(format!("{models_url}: no model with a context window"));
+    }
+    remember_windows(models_url, &models);
+    Ok(n)
+}
+
+/// Start reading the model list of `base_url` in the background, once per address and
+/// process, so that [`window`] can answer from the live list. Never waits and never fails:
+/// without a Tokio runtime, or when the read fails or is slow, [`window`] keeps answering
+/// from the static table.
+pub fn prefetch_windows(base_url: &str) {
+    let url = models_url(base_url);
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if !PREFETCHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(url.clone())
+    {
+        return;
+    }
+    rt.spawn(async move {
+        // A failure is silent: the static table has the same windows on the day it was
+        // recorded, and the session must not be told about a list it never asked for.
+        let _ = fetch_windows(&url).await;
+    });
+}
+
 /// The models of a `GET /v1/models` answer that a Go key chats with: type `chat`, billed
 /// against the plan (the free contributor models have no monthly quota and are left out),
 /// in the order the server gave them. Tolerant: a model without a price or a window is
@@ -435,6 +538,7 @@ pub fn format_usage(u: &GoUsage, now: chrono::DateTime<chrono::Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::LlmClient as _;
     use chrono::TimeZone as _;
 
     /// Recorded from `GET https://opencode.ai/inference/go/v1/models` (no key) on
@@ -570,6 +674,161 @@ mod tests {
         assert_eq!(
             format_usage(&GoUsage::default(), now),
             "OpenCode Go reported no usage meters"
+        );
+    }
+
+    /// A loopback server answering every request with `status` and `body`; the number of
+    /// requests it saw.
+    async fn serve_list(
+        status: u16,
+        body: String,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                loop {
+                    let mut chunk = [0u8; 4096];
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: \
+                     {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("{url}/inference/go/openai/v1"), seen)
+    }
+
+    /// A list in the live shape: `kimi-k3.1-pro` with another window than the table's, and
+    /// a model the table does not have.
+    fn list_body() -> String {
+        let entry = |id: &str, context: u64| {
+            serde_json::json!({
+                "id": id, "name": id, "type": "chat",
+                "limit": {"context": context},
+                "cost": {"text": {"input": {"price": 1}, "output": {"price": 2}}},
+                "go": {"monthly_usage": {"go": 1}},
+            })
+        };
+        serde_json::json!({"data": [
+            entry("kimi-k3.1-pro", 777_000),
+            entry("brand-new-model", 300_000),
+            entry("no-window", 0),
+        ]})
+        .to_string()
+    }
+
+    fn go_client(
+        base: &str,
+        model: &str,
+        provider: &str,
+    ) -> std::sync::Arc<dyn crate::llm::LlmClient> {
+        use crate::llm::openai_chat::{OpenAiChatClient, OpenAiChatConfig};
+        let mut cfg = OpenAiChatConfig::new(base, model);
+        cfg.provider = provider.to_owned();
+        std::sync::Arc::new(OpenAiChatClient::new(cfg).unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_window_comes_from_the_live_list_then_the_static_table() {
+        let (base, seen) = serve_list(200, list_body()).await;
+        // Not read yet: the static table.
+        assert_eq!(window(&base, "kimi-k3.1-pro"), Some(1_048_576));
+        assert_eq!(window(&base, "brand-new-model"), None);
+        let client = go_client(&base, "kimi-k3.1-pro", NAME);
+        assert_eq!(client.context_window(), Some(1_048_576));
+
+        assert_eq!(fetch_windows(&models_url(&base)).await, Ok(2));
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        assert_eq!(window(&base, "kimi-k3.1-pro"), Some(777_000));
+        assert_eq!(client.context_window(), Some(777_000));
+        assert_eq!(window(&base, "brand-new-model"), Some(300_000));
+        // Not in the live list, or without a window there: the static table.
+        assert_eq!(window(&base, "grok-4.7"), Some(500_000));
+        assert_eq!(window(&base, "no-window"), None);
+        // Another address keeps its own (here: none read, so the table).
+        assert_eq!(
+            window("http://127.0.0.1:1/x", "kimi-k3.1-pro"),
+            Some(1_048_576)
+        );
+        // Other providers state no window, whatever the model is called.
+        for other in ["openrouter", "openai-compatible", LEGACY_NAME] {
+            assert_eq!(
+                go_client(&base, "kimi-k3.1-pro", other).context_window(),
+                None
+            );
+        }
+        // Behind the client a session switches between: the current one's.
+        let switch = crate::acp::llm::SwitchLlm::new(go_client(&base, "kimi-k3", NAME));
+        assert_eq!(switch.context_window(), Some(1_048_576));
+        switch.switch(go_client(&base, "grok-4.7", NAME));
+        assert_eq!(switch.context_window(), Some(500_000));
+        switch.switch(go_client(&base, "grok-4.7", "openrouter"));
+        assert_eq!(switch.context_window(), None);
+    }
+
+    #[tokio::test]
+    async fn a_list_that_cannot_be_read_leaves_the_static_table() {
+        let (base, _) = serve_list(500, "boom".into()).await;
+        assert!(fetch_windows(&models_url(&base)).await.is_err());
+        let (empty, _) = serve_list(200, r#"{"data": []}"#.into()).await;
+        assert!(fetch_windows(&models_url(&empty)).await.is_err());
+        let (junk, _) = serve_list(200, "not json".into()).await;
+        assert!(fetch_windows(&models_url(&junk)).await.is_err());
+        // Nobody listening.
+        assert!(fetch_windows("http://127.0.0.1:1/v1/models").await.is_err());
+        for b in [&base, &empty, &junk] {
+            assert_eq!(window(b, "kimi-k3.1-pro"), Some(1_048_576));
+            assert_eq!(window(b, "gpt-6-luna"), Some(1_050_000));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_list_is_read_once_per_address_in_the_background() {
+        let (base, seen) = serve_list(200, list_body()).await;
+        prefetch_windows(&base);
+        prefetch_windows(&base);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while window(&base, "kimi-k3.1-pro") != Some(777_000) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the list was not read"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        prefetch_windows(&base);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn without_a_runtime_nothing_is_read() {
+        // No Tokio runtime: no read is started (and none is recorded as started).
+        prefetch_windows("http://127.0.0.1:1/no-runtime");
+        assert!(
+            !PREFETCHED
+                .lock()
+                .unwrap()
+                .contains(&models_url("http://127.0.0.1:1/no-runtime"))
+        );
+        assert_eq!(
+            window("http://127.0.0.1:1/no-runtime", "kimi-k3"),
+            Some(1_048_576)
         );
     }
 

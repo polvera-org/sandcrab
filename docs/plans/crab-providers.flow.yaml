@@ -112,7 +112,7 @@ steps:
     title: "OpenCode Go extras: /model lists the workspace's Go models from GET /inference/go/v1/models (key-scoped), /usage (and `crab usage`) prints the rolling, weekly and monthly meters from GET /inference/go/v1/usage"
     depends_on: [opencode-go]
     artifacts: [crates/sandcrab-agent/src/llm/provider.rs, crates/sandcrab-agent/src/login.rs, crates/sandcrab-agent/src/cli.rs]
-    status: doing
+    status: done
     notes: >-
       Overlaps #107 (preset policy and /v1/models hydration): implement the Go part only and link it there. The model
       list is fetched on demand, cached for the process, and never blocks startup; the static catalog stays the
@@ -120,6 +120,10 @@ steps:
       -p sandcrab-agent
       Status 2026-12-17: the model list and /usage are implemented and tested on fixtures (#145), and the Go model
       list was read live without a key, but no live Go inference call is recorded yet, so this stays doing.
+      Done 2026-12-17: live run on mac-m2 (libkrun): /login key check, a task on the default kimi-k3.1-pro with
+      file_write and file_read, /model with the live list (context and prices), /usage meters, --provider opencode
+      alias notice and --continue, crab usage; prompt cache reads work on Go. Recorded in docs/crab.md (Provider
+      opencode-go). The session's context window now comes from Go's model list (fix/go-context-windows).
 
   - id: siwc-token
     phase: implement
@@ -171,9 +175,10 @@ steps:
       as not verified. Verify: grep -rEn 'oc_sk|eyJ|sk-|acct_' docs/reviews/crab-providers-results.md prints nothing.
       Status 2026-12-17: the chatgpt part passed on mac-m2 (libkrun, ChatGPT Plus, gpt-6-luna): crab login chatgpt in
       the browser, a one-shot task with file_write and file_read, --continue, crab logout chatgpt (token revoked, file
-      deleted); recorded in docs/design/agent-providers.md (Live run of crab 2026-12-17). Not yet run: the opencode-go
-      task and resume, /usage, the alias binaries and variables, a Zed ACP session under the new name, Docker on
-      dev-vps; no results file yet.
+      deleted); recorded in docs/design/agent-providers.md (Live run of crab 2026-12-17). The opencode-go part passed
+      on mac-m2 on 2026-12-17 (libkrun: /login, a task on kimi-k3.1-pro, /model, /usage, crab usage, the
+      `opencode` alias and --continue); recorded in docs/crab.md (Provider opencode-go). Not yet run: a Zed ACP
+      session under the new name, Docker on dev-vps, the alias binaries and variables; no results file yet.
 
   - id: review
     phase: verify

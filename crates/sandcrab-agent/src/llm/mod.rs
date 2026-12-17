@@ -455,6 +455,12 @@ pub trait LlmClient: Send + Sync {
         ProviderId::default()
     }
 
+    /// The model's context window in tokens, when the provider says what it is (OpenCode
+    /// Go's model list). `None`: the engine's own figure for the model family applies.
+    fn context_window(&self) -> Option<u64> {
+        None
+    }
+
     /// Send one request. The response arrives as a stream of events, each block as soon as
     /// it is finished; retries happen inside and show up as [`LlmEvent::Retry`]. Must be
     /// called inside a Tokio runtime. Dropping the stream cancels the request.

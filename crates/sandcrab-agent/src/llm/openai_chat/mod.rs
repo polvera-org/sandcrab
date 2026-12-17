@@ -611,6 +611,12 @@ impl LlmClient for OpenAiChatClient {
         }
     }
 
+    fn context_window(&self) -> Option<u64> {
+        (self.cfg.provider == super::opencode_go::NAME)
+            .then(|| super::opencode_go::window(&self.cfg.base_url, &self.cfg.model))
+            .flatten()
+    }
+
     fn send(&self, req: &Request<'_>) -> LlmStream {
         let body = match serde_json::to_vec(&self.build_body(req)) {
             Ok(b) => b,

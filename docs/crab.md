@@ -245,8 +245,16 @@ crab usage                                        # the plan's meters
   stderr; the files are rewritten under the new name on the next save. The old `opencode` preset was the
   OpenCode Console, pay as you go. It is no longer a preset: use
   `--provider openai-compatible --base-url https://opencode.ai/inference/openai/v1`.
-- Checked against recordings of the live model list (2026-12-17) and fake servers on loopback; a long run on
-  a real Go subscription is not recorded here.
+- **Context window.** The session's window is the model's `limit.context` from the same list (live, else
+  built in), not the 128k family figure for `kimi*` or `deepseek*`, so compaction starts at 40% of about 1M
+  tokens. `--context-window` still wins. See [Context window and compaction](#context-window-and-compaction).
+- Checked against recordings of the live model list (2026-12-17) and fake servers on loopback. **Live run
+  2026-12-17** (macOS Apple Silicon, libkrun, a Go subscription): `/login opencode-go` checked and saved the
+  key; a task on the default `kimi-k3.1-pro` used `file_write` and `file_read` through to a text answer;
+  `/model` showed the live list with context windows and prices; `/usage` and `crab usage` printed the meters;
+  `--provider opencode` gave the alias notice and `--continue` resumed the session on `opencode-go`. Prompt
+  cache reads work on Go (cached tokens in the usage). Not yet run on Go: Zed over ACP and the Docker
+  backend.
 
 ### Precedence
 
@@ -641,7 +649,7 @@ crab -w landing --port 5173 --network unrestricted --backend docker \
 | `--max-turn-tokens <n>` | no cap | Tokens one user turn may use (prompt tokens of every request plus output). Also `SANDCRAB_AGENT_MAX_TURN_TOKENS` |
 | `--max-turn-cost <usd>` | no cap | US dollars one user turn may cost, where the cost is known. Also `SANDCRAB_AGENT_MAX_TURN_COST` |
 | `--loop-limit <n>` | `8` | Stop a turn when the same tool calls returned the same results this many rounds in a row; `0`: never. Also `SANDCRAB_AGENT_LOOP_LIMIT` |
-| `--context-window <tokens>` | per model family, else `128000` | The model's context window. Also `SANDCRAB_AGENT_CONTEXT_WINDOW` |
+| `--context-window <tokens>` | Go's model list on `opencode-go`, else per model family, else `128000` | The model's context window. Also `SANDCRAB_AGENT_CONTEXT_WINDOW` |
 | `--compact-at <percent>` | `40` | Compact when the conversation takes this share of the window after the reserve; `0`: never automatically. Also `SANDCRAB_AGENT_COMPACT_AT`. A value above `0` given here conflicts with host-owned `compaction` |
 | `--host-owned <names>` | the saved default, else none | Features the embedding host provides, comma-separated (`browser,sessions`; `none` alone: none). `isolation` is refused. Also `SANDCRAB_AGENT_HOST_OWNED`. See [Host-owned features](#host-owned-features) |
 | `--context-reserve <tokens>` | `20000` | Part of the window kept free for the answer. Also `SANDCRAB_AGENT_CONTEXT_RESERVE` |
@@ -905,7 +913,11 @@ messages, usage and timing marks are).
 A session never runs into the end of the model's context window by surprise.
 
 **The window.** `--context-window` (or `SANDCRAB_AGENT_CONTEXT_WINDOW`) says how large it is.
-Without it a table by model family is used: `claude-*` 200k tokens, `gpt-5*` 272k,
+Without it, on `opencode-go`, the window is the one Go's model list gives the model (`limit.context`: about
+1M tokens for most models, 500k for `grok-4.7`): the live list, read once per process in the background when
+the session's client is built (a short timeout, no key, nothing said when it fails) or by `/model`, else the
+built-in list, which carries the same windows. Otherwise, and for a model neither list has, a table by model
+family is used: `claude-*` 200k tokens, `gpt-5*` 272k,
 `gpt-4.1*` / `o3*` / `o4*` 200k, `gpt-4*` / `deepseek*` / `kimi*` 128k (a vendor prefix such
 as `anthropic/` is ignored); any other model is taken to have 128k. Only the Claude figure
 is checked against a provider's documentation; set the variable where another one is wrong.
