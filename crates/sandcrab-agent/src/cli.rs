@@ -1220,38 +1220,17 @@ mod tests {
             "--fake-executor",
         );
         refused(
-            &[
-                "crab",
-                "--template",
-                "base",
-                "acp",
-                "--host-sandbox",
-            ],
+            &["crab", "--template", "base", "acp", "--host-sandbox"],
             "--template",
         );
         refused(
-            &[
-                "crab",
-                "--network",
-                "disabled",
-                "acp",
-                "--host-sandbox",
-            ],
+            &["crab", "--network", "disabled", "acp", "--host-sandbox"],
             "--network",
         );
-        refused(
-            &["crab", "--env", "A=b", "acp", "--host-sandbox"],
-            "--env",
-        );
+        refused(&["crab", "--env", "A=b", "acp", "--host-sandbox"], "--env");
         #[cfg(feature = "docker")]
         refused(
-            &[
-                "crab",
-                "--backend",
-                "docker",
-                "acp",
-                "--host-sandbox",
-            ],
+            &["crab", "--backend", "docker", "acp", "--host-sandbox"],
             "SANDCRAB_BACKEND",
         );
         // The same backend without the flag is the ordinary ACP mode.
@@ -1392,11 +1371,7 @@ mod tests {
             guest: Path::new(DEFAULT_DIR_MOUNT_ROOT).join(&name),
             mode: MountMode::ReadWrite,
         }];
-        for args in [
-            &["crab"][..],
-            &["crab", "."],
-            &["crab", "-p", "go"],
-        ] {
+        for args in [&["crab"][..], &["crab", "."], &["crab", "-p", "go"]] {
             let c = Cli::try_parse_from(args).unwrap();
             assert_eq!(c.host_mounts().unwrap(), only_cwd, "{args:?}");
             assert!(c.mounts.is_empty() && c.workspace.is_none(), "{args:?}");
@@ -1497,8 +1472,7 @@ mod tests {
             c.command,
             Some(Command::Config(ConfigArgs { action: None }))
         );
-        let c =
-            Cli::try_parse_from(["crab", "config", "set", "backend", "docker"]).unwrap();
+        let c = Cli::try_parse_from(["crab", "config", "set", "backend", "docker"]).unwrap();
         assert_eq!(
             c.command,
             Some(Command::Config(ConfigArgs {
@@ -1627,13 +1601,8 @@ mod tests {
         .unwrap();
         assert_eq!(c.wire_api, Some(WireApi::OpenAiResponses));
         assert!(Cli::try_parse_from(["crab", "--wire-api", "grpc"]).is_err());
-        let c = Cli::try_parse_from([
-            "crab",
-            "--provider",
-            "codex",
-            "--allow-codex-token-reuse",
-        ])
-        .unwrap();
+        let c = Cli::try_parse_from(["crab", "--provider", "codex", "--allow-codex-token-reuse"])
+            .unwrap();
         assert_eq!(c.provider, Some(ProviderArg::Codex));
         assert!(c.allow_codex_token_reuse);
         // The flag's help states the finding, so nobody opts in unaware.
@@ -1649,19 +1618,12 @@ mod tests {
 
     #[test]
     fn resume_flags_and_the_sessions_command() {
-        let c =
-            Cli::try_parse_from(["crab", "--resume", "20261202-101500-ab12cd"]).unwrap();
+        let c = Cli::try_parse_from(["crab", "--resume", "20261202-101500-ab12cd"]).unwrap();
         assert_eq!(c.resume.as_deref(), Some("20261202-101500-ab12cd"));
         assert!(!c.continue_last && !c.override_mounts);
         assert_eq!(c.template, None, "no default: a resume uses the stored one");
-        let c = Cli::try_parse_from([
-            "crab",
-            "--continue",
-            "--rw",
-            "a",
-            "--override-mounts",
-        ])
-        .unwrap();
+        let c =
+            Cli::try_parse_from(["crab", "--continue", "--rw", "a", "--override-mounts"]).unwrap();
         assert!(c.continue_last && c.override_mounts && c.resume.is_none());
         assert!(Cli::try_parse_from(["crab", "--continue", "--resume", "x"]).is_err());
 

@@ -2862,17 +2862,18 @@ fn a_null_host_ownership_is_not_sent() {
 
 #[test]
 fn wire_compaction_respects_explicit_threshold_from_its_env_variable() {
-    for key in ["SANDCRAB_AGENT_COMPACT_AT"] {
-        let dirs = Dirs::new();
-        let mut agent = Agent::spawn_env(
-            &dirs,
-            &[(key, "50"), ("ANTHROPIC_API_KEY", "test-key")],
-            &[],
-        );
-        let r=agent.call("initialize",json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"sandcrab":{"hostOwned":["compaction"]}}}}));
-        assert_eq!(r["error"]["data"]["kind"], "host_mode_conflict");
-        assert_eq!(agent.finish().0, 0);
-    }
+    let dirs = Dirs::new();
+    let mut agent = Agent::spawn_env(
+        &dirs,
+        &[
+            ("SANDCRAB_AGENT_COMPACT_AT", "50"),
+            ("ANTHROPIC_API_KEY", "test-key"),
+        ],
+        &[],
+    );
+    let r=agent.call("initialize",json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"sandcrab":{"hostOwned":["compaction"]}}}}));
+    assert_eq!(r["error"]["data"]["kind"], "host_mode_conflict");
+    assert_eq!(agent.finish().0, 0);
 }
 
 #[test]

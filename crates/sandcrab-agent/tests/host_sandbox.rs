@@ -15,8 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(20);
-const NOTICE: &str =
-    "crab: host-sandbox mode (tools run in this process; caller owns isolation)";
+const NOTICE: &str = "crab: host-sandbox mode (tools run in this process; caller owns isolation)";
 
 // ---------------------------------------------------------------- loopback model
 
@@ -905,7 +904,10 @@ fn keys_are_kept_from_tools(
     );
     // The opt-in case names a custom variable of the agent's own prefix.
     let (model_key_var, inherited_key_var) = if declare_proxy {
-        ("SANDCRAB_AGENT_GATEWAY_TOKEN", "SANDCRAB_AGENT_GATEWAY_TOKEN")
+        (
+            "SANDCRAB_AGENT_GATEWAY_TOKEN",
+            "SANDCRAB_AGENT_GATEWAY_TOKEN",
+        )
     } else {
         ("GATEWAY_TOKEN", "GATEWAY_TOKEN")
     };

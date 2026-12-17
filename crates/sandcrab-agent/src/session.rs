@@ -2420,11 +2420,7 @@ pub async fn main(mut cli: Cli, started: Instant) -> anyhow::Result<u8> {
     // that is not ready ends the run here, before a sandbox is asked for.
     let (backend, source) = crate::cli::choose_backend(cli.backend, backend_saved.as_deref())
         .map_err(|e| anyhow::anyhow!("{e} ({})", settings_file.display()))?;
-    eprintln!(
-        "crab: backend {} ({})",
-        backend.name(),
-        source.describe()
-    );
+    eprintln!("crab: backend {} ({})", backend.name(), source.describe());
     let sc = Arc::new(ready_sandcrab(&cli, backend, source).await?);
 
     let intr = Interrupt::install();

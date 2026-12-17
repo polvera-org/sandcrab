@@ -1238,11 +1238,7 @@ mod tests {
     async fn subq_resolves_from_flag_env_and_lone_key() {
         let subq = parse_provider("subq").unwrap();
         let vars = [("SUBQ_API_KEY", KEY)];
-        for (flag, variable) in [
-            (Some(subq), None),
-            (None, Some(PROVIDER_ENV)),
-            (None, None),
-        ] {
+        for (flag, variable) in [(Some(subq), None), (None, Some(PROVIDER_ENV)), (None, None)] {
             let mut vars = vars.to_vec();
             if let Some(variable) = variable {
                 vars.push((variable, "subq"));

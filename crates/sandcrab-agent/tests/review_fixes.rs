@@ -947,10 +947,7 @@ fn n2_an_allowed_root_that_does_not_exist_ends_the_process() {
         &dirs,
         &[
             ("ANTHROPIC_API_KEY", "k"),
-            (
-                "SANDCRAB_AGENT_ALLOWED_ROOTS",
-                "/nonexistent/crab-root",
-            ),
+            ("SANDCRAB_AGENT_ALLOWED_ROOTS", "/nonexistent/crab-root"),
         ],
         &[],
     );

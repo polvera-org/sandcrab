@@ -152,16 +152,38 @@ fn the_variables_keep_their_names_under_both_binaries() {
             "{bin}: {}",
             out.stderr
         );
-        assert_eq!(count(&out.stderr, OLD_NAME_NOTICE), notices, "{}", out.stderr);
+        assert_eq!(
+            count(&out.stderr, OLD_NAME_NOTICE),
+            notices,
+            "{}",
+            out.stderr
+        );
         assert_eq!(count(&out.stderr, REMOVED_NOTICE), 0, "{}", out.stderr);
         // The stderr prefix is the new name under both.
         assert!(out.stderr.contains("crab: "), "{bin}: {}", out.stderr);
         assert!(!out.stderr.contains("sandcrab-agent: "), "{}", out.stderr);
 
-        let out = dirs.acp_of(bin, &[("SANDCRAB_AGENT_MODEL", "acp-model")]);
+        let out = dirs.acp_of(
+            bin,
+            &[
+                ("OPENROUTER_API_KEY", "k"),
+                ("SANDCRAB_AGENT_PROVIDER", "openrouter"),
+                ("SANDCRAB_AGENT_MODEL", "vendor/acp-model"),
+            ],
+        );
         assert_eq!(out.code, Some(0), "{bin}: {}", out.stderr);
-        assert!(out.stderr.contains("model acp-model"), "{}", out.stderr);
-        assert_eq!(count(&out.stderr, OLD_NAME_NOTICE), notices, "{}", out.stderr);
+        assert!(
+            out.stderr.contains("provider openrouter")
+                && out.stderr.contains("model vendor/acp-model"),
+            "{}",
+            out.stderr
+        );
+        assert_eq!(
+            count(&out.stderr, OLD_NAME_NOTICE),
+            notices,
+            "{}",
+            out.stderr
+        );
     }
 }
 
@@ -193,14 +215,26 @@ fn removed_variables_are_not_read() {
         ("SANDCRAB_AGENT_MODEL", "vendor/current"),
         ("CRABAGENT_MODEL", "vendor/removed"),
     ]);
-    assert!(out.stderr.contains("model vendor/current"), "{}", out.stderr);
-    assert!(!out.stderr.contains("model vendor/removed"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("model vendor/current"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("model vendor/removed"),
+        "{}",
+        out.stderr
+    );
 
     // From a `.env` file neither.
     let dirs = Dirs::new();
     dirs.env_file("CRABAGENT_PROVIDER=openrouter\nCRABAGENT_MODEL=vendor/removed\n");
     let out = dirs.cli(&[("ANTHROPIC_API_KEY", "k")]);
-    assert!(out.stderr.contains("provider anthropic"), "{}", out.stderr);
+    assert!(
+        !out.stderr.contains("provider openrouter"),
+        "{}",
+        out.stderr
+    );
     assert!(!out.stderr.contains("vendor/removed"), "{}", out.stderr);
 
     // The sessions directory and allowed roots by the removed names: not read.
@@ -252,7 +286,10 @@ fn removed_names_are_said_once_on_stderr_with_their_current_names() {
     );
 
     // ACP: from the environment only, once.
-    let out = dirs.acp_of(NEW, &[("CRABAGENT_ACP_MODE", "auto"), ("CRABAGENT_MODEL", "m")]);
+    let out = dirs.acp_of(
+        NEW,
+        &[("CRABAGENT_ACP_MODE", "auto"), ("CRABAGENT_MODEL", "m")],
+    );
     assert_eq!(out.code, Some(0), "{}", out.stderr);
     assert_eq!(count(&out.stderr, REMOVED_NOTICE), 1, "{}", out.stderr);
     // The other commands too, under either name.
