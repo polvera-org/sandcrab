@@ -308,7 +308,7 @@ pub struct ProviderRequest<'a> {
     /// [`CODEX_OPT_IN_FLAG`] was given.
     pub allow_codex_token_reuse: bool,
     /// What `/login` and `/model` saved, used after the flags and the variables. `None`
-    /// where only the environment counts (`sandcrab-agent acp`).
+    /// where only the environment counts (`crab acp`).
     pub saved: Option<&'a Saved>,
 }
 
@@ -405,7 +405,7 @@ impl ResolvedProvider {
 }
 
 /// Why [`resolve`] could not settle a provider. The two sign-in cases are their own
-/// variants: a front end without a terminal (`sandcrab-agent acp`) answers them with
+/// variants: a front end without a terminal (`crab acp`) answers them with
 /// "authentication required" and names the variable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolveError {
@@ -1235,15 +1235,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subq_resolves_from_flag_current_or_legacy_env_and_lone_key() {
+    async fn subq_resolves_from_flag_env_and_lone_key() {
         let subq = parse_provider("subq").unwrap();
         let vars = [("SUBQ_API_KEY", KEY)];
-        for (flag, variable) in [
-            (Some(subq), None),
-            (None, Some(PROVIDER_ENV)),
-            (None, Some("CRABAGENT_PROVIDER")),
-            (None, None),
-        ] {
+        for (flag, variable) in [(Some(subq), None), (None, Some(PROVIDER_ENV)), (None, None)] {
             let mut vars = vars.to_vec();
             if let Some(variable) = variable {
                 vars.push((variable, "subq"));

@@ -4,16 +4,16 @@
 # Usage: scripts/package-release.sh <target-triple> [--out <dir>] [--expect-version <x.y.z>] [--dry-run]
 #
 # Targets (each built on a host of the same OS and arch; no cross-compiling):
-#   aarch64-apple-darwin        sandcrab, sandcrab-agent, sandcrab-krun (ad-hoc signed), crabd (aarch64 musl)
-#   x86_64-unknown-linux-gnu    sandcrab, sandcrab-agent, sandcrab-krun, crabd (x86_64 musl)
-#   aarch64-unknown-linux-gnu   sandcrab, sandcrab-agent, sandcrab-krun, crabd (aarch64 musl)
+#   aarch64-apple-darwin        sandcrab, crab, sandcrab-krun (ad-hoc signed), crabd (aarch64 musl)
+#   x86_64-unknown-linux-gnu    sandcrab, crab, sandcrab-krun, crabd (x86_64 musl)
+#   aarch64-unknown-linux-gnu   sandcrab, crab, sandcrab-krun, crabd (aarch64 musl)
 #
 # Output, in --out (default: <target dir>/dist):
 #   sandcrab-<version>-<target>.tar.gz          one top-level dir sandcrab-<version>-<target>/
 #   sandcrab-<version>-<target>.tar.gz.sha256   "<sha256>  <archive name>"
 #
-# Archive contents: the binaries above, crabagent (a link to sandcrab-agent: its name before
-# 0.4.0, kept during 0.4.x), crabd.sha256, LICENSE, README.md, INSTALL.md,
+# Archive contents: the binaries above, sandcrab-agent (a link to crab: its name in 0.4.x,
+# kept during 0.5.x), crabd.sha256, LICENSE, README.md, INSTALL.md,
 # templates/ (Dockerfiles + manifests + build.sh, so ./templates resolves from the extracted
 # dir), scripts/fetch-libkrun.sh (`sandcrab libkrun install` looks for it in the cwd for
 # from-source builds) and, on Linux, scripts/fc-net-setup.sh (Firecracker tap networking).
@@ -119,13 +119,13 @@ stage="$out/$name"
 archive="$out/$name.tar.gz"
 bin_dir="$target_dir/$target/release"
 crabd_bin="$target_dir/${arch}-unknown-linux-musl/release/crabd"
-bins="sandcrab sandcrab-agent sandcrab-krun"
+bins="sandcrab crab sandcrab-krun"
 # <link> -> <binary> in the archive: names kept for a while after a rename.
-links="crabagent:sandcrab-agent"
+links="sandcrab-agent:crab"
 extras="LICENSE README.md templates scripts/fetch-libkrun.sh"
 [ "$os" = linux ] && extras="$extras scripts/fc-net-setup.sh"
 
-build_cmd="cargo build --release --locked --target $target -p sandcrab-cli -p sandcrab-agent -p sandcrab-backend-libkrun --bin sandcrab --bin sandcrab-agent --bin sandcrab-krun"
+build_cmd="cargo build --release --locked --target $target -p sandcrab-cli -p sandcrab-agent -p sandcrab-backend-libkrun --bin sandcrab --bin crab --bin sandcrab-krun"
 
 if [ "$dry_run" = 1 ]; then
   cat <<EOF

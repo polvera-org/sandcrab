@@ -4,7 +4,7 @@ use std::process::Command;
 #[test]
 fn loopback_tcp_requires_a_bearer_token() {
     let state = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_sandcrab-agent"))
+    let output = Command::new(env!("CARGO_BIN_EXE_crab"))
         .env_clear()
         .env("SANDCRAB_HOME", state.path())
         .args(["serve", "--listen", "127.0.0.1:0"])
@@ -17,7 +17,7 @@ fn loopback_tcp_requires_a_bearer_token() {
 
 #[test]
 fn refuses_non_loopback_even_with_token() {
-    let output = Command::new(env!("CARGO_BIN_EXE_sandcrab-agent"))
+    let output = Command::new(env!("CARGO_BIN_EXE_crab"))
         .env_clear()
         .args([
             "serve",
@@ -78,7 +78,7 @@ async fn routes(unix: bool) {
     let state = tempfile::tempdir().unwrap();
     let mounts = tempfile::tempdir().unwrap();
     let allowed = mounts.path().canonicalize().unwrap();
-    let bin = env!("CARGO_BIN_EXE_sandcrab-agent");
+    let bin = env!("CARGO_BIN_EXE_crab");
     let start = || {
         let mut cmd = Command::new(bin);
         cmd.env_clear().current_dir(state.path()).args([

@@ -527,7 +527,7 @@ async fn a_huge_tool_result_is_cut_with_a_marker() {
     let text = body["text"].as_str().unwrap();
     assert!(text.starts_with("HEAD") && text.ends_with("TAIL"));
     assert!(
-        text.contains("\n[truncated: ") && text.contains("bytes omitted here by sandcrab-agent"),
+        text.contains("\n[truncated: ") && text.contains("bytes omitted here by crab"),
         "no marker"
     );
     // An MCP tool's parameters are not known: the generic way to ask for less.

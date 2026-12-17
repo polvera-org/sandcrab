@@ -4,7 +4,10 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
 pub const SERVER_LABEL: &str = "sandcrab";
-pub const DEFAULT_MODEL_ALIAS: &str = "sandcrab-agent";
+/// The model name that means "the model this server was started with", listed by `/v1/models`.
+pub const DEFAULT_MODEL_ALIAS: &str = crate::names::NAME;
+/// The same alias by the agent's name in 0.4.x, still accepted (not listed) during 0.5.x.
+pub const OLD_MODEL_ALIAS: &str = crate::names::OLD_NAME;
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]

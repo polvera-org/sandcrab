@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(20);
-const BIN: &str = env!("CARGO_BIN_EXE_sandcrab-agent");
+const BIN: &str = env!("CARGO_BIN_EXE_crab");
 
 // ---------------------------------------------------------------- loopback HTTP
 
@@ -269,7 +269,7 @@ struct Agent {
     next_id: u64,
 }
 
-/// `sandcrab-agent acp --fake-executor` with exactly `env` (nothing inherited) and `args`.
+/// `crab acp --fake-executor` with exactly `env` (nothing inherited) and `args`.
 fn acp_command(dirs: &Dirs, env: &[(&str, &str)], args: &[&str]) -> Command {
     let mut cmd = Command::new(BIN);
     cmd.env_clear()
@@ -947,10 +947,7 @@ fn n2_an_allowed_root_that_does_not_exist_ends_the_process() {
         &dirs,
         &[
             ("ANTHROPIC_API_KEY", "k"),
-            (
-                "SANDCRAB_AGENT_ALLOWED_ROOTS",
-                "/nonexistent/sandcrab-agent-root",
-            ),
+            ("SANDCRAB_AGENT_ALLOWED_ROOTS", "/nonexistent/crab-root"),
         ],
         &[],
     );

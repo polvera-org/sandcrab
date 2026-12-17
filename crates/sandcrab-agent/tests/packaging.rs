@@ -1,7 +1,7 @@
-//! The release scripts' dry runs (#23): during 0.4.x the static archive ships under both
-//! names, `sandcrab-agent-*` and `crabagent-*`, and the full release archive holds
-//! `sandcrab-agent` with a `crabagent` link to it. Runs only the scripts' `--dry-run`: no
-//! build, no network. Needs bash.
+//! The release scripts' dry runs (#140): during 0.5.x the static archive ships as `crab-*`
+//! (with a `sandcrab-agent` link) and under the 0.4.x name `sandcrab-agent-*`, no longer as
+//! `crabagent-*`; the full release archive holds `crab` with a `sandcrab-agent` link to it.
+//! Runs only the scripts' `--dry-run`: no build, no network. Needs bash.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -39,52 +39,55 @@ fn dry_run(script: &str, args: &[&str], out: &Path) -> String {
 const V: &str = env!("CARGO_PKG_VERSION");
 
 #[test]
-fn the_static_archive_ships_under_both_names() {
+fn the_static_archive_ships_as_crab_and_under_the_old_name() {
     let out = Path::new("/dist-for-this-test");
-    // The script's own name, and the one the release workflow calls it by.
-    for script in [
-        "package-sandcrab-agent-musl.sh",
-        "package-crabagent-musl.sh",
-    ] {
+    // The script's own name, and its 0.4.x name, kept as a wrapper.
+    for script in ["package-crab-musl.sh", "package-sandcrab-agent-musl.sh"] {
         for arch in ["x86_64", "aarch64"] {
             let plan = dry_run(script, &[arch], out);
             let t = format!("{arch}-unknown-linux-musl");
-            for (name, bin) in [
-                ("sandcrab-agent", "sandcrab-agent"),
-                ("crabagent", "crabagent"),
-            ] {
+            for name in ["crab", "sandcrab-agent"] {
                 let dir = format!("{name}-{V}-{t}");
                 assert!(
                     plan.contains(&format!("archive:  /dist-for-this-test/{dir}.tar.gz")),
                     "{script} {arch}: {plan}"
                 );
                 assert!(
-                    plan.contains(&format!("  {dir}/{bin}\n")),
+                    plan.contains(&format!("  {dir}/{name}\n")),
                     "{script} {arch}: {plan}"
                 );
                 assert!(plan.contains(&format!("  {dir}/LICENSE\n")), "{plan}");
             }
+            // The crab archive carries the alias next to the binary.
+            let dir = format!("crab-{V}-{t}");
             assert!(
-                plan.contains("--bin sandcrab-agent --no-default-features --features host-sandbox"),
+                plan.contains(&format!("  {dir}/sandcrab-agent -> crab\n")),
+                "{script} {arch}: {plan}"
+            );
+            assert!(!plan.contains("crabagent"), "{script} {arch}: {plan}");
+            assert!(
+                plan.contains("--bin crab --no-default-features --features host-sandbox"),
                 "{plan}"
             );
         }
     }
+    assert!(!repo().join("scripts/package-crabagent-musl.sh").exists());
 }
 
 #[test]
-fn the_release_archive_holds_sandcrab_agent_and_a_crabagent_link() {
+fn the_release_archive_holds_crab_and_a_sandcrab_agent_link() {
     let out = Path::new("/dist-for-this-test");
     let t = "x86_64-unknown-linux-gnu";
     let plan = dry_run("package-release.sh", &[t], out);
     let dir = format!("sandcrab-{V}-{t}");
     for line in [
         format!("  {dir}/sandcrab\n"),
-        format!("  {dir}/sandcrab-agent\n"),
-        format!("  {dir}/crabagent -> sandcrab-agent\n"),
+        format!("  {dir}/crab\n"),
+        format!("  {dir}/sandcrab-agent -> crab\n"),
     ] {
         assert!(plan.contains(&line), "{line}: {plan}");
     }
-    assert!(plan.contains("--bin sandcrab-agent"), "{plan}");
-    assert!(!plan.contains("--bin crabagent"), "{plan}");
+    assert!(plan.contains("--bin crab"), "{plan}");
+    assert!(!plan.contains("--bin sandcrab-agent"), "{plan}");
+    assert!(!plan.contains("crabagent"), "{plan}");
 }

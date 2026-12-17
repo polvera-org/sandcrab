@@ -11,7 +11,7 @@
 //! same open-below-the-root discipline: no link is followed, a FIFO or a device is refused,
 //! and only a bounded header of each `SKILL.md` is read here.
 //!
-//! Where skills are looked for is the caller's choice ([`SkillRoot`]): `sandcrab-agent acp`
+//! Where skills are looked for is the caller's choice ([`SkillRoot`]): `crab acp`
 //! names the directories of the session and never `$HOME`, so a host that stages a skill
 //! root gets exactly that root.
 

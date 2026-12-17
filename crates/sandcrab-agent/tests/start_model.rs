@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_sandcrab-agent");
+const BIN: &str = env!("CARGO_BIN_EXE_crab");
 const KEY: &str = "sk-or-start-model-test";
 const DEADLINE: Duration = Duration::from_secs(60);
 

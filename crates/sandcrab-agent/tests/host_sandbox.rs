@@ -1,4 +1,4 @@
-//! `sandcrab-agent acp --host-sandbox` as a host program sees it: the built binary on pipes, a
+//! `crab acp --host-sandbox` as a host program sees it: the built binary on pipes, a
 //! loopback model, and tools that run in the agent's own process on real files and real
 //! processes. No sandbox, no Docker, no `/dev/kvm`, no `crabd`.
 #![cfg(all(unix, feature = "host-sandbox"))]
@@ -15,8 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(20);
-const NOTICE: &str =
-    "sandcrab-agent: host-sandbox mode (tools run in this process; caller owns isolation)";
+const NOTICE: &str = "crab: host-sandbox mode (tools run in this process; caller owns isolation)";
 
 // ---------------------------------------------------------------- loopback model
 
@@ -184,10 +183,10 @@ struct Agent {
 }
 
 impl Agent {
-    /// `sandcrab-agent <args>` with exactly `env` (plus the state root), nothing inherited but
+    /// `crab <args>` with exactly `env` (plus the state root), nothing inherited but
     /// `PATH`: no `SANDCRAB_CRABD`, no Docker socket, no backend.
     fn spawn(dirs: &Dirs, env: &[(&str, &str)], args: &[&str]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sandcrab-agent"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_crab"));
         cmd.env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("SANDCRAB_HOME", dirs.root.join("state"))
@@ -234,7 +233,7 @@ impl Agent {
         }
     }
 
-    /// `sandcrab-agent acp --host-sandbox` on the loopback model, key `k`.
+    /// `crab acp --host-sandbox` on the loopback model, key `k`.
     fn host(dirs: &Dirs, model: &Model, extra_env: &[(&str, &str)], args: &[&str]) -> Self {
         let mut env = vec![
             ("ANTHROPIC_BASE_URL", model.url.as_str()),
@@ -845,13 +844,6 @@ fn model_keys_are_not_in_the_tools_environment() {
     );
 }
 
-/// The key variable named by the old spelling (`CRABAGENT_API_KEY_ENV`, kept during 0.4.x)
-/// is kept from the tools just the same (#23).
-#[test]
-fn a_key_variable_named_by_the_old_spelling_is_not_in_the_tools_environment() {
-    keys_are_kept_from_tools("CRABAGENT_PROVIDER", "CRABAGENT_API_KEY_ENV", false, false);
-}
-
 #[test]
 fn host_declared_proxy_keys_reach_tools() {
     keys_are_kept_from_tools(
@@ -910,9 +902,12 @@ fn keys_are_kept_from_tools(
             .unwrap()
             .success()
     );
-    // The opt-in case also resolves the custom variable from its legacy spelling.
+    // The opt-in case names a custom variable of the agent's own prefix.
     let (model_key_var, inherited_key_var) = if declare_proxy {
-        ("SANDCRAB_AGENT_GATEWAY_TOKEN", "CRABAGENT_GATEWAY_TOKEN")
+        (
+            "SANDCRAB_AGENT_GATEWAY_TOKEN",
+            "SANDCRAB_AGENT_GATEWAY_TOKEN",
+        )
     } else {
         ("GATEWAY_TOKEN", "GATEWAY_TOKEN")
     };
@@ -1031,10 +1026,9 @@ fn only_the_host_sandbox_flag_can_enable_isolation() {
             vec![("SANDCRAB_AGENT_HOST_OWNED", "isolation")],
             vec!["acp"],
         ),
-        (vec![("CRABAGENT_HOST_OWNED", "isolation")], vec!["acp"]),
         (vec![], vec!["config", "set", "host-owned", "isolation"]),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_sandcrab-agent"))
+        let output = Command::new(env!("CARGO_BIN_EXE_crab"))
             .env_clear()
             .env("SANDCRAB_HOME", dirs.file("state"))
             .envs(env)

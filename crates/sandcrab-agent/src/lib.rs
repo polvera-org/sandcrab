@@ -1,4 +1,4 @@
-//! `sandcrab-agent`: a coding agent that drives Claude (Anthropic Messages API) whose tools are
+//! `crab`: a coding agent that drives Claude (Anthropic Messages API) whose tools are
 //! exactly Sandcrab's sandbox tools.
 //!
 //! The engine (a library, no terminal code):
@@ -12,12 +12,12 @@
 //! - [`media`], [`tools`], [`prompt`], [`cost`], [`instructions`]: what the engine is made
 //!   of and fed with.
 //!
-//! The `sandcrab-agent` front end, one consumer of the engine's events:
+//! The `crab` front end, one consumer of the engine's events:
 //!
 //! - [`session`]: workspace resolution, resume, sandbox spawn, REPL / one-shot.
 //! - [`ui`]: terminal rendering of events. [`cli`]: arguments. [`interrupt`]: signals.
 //!
-//! The `sandcrab-agent acp` front end, another consumer:
+//! The `crab acp` front end, another consumer:
 //!
 //! - [`acp`]: an Agent Client Protocol agent on stdio (sessions, modes, permissions).
 //! - [`mcp`]: the client for the MCP servers a session brings (streamable HTTP).

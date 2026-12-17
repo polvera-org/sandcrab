@@ -7,7 +7,7 @@
 # Environment:
 #   SANDCRAB_VERSION       release to install, e.g. 0.2.0 (default: the latest published release)
 #   SANDCRAB_HOME          state dir (default: ~/.sandcrab); the release lands in $SANDCRAB_HOME/dist
-#   SANDCRAB_BIN_DIR       where to link sandcrab, sandcrab-agent, crabagent and sandcrab-krun
+#   SANDCRAB_BIN_DIR       where to link sandcrab, crab, sandcrab-agent and sandcrab-krun
 #                          (default: ~/.local/bin)
 #   SANDCRAB_INSTALL_FROM  a local directory holding the archive and SHA256SUMS, instead of
 #                          downloading (offline hosts, testing a draft release)
@@ -136,9 +136,15 @@ rm -rf "${dist:?}/$name"
 mv "$tmp/x/$name" "$dist/$name"
 ln -sfn "$name" "$dist/current"
 
-for b in sandcrab sandcrab-agent crabagent sandcrab-krun; do
+for b in sandcrab crab sandcrab-agent sandcrab-krun; do
   [ -f "$dist/$name/$b" ] && ln -sf "$dist/current/$b" "$bin_dir/$b"
 done
+# `crabagent` (the agent's name before 0.4.0) is no longer shipped: drop the link an older
+# install made, and only that one (it now points at nothing).
+old_link="$bin_dir/crabagent"
+if [ -L "$old_link" ] && [ ! -e "$old_link" ] && [ "$(readlink "$old_link")" = "$dist/current/crabagent" ]; then
+  rm -f "$old_link"
+fi
 # `sandcrab` looks for templates in ./templates, then $SANDCRAB_HOME/templates. Keep an existing one.
 if [ ! -e "$home/templates" ]; then
   ln -s "dist/current/templates" "$home/templates"
@@ -152,7 +158,7 @@ fi
 say "
 Sandcrab $version installed.
   release:   $dist/$name
-  binaries:  $bin_dir/sandcrab (and sandcrab-agent, crabagent, sandcrab-krun)
+  binaries:  $bin_dir/sandcrab (and crab, sandcrab-agent, sandcrab-krun)
 $templates_note
 Add to your shell profile:
 

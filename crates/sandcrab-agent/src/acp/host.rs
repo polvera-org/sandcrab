@@ -34,7 +34,7 @@ pub const KNOWN_MODELS: [&str; 4] = [
     "claude-fable-5-2",
 ];
 
-/// What `sandcrab-agent acp` runs sessions on.
+/// What `crab acp` runs sessions on.
 pub struct SandboxHost {
     cli: Cli,
     fake_executor: bool,
@@ -89,8 +89,7 @@ impl std::fmt::Debug for SandboxHost {
     }
 }
 
-/// A variable of the process environment, by both its names for an agent variable
-/// ([`crate::names::read`]).
+/// A variable of the process environment, when set ([`crate::names::read`]).
 fn env(name: &str) -> Option<String> {
     crate::names::read(name, &|k| std::env::var(k).ok())
 }
@@ -191,12 +190,12 @@ impl SandboxHost {
         } else if !args.fake_executor && cli.backend.is_none() {
             anyhow::bail!(
                 "no backend selected: pass --backend <{}> before `acp` (or set \
-                 SANDCRAB_BACKEND); sandcrab-agent never picks one",
+                 SANDCRAB_BACKEND); crab never picks one",
                 crate::cli::compiled_backends()
             );
         }
         // The host hands this process its environment: no `.env` file to name.
-        crate::session::say_old_names(None);
+        crate::session::say_removed_names(None);
         let state_root = match &cli.state_dir {
             Some(d) => Some(d.clone()),
             None => sandcrab_sdk::core::default_state_root().ok(),
@@ -233,7 +232,7 @@ impl SandboxHost {
         match &provider {
             // Anthropic by its own key needs no announcement, as on the command line.
             Ok(p) if p.inferred || p.provider != ProviderArg::Anthropic => {
-                eprintln!("sandcrab-agent: {}", p.notice());
+                eprintln!("crab: {}", p.notice());
             }
             Ok(_) => {}
             Err(e) => tracing::warn!("no session can start: {}", auth_message(e)),
@@ -260,7 +259,7 @@ impl SandboxHost {
         })
     }
 
-    /// Remove the sandboxes that an earlier `sandcrab-agent acp` (or any other Sandcrab process
+    /// Remove the sandboxes that an earlier `crab acp` (or any other Sandcrab process
     /// of this user on this state root) left behind when it was killed before it could
     /// destroy them. Runs once per process; a second call waits for the first.
     ///
@@ -315,9 +314,9 @@ impl SandboxHost {
                     }
                     Err(e) => {
                         eprintln!(
-                            "sandcrab-agent: warning: the orphan watcher could not be started \
+                            "crab: warning: the orphan watcher could not be started \
                              ({e}): if this process is killed, its sandboxes stay until the \
-                             next `sandcrab-agent acp` starts on this state root"
+                             next `crab acp` starts on this state root"
                         );
                         None
                     }
@@ -349,7 +348,7 @@ impl SandboxHost {
             Ok(report) => {
                 // Not an error of this run, but the operator should know it happened.
                 eprintln!(
-                    "sandcrab-agent: removed {} sandbox container(s) that an earlier process left \
+                    "crab: removed {} sandbox container(s) that an earlier process left \
                      behind",
                     report.containers.len()
                 );
@@ -445,11 +444,9 @@ fn model_key_vars(provider: Option<&ResolvedProvider>) -> Vec<std::ffi::OsString
     if let Some(p) = provider
         && !p.key_env.is_empty()
     {
-        for name in crate::names::spellings(&p.key_env) {
-            let name = std::ffi::OsString::from(name);
-            if !out.contains(&name) {
-                out.push(name);
-            }
+        let name = std::ffi::OsString::from(&p.key_env);
+        if !out.contains(&name) {
+            out.push(name);
         }
     }
     if let Some(key) = provider.and_then(|p| p.key.as_ref()) {
