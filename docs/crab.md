@@ -248,8 +248,13 @@ crab usage                                        # the plan's meters
 - **Context window.** The session's window is the model's `limit.context` from the same list (live, else
   built in), not the 128k family figure for `kimi*` or `deepseek*`, so compaction starts at 40% of about 1M
   tokens. `--context-window` still wins. See [Context window and compaction](#context-window-and-compaction).
-- Checked against recordings of the live model list (2026-12-17) and fake servers on loopback; a long run on
-  a real Go subscription is not recorded here.
+- Checked against recordings of the live model list (2026-12-17) and fake servers on loopback. **Live run
+  2026-12-17** (macOS Apple Silicon, libkrun, a Go subscription): `/login opencode-go` checked and saved the
+  key; a task on the default `kimi-k3.1-pro` used `file_write` and `file_read` through to a text answer;
+  `/model` showed the live list with context windows and prices; `/usage` and `crab usage` printed the meters;
+  `--provider opencode` gave the alias notice and `--continue` resumed the session on `opencode-go`. Prompt
+  cache reads work on Go (cached tokens in the usage). Not yet run on Go: Zed over ACP and the Docker
+  backend.
 
 ### Precedence
 
