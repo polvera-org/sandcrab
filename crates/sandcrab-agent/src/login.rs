@@ -1104,18 +1104,19 @@ mod tests {
             .as_deref(),
             Some("subq-savant-1.4")
         );
-        let requests = seen.lock().unwrap();
-        assert_eq!(requests.len(), 3);
-        assert_eq!(requests[0].line, "GET /v1/files?limit=1 HTTP/1.1");
-        assert_eq!(requests[1].line, "GET /v1/files?limit=1 HTTP/1.1");
-        assert_eq!(requests[2].line, "GET /v1/models HTTP/1.1");
-        assert!(
-            requests[2]
-                .head
-                .to_ascii_lowercase()
-                .contains(&format!("authorization: bearer {GOOD}"))
-        );
-        drop(requests);
+        {
+            let requests = seen.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[0].line, "GET /v1/files?limit=1 HTTP/1.1");
+            assert_eq!(requests[1].line, "GET /v1/files?limit=1 HTTP/1.1");
+            assert_eq!(requests[2].line, "GET /v1/models HTTP/1.1");
+            assert!(
+                requests[2]
+                    .head
+                    .to_ascii_lowercase()
+                    .contains(&format!("authorization: bearer {GOOD}"))
+            );
+        }
         assert_eq!(
             logout(&mut prompt, &store, &Issuer::openai(), Some("subq"))
                 .await
