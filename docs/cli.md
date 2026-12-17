@@ -219,20 +219,20 @@ Prints the LLM tool definitions: name, description, input and output JSON Schema
 
 | Variable | Used by | |
 | --- | --- | --- |
-| `SANDCRAB_HOME` | CLI, SDK, sandcrab-agent | State root (default `~/.sandcrab`) |
-| `SANDCRAB_BACKEND` | CLI, sandcrab-agent | `docker`, `firecracker` (Linux) or `libkrun` (macOS Apple Silicon, Linux) |
-| `SANDCRAB_ALLOW_INSECURE` | CLI, sandcrab-agent | **Deprecated no-op**: prints a warning, no other effect |
-| `SANDCRAB_CRABD` | CLI, SDK, sandcrab-agent, bench | Path of the static `crabd` |
+| `SANDCRAB_HOME` | CLI, SDK, crab | State root (default `~/.sandcrab`) |
+| `SANDCRAB_BACKEND` | CLI, crab | `docker`, `firecracker` (Linux) or `libkrun` (macOS Apple Silicon, Linux) |
+| `SANDCRAB_ALLOW_INSECURE` | CLI, crab | **Deprecated no-op**: prints a warning, no other effect |
+| `SANDCRAB_CRABD` | CLI, SDK, crab, bench | Path of the static `crabd` |
 | `SANDCRAB_TEMPLATE_PINS` | CLI, SDK, `templates/build.sh` | Host-local template pin directory (default `<state root>/template-pins`; [template-pins.md](template-pins.md)) |
-| `SANDCRAB_DOCKER_TRANSPORT` | Docker backend (CLI, SDK, sandcrab-agent, bench) | `unix` or `tcp`. Default `tcp` on macOS (Docker Desktop), `unix` elsewhere ([hosting.md](hosting.md#23-docker-on-macos-docker-desktop)) |
-| `SANDCRAB_LIBKRUN_CGROUP` | libkrun backend on Linux (CLI, SDK, sandcrab-agent, bench) | Delegated cgroup v2 parent for the per-helper leaves. Unset: no host-side cap, with a warning. Set but unusable: the backend refuses to start ([hosting.md](hosting.md#host-side-cap-cgroup-v2-delegation-recommended)) |
+| `SANDCRAB_DOCKER_TRANSPORT` | Docker backend (CLI, SDK, crab, bench) | `unix` or `tcp`. Default `tcp` on macOS (Docker Desktop), `unix` elsewhere ([hosting.md](hosting.md#23-docker-on-macos-docker-desktop)) |
+| `SANDCRAB_LIBKRUN_CGROUP` | libkrun backend on Linux (CLI, SDK, crab, bench) | Delegated cgroup v2 parent for the per-helper leaves. Unset: no host-side cap, with a warning. Set but unusable: the backend refuses to start ([hosting.md](hosting.md#host-side-cap-cgroup-v2-delegation-recommended)) |
 | `SANDCRAB_SIGN_IDENTITY` | `sandcrab libkrun install`, `scripts/sign-krun-helper.sh` (macOS) | codesign identity for the helper. Default `-` (ad hoc) |
 | `SANDCRAB_SIGN_RUNTIME` | same | `1`: hardened runtime even ad hoc |
 | `SANDCRAB_KRUN_ENTITLEMENTS` | `scripts/sign-krun-helper.sh` | Entitlements plist override |
 | `SANDCRAB_BENCH_KRUN_CGROUP`, `SANDCRAB_BENCH_FC_CGROUP` | bench | cgroup v2 parent for libkrun / Firecracker VMM leaves in the bench ([bench/README.md](bench/README.md)) |
 | `SANDCRAB_E2E_BACKEND` | SDK e2e tests | Backend the ignored SDK e2e suite runs against (`docker`, `firecracker`, `libkrun`) |
 | `RUST_LOG` | `crabd` | Log filter (default `info`) |
-| `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `SANDCRAB_AGENT_MODEL`, `SANDCRAB_AGENT_EFFORT`, `SANDCRAB_AGENT_SSH_HOST` | sandcrab-agent | See [sandcrab-agent.md](sandcrab-agent.md) |
+| `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `OPENCODE_API_KEY` (OpenCode Go), `OPENROUTER_API_KEY`, `SUBQ_API_KEY`, `OPENAI_API_KEY`, `SANDCRAB_AGENT_MODEL`, `SANDCRAB_AGENT_EFFORT`, `SANDCRAB_AGENT_SSH_HOST` | crab | See [crab.md](crab.md). The `chatgpt` provider reads no variable: `crab login chatgpt` |
 
 ## State root layout
 
@@ -249,7 +249,7 @@ Prints the LLM tool definitions: name, description, input and output JSON Schema
   bin/sandcrab-krun              # signed libkrun helper + sandcrab-krun.pin.json
   template-pins/                 # host-local template image pins
   recovery/                      # Firecracker drives whose sync-back failed
-  transcripts/                   # sandcrab-agent transcripts
+  transcripts/                   # crab transcripts
 ```
 
 ## Exit codes and signals

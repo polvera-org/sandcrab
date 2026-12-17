@@ -3,7 +3,7 @@
 Research behind the `openai` and `codex` providers of `sandcrab-agent` (issue #7), and the design
 that follows from it. **`codex` is removed** (issue #142): provider `chatgpt`, crab's own Sign in
 with ChatGPT, replaces it ([D. Provider `chatgpt` as built](#d-provider-chatgpt-as-built)). The
-parts about `codex` below are kept as the record of why. User-facing reference: [`docs/sandcrab-agent.md`](../sandcrab-agent.md#model-providers).
+parts about `codex` below are kept as the record of why. User-facing reference: [`docs/crab.md`](../crab.md#model-providers).
 
 **Status of every statement about the live service: not verified live.** Everything here was
 read from public documentation and public source on 2026-12-03. No request was sent to
@@ -95,7 +95,7 @@ response is.
 
 ### How it maps to the engine
 
-The table is in [`docs/sandcrab-agent.md`](../sandcrab-agent.md#what-the-responses-path-translates).
+The table is in [`docs/crab.md`](../crab.md#what-the-responses-path-translates).
 Design decisions:
 
 - **Stateless** (`store: false`), like the other clients: the journal is the only memory,

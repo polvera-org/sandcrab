@@ -108,7 +108,7 @@ The catalog prefix carries 11 tool definitions (1,595 tokens). The budget test u
 | 20 | 2,208 | 2,321 | 2,500 |
 | 100 | 2,208 | 2,321 | 2,500 |
 
-`sandcrab-agent --context-report` prints the same prefix for a session in the current
+`crab --context-report` prints the same prefix for a session in the current
 directory, part by part, with bytes and the agent's own token estimate (about 3 bytes per token,
 what its context accounting uses before a provider reports usage). It cannot print `o200k_base`
 counts: the tokenizer's 3.6 MB vocabulary would push the release binaries toward the 20 MiB

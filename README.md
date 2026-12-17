@@ -256,26 +256,28 @@ Firecracker is not served (it refuses forwards and mounts). On Vercel, mounts ar
 (`delivery: "synced"`), forwards are refused and one server serves one user:
 [docs/cloud-vercel.md](docs/cloud-vercel.md).
 
-## sandcrab-agent
+## crab
 
-A minimal Claude coding agent whose only tools are Sandcrab's, used as the V1 test harness:
+`crab` (the crate and Cargo package are `sandcrab-agent`; the old binary name keeps working through 0.5.x) is a
+minimal coding agent whose only tools are Sandcrab's, used as the V1 test harness. It runs on Claude, any
+OpenAI-compatible server, the OpenCode Go plan (`opencode-go`) or your ChatGPT plan (`crab login chatgpt`):
 
 ```sh
 cargo build --release -p sandcrab-agent
 echo 'ANTHROPIC_API_KEY=sk-ant-...' >> .env          # never commit .env
-target/release/sandcrab-agent -w myproj --backend docker          # REPL
-target/release/sandcrab-agent -w myproj --backend docker -p "write a CLI that ..."
-target/release/sandcrab-agent -w site -t render --port 5173 --network unrestricted \
+target/release/crab -w myproj --backend docker          # REPL
+target/release/crab -w myproj --backend docker -p "write a CLI that ..."
+target/release/crab -w site -t render --port 5173 --network unrestricted \
   --backend docker -p "build and preview the site" --keep-alive 600
 ```
 
-Guide: [docs/sandcrab-agent.md](docs/sandcrab-agent.md).
+Guide: [docs/crab.md](docs/crab.md).
 
 ## Architecture
 
 ```mermaid
 flowchart TB
-    Callers["sandcrab-sdk / sandcrab CLI / sandcrab-agent / sandcrab-bench"] --> Core["sandcrab-core (SandboxManager, WorkspaceRegistry, TemplateRegistry)"]
+    Callers["sandcrab-sdk / sandcrab CLI / crab / sandcrab-bench"] --> Core["sandcrab-core (SandboxManager, WorkspaceRegistry, TemplateRegistry)"]
     Core --> Backends["RuntimeBackend: Docker | Firecracker | libkrun | Vercel"]
     Backends -- "u32-framed JSON-RPC 2.0 over UDS / TCP relay / vsock / WebSocket" --> Guest["crabd (static Rust guest daemon)"]
     Guest --> Tools["bash, process_*, file_*, list_dir, glob, grep, upload, download"]
@@ -296,7 +298,7 @@ flowchart TB
 | [`sandcrab-backend-vercel`](crates/sandcrab-backend-vercel/) | Vercel Sandbox backend: owned REST client, WebSocket connector to `crabd`, orphan reaping |
 | [`sandcrab-sdk`](crates/sandcrab-sdk/) | Public Rust SDK (`Sandcrab`, `Sandbox`, `WorkspaceClient`) |
 | [`sandcrab-cli`](crates/sandcrab-cli/) (`sandcrab`) | Operator CLI |
-| [`sandcrab-agent`](crates/sandcrab-agent/) (`sandcrab-agent`, formerly `crabagent`) | Claude coding-agent harness |
+| [`sandcrab-agent`](crates/sandcrab-agent/) (binary `crab`; `sandcrab-agent` alias through 0.5.x) | Coding-agent harness (Claude, OpenAI-compatible, OpenCode Go, ChatGPT plan) |
 | [`sandcrab-bench`](crates/sandcrab-bench/) | Backend benchmark runner |
 | [`sandcrab-server`](crates/sandcrab-server/) | Host daemon behind `sandcrab server`: Unix socket, peer-uid check, process and forward connections |
 | [`sdk/typescript`](sdk/typescript/) (`@sandcrab/sdk`) | TypeScript client for `sandcrab server` |
@@ -360,7 +362,7 @@ ffmpeg + ImageMagick + Typst).
 | [docs/design/server-and-sdk.md](docs/design/server-and-sdk.md) | Server and SDK design, as built |
 | [docs/reviews/sdk-milestone-results.md](docs/reviews/sdk-milestone-results.md) | Server and SDK milestone: what was verified where, numbers, what was not |
 | [docs/cli.md](docs/cli.md) | `sandcrab` commands, flags, env vars, exit codes |
-| [docs/sandcrab-agent.md](docs/sandcrab-agent.md) | sandcrab-agent setup, flags, mounts, ports, caches, images |
+| [docs/crab.md](docs/crab.md) | crab setup, providers, flags, mounts, ports, caches, images |
 | [docs/hosting.md](docs/hosting.md) | Docker host (hardening), macOS (libkrun, Docker Desktop), Linux KVM host (Firecracker, libkrun), release signing, the cloud backend's host side |
 | [docs/ci.md](docs/ci.md) | CI, release and e2e workflows; cutting a release; runners; platform notes |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Phases, status, what is next |
@@ -372,11 +374,11 @@ ffmpeg + ImageMagick + Typst).
 | [docs/decisions/0001-phase-1-decisions.md](docs/decisions/0001-phase-1-decisions.md) | V1 decisions (ADR) |
 | [docs/decisions/0002-server-and-sdk.md](docs/decisions/0002-server-and-sdk.md) | Server, TypeScript SDK and forwards (ADR) |
 | [docs/bench/README.md](docs/bench/README.md) | Running the benchmarks |
-| [docs/bench/live-check.md](docs/bench/live-check.md) | Live sandcrab-agent run report |
+| [docs/bench/live-check.md](docs/bench/live-check.md) | Live crab run report (then `crabagent`) |
 | [BRIEF.md](BRIEF.md), [AGENTS.md](AGENTS.md) | Product brief; rules for contributors and coding agents |
 
 **Local site** ([docs/site/](docs/site/index.html)): walkthrough of the repo, a 3D
-presentation, the benchmark report and the landing page sandcrab-agent built. Serve it over HTTP (the 3D scenes and the landing page do not work from
+presentation, the benchmark report and the landing page the agent built. Serve it over HTTP (the 3D scenes and the landing page do not work from
 `file://`):
 
 ```sh
