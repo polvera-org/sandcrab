@@ -958,10 +958,17 @@ harness adds a note asking the model to continue the unfinished work.
 
 - `--timings` shows the time a compaction took as `compaction`, per step and per turn; it
   is not counted as harness overhead (journal: `timings.steps[].compaction_us`).
-- The CLI prints one line; ACP sends a `usage_update` with `_meta.sandcrab.compaction` and a `method` of
-  `stubbed`, `summary`, or `dropped`.
+- The CLI prints one line. ACP sends `compaction_update`s when the client advertised
+  `clientCapabilities.session.compaction` (below), else a `usage_update` with
+  `_meta.sandcrab.compaction` and a `method` of `stubbed`, `summary`, or `dropped`.
 
-`/compact` does the same on request, between turns (there is no ACP method for it yet).
+`/compact` does the same on request, between turns. Over ACP it is a prompt: `/compact` (or
+`/compact` followed by whitespace and any text, which is ignored) sent as the text of
+`session/prompt` runs the compaction and no model turn, and the prompt ends `end_turn` when it is done,
+`cancelled` after `session/cancel`. A conversation that is too short, or a compaction that fails, also ends
+`end_turn`, with one short `agent_message_chunk` that says why; it is not a JSON-RPC error. The agent lists
+the command in an `available_commands_update` after `session/new`, `session/load` and `session/resume`.
+The wire contract is [host-mode.md §5.7](design/host-mode.md).
 
 **When the provider says the conversation is too long anyway** (the window was assumed too
 large, or the estimate was off): the conversation is compacted and the request is sent
@@ -1493,6 +1500,8 @@ conversation id (`x-opencode-session`), so the prompt cache starts again.
 | `tool_call` | A call starts: `toolCallId`, `title`, `kind`, `status`, `locations`, `rawInput`, for edits a `diff` in `content`, the tool's name in `_meta.sandcrab.toolName` (for an MCP tool also `mcpServer` and `mcpTool`) |
 | `tool_call_update` | `in_progress` after an approval; `completed` or `failed` with the output as text `content` and as `rawOutput` |
 | `usage_update` | After every model request: `used` (tokens the conversation takes of the context window), `size` (the window), `cost`. Also after a compaction, then with `_meta.sandcrab.compaction` (`reason` `auto` / `manual` / `overflow`, `method` `stubbed` / `summary` / `dropped`, `messagesBefore`, `messagesAfter`, `tokensBefore`, `tokensAfter`) and the smaller `used` |
+| `compaction_update` | Only when the client advertised `clientCapabilities.session.compaction` and compaction is not host-owned (the agent says so in `agentCapabilities._meta.sandcrab.compactionUpdates`). One compaction: `status` `in_progress`, then one `completed`, `failed` or `cancelled`, with the same `compactionId` (`cmp_` and 32 hex digits). `_meta.sandcrab` carries `reason` (`auto` / `manual` / `overflow`) and, on `completed`, `method`, `tokensBefore` and `tokensAfter`; on `failed`, `nothingToCompact: true` when the conversation was too short. The `usage_update` just before `completed` has `used` = `tokensAfter` and no `_meta`; without the capability the `usage_update` above is all that is sent |
+| `available_commands_update` | After the answer to `session/new`, `session/load` and `session/resume`: the `compact` command (not when compaction is host-owned) |
 | `current_mode_update` | After `session/set_mode` |
 
 Kinds: `execute` (`bash`, `process_*`), `read` (`file_read`, `list_dir`, `download`), `edit`
@@ -1743,7 +1752,7 @@ images in results; OAuth.
 | `session/list`, `session/fork`, `session/delete` | No |
 | `authenticate` | No |
 | `fs/*`, `terminal/*` (agent → client) | Not used: files and commands live in the sandbox |
-| Image and audio prompts, `plan` and `available_commands_update` updates | No |
+| Image and audio prompts, `plan` updates | No |
 
 Unknown methods get `-32601`, malformed lines `-32700`, anything before `initialize`
 `-32600`, an unknown session `-32002`; unknown notifications are ignored.

@@ -1134,7 +1134,7 @@ fn a_session_is_resumed_or_loaded_by_a_new_process() {
     let r = a.ok("session/resume", params.clone());
     assert_eq!(r["modes"]["currentModeId"], "auto");
     assert!(r["configOptions"].is_array());
-    assert!(a.updates().is_empty());
+    assert!(a.updates().iter().all(is_commands_update));
     // Open twice on one connection: refused.
     assert_eq!(
         a.call("session/resume", params.clone())["error"]["code"],
@@ -1173,7 +1173,11 @@ fn a_session_is_resumed_or_loaded_by_a_new_process() {
     a.initialize();
     let r = a.ok("session/load", params);
     assert!(r.get("sessionId").is_none());
-    let replayed = a.updates();
+    let replayed: Vec<Value> = a
+        .updates()
+        .into_iter()
+        .filter(|u| !is_commands_update(u))
+        .collect();
     assert_eq!(
         kinds(&replayed),
         [
@@ -2857,6 +2861,38 @@ fn a_null_host_ownership_is_not_sent() {
     assert_eq!(agent.finish().0, 0);
 }
 
+/// `clientCapabilities.session.compaction: {}` is read at `initialize` and echoed as
+/// `compactionUpdates`; omitted, `null`, another type, or host-owned compaction is `false`.
+#[test]
+fn the_clients_compaction_capability_is_kept_per_connection() {
+    let dirs = Dirs::new();
+    let cases = [
+        (json!({"session":{"compaction":{}}}), true),
+        (json!({"session":{"compaction":{"x":1}}}), true),
+        (json!({}), false),
+        (json!({"session":{}}), false),
+        (json!({"session":{"compaction":null}}), false),
+        (json!({"session":{"compaction":true}}), false),
+        (
+            json!({"session":{"compaction":{}},"_meta":{"sandcrab":{"hostOwned":["compaction"]}}}),
+            false,
+        ),
+    ];
+    for (client, want) in cases {
+        let mut agent = Agent::spawn(&dirs, None, Some("test-key"), &[]);
+        let r = agent.ok(
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":client}),
+        );
+        assert_eq!(
+            r["agentCapabilities"]["_meta"]["sandcrab"]["compactionUpdates"],
+            json!(want),
+            "{client}"
+        );
+        assert_eq!(agent.finish().0, 0);
+    }
+}
+
 #[test]
 fn wire_compaction_respects_explicit_threshold_from_its_env_variable() {
     let dirs = Dirs::new();
@@ -3125,6 +3161,420 @@ fn host_owned_skills_are_not_discovered() {
     let all = model.bodies()[0].to_string();
     for absent in ["available_skills", "Ship the app.", "Tidy."] {
         assert!(!all.contains(absent), "{absent}");
+    }
+    assert_eq!(a.finish().0, 0);
+}
+
+fn prompt_text_of(a: &mut Agent, sid: &str, text: &str) -> Value {
+    a.call(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": text}]}),
+    )
+}
+
+/// `/compact` is a command, not a turn: no model request, `end_turn`, and a conversation
+/// too short to compact is a normal end with a short message.
+#[test]
+fn compact_with_nothing_to_compact_ends_the_turn_normally_without_a_model_request() {
+    for text in ["/compact", "  /compact  \n", "/compact the auth work"] {
+        let dirs = Dirs::new();
+        let model = Model::start(vec![]);
+        let mut a = Agent::spawn(&dirs, Some(&model.url), Some("test-key"), &[]);
+        a.initialize();
+        let sid = a.new_session(&dirs);
+        let r = prompt_text_of(&mut a, &sid, text);
+        assert_eq!(r["result"]["stopReason"], "end_turn", "{text:?}: {r}");
+        let ups = a.updates();
+        let msg = ups
+            .iter()
+            .find(|u| u["sessionUpdate"] == "agent_message_chunk")
+            .unwrap_or_else(|| panic!("no agent message: {ups:#?}"));
+        assert!(
+            msg["content"]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("nothing to compact"),
+            "{msg}"
+        );
+        assert!(model.bodies().is_empty(), "a model request was made");
+        assert_eq!(a.finish().0, 0);
+    }
+}
+
+/// The word elsewhere in a prompt is an ordinary prompt.
+#[test]
+fn a_prompt_that_only_mentions_compact_is_an_ordinary_turn() {
+    for word in ["please /compact now", "/compaction", "/compactx"] {
+        let dirs = Dirs::new();
+        let model = Model::start(vec![Step::Reply(vec![text("ok")], "end_turn")]);
+        let mut a = Agent::spawn(&dirs, Some(&model.url), Some("test-key"), &[]);
+        a.initialize();
+        let sid = a.new_session(&dirs);
+        let r = prompt_text_of(&mut a, &sid, word);
+        assert_eq!(r["result"]["stopReason"], "end_turn", "{word:?}: {r}");
+        assert_eq!(model.bodies().len(), 1, "{word:?}");
+        assert_eq!(a.finish().0, 0);
+    }
+}
+
+/// While the host owns compaction, `/compact` is refused with today's error.
+#[test]
+fn compact_while_the_host_owns_compaction_is_refused() {
+    let dirs = Dirs::new();
+    let mut a = Agent::spawn(&dirs, None, Some("test-key"), &[]);
+    a.ok(
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"sandcrab":{"hostOwned":["compaction"]}}}}),
+    );
+    let sid = a.new_session(&dirs);
+    let r = prompt_text_of(&mut a, &sid, "/compact");
+    assert_eq!(r["error"]["code"], -32600, "{r}");
+    assert_eq!(r["error"]["message"], "compaction is owned by the host");
+    assert_eq!(r["error"]["data"]["kind"], "host_owned");
+    assert_eq!(a.finish().0, 0);
+}
+
+fn is_commands_update(u: &Value) -> bool {
+    u["sessionUpdate"] == "available_commands_update"
+}
+
+fn command_updates(a: &Agent) -> Vec<Value> {
+    a.updates()
+        .into_iter()
+        .filter(|u| u["sessionUpdate"] == "available_commands_update")
+        .collect()
+}
+
+/// `compact` is listed once after the answer to session/new, load and resume, with or
+/// without the client's compaction capability; not when the host owns compaction.
+#[test]
+fn the_compact_command_is_advertised_after_new_load_and_resume() {
+    let want =
+        json!([{"name":"compact","description":"Compact the conversation to free context window"}]);
+    for caps in [json!({"session":{"compaction":{}}}), json!({})] {
+        let dirs = Dirs::new();
+        let model = Model::start(vec![Step::Reply(vec![text("hi")], "end_turn")]);
+        let mut a = Agent::spawn(&dirs, Some(&model.url), Some("k"), &[]);
+        a.ok(
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":caps}),
+        );
+        let id = a.request(
+            "session/new",
+            json!({"cwd": dirs.path("work"), "mcpServers": []}),
+        );
+        let r = a.response(id);
+        let sid = r["result"]["sessionId"].as_str().unwrap().to_owned();
+        // The update follows the answer, for the id the answer gave.
+        let u = a.until("available_commands_update", |m| {
+            m["params"]["update"]["sessionUpdate"] == "available_commands_update"
+        });
+        assert_eq!(u["params"]["sessionId"], sid);
+        assert_eq!(u["params"]["update"]["availableCommands"], want);
+        assert_eq!(command_updates(&a).len(), 1);
+        // A stored session needs a turn.
+        say(&mut a, &sid, "hello");
+        a.ok("session/close", json!({"sessionId": sid}));
+
+        for method in ["session/resume", "session/load"] {
+            let id = a.request(
+                method,
+                json!({"sessionId": sid, "cwd": dirs.path("work"), "mcpServers": []}),
+            );
+            a.response(id);
+            let n = command_updates(&a).len();
+            let u = a.until("available_commands_update", |m| {
+                m["params"]["update"]["sessionUpdate"] == "available_commands_update"
+            });
+            assert_eq!(u["params"]["sessionId"], sid, "{method}");
+            assert_eq!(command_updates(&a).len(), n + 1, "{method}");
+            a.ok("session/close", json!({"sessionId": sid}));
+        }
+        assert_eq!(a.finish().0, 0);
+    }
+
+    // Host-owned compaction: no other command, so none is listed.
+    let dirs = Dirs::new();
+    let mut a = Agent::spawn(&dirs, None, Some("k"), &[]);
+    a.ok(
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"sandcrab":{"hostOwned":["compaction"]}}}}),
+    );
+    a.new_session(&dirs);
+    assert!(a.next(Duration::from_millis(400)).is_none());
+    assert!(command_updates(&a).is_empty());
+    assert_eq!(a.finish().0, 0);
+}
+
+/// A session with `turns` long exchanges, then a model that answers one more request with a
+/// summary. Returns the agent, the model and the session id.
+fn a_long_conversation(dirs: &Dirs, caps: Value, turns: usize) -> (Agent, Model, String) {
+    let summary = Step::Reply(
+        vec![text(
+            "<summary>The user and the agent talked at length.</summary>",
+        )],
+        "end_turn",
+    );
+    a_long_conversation_then(dirs, caps, turns, summary)
+}
+
+/// [`a_long_conversation`] whose summary request is answered by `summary`.
+fn a_long_conversation_then(
+    dirs: &Dirs,
+    caps: Value,
+    turns: usize,
+    summary: Step,
+) -> (Agent, Model, String) {
+    let long = "lorem ipsum dolor sit amet ".repeat(400);
+    let mut steps: Vec<Step> = (0..turns)
+        .map(|_| Step::Reply(vec![text(&long)], "end_turn"))
+        .collect();
+    steps.push(summary);
+    let model = Model::start(steps);
+    let mut a = Agent::spawn(dirs, Some(&model.url), Some("k"), &[]);
+    a.ok(
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":caps}),
+    );
+    let sid = a.new_session(dirs);
+    for i in 0..turns {
+        say(&mut a, &sid, &format!("question {i}: {long}"));
+    }
+    (a, model, sid)
+}
+
+fn compaction_updates(a: &Agent) -> Vec<Value> {
+    a.updates()
+        .into_iter()
+        .filter(|u| u["sessionUpdate"] == "compaction_update")
+        .collect()
+}
+
+/// With the capability: `in_progress` then `completed` with the four numbers, a
+/// `usage_update` (no `_meta`) whose `used` is `tokensAfter` between them, and the model saw
+/// only the summary request, not a turn.
+#[test]
+fn compact_with_the_capability_sends_compaction_updates_and_no_model_turn() {
+    let dirs = Dirs::new();
+    let (mut a, model, sid) = a_long_conversation(&dirs, json!({"session":{"compaction":{}}}), 5);
+    let before = model.bodies().len();
+    let r = prompt_text_of(&mut a, &sid, "/compact");
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    // Exactly one request: the summary. No ordinary turn followed.
+    assert_eq!(model.bodies().len(), before + 1);
+    let ups = a.updates();
+    let from = ups
+        .iter()
+        .position(|u| u["sessionUpdate"] == "compaction_update")
+        .expect("a compaction_update");
+    let tail = &ups[from..];
+    // The summary request's own meter reading may sit in between; the meter after the
+    // compaction comes last, right before `completed`.
+    let k = kinds(tail);
+    assert_eq!(k.first().unwrap(), "compaction_update", "{tail:#?}");
+    assert_eq!(k.last().unwrap(), "compaction_update", "{tail:#?}");
+    assert!(
+        k[1..k.len() - 1].iter().all(|x| x == "usage_update"),
+        "{k:?}"
+    );
+    assert!(k.len() >= 3, "{k:?}");
+    let (start, usage, done) = (&tail[0], &tail[tail.len() - 2], &tail[tail.len() - 1]);
+    assert_eq!(start["status"], "in_progress");
+    assert_eq!(start["_meta"]["sandcrab"]["reason"], "manual");
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["compactionId"], start["compactionId"]);
+    let id = start["compactionId"].as_str().unwrap();
+    assert!(
+        id.len() == 36
+            && id.starts_with("cmp_")
+            && id[4..]
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_uppercase()),
+        "{id}"
+    );
+    let meta = &done["_meta"]["sandcrab"];
+    assert_eq!(meta["reason"], "manual");
+    assert!(["stubbed", "summary", "dropped"].contains(&meta["method"].as_str().unwrap()));
+    let (tb, ta) = (
+        meta["tokensBefore"].as_u64().unwrap(),
+        meta["tokensAfter"].as_u64().unwrap(),
+    );
+    // The scripted model reports tiny usage, so only that both are counted is checked.
+    assert!(tb > 0 && ta > 0, "{meta}");
+    assert_eq!(usage["used"].as_u64().unwrap(), ta);
+    assert!(usage.get("_meta").is_none(), "{usage}");
+    assert_eq!(compaction_updates(&a).len(), 2);
+    assert_eq!(a.finish().0, 0);
+}
+
+/// Without the capability: today's `usage_update` with `_meta.sandcrab.compaction` only.
+#[test]
+fn compact_without_the_capability_sends_the_legacy_usage_update_only() {
+    let dirs = Dirs::new();
+    let (mut a, model, sid) = a_long_conversation(&dirs, json!({}), 5);
+    let before = model.bodies().len();
+    let r = prompt_text_of(&mut a, &sid, "/compact");
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    assert_eq!(model.bodies().len(), before + 1);
+    assert!(compaction_updates(&a).is_empty());
+    let legacy = a
+        .updates()
+        .into_iter()
+        .rfind(|u| u["sessionUpdate"] == "usage_update")
+        .unwrap();
+    let c = &legacy["_meta"]["sandcrab"]["compaction"];
+    assert_eq!(c["reason"], "manual", "{legacy}");
+    for k in [
+        "method",
+        "messagesBefore",
+        "messagesAfter",
+        "tokensBefore",
+        "tokensAfter",
+    ] {
+        assert!(c.get(k).is_some(), "{k}: {legacy}");
+    }
+    assert_eq!(legacy["used"], c["tokensAfter"]);
+    assert_eq!(a.finish().0, 0);
+}
+
+/// With the capability and a conversation too short: `in_progress`, `failed` with
+/// `nothingToCompact`, one message, `end_turn`, no model request.
+#[test]
+fn compact_with_nothing_to_compact_and_the_capability_fails_the_compaction_not_the_prompt() {
+    let dirs = Dirs::new();
+    let model = Model::start(vec![]);
+    let mut a = Agent::spawn(&dirs, Some(&model.url), Some("k"), &[]);
+    a.initialize();
+    let sid = a.new_session(&dirs);
+    let r = prompt_text_of(&mut a, &sid, "/compact");
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    assert!(r.get("error").is_none());
+    let ups = a.updates();
+    let from = ups
+        .iter()
+        .position(|u| u["sessionUpdate"] == "compaction_update")
+        .unwrap();
+    assert_eq!(
+        kinds(&ups[from..]),
+        [
+            "compaction_update",
+            "compaction_update",
+            "agent_message_chunk"
+        ],
+        "{ups:#?}"
+    );
+    assert_eq!(ups[from]["status"], "in_progress");
+    let failed = &ups[from + 1];
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["compactionId"], ups[from]["compactionId"]);
+    assert_eq!(failed["_meta"]["sandcrab"]["nothingToCompact"], true);
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("nothing to compact")
+    );
+    assert!(model.bodies().is_empty());
+    assert_eq!(a.finish().0, 0);
+}
+
+/// `session/cancel` while `/compact` waits for the summary: the prompt is answered
+/// `cancelled`, the entity ends `cancelled` with the engine's message, no meter moves, and
+/// the session takes the next prompt.
+#[test]
+fn compact_cancelled_while_it_runs_ends_cancelled_and_the_session_goes_on() {
+    for caps in [json!({"session":{"compaction":{}}}), json!({})] {
+        let dirs = Dirs::new();
+        let (mut a, model, sid) = a_long_conversation_then(&dirs, caps.clone(), 3, Step::Stall);
+        let before = model.bodies().len();
+        let usage_before = kinds(&a.updates())
+            .iter()
+            .filter(|k| *k == "usage_update")
+            .count();
+        let p = a.request(
+            "session/prompt",
+            json!({"sessionId": sid, "prompt": [{"type": "text", "text": "/compact"}]}),
+        );
+        // The summary request is under way.
+        let t = Instant::now();
+        while model.bodies().len() == before {
+            assert!(t.elapsed() < Duration::from_secs(10), "no summary request");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        a.notify("session/cancel", json!({"sessionId": sid}));
+        let r = a.response(p);
+        assert_eq!(r["result"]["stopReason"], "cancelled", "{caps}: {r}");
+        let cu = compaction_updates(&a);
+        if caps["session"]["compaction"].is_object() {
+            assert_eq!(cu.len(), 2, "{cu:#?}");
+            assert_eq!(cu[0]["status"], "in_progress");
+            assert_eq!(cu[1]["status"], "cancelled");
+            assert_eq!(cu[1]["compactionId"], cu[0]["compactionId"]);
+            assert!(
+                cu[1]["error"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("compaction cancelled")
+            );
+        } else {
+            assert!(cu.is_empty(), "{cu:#?}");
+        }
+        // Nothing changed: no meter, no note.
+        let ups = a.updates();
+        assert_eq!(
+            kinds(&ups).iter().filter(|k| *k == "usage_update").count(),
+            usage_before,
+            "{ups:#?}"
+        );
+        // Not stuck: the next prompt is an ordinary turn (the script is over: an error).
+        let r = prompt_text_of(&mut a, &sid, "next");
+        assert!(r.get("result").is_some() || r.get("error").is_some(), "{r}");
+        assert!(
+            r["error"]["message"]
+                .as_str()
+                .is_none_or(|m| !m.contains("already running")),
+            "{r}"
+        );
+        assert_eq!(a.finish().0, 0);
+    }
+}
+
+/// The model fails the summary request: the prompt is still answered `end_turn`, never a
+/// hang, and the one entity ends once, with the same id (the engine falls back to dropping
+/// old rounds, or reports the failure).
+#[test]
+fn compact_when_the_model_fails_the_summary_still_answers_the_prompt() {
+    let dirs = Dirs::new();
+    let (mut a, model, sid) = a_long_conversation_then(
+        &dirs,
+        json!({"session":{"compaction":{}}}),
+        5,
+        Step::Status(400, "invalid_request_error"),
+    );
+    let before = model.bodies().len();
+    let r = prompt_text_of(&mut a, &sid, "/compact");
+    assert_eq!(r["result"]["stopReason"], "end_turn", "{r}");
+    assert_eq!(
+        model.bodies().len(),
+        before + 1,
+        "one summary request, no turn"
+    );
+    let cu = compaction_updates(&a);
+    assert_eq!(cu.len(), 2, "{cu:#?}");
+    assert_eq!(cu[0]["status"], "in_progress");
+    assert_eq!(cu[1]["compactionId"], cu[0]["compactionId"]);
+    match cu[1]["status"].as_str().unwrap() {
+        "completed" => assert_eq!(cu[1]["_meta"]["sandcrab"]["method"], "dropped", "{cu:#?}"),
+        "failed" => {
+            assert!(
+                cu[1]["error"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("compaction failed")
+            );
+            assert!(cu[1]["_meta"]["sandcrab"].get("nothingToCompact").is_none());
+        }
+        s => panic!("{s}: {cu:#?}"),
     }
     assert_eq!(a.finish().0, 0);
 }

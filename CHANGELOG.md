@@ -2,6 +2,15 @@
 
 All notable changes to Sandcrab. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.2] - 2026-12-13
+
+### sandcrab-agent (formerly crabagent)
+- Over ACP, a client that advertises `clientCapabilities.session.compaction` gets compactions as standard
+  `compaction_update` notifications (`in_progress`, then `completed`, `failed` or `cancelled`) with the reason,
+  method and token counts in `_meta.sandcrab`. `/compact` sent as a prompt compacts the conversation without a
+  model turn, and the agent lists it in `available_commands_update`. Clients that do not advertise the
+  capability get the `usage_update` of 0.4.1 unchanged (#135).
+
 ## [0.4.1] - 2026-12-13
 
 ### sandcrab-agent (formerly crabagent)

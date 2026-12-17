@@ -152,8 +152,8 @@ All 9 feature identifiers are frozen as lowercase ASCII strings. When a feature 
    - **Relationship to `sessions`:** `memory` governs **model-facing** search/memory tools and prompts; `sessions` governs on-disk journal persistence and standard ACP session lifecycle (`loadSession`, `resume`, `fork`, `list`). A host that owns thread search and workspace memory while still letting the agent keep per-session journals for `session/resume` declares `memory` without declaring `sessions`. Conversely, declaring `sessions` host-owned means no journals exist to search, so any journal-search tool is automatically hidden even if `memory` was not also listed.
 
 6. **`compaction`**
-   - **Behaviour:** Sets `ContextConfig::compact_at_pct = 0` **and** disables silent overflow compaction in `engine/turn.rs:774` (via an explicit `ContextConfig::allow_overflow_compact: bool = false`). When the provider returns `ContextTooLong`, the turn fails immediately with `TurnOutcome::ContextFull` → ACP `-32603` (`data.kind = "context_limit"`), preserving the conversation so the host can compact and retry. `Op::Compact` (and REPL `/compact`, plus any future ACP compact method) returns an error (`compaction is owned by the host`). Emits zero compaction updates even if the client advertised standard `clientCapabilities.session.compaction: {}`.
-   - **When agent-owned:** Standard `clientCapabilities.session.compaction: {}` may be used (in a follow-up) to emit standard ACP v1 `compaction_update` / `compaction_summary_chunk` notifications alongside `usage_update`.
+   - **Behaviour:** Sets `ContextConfig::compact_at_pct = 0` **and** disables silent overflow compaction in `engine/turn.rs:774` (via an explicit `ContextConfig::allow_overflow_compact: bool = false`). When the provider returns `ContextTooLong`, the turn fails immediately with `TurnOutcome::ContextFull` → ACP `-32603` (`data.kind = "context_limit"`), preserving the conversation so the host can compact and retry. `Op::Compact` (and REPL `/compact`, and ACP `/compact`, §5.7) returns an error (`compaction is owned by the host`). Emits zero compaction updates even if the client advertised standard `clientCapabilities.session.compaction: {}`.
+   - **When agent-owned:** Standard `clientCapabilities.session.compaction: {}` turns on standard ACP v1 `compaction_update` notifications alongside `usage_update`, and `/compact` runs over `session/prompt`: the wire contract is §5.7.
    - **What stays on:** `ContextConfig::result_cap` (sizing individual tool outputs to remaining window room) and per-request `usage_update` notifications (`used`, `size`, cache counts) stay active so the host gets accurate context-usage telemetry and single tool results do not blow the window mid-turn.
    - **Conflict check:** `--compact-at` is declared with `env = "SANDCRAB_AGENT_COMPACT_AT"` and `default_value_t = 70` (`cli.rs:709`), so it always has a value; the check looks at where the value came from, not at the value alone. **Explicit** means clap's `ArgMatches::value_source("compact_at")` is anything other than `ValueSource::DefaultValue`: a value on the command line (`ValueSource::CommandLine`) or from `SANDCRAB_AGENT_COMPACT_AT` or its 0.4.x spelling mapped by `with_old_env` (`ValueSource::EnvVariable`). The startup records `compact_at_explicit = source != DefaultValue && compact_at > 0`.
      - The default `70` never conflicts: host-owned `compaction` simply overrides it.
@@ -361,6 +361,150 @@ Top-level flag on `Cli` (`crates/sandcrab-agent/src/cli.rs`), shared across REPL
 - Names, and the removed `CRABAGENT_*` variables: `crates/sandcrab-agent/src/names.rs`.
 - Compaction config & overflow path: `crates/sandcrab-agent/src/engine/context.rs:65,113` (`ContextConfig`), `crates/sandcrab-agent/src/engine/turn.rs:774`.
 - Fixed prefix assembly & CI ratchet: `crates/sandcrab-agent/src/acp/prefix.rs:64,137` (`session_prefix`, `session_system_prompt`), `crates/sandcrab-bench/src/agent/budget.rs:31–42`.
+
+### 5.7 ACP Compaction Wire Contract (agent-owned compaction, [#135](https://github.com/polvera-org/sandcrab/issues/135))
+
+Frozen 2026-12-13. Checked against the ACP v1 schema and documentation at tag `schema-v1.38.0`
+of `agentclientprotocol/agent-client-protocol` (`schema/v1/schema.json`: `ClientSessionCapabilities`,
+`CompactionCapabilities`, `CompactionUpdate`, `CompactionStatus`, `UsageUpdate`,
+`AvailableCommandsUpdate`, `AvailableCommand`; `docs/protocol/v1/prompt-turn.mdx` "Session compaction";
+`docs/protocol/v1/slash-commands.mdx`). This repository vendors no ACP crate: the ACP server is
+hand-written, so the schema above is the reference. Everything here applies only while `compaction` is
+**agent-owned**; host-owned compaction (§4.6) sends none of it.
+
+**1. The client's capability.** A client that can show compactions sends the standard v1 capability in
+`initialize`:
+
+```json
+{"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+  "protocolVersion":1,
+  "clientCapabilities":{"session":{"compaction":{}}}}}
+```
+
+The capability is set when `clientCapabilities.session.compaction` is a JSON object (`{}`; members
+are ignored). Omitted, `null`, or any other type means unsupported, as the schema says
+(`x-deserialize-default-on-error`). It is read once per connection and holds for every session of it.
+The agent reports what it settled in its own extension slot, next to `hostOwned`:
+`agentCapabilities._meta.sandcrab.compactionUpdates` is `true` when the client advertised the
+capability and `compaction` is not host-owned, else `false`. An agent older than this contract omits
+the key, so a host can tell it will only send the legacy update (point 4).
+
+**2. The sequence with the capability.** One compaction is one ID-addressed entity. The agent sends
+`compaction_update` with `status: "in_progress"`, then exactly one terminal `compaction_update` with the
+same `compactionId`: `completed`, `failed`, or `cancelled` (the v1 terminal set; the spec requires a
+terminal status once one was reported). `compactionId` is `cmp_` followed by 32 lowercase hex digits
+(a random UUID), unique within the session and never reused, also across a resumed session.
+`summary`, `error` and `compaction_summary_chunk` follow the spec; this version sends no `summary` and
+no `compaction_summary_chunk` (the engine's summary is model-facing text, not a user-facing summary).
+
+- **Manual** (`/compact`, point 5): `in_progress` is sent when the command is accepted, before the
+  engine starts; the terminal update when the engine answers.
+- **Automatic and overflow** (`reason` `auto` / `overflow`): the engine reports a compaction only when
+  it has finished, so `in_progress` and the terminal update are sent back to back. Clients see the same
+  sequence for every compaction.
+
+Started:
+
+```json
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"S","update":{
+  "sessionUpdate":"compaction_update",
+  "compactionId":"cmp_4f1c0e9a2b3d4c5e8f7a6b5c4d3e2f10",
+  "status":"in_progress",
+  "_meta":{"sandcrab":{"reason":"manual"}}}}}
+```
+
+Completed, with the context meter first:
+
+```json
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"S","update":{
+  "sessionUpdate":"usage_update","used":21000,"size":200000}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"S","update":{
+  "sessionUpdate":"compaction_update",
+  "compactionId":"cmp_4f1c0e9a2b3d4c5e8f7a6b5c4d3e2f10",
+  "status":"completed",
+  "_meta":{"sandcrab":{"reason":"manual","method":"summary","tokensBefore":150000,"tokensAfter":21000}}}}}
+```
+
+Failed:
+
+```json
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"S","update":{
+  "sessionUpdate":"compaction_update",
+  "compactionId":"cmp_4f1c0e9a2b3d4c5e8f7a6b5c4d3e2f10",
+  "status":"failed",
+  "error":"compaction failed, the conversation is unchanged: <reason>",
+  "_meta":{"sandcrab":{"reason":"manual"}}}}}
+```
+
+**3. Where the numbers sit.** `_meta.sandcrab` on `compaction_update` carries:
+
+| Key | On | Value |
+| --- | --- | --- |
+| `reason` | every update | `auto`, `manual` or `overflow` |
+| `method` | `completed` | `stubbed`, `summary` or `dropped` |
+| `tokensBefore` | `completed` | what the conversation took of the window before (partly estimated) |
+| `tokensAfter` | `completed` | the same after; equals the `used` of the `usage_update` sent just before |
+| `nothingToCompact` | `failed`, only then | `true` when the conversation was too short to compact |
+
+`_meta` on `compaction_update` is a patch that replaces the stored value (spec), so every update
+carries the whole `_meta.sandcrab` object for its state; the `completed` update carries all four keys.
+`error` is set on `failed` and `cancelled` only, with the engine's message.
+
+**Order and the meter.** With the capability, a completed compaction sends `in_progress` (if not sent
+already), then `usage_update` with `used` = `tokensAfter` and `size` = the window, then `completed`.
+That `usage_update` carries no `_meta`: the numbers are on `compaction_update` only, so a host counts
+each compaction once. The next model request sends its own ordinary `usage_update`. A failed or
+cancelled compaction changes nothing and sends no `usage_update`.
+
+**When an automatic compaction fails.** The engine's automatic path reports a failure as an error
+event whose message starts with `the conversation could not be compacted` and goes on with the whole
+conversation; that becomes `in_progress` then `failed` (`reason: "auto"`, also when an earlier overflow
+forced it). An overflow compaction that fails, or one cancelled with its turn, sends no
+`compaction_update`: the engine reports no compaction there and the turn ends with its own outcome
+(`-32603` `context_limit`, or `cancelled`), as today.
+
+**4. Without the capability** the agent sends no `compaction_update`, and a compaction is reported
+exactly as before this contract (byte for byte):
+
+```json
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"S","update":{
+  "sessionUpdate":"usage_update","used":21000,"size":200000,
+  "_meta":{"sandcrab":{"compaction":{"reason":"auto","method":"stubbed",
+    "messagesBefore":80,"messagesAfter":7,"tokensBefore":150000,"tokensAfter":21000}}}}}}
+```
+
+**5. `/compact` over `session/prompt`.** ACP v1 runs slash commands as ordinary prompts. A prompt whose
+text, trimmed, is `/compact` or starts with `/compact` followed by whitespace runs the engine's manual
+compaction and no model turn. Text after the word is ignored in this version (no focus
+instructions). A prompt that has the word anywhere else is an ordinary prompt. The command is accepted
+only between turns, like `Op::Compact`. The engine's one `Compacted` or `Error` answer to it ends the
+command; an error it reports along the way (the journal could not be written, an idle sandbox could not be
+stopped) is forwarded as usual and does not. Answers:
+
+| Case | Updates | `session/prompt` answer |
+| --- | --- | --- |
+| Compacted | point 2 (with the capability) or point 4 (without) | `{"stopReason":"end_turn"}` |
+| Nothing to compact | with the capability: `in_progress`, then `failed` with `nothingToCompact: true`; then one short `agent_message_chunk` with the engine's message (`nothing to compact: the conversation is too short to summarise`) | `{"stopReason":"end_turn"}`, not a JSON-RPC error |
+| The compaction failed (model error, a budget) | with the capability: `in_progress`, then `failed`; then one `agent_message_chunk` with the engine's message | `{"stopReason":"end_turn"}` |
+| `session/cancel` while it runs | with the capability: `in_progress`, then `cancelled` with `error` | `{"stopReason":"cancelled"}` |
+| Host-owned compaction | none | today's refusal: JSON-RPC error `-32600`, message `compaction is owned by the host`, `data.kind` = `"host_owned"` |
+
+**6. Advertising the command.** After answering `session/new`, `session/load` and `session/resume`
+(once the client knows the session id), the agent sends:
+
+```json
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"S","update":{
+  "sessionUpdate":"available_commands_update",
+  "availableCommands":[
+    {"name":"compact","description":"Compact the conversation to free context window"}]}}}
+```
+
+`name` and `description` are required by the schema. `input` is omitted, since text after the command
+is ignored. The list is sent whether or not the client advertised `session.compaction`, and is not sent
+when `compaction` is host-owned (the agent has no other command to list then).
+
+**7. Replay.** `session/load` replays no `compaction_update`: the journal keeps the compacted history,
+not compaction events. A later version that replays them follows the spec's replay rules.
 
 ---
 

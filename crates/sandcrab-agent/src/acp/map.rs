@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
 
@@ -14,7 +14,7 @@ use super::rpc::{AUTH_REQUIRED, INTERNAL_ERROR, RpcError};
 use crate::cost::UsageTotals;
 #[cfg(test)]
 use crate::engine::ContextUsage;
-use crate::engine::{EventKind, TurnOutcome};
+use crate::engine::{CompactReason, EventKind, TurnOutcome};
 use crate::llm::{ErrorClass, Usage};
 use crate::tools::{ToolOutcome, summarize_call, summarize_result};
 
@@ -555,6 +555,145 @@ pub fn valid_model_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "._:/@[]-".contains(c))
 }
 
+/// How the engine's manual compaction says it was cancelled ([`EventKind::Error`]).
+pub const COMPACT_CANCELLED: &str = "compaction cancelled";
+/// How the engine's manual compaction says the conversation is too short to compact.
+pub const COMPACT_NOTHING: &str = "nothing to compact";
+/// How the engine's automatic path says a compaction failed and the turn goes on.
+pub const COMPACT_AUTO_FAILED: &str = "the conversation could not be compacted";
+
+/// Errors the engine may report while a manual compaction runs that do not end it: the
+/// journal could not be written (before `Compacted`, or queued since the session started),
+/// or an idle sandbox could not be stopped. Ending the `/compact` on one of these would
+/// answer it early and report the real end as a second compaction.
+const NOT_A_COMPACTION_END: [&str; 3] = [
+    "this session is no longer saved",
+    "the session's events are not saved",
+    "stopping the idle sandbox",
+];
+
+/// How the engine's answer to `Op::Compact` ended a manual compaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactEnd {
+    Compacted,
+    Cancelled,
+    /// Too short to compact.
+    Nothing,
+    /// Any other error: the compaction failed (model, budget, refused).
+    Failed,
+}
+
+/// Whether `kind` ends a manual compaction, and how. The engine answers `Op::Compact` with
+/// exactly one `Compacted` or `Error`; errors it reports along the way are not the answer.
+#[must_use]
+pub fn compact_end(kind: &EventKind) -> Option<CompactEnd> {
+    match kind {
+        EventKind::Compacted { .. } => Some(CompactEnd::Compacted),
+        EventKind::Error { message } => Some(compact_error_end(message)?),
+        _ => None,
+    }
+}
+
+fn compact_error_end(message: &str) -> Option<CompactEnd> {
+    if NOT_A_COMPACTION_END.iter().any(|p| message.starts_with(p)) {
+        None
+    } else if message.starts_with(COMPACT_CANCELLED) {
+        Some(CompactEnd::Cancelled)
+    } else if message.starts_with(COMPACT_NOTHING) {
+        Some(CompactEnd::Nothing)
+    } else {
+        Some(CompactEnd::Failed)
+    }
+}
+
+/// Compactions reported as ACP `compaction_update`s: the client advertised
+/// `clientCapabilities.session.compaction` and the agent owns compaction
+/// (`docs/design/host-mode.md` §5.7). Shared by a session's [`Mapper`] and whoever starts
+/// a manual compaction ([`CompactionUpdates::start`]): the engine reports a compaction
+/// only when it has ended.
+#[derive(Debug, Clone, Default)]
+pub struct CompactionUpdates {
+    /// The manual compaction announced `in_progress` and not ended yet.
+    open: Arc<Mutex<Option<(String, CompactReason)>>>,
+}
+
+impl CompactionUpdates {
+    /// A manual compaction starts: its `in_progress` update. The next compaction the
+    /// engine reports, or the next error, ends it.
+    pub fn start(&self) -> Value {
+        let id = compaction_id();
+        let u = compaction_update(&id, "in_progress", CompactReason::Manual, None, None);
+        *self.open.lock().expect("lock") = Some((id, CompactReason::Manual));
+        u
+    }
+
+    fn take(&self) -> Option<(String, CompactReason)> {
+        self.open.lock().expect("lock").take()
+    }
+}
+
+/// Whether a prompt's text is the `/compact` command (`docs/design/host-mode.md` §5.7
+/// point 5): the word alone, or followed by whitespace and anything (ignored).
+#[must_use]
+pub fn is_compact_command(text: &str) -> bool {
+    match text.trim().strip_prefix("/compact") {
+        Some(rest) => rest.is_empty() || rest.starts_with(char::is_whitespace),
+        None => false,
+    }
+}
+
+/// The one short `agent_message_chunk` that tells a `/compact` that did nothing why.
+#[must_use]
+pub fn compact_note(message: &str) -> Value {
+    chunk(
+        "agent_message_chunk",
+        message,
+        &format!("cmd_{}", uuid::Uuid::new_v4().simple()),
+    )
+}
+
+/// The `available_commands_update` of §5.7 point 6.
+#[must_use]
+pub fn available_commands() -> Value {
+    json!({
+        "sessionUpdate": "available_commands_update",
+        "availableCommands": [{
+            "name": "compact",
+            "description": "Compact the conversation to free context window",
+        }],
+    })
+}
+
+/// A new `compactionId`: unique within the session, also across processes that resume it.
+fn compaction_id() -> String {
+    format!("cmp_{}", uuid::Uuid::new_v4().simple())
+}
+
+/// One `compaction_update`. `_meta` replaces the stored value (ACP patch semantics), so
+/// every update carries the whole `_meta.sandcrab` of its state.
+fn compaction_update(
+    id: &str,
+    status: &str,
+    reason: CompactReason,
+    numbers: Option<Value>,
+    error: Option<&str>,
+) -> Value {
+    let mut meta = json!({"reason": reason.as_str()});
+    if let Some(Value::Object(n)) = numbers {
+        meta.as_object_mut().expect("object").extend(n);
+    }
+    let mut u = json!({
+        "sessionUpdate": "compaction_update",
+        "compactionId": id,
+        "status": status,
+        "_meta": {"sandcrab": meta},
+    });
+    if let Some(e) = error {
+        u["error"] = json!(e);
+    }
+    u
+}
+
 /// Turns the events of one session into `session/update` payloads.
 #[derive(Debug)]
 pub struct Mapper {
@@ -568,6 +707,8 @@ pub struct Mapper {
     /// Usage since this process started.
     run: UsageTotals,
     names: McpNames,
+    /// Set: compactions are `compaction_update`s; unset: the `usage_update` of 0.4.
+    compactions: Option<CompactionUpdates>,
 }
 
 impl Mapper {
@@ -582,7 +723,81 @@ impl Mapper {
             session: prior,
             run: UsageTotals::default(),
             names: McpNames::default(),
+            compactions: None,
         }
+    }
+
+    /// Report compactions as ACP `compaction_update`s ([`CompactionUpdates`]).
+    #[must_use]
+    pub fn with_compaction_updates(mut self, c: CompactionUpdates) -> Self {
+        self.compactions = Some(c);
+        self
+    }
+
+    /// A compaction ended: with `compaction_update`s, `in_progress` unless it was announced,
+    /// the meter at the count after, then `completed`.
+    fn compacted(
+        c: &CompactionUpdates,
+        reason: CompactReason,
+        method: crate::engine::CompactMethod,
+        tokens_before: u64,
+        tokens_after: u64,
+        window: u64,
+    ) -> Vec<Value> {
+        let mut out = Vec::new();
+        let id = match c.take() {
+            Some((id, _)) => id,
+            None => {
+                let id = compaction_id();
+                out.push(compaction_update(&id, "in_progress", reason, None, None));
+                id
+            }
+        };
+        out.push(json!({
+            "sessionUpdate": "usage_update",
+            "used": tokens_after,
+            "size": window,
+        }));
+        out.push(compaction_update(
+            &id,
+            "completed",
+            reason,
+            Some(json!({
+                "method": method.as_str(),
+                "tokensBefore": tokens_before,
+                "tokensAfter": tokens_after,
+            })),
+            None,
+        ));
+        out
+    }
+
+    /// An error of the engine that ends a compaction: the announced manual one, or a failed
+    /// automatic one (announced and ended at once). Other errors say nothing here.
+    fn compaction_error(c: &CompactionUpdates, message: &str) -> Vec<Value> {
+        let end = compact_error_end(message);
+        if let Some((id, reason)) = end.and_then(|_| c.take()) {
+            let (status, numbers) = match end {
+                Some(CompactEnd::Cancelled) => ("cancelled", None),
+                Some(CompactEnd::Nothing) => ("failed", Some(json!({"nothingToCompact": true}))),
+                _ => ("failed", None),
+            };
+            return vec![compaction_update(
+                &id,
+                status,
+                reason,
+                numbers,
+                Some(message),
+            )];
+        }
+        if message.starts_with(COMPACT_AUTO_FAILED) {
+            let id = compaction_id();
+            return vec![
+                compaction_update(&id, "in_progress", CompactReason::Auto, None, None),
+                compaction_update(&id, "failed", CompactReason::Auto, None, Some(message)),
+            ];
+        }
+        Vec::new()
     }
 
     /// The real names of the session's MCP tools, for titles and `_meta`.
@@ -647,6 +862,25 @@ impl Mapper {
                 f.extend(finish);
                 vec![update("tool_call", f)]
             }
+            EventKind::Compacted {
+                reason,
+                method,
+                tokens_before,
+                tokens_after,
+                window,
+                ..
+            } if self.compactions.is_some() => Self::compacted(
+                self.compactions.as_ref().expect("checked"),
+                *reason,
+                *method,
+                *tokens_before,
+                *tokens_after,
+                *window,
+            ),
+            EventKind::Error { message } => match &self.compactions {
+                Some(c) => Self::compaction_error(c, message),
+                None => Vec::new(),
+            },
             // The context meter moves down: the same update as for usage, with what
             // happened in `_meta` for a client that wants to say so.
             EventKind::Compacted {
@@ -1238,6 +1472,213 @@ mod tests {
         let said = u[0]["cost"]["amount"].as_f64().unwrap();
         assert!((said - 0.000_041_6).abs() < 1e-12, "{said}");
         assert_eq!(u[0]["_meta"]["sandcrab"]["costKnown"], true);
+    }
+
+    fn compacted(reason: crate::engine::CompactReason) -> EventKind {
+        EventKind::Compacted {
+            reason,
+            method: crate::engine::CompactMethod::Summary,
+            messages_before: 80,
+            messages_after: 7,
+            tokens_before: 150_000,
+            tokens_after: 21_000,
+            window: 200_000,
+        }
+    }
+
+    fn error(message: &str) -> EventKind {
+        EventKind::Error {
+            message: message.into(),
+        }
+    }
+
+    fn with_updates() -> (Mapper, CompactionUpdates) {
+        let c = CompactionUpdates::default();
+        (
+            Mapper::new("/w", UsageTotals::default()).with_compaction_updates(c.clone()),
+            c,
+        )
+    }
+
+    fn is_id(v: &Value) -> bool {
+        v.as_str().is_some_and(|id| {
+            id.len() == 36
+                && id.starts_with("cmp_")
+                && id[4..]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    }
+
+    #[test]
+    fn an_automatic_compaction_is_announced_metered_then_completed() {
+        use crate::engine::CompactReason::{Auto, Overflow};
+        for (reason, name) in [(Auto, "auto"), (Overflow, "overflow")] {
+            let (mut m, _) = with_updates();
+            let u = m.updates(&compacted(reason), &never);
+            assert_eq!(u.len(), 3, "{u:?}");
+            let id = &u[0]["compactionId"];
+            assert!(is_id(id), "{id}");
+            assert_eq!(
+                u[0],
+                json!({"sessionUpdate": "compaction_update", "compactionId": id,
+                       "status": "in_progress", "_meta": {"sandcrab": {"reason": name}}})
+            );
+            // The meter at the count after, with no `_meta`: the numbers are said once.
+            assert_eq!(
+                u[1],
+                json!({"sessionUpdate": "usage_update", "used": 21_000, "size": 200_000})
+            );
+            assert_eq!(
+                u[2],
+                json!({"sessionUpdate": "compaction_update", "compactionId": id,
+                       "status": "completed", "_meta": {"sandcrab": {"reason": name,
+                       "method": "summary", "tokensBefore": 150_000, "tokensAfter": 21_000}}})
+            );
+            // A second compaction is a new entity.
+            let again = m.updates(&compacted(reason), &never);
+            assert_ne!(&again[0]["compactionId"], id);
+        }
+    }
+
+    #[test]
+    fn a_manual_compaction_ends_the_entity_it_started() {
+        let (mut m, c) = with_updates();
+        let started = c.start();
+        let id = started["compactionId"].clone();
+        assert!(is_id(&id), "{id}");
+        assert_eq!(
+            started,
+            json!({"sessionUpdate": "compaction_update", "compactionId": id,
+                   "status": "in_progress", "_meta": {"sandcrab": {"reason": "manual"}}})
+        );
+        let u = m.updates(&compacted(crate::engine::CompactReason::Manual), &never);
+        assert_eq!(u.len(), 2, "{u:?}");
+        assert_eq!(u[0]["sessionUpdate"], "usage_update");
+        assert_eq!(u[0]["used"], 21_000);
+        assert_eq!(
+            u[1],
+            json!({"sessionUpdate": "compaction_update", "compactionId": id,
+                   "status": "completed", "_meta": {"sandcrab": {"reason": "manual",
+                   "method": "summary", "tokensBefore": 150_000, "tokensAfter": 21_000}}})
+        );
+        // Ended: an unrelated error afterwards says nothing.
+        assert!(m.updates(&error("tool failed"), &never).is_empty());
+    }
+
+    #[test]
+    fn a_manual_compaction_that_does_not_compact_fails_or_is_cancelled() {
+        let cases = [
+            (
+                "compaction failed, the conversation is unchanged: the API failed",
+                "failed",
+                json!({"reason": "manual"}),
+            ),
+            (
+                "nothing to compact: the conversation is too short to summarise",
+                "failed",
+                json!({"reason": "manual", "nothingToCompact": true}),
+            ),
+            (
+                "compaction cancelled: the conversation is unchanged",
+                "cancelled",
+                json!({"reason": "manual"}),
+            ),
+        ];
+        for (message, status, meta) in cases {
+            let (mut m, c) = with_updates();
+            let id = c.start()["compactionId"].clone();
+            let u = m.updates(&error(message), &never);
+            assert_eq!(
+                u,
+                vec![
+                    json!({"sessionUpdate": "compaction_update", "compactionId": id,
+                            "status": status, "error": message, "_meta": {"sandcrab": meta}})
+                ]
+            );
+            // No meter: nothing changed. The entity is ended once.
+            assert!(m.updates(&error(message), &never).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_failed_automatic_compaction_is_announced_and_failed() {
+        let (mut m, _) = with_updates();
+        let message =
+            "the conversation could not be compacted (the API failed); going on with all of it";
+        let u = m.updates(&error(message), &never);
+        assert_eq!(u.len(), 2, "{u:?}");
+        let id = &u[0]["compactionId"];
+        assert!(is_id(id), "{id}");
+        assert_eq!(u[0]["status"], "in_progress");
+        assert_eq!(
+            u[1],
+            json!({"sessionUpdate": "compaction_update", "compactionId": id, "status": "failed",
+                   "error": message, "_meta": {"sandcrab": {"reason": "auto"}}})
+        );
+        // Any other error is not a compaction.
+        assert!(
+            m.updates(&error("stopped at a limit of this prompt: tokens"), &never)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn without_the_capability_compactions_are_the_usage_update_of_0_4() {
+        let mut m = Mapper::new("/w", UsageTotals::default());
+        let u = m.updates(&compacted(crate::engine::CompactReason::Manual), &never);
+        assert_eq!(
+            u,
+            vec![
+                json!({"sessionUpdate": "usage_update", "used": 21_000, "size": 200_000,
+                        "_meta": {"sandcrab": {"compaction": {"reason": "manual",
+                        "method": "summary", "messagesBefore": 80, "messagesAfter": 7,
+                        "tokensBefore": 150_000, "tokensAfter": 21_000}}}})
+            ]
+        );
+        for message in [
+            "the conversation could not be compacted (x); going on with all of it",
+            "nothing to compact: the conversation is too short to summarise",
+            "compaction cancelled: the conversation is unchanged",
+        ] {
+            assert!(m.updates(&error(message), &never).is_empty());
+        }
+    }
+
+    /// The engine's messages are what tells a compaction's end apart: pin them.
+    #[test]
+    fn the_engines_compaction_messages_start_as_mapped() {
+        let turn = include_str!("../engine/turn.rs");
+        for prefix in [COMPACT_CANCELLED, COMPACT_NOTHING, COMPACT_AUTO_FAILED] {
+            assert!(turn.contains(&format!("\"{prefix}")), "{prefix}");
+        }
+        let engine = format!("{turn}{}", include_str!("../engine/mod.rs"));
+        for prefix in NOT_A_COMPACTION_END {
+            assert!(engine.contains(&format!("\"{prefix}")), "{prefix}");
+        }
+    }
+
+    /// A journal or sandbox error while `/compact` runs is not its answer: the entity stays
+    /// open and the `Compacted` that follows completes it.
+    #[test]
+    fn an_error_along_the_way_does_not_end_a_manual_compaction() {
+        let (mut m, c) = with_updates();
+        let id = c.start()["compactionId"].clone();
+        for message in NOT_A_COMPACTION_END {
+            let e = error(&format!("{message}: disk full"));
+            assert!(m.updates(&e, &never).is_empty(), "{message}");
+            assert_eq!(compact_end(&e), None, "{message}");
+        }
+        let u = m.updates(&compacted(crate::engine::CompactReason::Manual), &never);
+        assert_eq!(u.len(), 2, "{u:?}");
+        assert_eq!(u[1]["compactionId"], id);
+        assert_eq!(u[1]["status"], "completed");
+        assert_eq!(
+            compact_end(&error(
+                "compaction failed, the conversation is unchanged: x"
+            )),
+            Some(CompactEnd::Failed)
+        );
     }
 
     #[test]

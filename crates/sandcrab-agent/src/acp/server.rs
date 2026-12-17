@@ -245,6 +245,8 @@ struct TurnState {
     active: Option<Value>,
     /// Set once the session cannot run tools any more.
     broken: Option<String>,
+    /// The active prompt is a `/compact`: the engine's `Compacted` or `Error` answers it.
+    compacting: bool,
 }
 
 struct Session {
@@ -253,6 +255,8 @@ struct Session {
     mode: ModeCell,
     llm: Arc<SwitchLlm>,
     turn: Mutex<TurnState>,
+    /// Set when compactions are `compaction_update`s: the mapper's twin, to start a manual one.
+    compactions: Option<map::CompactionUpdates>,
     /// `true` once the engine has closed (its sandbox is destroyed).
     closed: watch::Receiver<bool>,
 }
@@ -313,6 +317,30 @@ async fn pump(
         };
         for u in mapper.updates(&kind, &|tool| gate.asks(tool)) {
             conn.update(&session.id, u);
+        }
+        // A `/compact` has no turn: the engine's answer to `Op::Compact` ends the prompt.
+        let compact_end = map::compact_end(&kind).map(|end| match (end, &kind) {
+            (map::CompactEnd::Compacted, _) => (None, "end_turn"),
+            (map::CompactEnd::Cancelled, _) => (None, "cancelled"),
+            (_, EventKind::Error { message }) => (Some(message.clone()), "end_turn"),
+            (_, _) => (None, "end_turn"),
+        });
+        if let Some((note, stop)) = compact_end {
+            let id = {
+                let mut t = session.turn.lock().expect("lock");
+                if t.compacting {
+                    t.compacting = false;
+                    t.active.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(id) = id {
+                if let Some(m) = note {
+                    conn.update(&session.id, map::compact_note(&m));
+                }
+                conn.respond(&id, Ok(json!({"stopReason": stop})));
+            }
         }
         match kind {
             // Only now may the call ask for permission: the client knows about it.
@@ -462,6 +490,10 @@ struct Sessions {
 /// What the read loop and the tasks that open and close sessions share.
 struct Shared {
     effective: std::sync::OnceLock<crate::host_mode::HostOwned>,
+    /// The client shows ACP `compaction_update`s (`clientCapabilities.session.compaction`)
+    /// and the agent owns compaction: set once by `initialize`, for every session of the
+    /// connection.
+    compaction_updates: std::sync::OnceLock<bool>,
     conn: Conn,
     host: Arc<dyn Host>,
     opts: ServerOptions,
@@ -743,15 +775,25 @@ impl Shared {
         // between (the connection ends) would leave an engine nobody closes.
         let (engine, events) = engine::start(cfg);
         let (closed_tx, closed_rx) = watch::channel(false);
+        let compactions = self
+            .compaction_updates
+            .get()
+            .copied()
+            .unwrap_or(false)
+            .then(map::CompactionUpdates::default);
         let session = Arc::new(Session {
             id: id.clone(),
             engine,
             mode,
             llm,
             turn: Mutex::default(),
+            compactions: compactions.clone(),
             closed: closed_rx,
         });
-        let mapper = Mapper::new(cwd.clone(), prior).with_mcp_names(mcp_names.clone());
+        let mut mapper = Mapper::new(cwd.clone(), prior).with_mcp_names(mcp_names.clone());
+        if let Some(c) = compactions {
+            mapper = mapper.with_compaction_updates(c);
+        }
         tokio::spawn(pump(
             session.clone(),
             events,
@@ -838,6 +880,11 @@ impl Shared {
     fn prompt(&self, id: &Value, params: &Value) -> Result<(), RpcError> {
         let session = self.session(params)?;
         let text = map::prompt_text(&params["prompt"])?;
+        let compact = map::is_compact_command(&text);
+        if compact && self.effective.get().is_some_and(|o| o.compaction) {
+            return Err(RpcError::invalid_request("compaction is owned by the host")
+                .with_data(json!({"kind": "host_owned"})));
+        }
         {
             let mut t = session.turn.lock().expect("lock");
             if let Some(m) = &t.broken {
@@ -849,9 +896,22 @@ impl Shared {
                 ));
             }
             t.active = Some(id.clone());
+            t.compacting = compact;
         }
-        if session.engine.prompt(text).is_err() {
-            session.turn.lock().expect("lock").active = None;
+        let sent = if compact {
+            if let Some(c) = &session.compactions {
+                self.conn.update(&session.id, c.start());
+            }
+            session.engine.compact()
+        } else {
+            session.engine.prompt(text)
+        };
+        if sent.is_err() {
+            {
+                let mut t = session.turn.lock().expect("lock");
+                t.active = None;
+                t.compacting = false;
+            }
             return Err(RpcError::internal("the session has ended"));
         }
         Ok(())
@@ -965,6 +1025,15 @@ impl Server {
             .effective
             .set(effective)
             .expect("first initialize");
+        // `{}` advertises the capability; omitted, `null` or another type does not.
+        let compaction_updates = !effective.compaction
+            && params
+                .pointer("/clientCapabilities/session/compaction")
+                .is_some_and(Value::is_object);
+        self.shared
+            .compaction_updates
+            .set(compaction_updates)
+            .expect("first initialize");
         self.initialized = true;
         let stored = !effective.sessions && self.shared.host.sessions_dir().is_some();
         let mut session_caps = json!({
@@ -979,7 +1048,10 @@ impl Server {
         Ok(json!({
             "protocolVersion": PROTOCOL_VERSION,
             "agentCapabilities": {
-                "_meta":{"sandcrab":{"hostOwned":effective.names()}},
+                "_meta":{"sandcrab":{
+                    "hostOwned":effective.names(),
+                    "compactionUpdates":compaction_updates,
+                }},
                 "loadSession": stored,
                 "promptCapabilities": {"image": false, "audio": false, "embeddedContext": true},
                 "mcpCapabilities": {"http": true, "sse": false},
@@ -1017,8 +1089,19 @@ impl Server {
         let (shared, id, params) = (self.shared.clone(), id.clone(), params.clone());
         let opened = self.opened_tx.clone();
         self.opens.spawn(async move {
-            let result = shared.clone().open(how, params).await;
+            let result = shared.clone().open(how, params.clone()).await;
+            // The client knows the session id only from the answer: commands come after it.
+            let commands_for = match &result {
+                Ok(r) if !shared.effective.get().is_some_and(|o| o.compaction) => r["sessionId"]
+                    .as_str()
+                    .or_else(|| params["sessionId"].as_str())
+                    .map(str::to_owned),
+                _ => None,
+            };
             shared.conn.respond(&id, result);
+            if let Some(sid) = commands_for {
+                shared.conn.update(&sid, map::available_commands());
+            }
             if let Some(sid) = stored {
                 let _ = opened.send(sid);
             }
@@ -1285,6 +1368,7 @@ where
     let mut server = Server {
         shared: Arc::new(Shared {
             effective: Default::default(),
+            compaction_updates: Default::default(),
             conn: conn.clone(),
             host,
             opts,
