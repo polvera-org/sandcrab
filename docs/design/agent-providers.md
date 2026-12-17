@@ -408,6 +408,20 @@ confirms the route and corrects the documentation in these places:
    the reasoning round trip is untested. Usage-limit behavior on Plus, a Pro plan, a second sign-in with
    `id_token_hint`, and the reuse of an old refresh token were not run.
 
+### Live run of crab 2026-12-17
+
+The built client, not the probe: `crab` on macOS Apple Silicon with the libkrun backend, by the account
+holder on a ChatGPT Plus plan, model `gpt-6-luna`. Every step worked:
+
+1. `crab login chatgpt` opened the browser, took the answer on the loopback listener and printed the
+   signed-in line with the account's email.
+2. A one-shot task that called `file_write` and then `file_read` in the sandbox, through to a text answer.
+3. `crab --continue` resumed that session and ran another turn.
+4. `crab logout chatgpt` revoked the token and deleted the sign-in file.
+
+Not specifically checked by this run: refresh after the access token expired, a plan usage limit, reasoning items
+echoed on a later request, ACP with a saved sign-in, and a Pro plan.
+
 ## What a live check must cover
 
 Nothing below has been done. `crates/sandcrab-agent/scripts/responses-probe.sh` sends the
@@ -440,7 +454,7 @@ recorded by `spikes/siwc/`, not by this list:
 ## D. Provider `chatgpt` as built
 
 Issue #142. Tested against a fake issuer and a fake Responses server on loopback, with the fixtures of
-the live check; **the code itself has not signed in live yet** (the account holder checks that).
+the live check, then run live (see [Live run of crab 2026-12-17](#live-run-of-crab-2026-12-17)).
 
 **Sign-in** (`crates/sandcrab-agent/src/llm/siwc.rs`; `crab login chatgpt`, `/login chatgpt`, and the
 interactive start when `chatgpt` is chosen without a sign-in):

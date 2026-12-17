@@ -407,8 +407,9 @@ What differs from the Chat Completions path:
 - The 400 / 422 advice names this path's fields (`reasoning.effort`, `reasoning.summary`,
   `encrypted_content`, `max_output_tokens`, `prompt_cache_key`, `input_image`).
 
-**Nothing on this path is verified live.** It is built from OpenAI's documentation (read
-2026-12-03) and tested on hand-written fixtures in
+**Nothing on this path is verified live with an API key.** (The same client runs provider `chatgpt`, which
+was run live on the ChatGPT plan endpoint, see [Provider `chatgpt`](#provider-chatgpt-your-chatgpt-plan).)
+It is built from OpenAI's documentation (read 2026-12-03) and tested on hand-written fixtures in
 `tests/fixtures/openai-responses/synthetic/`, replayed through the client over a loopback
 HTTP server: a tool-calling turn, parallel calls, reasoning items echoed on the next
 request, usage, error mapping. The design note
@@ -492,7 +493,10 @@ per machine.
 **Status.** SIWC is a preview: its endpoints, refused fields and plan limits may change, and registration may
 be closed. The route was checked live on 2026-12-17 on a ChatGPT Plus plan with a probe script (the findings
 are in [agent-providers.md](design/agent-providers.md#live-check-2026-12-17)); the client is tested against a
-fake issuer and a fake Responses server, and its own live sign-in is recorded there when it has been done.
+fake issuer and a fake Responses server. `crab` itself was then run live on 2026-12-17 (macOS Apple Silicon,
+libkrun, ChatGPT Plus, model `gpt-6-luna`): `crab login chatgpt` in the browser, a one-shot task that used
+`file_write` and `file_read`, `--continue` on that session, and `crab logout chatgpt` (token revoked, file
+deleted) all worked ([the run](design/agent-providers.md#live-run-of-crab-2026-12-17)).
 
 **A session that ran on `codex`** resumes on `chatgpt`, with one notice and without its stored reasoning items
 (they were encrypted for the other endpoint). Sign in first with `crab login chatgpt`.
