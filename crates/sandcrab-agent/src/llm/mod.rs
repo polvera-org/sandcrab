@@ -13,6 +13,7 @@ pub mod openai_chat;
 pub mod openai_responses;
 pub mod provider;
 pub mod retry;
+pub mod siwc;
 pub mod sse;
 pub mod token_file;
 

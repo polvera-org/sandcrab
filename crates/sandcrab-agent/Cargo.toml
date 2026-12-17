@@ -56,6 +56,7 @@ async-trait.workspace = true
 chrono.workspace = true
 clap = { workspace = true, features = ["string"] }
 dotenvy.workspace = true
+getrandom.workspace = true
 reqwest.workspace = true
 rustix = { workspace = true, features = ["fs", "termios"] }
 rustyline.workspace = true
