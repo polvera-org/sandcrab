@@ -1,0 +1,8 @@
+{
+  "_source": "spikes/siwc live run 2026-12-17 (ChatGPT Plus, model gpt-6.3-astra), sanitized; the query parameters of the loopback callback, values replaced",
+  "code": "<code>",
+  "state": "<state>",
+  "client_id": "<issued_client_id>",
+  "iss": "https://auth.openai.com",
+  "scope": "chatgpt.tokens.use.direct email offline_access openid profile resource.invoke"
+}

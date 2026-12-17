@@ -9,6 +9,9 @@ OpenAI with any credential, and no credential store on any machine was read. The
 tested against synthetic fixtures only. What a live check must cover is listed
 [at the end](#what-a-live-check-must-cover).
 
+Exception: the Sign in with ChatGPT route was checked live on 2026-12-17, see
+[Live check 2026-12-17](#live-check-2026-12-17).
+
 ## Summary
 
 1. The Responses API is a second OpenAI wire format next to Chat Completions. It fits the
@@ -162,7 +165,9 @@ It identifies itself as `sandcrab-agent` (`originator`, `User-Agent`), not as Co
 
 ## C. What OpenAI's terms say about reusing that sign-in
 
-Read 2026-12-03. Quotes are verbatim. This is an engineering reading, not legal advice.
+Read 2026-12-03, re-read 2026-12-16 (see [Re-read 2026-12-16](#re-read-2026-12-16): the page
+paths, the registration step, the refused-field list and the headless story changed or were
+wrong). Quotes are verbatim. This is an engineering reading, not legal advice.
 
 ### The sentences
 
@@ -188,8 +193,10 @@ effective 2026-11-04), which bind an application that uses a ChatGPT sign-in:
 - On enforcement: "we may suspend or disable your application's access"
 
 **Sign in with ChatGPT documentation for open-source applications**
-(`https://developers.openai.com/siwc/token-sharing-open-source` and its pages
-`/models-and-inference`, `/sign-in`, `/preview-limitations`):
+(`https://developers.openai.com/siwc/token-sharing-open-source`; its pages live under that path:
+`/sign-in`, `/profiles-and-sessions`, `/models-and-inference`, `/token-reference`,
+`/errors-and-recovery`, `/self-hosted-vms`, `/preview-limitations`. The shorter paths
+`/siwc/sign-in` etc. that this section first cited return 404):
 
 - An open-source application registers its own client per user
   (`client_id=dynamic_agent_client`, its own name as `agent_name_hint`) and then calls
@@ -257,14 +264,147 @@ that holds tokens in memory.
 ### Recommended follow-up
 
 Implement Sign in with ChatGPT for open-source applications as its own token source:
-dynamic registration under the name `sandcrab-agent`, a loopback callback with PKCE, tokens in a
+registration under the name `crab` (the agent was renamed from `sandcrab-agent`; the name hint
+and the `originator` should match and stay stable), a loopback callback with PKCE, tokens in a
 file of our own under the state directory, refresh against
 `https://auth.openai.com/api/accounts/oauth/token`, inference on
 `https://api.openai.com/v1/responses`. The documentation lists request fields that route
-does not take (`max_output_tokens`, `temperature`, `metadata`, `truncation`, `user`,
-`previous_response_id`; no `system` role messages; tools grouped in namespaces), so the
-preset will need its own request options, as `codex` has. Once it exists, `--provider codex`
-can be removed.
+does not take (full list in [Re-read 2026-12-16](#re-read-2026-12-16); no `system` role
+messages, so the system prompt goes in `instructions`), so the preset will need its own
+request options, as `codex` has. Once it exists, `--provider codex` can be removed.
+
+The live check for this route is `spikes/siwc/` (issue #142), run by the account holder.
+
+### Re-read 2026-12-16
+
+All seven pages of `https://developers.openai.com/siwc/token-sharing-open-source/` and the
+Sign in with ChatGPT Terms (effective 2026-11-04) were read again. Still not verified live.
+What differs from the text above or from what the plan assumed:
+
+1. **Page paths.** The pages sit under `/siwc/token-sharing-open-source/`, not directly under
+   `/siwc/`. The URLs cited on 2026-12-03 for `/sign-in`, `/models-and-inference` and
+   `/preview-limitations` now 404.
+2. **There is no registration endpoint to call.** "Dynamic registration" is the authorize
+   request itself: `GET https://auth.openai.com/api/accounts/authorize` with
+   `client_id=dynamic_agent_client`, `agent_name_hint=crab` and `ext_agent_host_id`. The
+   issued `client_id` (`oaiapp_...`) comes back in the loopback callback next to `code` and
+   `state`, and is the one to save and to use at the token endpoint. The plan's "registration
+   body" does not exist.
+3. **Authorize parameters:** `response_type=code`, `redirect_uri=http://127.0.0.1:<port>/auth/callback`
+   (host must be `127.0.0.1`, not `localhost`; scheme, host and path must match exactly, only the
+   port may vary on later sign-ins; start the listener first), `scope=openid profile email
+   offline_access resource.invoke chatgpt.tokens.use.direct`, `resource=https://api.openai.com/v1`,
+   `state`, `nonce`, `code_challenge_method=S256`, `code_challenge`. `ext_agent_host_id` is
+   required: `urn:ietf:params:oauth:jwk-thumbprint:...` (recommended), `urn:uuid:<uuidv4>` or
+   `did:key:...`, generated once per host and persisted before the first sign-in; not a credential.
+   Reauthorization uses the saved `client_id`, omits `agent_name_hint`, and may send the retained
+   `id_token` as `id_token_hint`. No client secret.
+4. **Token endpoint** `POST https://auth.openai.com/api/accounts/oauth/token`, form-encoded:
+   `authorization_code` with `client_id`, `code`, `code_verifier`, `redirect_uri`, `resource`.
+   Response: `access_token`, `refresh_token`, `id_token`, `token_type`, `expires_in` (3600),
+   `scope`, `earliest_refresh_at`. Refresh: `grant_type=refresh_token`, saved `client_id` (not
+   `dynamic_agent_client`), `refresh_token`, `resource`; omit `scope`. Access token 1 hour, refresh
+   token 30 days, replaced on every refresh ("serialize refreshes per session"). The docs do not say
+   whether the previous refresh token keeps working, nor what `earliest_refresh_at` forbids.
+   Refresh errors: `invalid_grant`, `invalid_refresh_token`, `token_expired`,
+   `refresh_token_expired`, `refresh_token_invalidated`, `refresh_token_reused` (repeat OAuth),
+   `invalid_client` (fix configuration). The ID token must be checked (JWKS signature, issuer,
+   audience = issued client id, expiry, nonce) and `chatgpt.tokens.use.direct` must be among the
+   granted scopes. Revocation: the `revocation_endpoint` of
+   `https://auth.openai.com/.well-known/openid-configuration`.
+5. **No device-code flow is documented.** For a remote VM the docs say to sign in locally and
+   copy the credential file (client id, tokens, id token) over a secure channel; the VM keeps its
+   own host id (`/self-hosted-vms`; "host-specific usage attribution and revocation ... for
+   transferred sessions are not yet available"). So `serve` and ACP can only use a sign-in made
+   interactively, on a machine with a browser, and then copied.
+6. **Refused fields** (`/preview-limitations`) are more than the six in the plan: `background`,
+   `conversation`, `max_output_tokens`, `max_tool_calls`, `metadata`, `moderation`, `multi_agent`,
+   `prompt`, `prompt_cache_retention`, `safety_identifier`, `temperature`, `top_logprobs`,
+   `top_p`, `truncation`, `user`. `previous_response_id` must be omitted over HTTP. Explicit
+   `{type: "message", role: "system"}` input items are rejected; `input` must be an array. `store:
+   false` and `stream: true` are required on every request.
+7. **Tools: correction.** Function tools and custom tools are supported, and they may be grouped in
+   namespaces or supplied as `additional_tools` input items; the follow-up as first written
+   listed namespaces among what the route does not take, which the docs do not say. Not supported:
+   image generation, file search, code interpreter, native computer use, hosted MCP and
+   connectors, Responses `tool_search` (client-side execution does not change that),
+   `programmatic_tool_calling` in top-level `tools`. Web search depends on model and workspace
+   policy. Inputs: text, images, files where the model takes them; no audio or video, no Files
+   upload API.
+8. **Models.** `GET https://api.openai.com/v1/models` with the same bearer returns `{"models":
+   [...]}`; keep entries with `visibility == "list"`, show `display_name`, send `slug` as `model`.
+   Account-specific, so refresh the list on an account switch. The docs' examples use
+   `gpt-6.1-sol` and `gpt-6.2-sol`. Documented headers: only `Authorization: Bearer`; the Codex
+   app-server example sets the `originator` to its `clientInfo.name`, which "should match the
+   `agent_name_hint`". Disable client retries and use a 2 minute timeout, as the SDK examples do.
+9. **Errors.** Before the stream: 401 (identity or direct permission not accepted), 403 (policy,
+   for example region), 503 (direct routing unavailable), bodies like `{"detail": "..."}`. In the
+   Responses error body: `subscription_sharing_user_not_eligible` (403),
+   `subscription_sharing_usage_limit_exceeded` (429; do not guess a reset time),
+   `subscription_sharing_usage_unavailable` (503), `subscription_sharing_unsupported_capability`
+   (400, `error.param` names the field), `subscription_sharing_route_not_supported` (403),
+   `subscription_sharing_invalid_user` (401), `chatpass_v2_scope_not_authorized` (403),
+   `chatpass_v2_invalid_authorization_context` (403), `subscription_sharing_user_unavailable`
+   (503). After the stream started, the limit errors arrive as `response.failed`. A stream without
+   `response.completed` is an error. If `access_denied` or the scope is missing, plan usage is
+   not enabled for the account. OpenAI does not notify the app when the user disconnects it.
+10. **Limits.** For ChatGPT Plus, the five-hour usage limit "is shared across all apps using their
+    plan, including private and open-source clients"; it does not apply to Pro (`/profiles-and-sessions`).
+    The pages name no eligible plans, regions, rate limits or registration limits, and say nothing
+    about approval for registering `dynamic_agent_client`. The separate "Request a client ID" page
+    (a review, "a select group of commercial partners") is for the website and plugin routes, not
+    this one.
+11. **Terms, §3.1, newly relevant:** "Do not provide general-purpose API access for other tools or
+    unrelated requests"; "Users must be able to use their ChatGPT plan through SIWC without paying
+    you"; no pooling, transferring, reselling or sharing of plan usage or tokens; "Use the user's
+    plan only for the application they connected". The first and the last bear on
+    `sandcrab-agent serve`, which exposes a Responses API and model listing to other programs:
+    serving a ChatGPT-plan session from it is not obviously "the application they connected".
+    The `chatgpt` provider should not be offered by `serve` until that is read as allowed, or the
+    spike answer below says how OpenAI treats it. Storage must be local and under the user's
+    control (so the `0600` file is right, and copying it to a VM is the documented path).
+
+
+### Live check 2026-12-17
+
+Run by the account holder on a ChatGPT Plus plan with `spikes/siwc/probe.py`, model `gpt-6.3-astra`
+(results: `spikes/siwc/RESULTS.md`, fixtures: `crates/sandcrab-agent/tests/fixtures/siwc/`). It
+confirms the route and corrects the documentation in these places:
+
+1. **Registration as `crab` is accepted**, with no review step. The callback carries `code`, `state`,
+   `client_id`, `scope` and `iss`. An ephemeral loopback port worked on the first sign-in, and the
+   six requested scopes were all granted. The discovery document's `scopes_supported` lists only
+   four of them and advertises no device-code grant, which agrees with item 5.
+2. **`max_output_tokens` is accepted** (HTTP 200), although the preview-limitations page lists it as
+   unsupported. Whether the limit is enforced was not checked. Every other documented field was refused
+   with 400 (`temperature`, `metadata`, `truncation`, `user`, `previous_response_id`, `background`,
+   `conversation`, `max_tool_calls`, `prompt_cache_retention`, `safety_identifier`, `top_logprobs`,
+   `top_p`), as were a `system` role item, `store: true` and `stream: false`. Accepted: `instructions`,
+   a `developer` role item, `tool_choice`, `parallel_tool_calls`, `reasoning.effort`, `reasoning.summary`,
+   `include: ["reasoning.encrypted_content"]`, `prompt_cache_key`, and all of those together.
+3. **The 400 body is `{"detail": "<message>"}`**, not the `{"error": {code, param, ...}}` shape that the
+   errors page describes for the `subscription_sharing_*` codes. The field name appears only in the message
+   text (`Unsupported parameter: temperature`, `System messages are not allowed`, `Store must be set to
+   false`). A 401 for an invalid token does use the standard `{"error": {"code": "invalid_api_key"}}` body
+   and its message talks about platform API keys. A client has to read both shapes. The 403, 429 and 503
+   bodies were not provoked.
+4. **The 200 stream has no `Content-Type` header.** A client that waits for `text/event-stream` finds no
+   events (the first live run failed this way). Detect SSE from the request (`stream: true`) or from the
+   body.
+5. **The stream has parts the public API's does not:** a `response.metadata` event, `sequence_number` and
+   `safety_buffering` on every event, `phase` on message items, `cache_write_tokens` and an `attribution`
+   object in `usage`, and many extra response fields. Response headers include `x-codex-turn-state`,
+   `x-codex-safety-buffering-*` and `x-models-etag`. Event parsing must ignore what it does not know.
+6. **Tokens.** Access token 3600 s. Refresh right after sign-in succeeded, rotated the refresh token and
+   returned a new `id_token`; the previous access token stayed valid. `earliest_refresh_at` (about 54 minutes
+   after issue) behaves as a hint, not a gate. Revocation returned 200 with an empty body. The ID token's
+   issuer, audience and nonce matched; its signature was not checked by the probe.
+7. **Plus plan models** (`GET /v1/models`, `visibility == "list"`): `gpt-6.3-astra`, `gpt-6.2-astra`,
+   `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-luna`.
+8. **Open:** after a `function_call_output` the model's answer arrived as an empty `output_text` with no
+   `output_text.delta` event (4 output tokens); the cause is not known. No reasoning items were produced, so
+   the reasoning round trip is untested. Usage-limit behavior on Plus, a Pro plan, a second sign-in with
+   `id_token_hint`, and the reuse of an old refresh token were not run.
 
 ## What a live check must cover
 
@@ -287,7 +427,8 @@ With an API key (`--provider openai`):
 7. One real `sandcrab-agent` run end to end, and a resume.
 
 With a ChatGPT sign-in (`--provider codex`, only by an account holder who accepts the risk
-above):
+above). For the permitted route (Sign in with ChatGPT), the equivalents of items 8 to 10 are
+recorded by `spikes/siwc/`, not by this list:
 
 8. That the endpoint accepts the request at all from a client that is not Codex, with
    `originator: sandcrab-agent`, and which headers and body fields it requires or rejects.
