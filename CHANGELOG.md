@@ -2,6 +2,53 @@
 
 All notable changes to Sandcrab. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.0] - 2026-12-17
+
+The coding agent is now `crab`. It gains two subscription providers: `opencode-go` for an OpenCode Go plan, and
+`chatgpt` for a ChatGPT plan through OpenAI's own Sign in with ChatGPT, which replaces `--provider codex`.
+
+### Upgrade notes
+- Run `crab` instead of `sandcrab-agent`. `sandcrab-agent` stays an alias binary through 0.5.x; the `crabagent`
+  binary is removed, and `CRABAGENT_*` variables are no longer read (use their `SANDCRAB_AGENT_*` names).
+- `--provider opencode` is now `--provider opencode-go`. The old name still works with a notice, and it needs an
+  OpenCode Go subscription; for the pay-as-you-go Console, use `--provider openai-compatible --base-url`.
+- `--provider codex` is removed. Sign in once with `crab login chatgpt` and use `--provider chatgpt`.
+- Release archives: the static musl build ships as `crab-<version>-<arch>-unknown-linux-musl.tar.gz` and, during
+  0.5.x, `sandcrab-agent-<version>-<arch>-unknown-linux-musl.tar.gz`. No `crabagent-*` archive is built any more.
+
+### Breaking changes (upgrade notes)
+- The coding agent is now `crab`. `sandcrab-agent` still works as an alias binary during 0.5.x (`--version` and
+  `--help` say the name it was started by, and one line on stderr names `crab`); the `crabagent` binary is gone.
+  Variables keep their `SANDCRAB_AGENT_*` names; `CRABAGENT_*` variables are no longer read, and one line on stderr
+  names each one set, with the `SANDCRAB_AGENT_*` name to use. ACP `agentInfo.name`, the user agent and the stderr
+  prefix say `crab`; the `serve` model alias is `crab` (`sandcrab-agent` still accepted). Saved keys, settings and
+  sessions under `<state root>/agent/` keep working. Release archives: the static musl build ships as `crab-*` (with a
+  `sandcrab-agent` link) and `sandcrab-agent-*`, the full archive holds `crab` with a `sandcrab-agent` link, and
+  `scripts/package-sandcrab-agent-musl.sh` is now `scripts/package-crab-musl.sh` (the old name forwards to it). No
+  `crabagent-*` archives are built any more: a downstream host that pins `crabagent-*` (Polvo) must move to `crab-*`
+  (#140).
+- The `opencode` provider (OpenCode Console, pay as you go) is replaced by `opencode-go` (OpenCode Go, Chat Completions
+  at `https://opencode.ai/inference/go/openai/v1`). `OPENCODE_API_KEY` is still the key and alone still picks the
+  provider, and the default model is `kimi-k3.1-pro`, so `OPENCODE_API_KEY=... crab` works without `--model`. Every
+  request carries an `x-opencode-session` header, stable for a session and new for the next. `--provider opencode`, a
+  saved default, a saved key and a stored session journal under the old name are read as `opencode-go` with one line on
+  stderr, and the files are rewritten under the new name on the next save; the Console is no longer a preset
+  (`--provider openai-compatible --base-url https://opencode.ai/inference/openai/v1`). A 403 `EntitlementError` says the
+  key's workspace has no OpenCode Go subscription. `/login` lists "OpenCode Go". `/model` lists the models of `GET
+  /inference/go/v1/models` with context and prices (read on demand, kept for the process, the built-in list with one
+  line when it cannot be read), and `/usage` and `crab usage` print the rolling, weekly and monthly meters of the plan
+  (the other providers answer "not available") (#141).
+- `crab` signs in with ChatGPT: `crab login chatgpt` (or `/login chatgpt`) opens the browser on OpenAI's sign-in
+  page, takes the answer on a one-time listener on 127.0.0.1 (5 minutes, the address is always printed too,
+  `--no-browser` for SSH), and saves crab's own tokens in `<state root>/agent/chatgpt.json` (mode 0600). Provider
+  `chatgpt` then runs on the OpenAI Responses API at `https://api.openai.com/v1` on your ChatGPT plan: tokens are
+  refreshed before they expire and once after a 401, the model is picked from the plan's list (no default), and a
+  plan usage limit is reported with its reset time. `crab logout chatgpt` (or `/logout chatgpt`) revokes the sign-in
+  and deletes the file. `crab acp` uses a saved sign-in; `crab serve` refuses `chatgpt`, as the Sign in with ChatGPT
+  terms (section 3.1) do not allow giving other programs an API on your plan. `--provider codex` and
+  `--allow-codex-token-reuse` are removed: `--provider codex` is an error that names `--provider chatgpt`, and a
+  stored session that ran on `codex` resumes on `chatgpt` with one notice (#142).
+
 ## [0.4.2] - 2026-12-13
 
 ### sandcrab-agent (formerly crabagent)
