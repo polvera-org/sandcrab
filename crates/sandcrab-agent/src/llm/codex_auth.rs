@@ -25,12 +25,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use super::LlmError;
 use super::provider::{Secret, TokenSource};
+use super::token_file::{
+    check_private, check_replaceable, jwt_exp, lock, oauth_error_code as refresh_error_code,
+    write_private,
+};
 
 /// Where Codex refreshes a ChatGPT sign-in unless the stored tokens name another issuer.
 pub const DEFAULT_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
@@ -116,15 +119,6 @@ fn sign_in_error(message: String) -> LlmError {
     }
 }
 
-/// The `exp` claim of a JWT, unverified: only used to decide when to refresh.
-fn jwt_exp(jwt: &str) -> Option<i64> {
-    let payload = jwt.split('.').nth(1)?;
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload.trim_end_matches('='))
-        .ok()?;
-    serde_json::from_slice::<Value>(&bytes).ok()?["exp"].as_i64()
-}
-
 impl Tokens {
     fn needs_refresh(&self, now: DateTime<Utc>) -> bool {
         match jwt_exp(self.access.expose()) {
@@ -134,26 +128,6 @@ impl Tokens {
                 .is_some_and(|t| t < now - chrono::Duration::days(STALE_AFTER_DAYS)),
         }
     }
-}
-
-/// Refuse a credential file that others can read, like any other secret file.
-fn check_private(file: &Path, meta: &std::fs::Metadata) -> Result<(), LlmError> {
-    if !meta.is_file() {
-        return Err(config(format!("{} is not a regular file", file.display())));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(config(format!(
-                "{} holds sign-in tokens and is accessible to group or others (mode {mode:03o}): \
-                 run `chmod 600` on it",
-                file.display()
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn text(v: &Value) -> Option<String> {
@@ -206,7 +180,7 @@ fn read_doc(file: &Path) -> Result<Value, LlmError> {
             config(format!("{name}: {e}"))
         }
     })?;
-    check_private(file, &meta)?;
+    check_private(file, &meta).map_err(config)?;
     let raw = std::fs::read_to_string(file).map_err(|e| config(format!("{name}: {e}")))?;
     // A parse error may quote the document: only its position is reported.
     serde_json::from_str(&raw).map_err(|e| {
@@ -216,27 +190,6 @@ fn read_doc(file: &Path) -> Result<Value, LlmError> {
             e.column()
         ))
     })
-}
-
-/// Before a refresh: the file must be replaceable, because a refresh that is not stored
-/// leaves the Codex CLI with a refresh token that no longer works.
-fn check_replaceable(file: &Path) -> std::io::Result<()> {
-    let meta = std::fs::metadata(file)?;
-    if meta.permissions().readonly() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "the file is read-only",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink() > 1 {
-            return Err(std::io::Error::other("the file is hard-linked"));
-        }
-    }
-    std::fs::OpenOptions::new().write(true).open(file)?;
-    Ok(())
 }
 
 enum Stored {
@@ -254,14 +207,7 @@ fn store(
 ) -> Result<Stored, LlmError> {
     let io = |e: std::io::Error| config(format!("{}: {e}", file.display()));
     let dir = file.parent().unwrap_or_else(|| Path::new("."));
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("auth.lock"))
-        .map_err(io)?;
-    lock.lock().map_err(io)?;
+    let _lock = lock(&dir.join("auth.lock")).map_err(io)?;
 
     let mut doc = read_doc(file)?;
     let on_disk = tokens_of(file, &doc)?;
@@ -276,47 +222,9 @@ fn store(
     doc["last_refresh"] = json!(new.last_refresh);
     let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| config(e.to_string()))?;
 
-    // A symlink keeps its target; the new file is private from its first byte.
-    let target = std::fs::canonicalize(file).map_err(io)?;
-    check_replaceable(&target).map_err(io)?;
-    let tmp = target
-        .parent()
-        .unwrap_or(dir)
-        .join(format!(".auth-{}.tmp", uuid::Uuid::new_v4().simple()));
-    let write = || -> std::io::Result<()> {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &target)
-    };
-    if let Err(e) = write() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(io(e));
-    }
+    check_replaceable(&std::fs::canonicalize(file).map_err(io)?).map_err(io)?;
+    write_private(file, &bytes).map_err(io)?;
     Ok(Stored::Saved)
-}
-
-/// The error code of a token endpoint's answer: `{"error": "code"}`,
-/// `{"error": {"code": ...}}` or `{"code": ...}`. Never the body itself.
-fn refresh_error_code(body: &str) -> Option<String> {
-    let v: Value = serde_json::from_str(body).ok()?;
-    let code = [&v["error"], &v["error"]["code"], &v["code"]]
-        .into_iter()
-        .find_map(|c| c.as_str())?;
-    let clean: String = code
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(64)
-        .collect();
-    (!clean.is_empty()).then_some(clean)
 }
 
 impl CodexAuth {
@@ -524,15 +432,7 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// A JWT-shaped token with the given `exp` (no signature worth the name).
-    pub(crate) fn jwt(exp: i64, tag: &str) -> String {
-        let b64 = |v: Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
-        format!(
-            "{}.{}.sig-{tag}",
-            b64(json!({"alg": "none"})),
-            b64(json!({"exp": exp, "tag": tag}))
-        )
-    }
+    pub(crate) use crate::llm::token_file::tests::{jwt, set_mode};
 
     pub(crate) fn far() -> i64 {
         Utc::now().timestamp() + 3600
@@ -565,16 +465,6 @@ pub(crate) mod tests {
         std::fs::write(&file, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
         set_mode(&file, 0o600);
         file
-    }
-
-    pub(crate) fn set_mode(file: &Path, mode: u32) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
-        }
-        #[cfg(not(unix))]
-        let _ = (file, mode);
     }
 
     pub(crate) fn read_json(file: &Path) -> Value {
