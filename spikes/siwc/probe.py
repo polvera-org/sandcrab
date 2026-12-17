@@ -371,7 +371,7 @@ def summarize(res):
     text = res["raw"].decode("utf-8", "replace")
     ctype = res["headers"].get("Content-Type", res["headers"].get("content-type", ""))
     items = []
-    if "event-stream" in ctype:
+    if "event-stream" in ctype or text.lstrip().startswith(("event:", "data:")):
         events = parse_sse(text)
         summary["events"] = squash([e[0] for e in events])
         terminal = None
