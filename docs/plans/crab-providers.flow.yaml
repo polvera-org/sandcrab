@@ -118,7 +118,7 @@ steps:
   - id: siwc-token
     phase: implement
     agent: ada
-    title: "Sign in with ChatGPT as a TokenSource of our own (llm/siwc.rs): dynamic registration as crab, loopback callback with PKCE and state, tokens in <state root>/agent/chatgpt.json (0600, locked write, never in Debug, errors, logs or events), refresh before expiry and once after a 401"
+    title: "Sign in with ChatGPT as a TokenSource of our own (llm/siwc.rs): registration through the authorize request (dynamic_agent_client, agent_name_hint=crab, issued oaiapp_ client id kept), loopback callback on 127.0.0.1 with PKCE, state and nonce, tokens in <state root>/agent/chatgpt.json (0600, locked write, never in Debug, errors, logs or events), refresh before expiry and once after a 401"
     depends_on: [siwc-spike, rename-crab]
     artifacts: [crates/sandcrab-agent/src/llm/siwc.rs, crates/sandcrab-agent/src/llm/mod.rs, crates/sandcrab-agent/src/settings.rs]
     status: todo
@@ -139,8 +139,9 @@ steps:
     artifacts: [crates/sandcrab-agent/src/llm/provider.rs, crates/sandcrab-agent/src/llm/openai_responses/, crates/sandcrab-agent/src/login.rs, crates/sandcrab-agent/src/cli.rs, crates/sandcrab-agent/src/acp/, crates/sandcrab-agent/src/serve/]
     status: todo
     notes: >-
-      Never inferred from the environment. ACP and serve use a sign-in saved by the CLI and say how to make one when
-      there is none (a device flow only if the spike found one). The session start line names the provider and
+      Never inferred from the environment. ACP uses a sign-in saved by the CLI and says how to make one when there is
+      none (no device flow is documented). `serve` refuses provider chatgpt (SIWC Terms 3.1: no general-purpose API
+      access for other tools). Models from GET /v1/models, entries with visibility "list"; store:false, stream:true. The session start line names the provider and
       "ChatGPT plan (signed in as crab)". Plan-limit answers map to a clear message with the reset time when given.
       --provider codex and --allow-codex-token-reuse are removed, with an error that names --provider chatgpt;
       codex_auth.rs goes (Q6). Acceptance: request-shape tests on fixtures from the spike; resume of a chatgpt
