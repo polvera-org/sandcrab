@@ -30,7 +30,7 @@ use crate::store::{
 /// it read, and the next call passes it back, so following a stream batch by batch reads
 /// each line once. [`Default`] is the start of the stream.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct EventPos(EventsPos);
+pub struct EventPos(pub(crate) EventsPos);
 
 /// A handle whose written bytes can be flushed to durable storage, off the task that
 /// wrote them ([`crate::store::BackgroundSync`]).
@@ -78,7 +78,7 @@ pub trait JournalWriter: Send {
 /// Blocking, like [`JournalWriter`]. The file adapter is
 /// [`crate::store::EventWriter`] behind this trait. Call it while holding the session's
 /// journal (its lock covers the events).
-pub trait EventSink: Send {
+pub trait EventSink: std::fmt::Debug + Send {
     /// The session's journal exists now: write the events held until now, and every
     /// later one as it comes. Does nothing the second time.
     fn begin(&mut self) -> Result<(), StoreError>;

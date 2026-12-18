@@ -25,18 +25,18 @@ use crate::cost::UsageTotals;
 use crate::engine::timing::{human_us, us};
 use crate::engine::{
     self, EngineConfig, EngineHandle, Event, EventKind, Events, ExecutorInfo, SandboxExecutor,
-    ToolExecutor as _, TurnOutcome,
+    SessionStorage, ToolExecutor as _, TurnOutcome,
 };
 use crate::instructions;
 use crate::interrupt::Interrupt;
 use crate::llm::provider;
 use crate::llm::{LlmClient, ProviderId};
 use crate::login;
+use crate::ports::store::{FileSessionStore, JournalWriter, SessionStore};
 use crate::prompt::{MountInfo, PromptContext, system_prompt};
 use crate::skills::{self, Layout, SkillRoot, Skills};
 use crate::store::{
-    self, LoadedSession, MountSource, MountSpec, Record, SessionHeader, SessionSpec,
-    SessionSummary, SessionWriter,
+    self, LoadedSession, MountSource, MountSpec, Record, SessionHeader, SessionSpec, SessionSummary,
 };
 use crate::tools::anthropic_tools;
 use crate::ui::Ui;
@@ -640,7 +640,7 @@ pub(crate) const REMOVED_CODEX: &str = "codex";
 /// the reasoning of the turns run on `chatgpt`. Nothing to do for any other session.
 pub(crate) fn move_codex_session(
     loaded: &mut LoadedSession,
-    writer: &mut SessionWriter,
+    writer: &mut dyn JournalWriter,
     now: &ProviderId,
 ) -> Result<(), store::StoreError> {
     if loaded.header.provider != REMOVED_CODEX || now.name.is_empty() {
@@ -770,11 +770,13 @@ pub async fn run_session(
     // 0. A stored session to continue: it says which mounts this run has. Its journal is
     // opened (and locked) before anything is spawned.
     let sessions = store::sessions_dir(sc.state_dir());
+    let session_store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions.clone()));
     let resumed = match resolve_resume(&sessions, &mut opts)? {
         Some(mut loaded) => {
             let id = loaded.header.id.clone();
             check_resumed_workspaces(&ws, &id, &mount_specs(&opts))?;
-            let mut writer = SessionWriter::resume(&loaded.path, loaded.valid_len)?;
+            let mut storage =
+                SessionStorage::resume(Arc::clone(&session_store), &id, loaded.valid_len)?;
             ui.info(&format!(
                 "resuming session {id}: {} turn(s), {} message(s)",
                 loaded.turns,
@@ -789,7 +791,7 @@ pub async fn run_session(
             check_resumed_provider(&id, &loaded.header, &llm.provider())?
                 .into_iter()
                 .for_each(|w| ui.line(&w));
-            move_codex_session(&mut loaded, &mut writer, &llm.provider())?;
+            move_codex_session(&mut loaded, storage.journal_mut(), &llm.provider())?;
             if loaded.model != llm.model() {
                 ui.line(&format!(
                     "warning: the session ran on model {}, this run uses {}",
@@ -797,7 +799,7 @@ pub async fn run_session(
                     llm.model()
                 ));
             }
-            Some((loaded, writer))
+            Some((loaded, storage))
         }
         None => None,
     };
@@ -1745,7 +1747,7 @@ struct Start {
     /// The skills found on the host (none when the host owns them).
     skills: Skills,
     /// The stored session to continue and its (locked) journal.
-    resumed: Option<(LoadedSession, SessionWriter)>,
+    resumed: Option<(LoadedSession, SessionStorage)>,
 }
 
 async fn drive(
@@ -1805,8 +1807,8 @@ async fn drive(
     });
     // The session store: the journal of the session being resumed, or a new one (its file
     // appears with the first finished turn).
-    let (session, writer, seed) = match resumed {
-        Some((loaded, mut writer)) => {
+    let (session, storage, seed) = match resumed {
+        Some((loaded, mut storage)) => {
             if loaded.spec != spec {
                 // Other mounts (or template, ...) than last time: the journal says so, and
                 // `--continue` finds the session under them from now on.
@@ -1814,11 +1816,11 @@ async fn drive(
                     ts: store::now_ts(),
                     spec,
                 };
-                if let Err(e) = writer.append(&record) {
+                if let Err(e) = storage.journal_mut().append(&record) {
                     front.ui.line(&format!("warning: {e}"));
                 }
             }
-            (loaded.header.id.clone(), Some(writer), Some(loaded))
+            (loaded.header.id.clone(), Some(storage), Some(loaded))
         }
         None if opts.host_owned.sessions => (store::new_session_id(), None, None),
         None => {
@@ -1826,12 +1828,15 @@ async fn drive(
             let provider = llm.provider();
             let header = SessionHeader::new(&id, llm.model(), &system, spec)
                 .with_provider(&provider.name, &provider.base_url);
-            let writer = SessionWriter::create(&store::journal_path(&sessions, &id), header);
-            (id, Some(writer), None)
+            let storage =
+                SessionStorage::create(Arc::new(FileSessionStore::new(sessions.clone())), header)?;
+            (id, Some(storage), None)
         }
     };
     front.session.clone_from(&session);
-    front.journal = writer.as_ref().map(|w| w.path().to_path_buf());
+    front.journal = storage
+        .as_ref()
+        .map(|_| store::journal_path(&sessions, &session));
 
     let mut cfg = EngineConfig::new(llm, exec, system, direct);
     cfg.deferred = Some(Arc::new(catalog));
@@ -1839,7 +1844,7 @@ async fn drive(
     cfg.max_turns = opts.max_turns.max(1);
     cfg.context = opts.limits.context.clone();
     cfg.budget = opts.limits.budget.clone();
-    cfg.store = writer;
+    cfg.store = storage;
     cfg.context.compaction_disabled = opts.host_owned.compaction;
     cfg.preamble = preamble.into_iter().chain(skills.render()).collect();
     cfg.process_start = opts.process_start;
@@ -2420,14 +2425,14 @@ pub async fn main(mut cli: Cli, started: Instant) -> anyhow::Result<u8> {
                 }
             }
             Some(SessionsAction::Title { id, title, .. }) => {
-                let summary = store::set_title(&dir, id, title.as_deref())?;
+                let summary = FileSessionStore::new(dir.clone()).set_title(id, title.as_deref())?;
                 match summary.title {
                     Some(title) => println!("set title for session {id}: {title}"),
                     None => println!("cleared title for session {id}"),
                 }
             }
             Some(SessionsAction::Delete { id }) => {
-                store::delete(&dir, id)?;
+                FileSessionStore::new(dir.clone()).delete(id)?;
                 println!("deleted session {id}");
             }
         }
@@ -2700,11 +2705,13 @@ mod tests {
             })
         };
         let dir = tempfile::tempdir().unwrap();
-        let path = store::journal_path(dir.path(), "s1");
+        let root: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path().to_path_buf()));
         let header = SessionHeader::new("s1", "m", "sys", store::SessionSpec::default())
             .with_provider("codex", "https://chatgpt.com/backend-api/codex");
-        let mut w = SessionWriter::create(&path, header);
-        w.append(&step(0, vec![reply("codex-enc", "one")])).unwrap();
+        let mut w = SessionStorage::create(Arc::clone(&root), header).unwrap();
+        w.journal_mut()
+            .append(&step(0, vec![reply("codex-enc", "one")]))
+            .unwrap();
         drop(w);
         let chatgpt = ProviderId {
             name: "chatgpt".into(),
@@ -2712,28 +2719,28 @@ mod tests {
         };
 
         // First resume: the codex reasoning goes, the move is recorded.
-        let mut loaded = store::load(&path).unwrap();
-        let mut w = SessionWriter::resume(&path, loaded.valid_len).unwrap();
-        move_codex_session(&mut loaded, &mut w, &chatgpt).unwrap();
+        let mut loaded = root.load("s1").unwrap();
+        let mut w = SessionStorage::resume(Arc::clone(&root), "s1", loaded.valid_len).unwrap();
+        move_codex_session(&mut loaded, w.journal_mut(), &chatgpt).unwrap();
         assert!(loaded.messages[0]["content"][0].get(key).is_none());
         assert_eq!(loaded.messages[0]["content"][1]["text"], "one");
         assert_eq!(loaded.header.provider, "chatgpt");
         // A turn on chatgpt, with its own reasoning.
         let mut next = loaded.messages.clone();
         next.push(reply("chatgpt-enc", "two"));
-        w.append(&step(0, next)).unwrap();
+        w.journal_mut().append(&step(0, next)).unwrap();
         drop(w);
 
         // Second resume: a chatgpt session, its reasoning kept.
-        let mut loaded = store::load(&path).unwrap();
+        let mut loaded = root.load("s1").unwrap();
         assert_eq!(loaded.header.provider, "chatgpt");
         assert_eq!(loaded.header.base_url, "https://api.openai.com/v1");
         assert_eq!(
             check_resumed_provider("s1", &loaded.header, &chatgpt).unwrap(),
             None
         );
-        let mut w = SessionWriter::resume(&path, loaded.valid_len).unwrap();
-        move_codex_session(&mut loaded, &mut w, &chatgpt).unwrap();
+        let mut w = SessionStorage::resume(root, "s1", loaded.valid_len).unwrap();
+        move_codex_session(&mut loaded, w.journal_mut(), &chatgpt).unwrap();
         assert!(loaded.messages[0]["content"][0].get(key).is_none());
         assert_eq!(
             loaded.messages[1]["content"][0][key]["encrypted_content"],

@@ -25,15 +25,16 @@ use super::permission::{Gate, ModeCell, PermissionExecutor};
 use super::prefix::{Prefix, prompt_context, session_setup};
 use super::rpc::{self, Incoming, RpcError};
 use crate::cost::UsageTotals;
-use crate::engine::{self, EngineConfig, EngineHandle, EventKind, Events, ToolExecutor};
+use crate::engine::{
+    self, EngineConfig, EngineHandle, EventKind, Events, SessionStorage, ToolExecutor,
+};
 use crate::instructions;
 use crate::llm::LlmClient;
 use crate::mcp::{self, HttpServer, McpTools, RoutedExecutor};
+use crate::ports::store::{FileSessionStore, SessionStore};
 use crate::session::{RESUME_NOTE, check_resumed_provider};
 use crate::skills::{self, Layout, SkillRoot, Skills};
-use crate::store::{
-    self, MountSource, MountSpec, Record, SessionHeader, SessionSpec, SessionWriter, StoreError,
-};
+use crate::store::{self, MountSource, MountSpec, Record, SessionHeader, SessionSpec, StoreError};
 
 /// The ACP protocol version this agent speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -573,15 +574,9 @@ impl Shared {
                     let Some(dir) = &dir else {
                         return Err(RpcError::not_found("sessions are not saved on this host"));
                     };
-                    if !store::valid_session_id(&id) {
-                        return Err(store_error(&StoreError::BadId(id)));
-                    }
-                    let path = store::journal_path(dir, &id);
-                    if !path.is_file() {
-                        return Err(store_error(&StoreError::NotFound(id)));
-                    }
+                    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.clone()));
                     // Locked, then read: nothing another process wrote is cut off.
-                    Some(SessionWriter::resume_locked(&path).map_err(|e| store_error(&e))?)
+                    Some(SessionStorage::resume_locked(store, &id).map_err(|e| store_error(&e))?)
                 }
             };
             let roots: Vec<(PathBuf, String)> = dirs
@@ -718,8 +713,10 @@ impl Shared {
         let mut prior = UsageTotals::default();
         let mut history: Vec<Value> = Vec::new();
         match loaded {
-            Some((mut l, mut writer)) => {
-                if let Err(e) = crate::session::move_codex_session(&mut l, &mut writer, &provider) {
+            Some((mut l, mut storage)) => {
+                if let Err(e) =
+                    crate::session::move_codex_session(&mut l, storage.journal_mut(), &provider)
+                {
                     tracing::warn!(session = %id, "{e}");
                 }
                 if l.spec != spec {
@@ -727,7 +724,7 @@ impl Shared {
                         ts: store::now_ts(),
                         spec,
                     };
-                    if let Err(e) = writer.append(&record) {
+                    if let Err(e) = storage.journal_mut().append(&record) {
                         tracing::warn!(session = %id, "{e}");
                     }
                 }
@@ -748,16 +745,15 @@ impl Shared {
                             .flatten(),
                     )
                     .collect();
-                cfg.store = Some(writer);
+                cfg.store = Some(storage);
             }
             None => {
                 if let Some(dir) = &sessions_dir {
                     let header = SessionHeader::new(&id, &model, &system, spec)
                         .with_provider(&provider.name, &provider.base_url);
-                    cfg.store = Some(SessionWriter::create(
-                        &store::journal_path(dir, &id),
-                        header,
-                    ));
+                    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.clone()));
+                    cfg.store =
+                        Some(SessionStorage::create(store, header).map_err(|e| store_error(&e))?);
                 }
             }
         }

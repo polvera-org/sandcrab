@@ -47,9 +47,9 @@ use super::{
 use crate::cost::UsageTotals;
 use crate::llm::{ErrorClass, LlmClient, LlmError, LlmEvent, Request, Response, Usage};
 use crate::media;
+use crate::ports::store::JournalWriter;
 use crate::store::{
-    BackgroundSync, Compaction, Record, SessionSummary, SessionWriter, StepRecord, StoreError,
-    TurnRecord, now_ts,
+    BackgroundSync, Compaction, Record, SessionSummary, StepRecord, StoreError, TurnRecord, now_ts,
 };
 use crate::tools::ToolOutcome;
 
@@ -104,7 +104,7 @@ pub(crate) struct Session {
     history: History,
     max_turns: u32,
     usage: UsageTotals,
-    store: Option<Arc<Mutex<SessionWriter>>>,
+    store: Option<Arc<Mutex<Box<dyn JournalWriter>>>>,
     preamble: Vec<String>,
     prompt_notes: Vec<String>,
     out: Arc<Emitter>,
@@ -230,7 +230,9 @@ impl Session {
             history,
             max_turns: cfg.max_turns.max(1),
             usage: cfg.usage,
-            store: cfg.store.map(|writer| Arc::new(Mutex::new(writer))),
+            store: cfg
+                .store
+                .map(|storage| Arc::new(Mutex::new(storage.into_journal()))),
             preamble: cfg.preamble.into_iter().filter(|p| !p.is_empty()).collect(),
             prompt_notes: cfg
                 .prompt_notes
@@ -297,12 +299,12 @@ impl Session {
         self.history.as_slice()
     }
 
-    pub(crate) fn writer(&self) -> Option<&Arc<Mutex<SessionWriter>>> {
+    pub(crate) fn writer(&self) -> Option<&Arc<Mutex<Box<dyn JournalWriter>>>> {
         self.store.as_ref()
     }
 
     pub(crate) fn set_title(
-        writer: Option<&Mutex<SessionWriter>>,
+        writer: Option<&Mutex<Box<dyn JournalWriter>>>,
         out: &Emitter,
         title: Option<&str>,
     ) -> Result<SessionSummary, StoreError> {
@@ -375,14 +377,14 @@ impl Session {
             compaction,
             provider: None,
         }));
-        let sync_file = res.is_ok().then(|| store.sync_file()).flatten();
+        let sync_target = res.is_ok().then(|| store.sync_target()).flatten();
         drop(store);
         match res {
             Ok(()) => {
-                if let Some(file) = sync_file {
+                if let Some(target) = sync_target {
                     self.sync
                         .get_or_insert_with(BackgroundSync::start)
-                        .request(file);
+                        .request(target);
                 }
                 self.history.mark_stored();
                 self.out.journal_started();

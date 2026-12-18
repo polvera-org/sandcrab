@@ -10,19 +10,20 @@ use std::time::Duration;
 use sandcrab_agent::cli::HostMount;
 use sandcrab_agent::engine::exec::fake::FakeExecutor;
 use sandcrab_agent::engine::history::count_images;
-use sandcrab_agent::engine::{self, EngineConfig, EngineHandle, Event, EventKind, Events};
+use sandcrab_agent::engine::{
+    self, EngineConfig, EngineHandle, Event, EventKind, Events, SessionStorage,
+};
 use sandcrab_agent::engine::{Notice, TurnOutcome};
 use sandcrab_agent::instructions::MAX_FILE_BYTES;
 use sandcrab_agent::interrupt::Interrupt;
 use sandcrab_agent::llm::anthropic::{AnthropicClient, AnthropicConfig};
 use sandcrab_agent::llm::fake::{ScriptedLlm, bad_request, reply, text, tool_use};
 use sandcrab_agent::llm::{Request, Response};
+use sandcrab_agent::ports::store::{FileSessionStore, MemorySessionStore, SessionStore};
 use sandcrab_agent::session::{
     RESUME_NOTE, ResumeTarget, SessionOptions, SessionReport, run_session,
 };
-use sandcrab_agent::store::{
-    self, LoadedSession, MountSource, SessionHeader, SessionSpec, SessionWriter,
-};
+use sandcrab_agent::store::{self, LoadedSession, MountSource, SessionHeader, SessionSpec};
 use sandcrab_core::testing::FakeBackend;
 use sandcrab_sdk::{MountMode, Sandcrab, WorkspaceRef};
 use serde_json::{Value, json};
@@ -90,6 +91,21 @@ fn thinking(t: &str, signature: &str) -> Value {
 
 fn header(id: &str) -> SessionHeader {
     SessionHeader::new(id, "fake-model", "sys", SessionSpec::default())
+}
+
+/// The file-backed store rooted where `journal` lives.
+fn file_store(journal: &Path) -> Arc<dyn SessionStore> {
+    Arc::new(FileSessionStore::new(
+        journal
+            .parent()
+            .expect("a journal under a directory")
+            .to_path_buf(),
+    ))
+}
+
+/// A new session's storage in the store under `path`'s directory.
+fn storage(path: &Path, id: &str) -> SessionStorage {
+    SessionStorage::create(file_store(path), header(id)).unwrap()
 }
 
 /// An executor whose `download` returns a 1x1 PNG (the engine attaches it as an image).
@@ -171,7 +187,7 @@ fn new_session(path: &Path, id: &str, script: Vec<Response>) -> (Rig, Arc<Script
     let llm = Arc::new(ScriptedLlm::new(script));
     let mut cfg = EngineConfig::new(llm.clone(), executor(), "sys", Vec::new());
     cfg.session_id = id.to_owned();
-    cfg.store = Some(SessionWriter::create(path, header(id)));
+    cfg.store = Some(storage(path, id));
     (Rig::start(cfg), llm)
 }
 
@@ -186,7 +202,14 @@ fn resumed_session(
     cfg.history.clone_from(&loaded.messages);
     cfg.usage = loaded.totals.clone();
     cfg.turns = loaded.turns;
-    cfg.store = Some(SessionWriter::resume(&loaded.path, loaded.valid_len).unwrap());
+    cfg.store = Some(
+        SessionStorage::resume(
+            file_store(&loaded.path),
+            &loaded.header.id,
+            loaded.valid_len,
+        )
+        .unwrap(),
+    );
     cfg.prompt_notes = vec![RESUME_NOTE.to_owned()];
     (Rig::start(cfg), llm)
 }
@@ -418,7 +441,7 @@ async fn a_process_killed_mid_turn_resumes_with_the_steps_that_finished() {
     let mut cfg = EngineConfig::new(llm, exec, "sys", Vec::new());
     cfg.session_id = "s1".into();
     cfg.cancel_wait = Duration::from_millis(50);
-    cfg.store = Some(SessionWriter::create(&path, header("s1")));
+    cfg.store = Some(storage(&path, "s1"));
     let mut r = Rig::start(cfg);
     r.engine.prompt("build and deploy").unwrap();
     r.until(|k| matches!(k, EventKind::ToolCallStarted { id, .. } if id == "t2"))
@@ -559,7 +582,7 @@ async fn rewrites_of_earlier_messages_rollbacks_and_resets_replay() {
         Ok(reply(vec![text("Second.")], "end_turn")),
     ]));
     let mut cfg = EngineConfig::new(llm.clone(), executor(), "sys", Vec::new());
-    cfg.store = Some(SessionWriter::create(&path, header("s1")));
+    cfg.store = Some(storage(&path, "s1"));
     cfg.preamble = vec!["<project_instructions>use pnpm</project_instructions>".into()];
     let mut r = Rig::start(cfg);
 
@@ -1174,10 +1197,7 @@ async fn the_events_file_never_exists_without_the_journal() {
     let new = |id: &str, llm: ScriptedLlm| {
         let mut cfg = EngineConfig::new(Arc::new(llm), executor(), "sys", Vec::new());
         cfg.session_id = id.to_owned();
-        cfg.store = Some(SessionWriter::create(
-            &store::journal_path(dir.path(), id),
-            header(id),
-        ));
+        cfg.store = Some(storage(&store::journal_path(dir.path(), id), id));
         Rig::start(cfg)
     };
 
@@ -1268,7 +1288,7 @@ async fn a_reader_far_behind_reads_older_events_back_from_disk() {
         Vec::new(),
     );
     cfg.session_id = "s1".into();
-    cfg.store = Some(SessionWriter::create(&path, header("s1")));
+    cfg.store = Some(storage(&path, "s1"));
     let mut r = Rig::start(cfg);
     // Attached at the start, read only once the session is over.
     let idle = r.engine.subscribe(0);
@@ -1305,6 +1325,57 @@ async fn a_reader_far_behind_reads_older_events_back_from_disk() {
         "{tail} events held in memory"
     );
     assert_eq!(cut[10..], all[all.len() - tail..]);
+}
+
+/// A session on an in-memory store, closed, then resumed through the same assembly path a
+/// front end uses: `seq` goes on, and the store replays the history and events it wrote.
+#[tokio::test]
+async fn a_memory_session_resumes_through_the_same_assembly() {
+    let store = Arc::new(MemorySessionStore::new());
+    let id = "memory";
+    let llm = Arc::new(ScriptedLlm::new(vec![reply(
+        vec![text("One.")],
+        "end_turn",
+    )]));
+    let mut cfg = EngineConfig::new(llm, executor(), "sys", Vec::new());
+    cfg.session_id = id.into();
+    cfg.store = Some(SessionStorage::create(store.clone(), header(id)).unwrap());
+    let mut r = Rig::start(cfg);
+    assert_eq!(r.turn("one").await, (1, TurnOutcome::Done));
+    let first = wire(&r.close().await);
+
+    // The store holds the session: lock and read it, and continue it in a new engine.
+    let (loaded, storage) = SessionStorage::resume_locked(store.clone(), id).unwrap();
+    assert_eq!(loaded.turns, 1);
+    let llm = Arc::new(ScriptedLlm::new(vec![reply(
+        vec![text("Two.")],
+        "end_turn",
+    )]));
+    let mut cfg = EngineConfig::new(llm, executor(), "sys", Vec::new());
+    cfg.session_id = id.into();
+    cfg.history = loaded.messages;
+    cfg.usage = loaded.totals;
+    cfg.turns = loaded.turns;
+    cfg.store = Some(storage);
+    cfg.prompt_notes = vec![RESUME_NOTE.to_owned()];
+    let mut r = Rig::start(cfg);
+    assert_eq!(r.turn("two").await, (2, TurnOutcome::Done));
+    let history = r.history().await;
+    let second = wire(&r.close().await);
+
+    // The resumed run continues the numbering of the first.
+    let last = first.last().unwrap()["seq"].as_u64().unwrap();
+    assert_eq!(second[0]["type"], "ready");
+    assert_eq!(second[0]["seq"].as_u64().unwrap(), last + 1);
+
+    // The store replays both turns and exactly the events the two runs delivered.
+    let loaded = store.load(id).unwrap();
+    assert_eq!(loaded.turns, 2);
+    assert_eq!(loaded.messages, history);
+    let stored = wire(&store.read_events(id, 0).unwrap());
+    assert_eq!(stored.len(), first.len() + second.len());
+    assert_eq!(stored[..first.len()], first[..]);
+    assert_eq!(stored[first.len()..], second[..]);
 }
 
 /// Events that cannot be written are said once, in the stream, and the session goes on
@@ -1382,8 +1453,9 @@ fn sessions_cli_lists_titles_clears_and_deletes() {
     let state = tempfile::tempdir().unwrap();
     let dir = store::sessions_dir(state.path());
     let path = store::journal_path(&dir, "s1");
-    let mut writer = SessionWriter::create(&path, header("s1"));
+    let mut writer = SessionStorage::create(file_store(&path), header("s1")).unwrap();
     writer
+        .journal_mut()
         .append(&store::Record::Reset {
             ts: store::now_ts(),
         })
@@ -1452,7 +1524,7 @@ async fn a_live_session_can_be_titled_while_a_tool_waits() {
     ]));
     let mut cfg = EngineConfig::new(llm, executor(), "sys", Vec::new());
     cfg.session_id = "live".into();
-    cfg.store = Some(SessionWriter::create(&path, header("live")));
+    cfg.store = Some(storage(&path, "live"));
     cfg.caller_tools.insert("lookup".into());
     let mut rig = Rig::start(cfg);
     let engine = rig.engine.clone();
@@ -1701,6 +1773,34 @@ async fn a_resume_with_host_owned_skills_adds_no_skill_block() {
     let blocks = text_blocks(llm.requests()[0].last().unwrap());
     assert_eq!(blocks.len(), 2, "{blocks:?}");
     assert!(blocks[0].starts_with("[This session was resumed"));
+}
+
+/// A host-owned session creates no journal, no events and no summary: there is nothing
+/// stored to resume, and no journal path to report.
+#[tokio::test]
+async fn host_owned_sessions_leave_no_session_files() {
+    let h = host();
+    let app = h.repo("app");
+    let (res, _) = h
+        .run(SessionOptions {
+            template: "base".into(),
+            host_mounts: vec![mount(&app, "/work/app", MountMode::ReadWrite)],
+            dir: app,
+            host_owned: sandcrab_agent::host_mode::HostOwned::parse_names(["sessions"]).unwrap(),
+            prompt: Some("go".into()),
+            ..SessionOptions::default()
+        })
+        .await;
+    let report = res.unwrap();
+    assert_eq!(report.journal, None);
+    let dir = store::sessions_dir(h.sc.state_dir());
+    assert!(
+        !dir.exists() || store::list(&dir).unwrap().is_empty(),
+        "a host-owned session stores nothing"
+    );
+    assert!(!store::journal_path(&dir, &report.session_id).exists());
+    assert!(!store::events_path(&dir, &report.session_id).exists());
+    assert!(!store::meta_path(&dir, &report.session_id).exists());
 }
 
 #[tokio::test]

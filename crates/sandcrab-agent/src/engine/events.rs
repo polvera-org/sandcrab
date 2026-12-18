@@ -5,11 +5,13 @@
 //! `seq` and gets every later one, in order, exactly once, however late it attached and
 //! however slowly it reads. Nothing is dropped for a slow reader.
 //!
-//! A session with a store also writes every event to `<id>.events` next to its journal
-//! ([`crate::store::EventWriter`]), from when its journal starts. The log then keeps only a
-//! bounded tail in memory ([`TAIL_EVENTS`], [`TAIL_BYTES`]): a reader behind it reads the
-//! older events back from that file, outside the log's lock, taking up each read where the
-//! last one stopped. A session without a store keeps every event in memory.
+//! A session with a store also writes every event through its
+//! [`SessionStore`](crate::ports::store::SessionStore)
+//! ([`EventSink`](crate::ports::store::EventSink)), from when its journal starts. The log
+//! then keeps only a bounded tail in memory ([`TAIL_EVENTS`], [`TAIL_BYTES`]): a reader
+//! behind it reads the older events back from the store, outside the log's lock, taking up
+//! each read where the last one stopped. A session without a store keeps every event in
+//! memory.
 //!
 //! Reading back retries an I/O error ([`DISK_ATTEMPTS`]) before it gives up on a range.
 //! Events it cannot read (damage in the file, or an error that persists) are passed over
@@ -24,7 +26,59 @@ use tokio::sync::Notify;
 pub use tokio::sync::mpsc::error::TryRecvError;
 
 use super::{Event, EventKind};
-use crate::store::{EventWriter, EventsPos, StoreError};
+use crate::ports::store::{EventPos, SessionStore};
+use crate::store::StoreError;
+
+/// Where a reader gets the events that left the in-memory tail: the session's
+/// [`SessionStore`] in production, a file in the tests that check how reads behave.
+pub(crate) trait EventSource: std::fmt::Debug + Send + Sync {
+    /// At most `limit` events with `after < seq < before`, in order, read from `from` on,
+    /// and where the next read takes up.
+    fn read(
+        &self,
+        from: EventPos,
+        after: u64,
+        before: u64,
+        limit: usize,
+    ) -> Result<(Vec<Event>, EventPos), StoreError>;
+}
+
+/// The session store as an [`EventSource`].
+#[derive(Clone)]
+pub(crate) struct StoreEvents {
+    store: Arc<dyn SessionStore>,
+    session: String,
+}
+
+impl StoreEvents {
+    pub(crate) fn new(store: Arc<dyn SessionStore>, session: impl Into<String>) -> Self {
+        Self {
+            store,
+            session: session.into(),
+        }
+    }
+}
+
+impl std::fmt::Debug for StoreEvents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreEvents")
+            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EventSource for StoreEvents {
+    fn read(
+        &self,
+        from: EventPos,
+        after: u64,
+        before: u64,
+        limit: usize,
+    ) -> Result<(Vec<Event>, EventPos), StoreError> {
+        self.store
+            .read_events_between(&self.session, from, after, before, limit)
+    }
+}
 
 /// Events held in memory at most, once they are on disk.
 pub const TAIL_EVENTS: usize = 1024;
@@ -159,10 +213,10 @@ struct LogState {
     tail: VecDeque<(Event, usize)>,
     tail_bytes: usize,
     /// Writes the events to disk. `None`: the session is not saved, or stopped being saved.
-    writer: Option<EventWriter>,
-    /// The file the events before the tail are read back from.
-    file: Option<PathBuf>,
-    /// The highest `seq` in that file: only those may leave the tail.
+    writer: Option<Box<dyn crate::ports::store::EventSink>>,
+    /// The events before the tail are read back from here. `None`: not stored.
+    source: Option<Arc<dyn EventSource>>,
+    /// The highest `seq` on disk: only those may leave the tail.
     on_disk: u64,
     /// This run delivered [`EventKind::Closed`], or its engine is gone: nothing follows
     /// `last`.
@@ -172,25 +226,28 @@ struct LogState {
 /// What a reader finds after its cursor.
 enum Fetch {
     Ready(VecDeque<Event>),
-    /// The next events are only on disk: read them from this file, before this `seq`.
-    Disk(PathBuf, u64),
+    /// The next events are only in storage: read them from this source, before this `seq`.
+    Disk(Arc<dyn EventSource>, u64),
     Wait,
     End,
 }
 
 impl EventLog {
     /// A log that continues after `last` (a resumed session's events on disk), writing to
-    /// `writer` when it is set.
-    pub(crate) fn new(last: u64, writer: Option<EventWriter>) -> Self {
-        let file = writer.as_ref().map(|w| w.path().to_owned());
-        let on_disk = writer.as_ref().map_or(0, EventWriter::written);
+    /// `writer` when it is set and reading older events back from `source`.
+    pub(crate) fn new(
+        last: u64,
+        writer: Option<Box<dyn crate::ports::store::EventSink>>,
+        source: Option<Arc<dyn EventSource>>,
+    ) -> Self {
+        let on_disk = writer.as_ref().map_or(0, |w| w.written());
         Self {
             state: Mutex::new(LogState {
                 last,
                 tail: VecDeque::new(),
                 tail_bytes: 0,
                 writer,
-                file,
+                source,
                 on_disk,
                 ended: false,
             }),
@@ -233,9 +290,6 @@ impl EventLog {
             };
             let res = w.begin();
             st.on_disk = w.written();
-            if st.on_disk > 0 && st.file.is_none() {
-                st.file = Some(w.path().to_owned());
-            }
             if let Err(e) = res {
                 st.unsaved(&e, session.clone(), at);
             }
@@ -260,11 +314,11 @@ impl EventLog {
         let st = self.lock();
         let first = st.tail.front().map_or(st.last + 1, |(e, _)| e.seq);
         if next < first
-            && let Some(file) = &st.file
+            && let Some(source) = &st.source
         {
-            return Fetch::Disk(file.clone(), first);
+            return Fetch::Disk(source.clone(), first);
         }
-        // Without a file nothing ever left the tail: a cursor before it is before `seq` 1.
+        // Without a source nothing ever left the tail: a cursor before it is before `seq` 1.
         let skip = usize::try_from(next.saturating_sub(first)).unwrap_or(usize::MAX);
         if skip < st.tail.len() {
             return Fetch::Ready(
@@ -316,9 +370,6 @@ impl LogState {
                 Err(e) => failed = Some(e),
             }
             self.on_disk = w.written();
-            if self.on_disk > 0 && self.file.is_none() {
-                self.file = Some(w.path().to_owned());
-            }
         }
         self.tail.push_back((ev, size));
         self.tail_bytes += size;
@@ -349,9 +400,9 @@ pub struct Events {
     next: u64,
     /// Fetched, not delivered yet.
     buf: VecDeque<Event>,
-    /// Where the next read of the events file takes up: past the lines this reader took
-    /// from it, so catching up reads each line once.
-    pos: EventsPos,
+    /// Where the next read of the events takes up: past the lines this reader took from
+    /// the store, so catching up reads each line once.
+    pos: EventPos,
     /// Reads from disk that failed with an I/O error in a row.
     failures: u32,
 }
@@ -370,7 +421,7 @@ impl Events {
             log,
             next: after_seq.saturating_add(1),
             buf: VecDeque::new(),
-            pos: EventsPos::default(),
+            pos: EventPos::default(),
             failures: 0,
         }
     }
@@ -389,10 +440,10 @@ impl Events {
             changed.as_mut().enable();
             match log.fetch(self.next) {
                 Fetch::Ready(batch) => self.take(batch),
-                Fetch::Disk(path, before) => {
+                Fetch::Disk(source, before) => {
                     let (from, after) = (self.pos, self.next - 1);
                     let read = tokio::task::spawn_blocking(move || {
-                        crate::store::read_events_between(&path, from, after, before, BATCH)
+                        source.read(from, after, before, BATCH)
                     })
                     .await
                     .unwrap_or_else(|e| {
@@ -421,14 +472,8 @@ impl Events {
             }
             match self.log.fetch(self.next) {
                 Fetch::Ready(batch) => self.take(batch),
-                Fetch::Disk(path, before) => {
-                    let read = crate::store::read_events_between(
-                        &path,
-                        self.pos,
-                        self.next - 1,
-                        before,
-                        BATCH,
-                    );
+                Fetch::Disk(source, before) => {
+                    let read = source.read(self.pos, self.next - 1, before, BATCH);
                     if let Disk::Retry = self.take_disk(read, before) {
                         return Err(TryRecvError::Empty);
                     }
@@ -448,15 +493,11 @@ impl Events {
         }
     }
 
-    /// Events read back from disk, before `before`. An I/O error is read again, up to
-    /// [`DISK_ATTEMPTS`] times. Events the file lacks, or holds damaged, and those an I/O
+    /// Events read back from the store, before `before`. An I/O error is read again, up to
+    /// [`DISK_ATTEMPTS`] times. Events storage lacks, or holds damaged, and those an I/O
     /// error keeps from being read, are passed over: the reader goes on with what memory
     /// holds, rather than stop or spin.
-    fn take_disk(
-        &mut self,
-        read: Result<(Vec<Event>, EventsPos), StoreError>,
-        before: u64,
-    ) -> Disk {
+    fn take_disk(&mut self, read: Result<(Vec<Event>, EventPos), StoreError>, before: u64) -> Disk {
         match read {
             Ok((evs, pos)) => {
                 self.failures = 0;
@@ -493,12 +534,51 @@ impl Events {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::EVENT_LINES_READ;
+    use crate::store::{EVENT_LINES_READ, EventWriter};
+
+    /// The events file as an [`EventSource`] (the store is tested in `ports::store`).
+    #[derive(Debug)]
+    struct FileEvents(PathBuf);
+
+    impl EventSource for FileEvents {
+        fn read(
+            &self,
+            from: EventPos,
+            after: u64,
+            before: u64,
+            limit: usize,
+        ) -> Result<(Vec<Event>, EventPos), StoreError> {
+            crate::store::read_events_between(&self.0, from.0, after, before, limit)
+                .map(|(events, pos)| (events, EventPos(pos)))
+        }
+    }
+
+    /// The file adapter's sink, without a store around it.
+    #[derive(Debug)]
+    struct FileSink(EventWriter);
+
+    impl crate::ports::store::EventSink for FileSink {
+        fn begin(&mut self) -> Result<(), StoreError> {
+            self.0.begin()
+        }
+
+        fn write(&mut self, event: &Event) -> Result<usize, StoreError> {
+            self.0.write(event)
+        }
+
+        fn written(&self) -> u64 {
+            self.0.written()
+        }
+    }
 
     /// A saved log of `n` text deltas (its journal started), of which memory holds a tail.
     fn saved_log(dir: &std::path::Path, n: u64) -> (Arc<EventLog>, PathBuf) {
         let path = dir.join("s.events");
-        let log = Arc::new(EventLog::new(0, Some(EventWriter::create(&path))));
+        let log = Arc::new(EventLog::new(
+            0,
+            Some(Box::new(FileSink(EventWriter::create(&path)))),
+            Some(Arc::new(FileEvents(path.clone()))),
+        ));
         let session: Arc<str> = Arc::from("s");
         log.begin_saving(&session, Duration::ZERO);
         for i in 0..n {

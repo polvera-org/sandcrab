@@ -40,7 +40,7 @@ use tokio::sync::{mpsc, oneshot};
 pub use self::budget::Budget;
 use self::caller::{CallerAnswer, PendingCallerCalls};
 pub use self::context::{ContextConfig, ContextUsage};
-use self::events::EventLog;
+use self::events::{EventLog, EventSource, StoreEvents};
 pub use self::events::{Events, TryRecvError};
 pub use self::exec::{
     CancelSource, CancelToken, DEFAULT_CANCEL_GRACE, DEFAULT_CLOSE_WAIT, ExecutorInfo, IdleStop,
@@ -50,7 +50,8 @@ pub use self::timing::{StepTimings, ToolTiming, TurnTimings};
 use self::turn::{Session, TurnStop};
 use crate::cost::UsageTotals;
 use crate::llm::{ErrorClass, LlmClient, Usage};
-use crate::store::{EventWriter, SessionSummary, SessionWriter, StoreError};
+use crate::ports::store::{JournalWriter, SessionStore};
+use crate::store::{LoadedSession, SessionHeader, SessionSummary, StoreError};
 use crate::tools::ToolOutcome;
 
 /// An operation a front end sends to the engine.
@@ -421,7 +422,7 @@ impl Emitter {
         Self {
             session: Arc::from(session),
             started: Instant::now(),
-            log: Arc::new(EventLog::new(0, None)),
+            log: Arc::new(EventLog::new(0, None, None)),
         }
     }
 
@@ -465,9 +466,10 @@ pub struct EngineConfig {
     pub usage: UsageTotals,
     /// Turns run so far (a resumed conversation): the next turn is `turns + 1`.
     pub turns: u64,
-    /// The session's journal. `history` must be what it holds: only later changes are
-    /// written. `None`: the session is not saved.
-    pub store: Option<SessionWriter>,
+    /// The session's storage: its one journal writer, and the store it came from.
+    /// `history` must be what the journal holds (only later changes are written).
+    /// `None`: the session is not saved.
+    pub store: Option<SessionStorage>,
     /// Texts put in front of the first user message of a conversation (at the start and
     /// after a reset), each as its own content block: project instruction files, the skill
     /// index. They are part of the history from then on, so the system prompt and the cached
@@ -540,6 +542,73 @@ impl EngineConfig {
             caller_tool_timeout: DEFAULT_CALLER_TOOL_TIMEOUT,
             sandbox_idle_timeout: None,
         }
+    }
+}
+
+/// A session's storage as one handle: the store it lives in and its one journal writer.
+///
+/// Both come from the same [`SessionStore`] call ([`SessionStore::create`],
+/// [`SessionStore::resume_locked`] or [`SessionStore::resume`]), so a writer can never be
+/// paired with an unrelated history. Set it as [`EngineConfig::store`], with
+/// [`EngineConfig::session_id`] naming the session.
+pub struct SessionStorage {
+    store: Arc<dyn SessionStore>,
+    writer: Box<dyn JournalWriter>,
+}
+
+impl SessionStorage {
+    /// A store and the writer it just handed out.
+    #[must_use]
+    pub fn new(store: Arc<dyn SessionStore>, writer: Box<dyn JournalWriter>) -> Self {
+        Self { store, writer }
+    }
+
+    /// Start a new session's journal in `store`: nothing is stored until its first record.
+    pub fn create(store: Arc<dyn SessionStore>, header: SessionHeader) -> Result<Self, StoreError> {
+        let (_, writer) = store.create(header)?;
+        Ok(Self { store, writer })
+    }
+
+    /// Lock and read the session `id` in `store`, and continue it.
+    pub fn resume_locked(
+        store: Arc<dyn SessionStore>,
+        id: &str,
+    ) -> Result<(LoadedSession, Self), StoreError> {
+        let (loaded, writer) = store.resume_locked(id)?;
+        Ok((loaded, Self { store, writer }))
+    }
+
+    /// Continue the journal an earlier [`SessionStore::load`] read (`valid_len` is what it
+    /// saw).
+    pub fn resume(
+        store: Arc<dyn SessionStore>,
+        id: &str,
+        valid_len: u64,
+    ) -> Result<Self, StoreError> {
+        let writer = store.resume(id, valid_len)?;
+        Ok(Self { store, writer })
+    }
+
+    /// The store this session lives in.
+    #[must_use]
+    pub fn store(&self) -> Arc<dyn SessionStore> {
+        Arc::clone(&self.store)
+    }
+
+    /// The session's journal writer.
+    pub fn journal(&self) -> &dyn JournalWriter {
+        self.writer.as_ref()
+    }
+
+    /// The session's journal writer, to append to it.
+    pub fn journal_mut(&mut self) -> &mut dyn JournalWriter {
+        self.writer.as_mut()
+    }
+
+    /// Take the writer: the engine's session owns it from then on.
+    #[must_use]
+    pub fn into_journal(self) -> Box<dyn JournalWriter> {
+        self.writer
     }
 }
 
@@ -657,28 +726,27 @@ impl EngineHandle {
 /// Start a session: spawns its task on the current Tokio runtime. The events returned are
 /// this run's, from its [`EventKind::Ready`] ([`EngineHandle::subscribe`] reads others).
 ///
-/// With a store, the events are also written to `<id>.events` beside the journal
-/// ([`crate::store::events_path_for_journal`]); a resumed session's go on from the last
-/// `seq` stored there.
+/// With a store, the events are also written to it ([`SessionStore::events`]); a resumed
+/// session's go on from the last `seq` stored there.
 pub fn start(cfg: EngineConfig) -> (EngineHandle, Events) {
     let (ops_tx, ops_rx) = mpsc::unbounded_channel();
     let session: Arc<str> = Arc::from(cfg.session_id.as_str());
-    let (last, writer, unsaved) = match &cfg.store {
-        None => (0, None, None),
-        Some(store) => {
-            let path = crate::store::events_path_for_journal(store.path());
-            if store.started() {
-                // A resumed journal: its lock is held, so the events file is ours too.
-                match EventWriter::resume(&path) {
-                    (last, Ok(w)) => (last, Some(w), None),
-                    (last, Err(e)) => (last, None, Some(e.to_string())),
-                }
-            } else {
-                (0, Some(EventWriter::create(&path)), None)
+    let (last, sink, source, unsaved) = match &cfg.store {
+        None => (0, None, None, None),
+        Some(storage) => {
+            let journal_started = storage.journal().started();
+            let (last, sink) = storage.store().events(&cfg.session_id, journal_started);
+            let source = Some(
+                Arc::new(StoreEvents::new(storage.store(), cfg.session_id.clone()))
+                    as Arc<dyn EventSource>,
+            );
+            match sink {
+                Ok(sink) => (last, sink, source, None),
+                Err(e) => (last, None, source, Some(e.to_string())),
             }
         }
     };
-    let log = Arc::new(EventLog::new(last, writer));
+    let log = Arc::new(EventLog::new(last, sink, source));
     let out = Arc::new(Emitter {
         session: session.clone(),
         started: Instant::now(),
