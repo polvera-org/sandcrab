@@ -1200,6 +1200,8 @@ mod tests {
             ("--host-owned isolation", false),
             ("--host-owned none acp --host-sandbox", false),
             ("--host-owned browser acp --host-sandbox", true),
+            ("--host-owned knowledge", true),
+            ("--host-owned memory,knowledge", true),
             ("--host-owned sessions --resume abc", false),
             ("--host-owned sessions --continue", false),
             ("--host-owned sessions acp --sessions-dir sessions", false),

@@ -2820,13 +2820,16 @@ fn host_ownership_is_validated_before_initialize_settles() {
     }
     let r = agent.call("initialize", params(json!(["isolation"])));
     assert_eq!(r["error"]["data"]["kind"], "host_mode_violation");
-    let r = agent.ok("initialize", params(json!(["sessions", "compaction"])));
+    let r = agent.ok(
+        "initialize",
+        params(json!(["sessions", "compaction", "knowledge"])),
+    );
     let caps = &r["agentCapabilities"];
     assert_eq!(caps["loadSession"], false);
     assert!(caps["sessionCapabilities"].get("resume").is_none());
     assert_eq!(
         caps["_meta"]["sandcrab"]["hostOwned"],
-        json!(["compaction", "sessions"])
+        json!(["knowledge", "compaction", "sessions"])
     );
     assert!(
         agent

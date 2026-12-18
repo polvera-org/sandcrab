@@ -22,7 +22,10 @@
 //!
 //! The two optional extensions are not part of the native path: a session selects,
 //! independently for each, disabled (the default), a plugin or host ownership
-//! ([`ExtensionBinding`]).
+//! ([`ExtensionBinding`]). [`ExtensionBindings::resolve`] is that selection, applied to
+//! what a session was assembled with.
+
+use std::sync::Arc;
 
 pub mod context;
 pub mod engine;
@@ -108,6 +111,56 @@ pub enum BindingError {
     /// twice, or in two places.
     #[error("the extension is host-owned and a plugin was supplied for it")]
     Conflict,
+}
+
+/// The Rust adapters a session was assembled with, before host ownership is applied: at
+/// most one per optional extension (`None`: nothing injected).
+#[derive(Clone, Default)]
+pub struct ExtensionPlugins {
+    /// The memory adapter assembly injected.
+    pub memory: Option<Arc<dyn memory::MemoryProvider>>,
+    /// The knowledge adapter assembly injected.
+    pub knowledge: Option<Arc<dyn knowledge::KnowledgeProvider>>,
+}
+
+/// The optional extensions of one session, each selected independently.
+///
+/// Built by [`Self::resolve`] from the host's ownership claims and the adapters assembly
+/// injected. Nothing else in a session (its journaling, its compaction) follows from it.
+#[derive(Clone, Debug)]
+pub struct ExtensionBindings {
+    /// How this session's memory is provided.
+    pub memory: memory::MemoryBinding,
+    /// How this session's knowledge is provided.
+    pub knowledge: knowledge::KnowledgeBinding,
+}
+
+impl Default for ExtensionBindings {
+    fn default() -> Self {
+        Self {
+            memory: ExtensionBinding::Disabled,
+            knowledge: ExtensionBinding::Disabled,
+        }
+    }
+}
+
+impl ExtensionBindings {
+    /// Select each extension on its own: host ownership wins (it suppresses any local
+    /// plugin, and a plugin supplied for an owned extension is refused), an injected
+    /// plugin is used otherwise, and neither means disabled.
+    ///
+    /// An extension the host does not claim and nothing injects is disabled: no prompt
+    /// bytes, tool schemas or network calls. A missing claim is never read as consent to
+    /// hand an extension to the host.
+    pub fn resolve(
+        host_owned: crate::host_mode::HostOwned,
+        plugins: ExtensionPlugins,
+    ) -> Result<Self, BindingError> {
+        Ok(Self {
+            memory: ExtensionBinding::resolve(plugins.memory, host_owned.memory)?,
+            knowledge: ExtensionBinding::resolve(plugins.knowledge, host_owned.knowledge)?,
+        })
+    }
 }
 
 /// What one query to an optional extension may hand back: the caps on its answer.
@@ -293,6 +346,73 @@ mod tests {
             ExtensionBinding::resolve(
                 Some(Arc::new(FakeMemory::new("alice")) as Arc<dyn MemoryProvider>),
                 true
+            )
+            .unwrap_err(),
+            BindingError::Conflict
+        );
+    }
+
+    #[test]
+    fn host_ownership_selects_each_extension_independently() {
+        use crate::host_mode::{HostFeature, HostOwned};
+
+        let memory = || Some(Arc::new(FakeMemory::new("alice")) as Arc<dyn MemoryProvider>);
+        let knowledge =
+            || Some(Arc::new(FakeKnowledge::new("alice")) as Arc<dyn KnowledgeProvider>);
+        let owned = |feature| HostOwned::NONE.with(feature);
+        let plugins = |memory, knowledge| ExtensionPlugins { memory, knowledge };
+
+        // Memory host-owned, knowledge a plugin.
+        let b =
+            ExtensionBindings::resolve(owned(HostFeature::Memory), plugins(memory(), knowledge()))
+                .unwrap();
+        assert!(b.memory.host_owned() && b.memory.plugin().is_none());
+        assert!(b.knowledge.plugin().is_some() && !b.knowledge.host_owned());
+
+        // The reverse: knowledge host-owned, memory a plugin.
+        let b = ExtensionBindings::resolve(
+            owned(HostFeature::Knowledge),
+            plugins(memory(), knowledge()),
+        )
+        .unwrap();
+        assert!(b.memory.plugin().is_some() && !b.memory.host_owned());
+        assert!(b.knowledge.host_owned() && b.knowledge.plugin().is_none());
+
+        // Both host-owned: both active, neither with a local plugin.
+        let b = ExtensionBindings::resolve(
+            owned(HostFeature::Memory).with(HostFeature::Knowledge),
+            plugins(memory(), knowledge()),
+        )
+        .unwrap();
+        assert!(b.memory.host_owned() && b.knowledge.host_owned());
+
+        // Neither claimed or injected: both disabled, so there is nothing to call.
+        let b = ExtensionBindings::resolve(HostOwned::NONE, plugins(None, None)).unwrap();
+        assert!(b.memory.disabled() && !b.memory.active());
+        assert!(b.knowledge.disabled() && !b.knowledge.active());
+        // A host that claims nothing keeps whatever caller tools it has, but no ownership.
+        assert!(!b.memory.host_owned() && !b.knowledge.host_owned());
+
+        // Host-owned sessions and compaction do not select either extension.
+        let b = ExtensionBindings::resolve(
+            HostOwned::NONE
+                .with(HostFeature::Sessions)
+                .with(HostFeature::Compaction),
+            plugins(None, None),
+        )
+        .unwrap();
+        assert!(b.memory.disabled() && b.knowledge.disabled());
+
+        // A plugin and the host claiming the same extension is refused, one at a time.
+        assert_eq!(
+            ExtensionBindings::resolve(owned(HostFeature::Memory), plugins(memory(), knowledge()))
+                .unwrap_err(),
+            BindingError::Conflict
+        );
+        assert_eq!(
+            ExtensionBindings::resolve(
+                owned(HostFeature::Knowledge),
+                plugins(memory(), knowledge())
             )
             .unwrap_err(),
             BindingError::Conflict

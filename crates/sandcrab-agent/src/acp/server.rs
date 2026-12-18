@@ -187,6 +187,13 @@ pub trait Host: Send + Sync + 'static {
 
     /// The session is over and its engine has closed its executor.
     async fn release(&self, session: &str);
+
+    /// The Rust adapters this host injects for the optional extensions (memory,
+    /// knowledge). None by default: an extension is then disabled, or host-owned when
+    /// the host claims it in `hostOwned`.
+    fn extensions(&self) -> crate::ports::ExtensionPlugins {
+        crate::ports::ExtensionPlugins::default()
+    }
 }
 
 /// Settings of the agent that do not depend on the host.
@@ -1019,7 +1026,15 @@ impl Server {
             err.data = Some(json!({"kind":kind}));
             return Err(err);
         }
+        // An extension that would run twice (host-owned here, a local adapter too) is
+        // refused before any session starts. Nothing is inferred: an extension the
+        // client does not claim stays disabled or keeps the injected adapter.
         let effective = startup.union(wire);
+        crate::ports::ExtensionBindings::resolve(effective, self.shared.host.extensions())
+            .map_err(|e| {
+                RpcError::invalid_params(e.to_string())
+                    .with_data(json!({"kind": "host_mode_conflict"}))
+            })?;
         self.shared
             .effective
             .set(effective)
@@ -1580,5 +1595,93 @@ mod tests {
             })
             .collect();
         assert_eq!(seen, ["think:ab", "text:cd", "think:e", "text:f"]);
+    }
+
+    /// A host with injected extension adapters: the only thing these tests need of one.
+    struct AdapterHost(crate::ports::ExtensionPlugins);
+
+    #[async_trait]
+    impl Host for AdapterHost {
+        fn default_model(&self) -> String {
+            "test-model".into()
+        }
+
+        fn models(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn llm(&self, _session: &str, _model: &str) -> Result<Arc<dyn LlmClient>, RpcError> {
+            Err(RpcError::internal("no model in this test"))
+        }
+
+        fn sessions_dir(&self) -> Option<PathBuf> {
+            None
+        }
+
+        async fn open(&self, _session: &str, _dirs: &SessionDirs) -> Result<Opened, RpcError> {
+            Err(RpcError::internal("no sandbox in this test"))
+        }
+
+        async fn release(&self, _session: &str) {}
+
+        fn extensions(&self) -> crate::ports::ExtensionPlugins {
+            self.0.clone()
+        }
+    }
+
+    fn server_with(host: AdapterHost) -> Server {
+        let (conn, _out) = Conn::new();
+        let (opened_tx, _opened_rx) = mpsc::unbounded_channel();
+        Server {
+            shared: Arc::new(Shared {
+                effective: std::sync::OnceLock::new(),
+                conn,
+                host: Arc::new(host),
+                opts: ServerOptions::default(),
+                sessions: Mutex::default(),
+            }),
+            initialized: false,
+            opening: HashMap::new(),
+            opens: JoinSet::new(),
+            closes: JoinSet::new(),
+            opened_tx,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_owned_extension_with_an_injected_adapter_is_refused_at_initialize() {
+        use crate::ports::ExtensionPlugins;
+        use crate::ports::knowledge::fake::FakeKnowledge;
+
+        let params = |names: Value| {
+            json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"sandcrab":{
+                "hostOwned":names
+            }}}})
+        };
+        let knowledge = || {
+            Some(Arc::new(FakeKnowledge::new("alice"))
+                as Arc<dyn crate::ports::knowledge::KnowledgeProvider>)
+        };
+        let mut server = server_with(AdapterHost(ExtensionPlugins {
+            memory: None,
+            knowledge: knowledge(),
+        }));
+        // The host claims an extension it also injects: it would run twice.
+        let err = server
+            .initialize(&params(json!(["knowledge"])))
+            .unwrap_err();
+        assert_eq!(err.code, rpc::INVALID_PARAMS);
+        assert_eq!(err.data.unwrap()["kind"], "host_mode_conflict");
+
+        // Without the claim the injected adapter is not a conflict.
+        let mut server = server_with(AdapterHost(ExtensionPlugins {
+            memory: None,
+            knowledge: knowledge(),
+        }));
+        let r = server.initialize(&params(json!([]))).unwrap();
+        assert_eq!(
+            r["agentCapabilities"]["_meta"]["sandcrab"]["hostOwned"],
+            json!([])
+        );
     }
 }

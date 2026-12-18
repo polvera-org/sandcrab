@@ -1873,8 +1873,8 @@ Limits of the sweep:
 
 An embedding host that already provides some features tells the agent which ones, and the
 agent leaves them to it ([design](design/host-mode.md)). The names are `isolation`,
-`browser`, `skills`, `delegation`, `memory`, `compaction`, `sessions`, `approvals` and
-`mcp`.
+`browser`, `skills`, `delegation`, `memory`, `knowledge`, `compaction`, `sessions`,
+`approvals` and `mcp`.
 
 | Feature | What changes |
 | --- | --- |
@@ -1884,7 +1884,18 @@ agent leaves them to it ([design](design/host-mode.md)). The names are `isolatio
 | `sessions` | No journal is written; `--resume` and `--continue` are refused, and over ACP `loadSession` is `false`, `sessionCapabilities.resume` is absent and `session/load` / `session/resume` fail ([Sessions and resume](#sessions-and-resume)) |
 | `approvals` | ACP `ask` mode still sends permission requests, and the system prompt keeps its `# Approvals` section, so it does not change with `session/set_mode` |
 | `skills` | No `SKILL.md` is looked for, nothing is mounted for skills and no skill block is added ([Skills](#skills)) |
-| `delegation`, `memory`, `mcp` | Accepted and echoed; this version has no feature of its own for them, so they change nothing yet |
+| `delegation`, `memory`, `knowledge`, `mcp` | Accepted and echoed; this version has no feature of its own for them, so they change nothing yet |
+
+Each optional extension (`memory`, `knowledge`) is selected independently when a session
+is assembled: **disabled** (the default), a **plugin** adapter the agent was assembled
+with, or **host-owned**. Host ownership suppresses any local hooks or tools for that
+extension; a host that does not send the flag keeps its own caller tools and is not
+granted ownership of the extension. Never infer consent: a missing flag is not ownership.
+A disabled extension adds nothing: no prompt bytes, no tool schemas, no network calls. One
+extension is provided once: a host-owned extension never also runs a plugin, and that
+conflict is refused before a session starts. Host ownership of `memory` or `knowledge`
+leaves the other extension independently configurable, and leaves host-owned `sessions`
+and `compaction` independent.
 
 No host-owned feature adds anything to the fixed prefix (system prompt and tool
 definitions); a test of the context budget checks every one.
