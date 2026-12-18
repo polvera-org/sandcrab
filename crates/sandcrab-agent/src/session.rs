@@ -779,8 +779,7 @@ pub async fn run_session(
         Some(mut loaded) => {
             let id = loaded.header.id.clone();
             check_resumed_workspaces(&ws, &id, &mount_specs(&opts))?;
-            let mut storage =
-                SessionStorage::resume(Arc::clone(&session_store), &id, loaded.valid_len)?;
+            let mut storage = SessionStorage::resume_loaded(Arc::clone(&session_store), &loaded)?;
             ui.info(&format!(
                 "resuming session {id}: {} turn(s), {} message(s)",
                 loaded.turns,
@@ -2776,7 +2775,7 @@ mod tests {
 
         // First resume: the codex reasoning goes, the move is recorded.
         let mut loaded = root.load("s1").unwrap();
-        let mut w = SessionStorage::resume(Arc::clone(&root), "s1", loaded.valid_len).unwrap();
+        let mut w = SessionStorage::resume_loaded(Arc::clone(&root), &loaded).unwrap();
         move_codex_session(&mut loaded, w.journal_mut(), &chatgpt).unwrap();
         assert!(loaded.messages[0]["content"][0].get(key).is_none());
         assert_eq!(loaded.messages[0]["content"][1]["text"], "one");
@@ -2795,7 +2794,7 @@ mod tests {
             check_resumed_provider("s1", &loaded.header, &chatgpt).unwrap(),
             None
         );
-        let mut w = SessionStorage::resume(root, "s1", loaded.valid_len).unwrap();
+        let mut w = SessionStorage::resume_loaded(root, &loaded).unwrap();
         move_codex_session(&mut loaded, w.journal_mut(), &chatgpt).unwrap();
         assert!(loaded.messages[0]["content"][0].get(key).is_none());
         assert_eq!(

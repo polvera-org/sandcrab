@@ -596,6 +596,16 @@ impl SessionStorage {
         Ok(Self { store, writer })
     }
 
+    /// Continue the journal an earlier [`SessionStore::load`] read, by the loaded
+    /// session's own path (a recovered journal keeps the file it came from).
+    pub fn resume_loaded(
+        store: Arc<dyn SessionStore>,
+        loaded: &LoadedSession,
+    ) -> Result<Self, StoreError> {
+        let writer = store.resume_loaded(loaded)?;
+        Ok(Self { store, writer })
+    }
+
     /// The store this session lives in.
     #[must_use]
     pub fn store(&self) -> Arc<dyn SessionStore> {

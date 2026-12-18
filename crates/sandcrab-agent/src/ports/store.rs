@@ -119,6 +119,16 @@ pub trait SessionStore: Send + Sync {
     /// first place.
     fn resume(&self, id: &str, valid_len: u64) -> Result<Box<dyn JournalWriter>, StoreError>;
 
+    /// Continue the journal an earlier [`Self::load`] read, by the loaded session's own
+    /// path: a journal recovered under another file name still resumes the file it came
+    /// from, not a session of the same id elsewhere.
+    ///
+    /// The default goes through [`Self::resume`] by id; a store whose sessions are files
+    /// overrides it to target [`LoadedSession::path`].
+    fn resume_loaded(&self, loaded: &LoadedSession) -> Result<Box<dyn JournalWriter>, StoreError> {
+        self.resume(&loaded.header.id, loaded.valid_len)
+    }
+
     /// Read and replay a stored session.
     fn load(&self, id: &str) -> Result<LoadedSession, StoreError>;
 
@@ -221,6 +231,11 @@ impl SessionStore for FileSessionStore {
     fn resume(&self, id: &str, valid_len: u64) -> Result<Box<dyn JournalWriter>, StoreError> {
         let path = existing_journal(&self.root, id)?;
         let writer = SessionWriter::resume(&path, valid_len)?;
+        Ok(Box::new(FileJournalWriter(writer)))
+    }
+
+    fn resume_loaded(&self, loaded: &LoadedSession) -> Result<Box<dyn JournalWriter>, StoreError> {
+        let writer = SessionWriter::resume(&loaded.path, loaded.valid_len)?;
         Ok(Box::new(FileJournalWriter(writer)))
     }
 

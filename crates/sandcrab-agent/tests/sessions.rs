@@ -202,14 +202,7 @@ fn resumed_session(
     cfg.history.clone_from(&loaded.messages);
     cfg.usage = loaded.totals.clone();
     cfg.turns = loaded.turns;
-    cfg.store = Some(
-        SessionStorage::resume(
-            file_store(&loaded.path),
-            &loaded.header.id,
-            loaded.valid_len,
-        )
-        .unwrap(),
-    );
+    cfg.store = Some(SessionStorage::resume_loaded(file_store(&loaded.path), loaded).unwrap());
     cfg.prompt_notes = vec![RESUME_NOTE.to_owned()];
     (Rig::start(cfg), llm)
 }
