@@ -33,7 +33,7 @@ use super::compact::{
     MAX_TOKENS_CONTINUE, cut_index, drop_oldest_rounds, is_tool_results, rebuild, stub_old_results,
     summary_request, summary_text,
 };
-use super::context::{ContextConfig, ContextUsage, Meter, cap_result};
+use super::context::{ContextConfig, ContextUsage, cap_result};
 use super::exec::{CancelToken, IdleStop, ToolCallRef, ToolExecutor};
 use super::history::{
     History, count_images, echo_content, replace_images, short, strip_thinking_from,
@@ -47,6 +47,10 @@ use super::{
 use crate::cost::UsageTotals;
 use crate::llm::{ErrorClass, LlmClient, LlmError, LlmEvent, Request, Response, Usage};
 use crate::media;
+use crate::ports::context::{
+    AppendedGroup, ContextProvider, HOST_COMPACTION_FULL, NativeContextProvider, PrepareReason,
+    PrepareRequest, Prepared,
+};
 use crate::ports::store::JournalWriter;
 use crate::store::{
     BackgroundSync, Compaction, Record, SessionSummary, StepRecord, StoreError, TurnRecord, now_ts,
@@ -56,10 +60,6 @@ use crate::tools::ToolOutcome;
 const MAX_TOKENS_TOOL: &str = "Your response hit the max_tokens limit while writing this tool \
     call, so it was not run. Split the work into smaller steps (for example, write a large file \
     in several parts using file_write with append: true).";
-
-/// What a turn that overflows the window says when compaction is owned by the host.
-const HOST_COMPACTION_FULL: &str = "the conversation does not fit the model's context window, \
-    and compaction is owned by the host. Nothing was removed: what this turn did is kept.";
 
 /// `(id, name, input)` of a `tool_use` block.
 type Call = (String, String, Value);
@@ -102,6 +102,9 @@ pub(crate) struct Session {
     tools: Vec<Value>,
     deferred: Option<Arc<crate::catalog::ToolCatalog>>,
     history: History,
+    /// The outgoing view of the next request ([`Prepared::View`]), if one was prepared.
+    /// It changes that request only: never the canonical history.
+    view: Option<Vec<Value>>,
     max_turns: u32,
     usage: UsageTotals,
     store: Option<Arc<Mutex<Box<dyn JournalWriter>>>>,
@@ -114,20 +117,17 @@ pub(crate) struct Session {
     failure: Option<ErrorClass>,
     /// Flushes the step records to the disk off this task. Started with the first one.
     sync: Option<BackgroundSync>,
+    /// The context numbers the transforms that are still here read (a transitional copy:
+    /// the provider owns the policy, see [`ContextProvider`]).
     ctx: ContextConfig,
+    /// The context policy of this session: sizing, triggers and the outgoing request view.
+    context: Box<dyn ContextProvider>,
     budget: Budget,
-    /// How full the context window is.
-    meter: Meter,
     /// What the running turn has spent.
     guard: TurnGuard,
     /// Where the running turn's messages start: what a rollback removes. A compaction
     /// moves it to the end of the compacted history.
     turn_start: usize,
-    /// No more automatic compaction in this turn: one failed, or found nothing to do.
-    auto_off: bool,
-    /// Compact before the next request whatever the meter says (the model stopped because
-    /// its window was full).
-    force_compact: bool,
     /// Time compactions took since the last step's marks were closed.
     compact_us: u64,
     /// The note that a cost cap cannot be enforced was given.
@@ -211,15 +211,14 @@ impl Session {
                 .collect();
             history.push(json!({"role": "user", "content": blocks}));
         }
+        let context = NativeContextProvider::new(cfg.context.clone(), &cfg.system, &cfg.tools);
         Self {
             compaction,
-            meter: Meter::new(&cfg.system, &cfg.tools),
+            context: Box::new(context),
             ctx: cfg.context,
             budget: cfg.budget,
             guard: TurnGuard::new(),
             turn_start: 0,
-            auto_off: false,
-            force_compact: false,
             compact_us: 0,
             cost_warned: false,
             llm: cfg.llm,
@@ -228,6 +227,7 @@ impl Session {
             tools: cfg.tools,
             deferred: cfg.deferred,
             history,
+            view: None,
             max_turns: cfg.max_turns.max(1),
             usage: cfg.usage,
             store: cfg
@@ -461,12 +461,14 @@ impl Session {
             };
             self.append(&record);
         }
+        self.context.close();
     }
 
     /// Forget the conversation (same sandbox, same workspace contents).
     pub(crate) fn reset(&mut self) {
         self.history.clear();
-        self.meter.forget();
+        self.appended(0);
+        self.context.reset();
         if self.journal_started() {
             self.append(&Record::Reset { ts: now_ts() });
         }
@@ -489,7 +491,7 @@ impl Session {
         let mut timings = TurnTimings::default();
         self.failure = None;
         self.guard = TurnGuard::new();
-        self.auto_off = false;
+        self.context.begin_turn();
         self.compact_us = 0;
         self.turn_start = self.history.len();
         if let Some(prompt) = prompt {
@@ -532,8 +534,10 @@ impl Session {
             blocks.push(json!({"type": "text", "text": prompt}));
             json!(blocks)
         };
+        let at = self.history.len();
         self.history
             .push(json!({"role": "user", "content": content}));
+        self.appended(at);
     }
 
     async fn turn_loop(
@@ -571,19 +575,21 @@ impl Session {
         (TurnOutcome::MaxTurns, None)
     }
 
-    /// The window of the model now: the operator's, the provider's, the family's, or the
-    /// smaller one this session learned.
-    fn window(&self) -> u64 {
-        self.meter
-            .window(&self.ctx, self.llm.model(), self.llm.context_window())
-    }
-
     /// How full the context window is with the conversation as it is.
     fn context_usage(&self) -> ContextUsage {
-        ContextUsage {
-            used: self.meter.used(self.history.as_slice()),
-            window: self.window(),
-        }
+        self.context.usage(
+            self.history.as_slice(),
+            self.llm.model(),
+            self.llm.context_window(),
+        )
+    }
+
+    /// Tell the context provider what the canonical history now is from `position` on.
+    fn appended(&mut self, position: usize) {
+        self.context.on_append(AppendedGroup {
+            position,
+            messages: &self.history.as_slice()[position..],
+        });
     }
 
     /// What is checked before every model request of a turn: the prompt's budget, and
@@ -607,39 +613,60 @@ impl Session {
             });
         }
         let c = self.context_usage();
-        let due = self.force_compact
-            || (!self.auto_off && self.ctx.compact_at(c.window).is_some_and(|at| c.used >= at));
-        if !due {
-            return None;
-        }
-        let reason = if self.force_compact {
-            CompactReason::Overflow
-        } else {
-            CompactReason::Auto
-        };
-        self.force_compact = false;
-        match self.compact(reason, stop, step).await {
-            Ok(()) => None,
-            Err(CompactFail::Nothing) => {
-                self.auto_off = true;
+        let revision = self.history.revision();
+        let prepared = self.context.prepare(PrepareRequest {
+            history: self.history.as_slice(),
+            model: self.llm.model(),
+            window: c.window,
+            usable: self.ctx.usable(c.window),
+            compact_at: self.ctx.compact_at(c.window),
+            keep: self.ctx.keep_tokens(c.window),
+            used: c.used,
+            revision,
+            reason: PrepareReason::Request,
+            compaction_disabled: self.ctx.compaction_disabled,
+            stated_window: self.llm.context_window(),
+        });
+        match prepared {
+            Prepared::AsIs => None,
+            Prepared::View(view) => {
+                self.view = Some(view);
                 None
             }
-            Err(CompactFail::Failed(why)) => {
-                // The request is sent as it is: if it does not fit, the provider says so
-                // and that path ends the turn cleanly.
-                self.auto_off = true;
+            Prepared::Compact { reason } => {
+                match self.compact(reason, stop, step, revision).await {
+                    Ok(()) => None,
+                    Err(CompactFail::Nothing) => {
+                        self.context.on_compaction_failed();
+                        None
+                    }
+                    Err(CompactFail::Failed(why)) => {
+                        // The request is sent as it is: if it does not fit, the provider says so
+                        // and that path ends the turn cleanly.
+                        self.context.on_compaction_failed();
+                        self.emit(EventKind::Error {
+                            message: format!(
+                                "the conversation could not be compacted ({why}); going on with all of it"
+                            ),
+                        });
+                        None
+                    }
+                    Err(CompactFail::Cancelled) => Some((
+                        TurnOutcome::Interrupted,
+                        Some(InFlight::Model { step, blocks: 0 }),
+                    )),
+                    Err(CompactFail::Budget(msg)) => Some(self.over_budget(msg)),
+                }
+            }
+            // Only a provider that knows better than the session returns this here: the
+            // turn ends honestly rather than sending a request it knows cannot fit.
+            Prepared::CannotFit { message } => {
+                self.failure = Some(ErrorClass::ContextTooLong);
                 self.emit(EventKind::Error {
-                    message: format!(
-                        "the conversation could not be compacted ({why}); going on with all of it"
-                    ),
+                    message: message.clone(),
                 });
-                None
+                Some((TurnOutcome::ContextFull(message), None))
             }
-            Err(CompactFail::Cancelled) => Some((
-                TurnOutcome::Interrupted,
-                Some(InFlight::Model { step, blocks: 0 }),
-            )),
-            Err(CompactFail::Budget(msg)) => Some(self.over_budget(msg)),
         }
     }
 
@@ -661,9 +688,7 @@ impl Session {
         };
         self.usage.add(&served, &resp.usage);
         self.guard.spent(&served, &resp.usage);
-        if let Some(n) = covers {
-            self.meter.observe(&resp.usage, n);
-        }
+        self.context.on_usage(&served, &resp.usage, covers);
         self.emit(EventKind::Usage {
             step,
             model: served,
@@ -673,16 +698,18 @@ impl Session {
     }
 
     /// Reduce the conversation at a trigger, keeping the original history until a
-    /// candidate fits. Only the summary attempt calls the model.
+    /// candidate fits. Only the summary attempt calls the model. `revision` is the history
+    /// the provider prepared its decision on: a compaction of anything else is refused.
     async fn compact(
         &mut self,
         reason: CompactReason,
         stop: &TurnStop,
         step: u32,
+        revision: u64,
     ) -> Result<(), CompactFail> {
         let began = Instant::now();
         let _exclusive = self.compaction.clone().write_owned().await;
-        let res = self.compact_inner(reason, stop, step).await;
+        let res = self.compact_inner(reason, stop, step, revision).await;
         // A compaction that failed took its time too.
         self.compact_us += super::timing::us(began.elapsed());
         res
@@ -693,7 +720,13 @@ impl Session {
         reason: CompactReason,
         stop: &TurnStop,
         step: u32,
+        revision: u64,
     ) -> Result<(), CompactFail> {
+        if self.history.revision() != revision {
+            return Err(CompactFail::Failed(
+                "the conversation changed after the compaction was prepared".into(),
+            ));
+        }
         let before = self.context_usage();
         let messages_before = self.history.len();
         // Inside a turn that has done something already: the work has to go on after the
@@ -711,7 +744,7 @@ impl Session {
         let Some(k) = cut_index(raw, keep) else {
             return Err(CompactFail::Nothing);
         };
-        let raw_est = self.meter.estimate(raw);
+        let raw_est = self.context.estimate(raw);
         // Candidates are measured in the units of `original`: estimates scaled up to the
         // provider's count when it counted more, plain estimates when it counted less.
         // Limits taken from the conversation's own size use the same units, so a provider
@@ -741,10 +774,12 @@ impl Session {
             k
         };
         let stubbed = stub_old_results(raw, stub_end).map(|stub| stub.messages);
-        let estimate = |meter: &Meter, messages: &[Value]| {
-            scaled_estimate(meter.estimate(messages), raw_est, before.used)
+        let estimate = |context: &dyn ContextProvider, messages: &[Value]| {
+            scaled_estimate(context.estimate(messages), raw_est, before.used)
         };
-        let stub_tokens = stubbed.as_deref().map(|m| estimate(&self.meter, m));
+        let stub_tokens = stubbed
+            .as_deref()
+            .map(|m| estimate(self.context.as_ref(), m));
         let (new, method) = if stub_tokens.is_some_and(|n| n <= target && n < original) {
             (
                 stubbed.expect("estimated stub candidate"),
@@ -757,7 +792,7 @@ impl Session {
             let raw = self.history.as_slice();
             let drop = |base: &[Value], why: &str| {
                 drop_oldest_rounds(base, target, hard_limit, original, mid_turn, |m| {
-                    estimate(&self.meter, m)
+                    estimate(self.context.as_ref(), m)
                 })
                 .map(|messages| (messages, CompactMethod::Dropped))
                 .ok_or_else(|| {
@@ -767,7 +802,7 @@ impl Session {
             match summary {
                 Ok(text) => {
                     let candidate = rebuild(raw, k, &text, mid_turn);
-                    if estimate(&self.meter, &candidate) <= hard_limit {
+                    if estimate(self.context.as_ref(), &candidate) <= hard_limit {
                         (candidate, CompactMethod::Summary)
                     } else if stub_tokens.is_some_and(|n| n <= hard_limit && n < original) {
                         // The summary came back too long, but the stubbed conversation
@@ -796,7 +831,8 @@ impl Session {
         // any pending originals before writing the replacement record.
         self.journal_step(step);
         self.history.replace(new);
-        self.meter.forget();
+        self.appended(0);
+        self.context.on_commit(self.history.revision());
         self.turn_start = self.history.len();
         let after = self.context_usage();
         self.journal(
@@ -857,7 +893,36 @@ impl Session {
         }
         self.compact_us = 0;
         self.guard = TurnGuard::new();
-        let message = match self.compact(CompactReason::Manual, stop, 0).await {
+        let c = self.context_usage();
+        let revision = self.history.revision();
+        let prepared = self.context.prepare(PrepareRequest {
+            history: self.history.as_slice(),
+            model: self.llm.model(),
+            window: c.window,
+            usable: self.ctx.usable(c.window),
+            compact_at: self.ctx.compact_at(c.window),
+            keep: self.ctx.keep_tokens(c.window),
+            used: c.used,
+            revision,
+            reason: PrepareReason::Compact(CompactReason::Manual),
+            compaction_disabled: self.ctx.compaction_disabled,
+            stated_window: self.llm.context_window(),
+        });
+        let reason = match prepared {
+            Prepared::Compact { reason } => reason,
+            Prepared::CannotFit { message } => {
+                self.emit(EventKind::Error { message });
+                return;
+            }
+            Prepared::AsIs | Prepared::View(_) => {
+                self.emit(EventKind::Error {
+                    message: "nothing to compact: the context provider proposed no compaction"
+                        .into(),
+                });
+                return;
+            }
+        };
+        let message = match self.compact(reason, stop, 0, revision).await {
             Ok(()) => return,
             Err(CompactFail::Nothing) => {
                 "nothing to compact: the conversation is too short to summarise".to_owned()
@@ -946,26 +1011,56 @@ impl Session {
                 // The provider says the conversation is too long for the model: whatever
                 // the window was taken to be, it is smaller. Compact and send again, once.
                 Reply::Failed(e) if !compacted && e.class() == ErrorClass::ContextTooLong => {
-                    if self.ctx.compaction_disabled {
-                        self.failure = Some(ErrorClass::ContextTooLong);
-                        let msg = format!("{HOST_COMPACTION_FULL} The provider said: {e}");
-                        self.emit(EventKind::Error {
-                            message: msg.clone(),
-                        });
-                        return (Some(TurnOutcome::ContextFull(msg)), None);
-                    }
                     compacted = true;
-                    let used = self.meter.used(self.history.as_slice());
-                    let stated = self.llm.context_window();
-                    self.meter.learn_overflow(&self.ctx, &model, stated, used);
-                    match self.compact(CompactReason::Overflow, stop, step).await {
-                        Ok(()) => continue,
-                        Err(CompactFail::Cancelled) => break Reply::Cancelled { blocks: 0 },
-                        Err(CompactFail::Budget(msg)) => break Reply::Budget(msg),
-                        Err(CompactFail::Nothing) => {
-                            not_compacted = Some("there is nothing left to summarise".into());
+                    let c = self.context_usage();
+                    let revision = self.history.revision();
+                    let prepared = self.context.prepare(PrepareRequest {
+                        history: self.history.as_slice(),
+                        model: &model,
+                        window: c.window,
+                        usable: self.ctx.usable(c.window),
+                        compact_at: self.ctx.compact_at(c.window),
+                        keep: self.ctx.keep_tokens(c.window),
+                        used: c.used,
+                        revision,
+                        reason: PrepareReason::Compact(CompactReason::Overflow),
+                        compaction_disabled: self.ctx.compaction_disabled,
+                        stated_window: self.llm.context_window(),
+                    });
+                    match prepared {
+                        // The host owns compaction: nothing is removed, and the turn ends
+                        // with the existing host-facing outcome.
+                        Prepared::CannotFit { message } => {
+                            self.failure = Some(ErrorClass::ContextTooLong);
+                            let msg = format!("{message} The provider said: {e}");
+                            self.emit(EventKind::Error {
+                                message: msg.clone(),
+                            });
+                            return (Some(TurnOutcome::ContextFull(msg)), None);
                         }
-                        Err(CompactFail::Failed(why)) => not_compacted = Some(why),
+                        Prepared::Compact { reason } => {
+                            match self.compact(reason, stop, step, revision).await {
+                                Ok(()) => continue,
+                                Err(CompactFail::Cancelled) => {
+                                    break Reply::Cancelled { blocks: 0 };
+                                }
+                                Err(CompactFail::Budget(msg)) => break Reply::Budget(msg),
+                                Err(CompactFail::Nothing) => {
+                                    not_compacted =
+                                        Some("there is nothing left to summarise".into());
+                                }
+                                Err(CompactFail::Failed(why)) => not_compacted = Some(why),
+                            }
+                        }
+                        // A provider that shrinks the request itself: send that view once.
+                        Prepared::View(view) => {
+                            self.view = Some(view);
+                            continue;
+                        }
+                        Prepared::AsIs => {
+                            not_compacted =
+                                Some("the context provider proposed no compaction".into());
+                        }
                     }
                     break Reply::Failed(e);
                 }
@@ -1032,8 +1127,10 @@ impl Session {
             })
             .collect();
         if !content.is_empty() {
+            let at = self.history.len();
             self.history
                 .push(json!({"role": "assistant", "content": content}));
+            self.appended(at);
         }
         // The provider's count covers the request and this answer.
         self.account(step, &resp, Some(self.history.len()));
@@ -1059,7 +1156,7 @@ impl Session {
                 });
                 return (Some(TurnOutcome::ContextFull(msg)), None);
             }
-            self.force_compact = true;
+            self.context.on_window_exceeded();
             stop_reason = "max_tokens";
         }
         match stop_reason {
@@ -1086,8 +1183,10 @@ impl Session {
             }
             "max_tokens" => {
                 self.notice(Notice::MaxTokensContinue);
+                let at = self.history.len();
                 self.history
                     .push(json!({"role": "user", "content": MAX_TOKENS_CONTINUE}));
+                self.appended(at);
                 (None, None)
             }
             "pause_turn" => (None, None),
@@ -1137,10 +1236,13 @@ impl Session {
         t: &mut StepTimings,
         block_stops: &mut HashMap<String, u64>,
     ) -> Reply {
+        // The view the provider prepared for this request, if any: outgoing only.
+        let view = self.view.take();
+        let messages = view.as_deref().unwrap_or_else(|| self.history.as_slice());
         let mut stream = self.llm.send(&Request {
             system: &self.system,
             tools: &self.tools,
-            messages: self.history.as_slice(),
+            messages,
         });
         let mut blocks = 0usize;
         let mut kinds: Vec<String> = Vec::new();
@@ -1247,8 +1349,10 @@ impl Session {
     /// All results of one assistant turn go back in a single user message, in call order.
     fn push_results(&mut self, results: &[Arc<ToolOutcome>]) {
         let blocks: Vec<Value> = results.iter().map(|o| o.result_block()).collect();
+        let at = self.history.len();
         self.history
             .push(json!({"role": "user", "content": blocks}));
+        self.appended(at);
         if results.iter().any(|r| r.image.is_some()) {
             self.bound_images();
         }
@@ -1279,7 +1383,8 @@ impl Session {
             strip_thinking_from(m, first);
             Some(first)
         });
-        if edited.is_some() {
+        if let Some(first) = edited {
+            self.appended(first);
             self.notice(Notice::ImagesElided);
         }
     }
@@ -1297,9 +1402,10 @@ impl Session {
             strip_thinking_from(m, first);
             Some(first)
         });
-        if edited.is_none() {
+        let Some(first) = edited else {
             return false;
-        }
+        };
+        self.appended(first);
         self.notice(Notice::ImageRejected);
         true
     }
@@ -1308,13 +1414,18 @@ impl Session {
     /// After an image rejection, the images left in history go too.
     fn rollback(&mut self, turn_start: usize, image: bool) {
         self.history.truncate(turn_start);
-        self.meter.forget();
+        let at = self.history.len();
+        // An empty group: the history was cut here (the provider drops its last count).
+        self.appended(at);
         if image {
-            self.history.edit(|m| {
+            let edited = self.history.edit(|m| {
                 let first = replace_images(m, 0, 0, "removed after the API rejected a request")?;
                 strip_thinking_from(m, first);
                 Some(first)
             });
+            if let Some(first) = edited {
+                self.appended(first);
+            }
         }
         self.notice(Notice::RolledBack);
     }
@@ -1421,9 +1532,8 @@ impl Session {
         });
 
         // What one result of this round may take of the room the conversation has left.
-        let window = self.window();
-        let used = self.meter.used(self.history.as_slice());
-        let cap = self.ctx.result_cap(window, used, calls.len());
+        let c = self.context_usage();
+        let cap = self.context.result_cap(c.window, c.used, calls.len());
         let mut set = JoinSet::new();
         if !interrupted && lost.is_none() {
             for (i, (id, name, input)) in calls.iter().enumerate() {
@@ -1690,10 +1800,17 @@ async fn attach_media(exec: &dyn ToolExecutor, o: &mut ToolOutcome, cancel: &Can
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc as Shared, Mutex as SharedMutex};
+
     use super::super::exec::fake::FakeExecutor;
     use super::super::history::tests::{assistant_with_thinking, image_result};
     use super::*;
-    use crate::llm::fake::ScriptedLlm;
+    use crate::engine::CancelSource;
+    use crate::engine::SessionStorage;
+    use crate::engine::context::{DEFAULT_MAX_RESULT_BYTES, estimate_tokens};
+    use crate::llm::fake::{ScriptedLlm, reply, text, tool_use};
+    use crate::ports::store::{MemorySessionStore, SessionStore};
+    use crate::store::{SessionHeader, SessionSpec};
 
     #[tokio::test]
     async fn bounded_images_edit_history_in_batches() {
@@ -1719,5 +1836,162 @@ mod tests {
         // 20 images: elide at the 9th, 14th and 19th → 3 cache-breaking edits, not 12.
         assert_eq!(edits, 3);
         assert_eq!(count_images(s.messages()), 5);
+    }
+
+    /// What the session told the test provider, kept after the provider moved into it.
+    #[derive(Clone, Default)]
+    struct Seen(Shared<SharedMutex<Vec<String>>>);
+
+    impl Seen {
+        fn push(&self, what: impl Into<String>) {
+            self.0.lock().expect("seen").push(what.into());
+        }
+
+        fn of(&self) -> Vec<String> {
+            self.0.lock().expect("seen").clone()
+        }
+    }
+
+    /// A provider that adds one message to the end of every ordinary request, and records
+    /// what the session tells it.
+    struct ViewProvider {
+        seen: Seen,
+    }
+
+    impl ContextProvider for ViewProvider {
+        fn on_append(&mut self, group: AppendedGroup<'_>) {
+            self.seen.push(format!(
+                "append@{}..{}",
+                group.position,
+                group.position + group.messages.len()
+            ));
+        }
+
+        fn prepare(&mut self, req: PrepareRequest<'_>) -> Prepared {
+            if req.reason != PrepareReason::Request {
+                return Prepared::AsIs;
+            }
+            let mut view = req.history.to_vec();
+            view.push(json!({"role": "user", "content": "[view]"}));
+            Prepared::View(view)
+        }
+
+        fn on_usage(&mut self, _model: &str, _usage: &Usage, _covers: Option<usize>) {}
+
+        fn on_commit(&mut self, revision: u64) {
+            self.seen.push(format!("commit@{revision}"));
+        }
+
+        fn estimate(&self, history: &[Value]) -> u64 {
+            history.iter().map(estimate_tokens).sum()
+        }
+
+        fn reset(&mut self) {
+            self.seen.push("reset");
+        }
+
+        fn close(&mut self) {
+            self.seen.push("close");
+        }
+
+        fn usage(&self, history: &[Value], _model: &str, _stated: Option<u64>) -> ContextUsage {
+            ContextUsage {
+                used: self.estimate(history),
+                window: 128_000,
+            }
+        }
+
+        fn result_cap(&self, _window: u64, _used: u64, _calls: usize) -> usize {
+            DEFAULT_MAX_RESULT_BYTES
+        }
+    }
+
+    /// A view changes the next actual model request only: the canonical history, the
+    /// journal and the tool calls stay as they were.
+    #[tokio::test]
+    async fn a_provider_view_changes_the_request_not_the_history_the_journal_or_tools() {
+        let llm = Arc::new(ScriptedLlm::new(vec![
+            reply(
+                vec![tool_use("t1", "bash", json!({"command": "echo hi"}))],
+                "tool_use",
+            ),
+            reply(vec![text("done")], "end_turn"),
+        ]));
+        let exec = Arc::new(FakeExecutor::new());
+        let store = Arc::new(MemorySessionStore::new());
+        let mut cfg = EngineConfig::new(llm.clone(), exec.clone(), "sys", Vec::new());
+        cfg.session_id = "view".into();
+        cfg.store = Some(
+            SessionStorage::create(
+                store.clone(),
+                SessionHeader::new("view", "fake-model", "sys", SessionSpec::default()),
+            )
+            .unwrap(),
+        );
+        let out = Arc::new(Emitter::unsaved("view"));
+        let mut s = Session::new(cfg, out, Arc::default());
+        let seen = Seen::default();
+        s.context = Box::new(ViewProvider { seen: seen.clone() });
+        let (cancel, force) = (CancelSource::new(), CancelSource::new());
+        let stop = TurnStop {
+            cancel: cancel.token(),
+            force: force.token(),
+        };
+        s.run_turn(Some("hello".into()), &stop).await;
+
+        // Both requests carried the view...
+        let requests = llm.requests();
+        assert_eq!(requests.len(), 2);
+        for req in &requests {
+            assert_eq!(req.last().unwrap()["content"], "[view]");
+        }
+        // ...and the canonical history did not, nor did the journal.
+        let history = s.messages().to_vec();
+        assert!(
+            history.iter().all(|m| m["content"] != "[view]"),
+            "{history:?}"
+        );
+        assert_eq!(
+            history.iter().filter(|m| m["content"] == "hello").count(),
+            1
+        );
+        let saved = store.load("view").unwrap();
+        assert_eq!(saved.messages, history);
+        // The tool ran once, as it always would: the view is not execution.
+        assert_eq!(exec.calls().len(), 1);
+        assert_eq!(exec.calls()[0].0, "bash");
+
+        // Every completed group was reported at its position, and nothing was committed
+        // (nothing was compacted).
+        let recorded = seen.of();
+        for group in ["append@0..1", "append@1..2", "append@2..3", "append@3..4"] {
+            assert!(
+                recorded.contains(&group.to_string()),
+                "{group}: {recorded:?}"
+            );
+        }
+        assert!(
+            !recorded.iter().any(|e| e.starts_with("commit@")),
+            "{recorded:?}"
+        );
+    }
+
+    /// Reset and close reach the provider.
+    #[tokio::test]
+    async fn reset_and_close_reach_the_context_provider() {
+        let cfg = EngineConfig::new(
+            Arc::new(ScriptedLlm::new(Vec::new())),
+            Arc::new(FakeExecutor::new()),
+            "sys",
+            Vec::new(),
+        );
+        let out = Arc::new(Emitter::unsaved("s"));
+        let mut s = Session::new(cfg, out, Arc::default());
+        let seen = Seen::default();
+        s.context = Box::new(ViewProvider { seen: seen.clone() });
+        s.reset();
+        assert!(seen.of().contains(&"reset".to_string()));
+        s.end();
+        assert!(seen.of().contains(&"close".to_string()));
     }
 }
