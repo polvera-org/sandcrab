@@ -47,7 +47,8 @@ pub use self::exec::{
     SandboxExecutor, SandboxSlot, SandboxSpawner, ToolCallRef, ToolExecutor,
 };
 pub use self::timing::{StepTimings, ToolTiming, TurnTimings};
-use self::turn::{Session, TurnStop};
+pub(crate) use self::turn::Session;
+use self::turn::TurnStop;
 use crate::cost::UsageTotals;
 use crate::llm::{ErrorClass, LlmClient, Usage};
 use crate::ports::engine::EngineServices;

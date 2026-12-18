@@ -20,10 +20,14 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::engine::caller::{PendingCallerCalls, answer_of};
 use crate::engine::exec::CancelToken;
-use crate::engine::{Emitter, EventKind, InFlight, TurnOutcome};
+use crate::engine::timing::Clock;
+use crate::engine::{
+    Emitter, EngineStopped, EventKind, InFlight, Session, TurnOutcome, TurnTimings,
+};
 use crate::llm::{ErrorClass, Usage};
 use crate::tools::ToolOutcome;
 
@@ -82,12 +86,16 @@ impl EngineCapabilities {
 pub struct TurnResult {
     /// The same outcomes the native loop reports ([`TurnOutcome`]).
     pub outcome: TurnOutcome,
-    /// Token usage of the turn.
+    /// Token usage of the turn, for the session to add to its totals. The native engine
+    /// accounts its usage into the session as it runs and leaves this empty.
     pub usage: Usage,
     /// Set when the turn was cancelled while something was in flight.
     pub in_flight: Option<InFlight>,
     /// What kind of model failure ended the turn, when one did.
     pub failure: Option<ErrorClass>,
+    /// The turn's timing marks, when the engine took them. `None`: the session times the
+    /// turn around the engine.
+    pub timings: Option<TurnTimings>,
 }
 
 impl TurnResult {
@@ -99,6 +107,7 @@ impl TurnResult {
             usage: Usage::default(),
             in_flight: None,
             failure: None,
+            timings: None,
         }
     }
 
@@ -123,6 +132,12 @@ impl TurnResult {
     #[must_use]
     pub fn with_failure(mut self, failure: Option<ErrorClass>) -> Self {
         self.failure = failure;
+        self
+    }
+
+    #[must_use]
+    pub fn with_timings(mut self, timings: TurnTimings) -> Self {
+        self.timings = Some(timings);
         self
     }
 }
@@ -163,25 +178,49 @@ pub struct EngineServices {
 ///
 /// It holds the turn input, the stop token, the emitter (which appends to the session's
 /// one ordered event stream), the shared pending caller calls, the model name and a
-/// read-only view of the history. It holds no store and no executor.
+/// read-only view of the history. It holds no store and no executor: a substituted engine
+/// cannot reach the session's journal or its sandbox. The native engine alone also gets
+/// the session's turn state, through a crate-private accessor (`TurnCx::native`,
+/// `NativeTurn`).
 pub struct TurnCx<'a> {
     input: TurnInput,
     out: Arc<Emitter>,
     pending: Arc<PendingCallerCalls>,
     model: String,
+    /// The history as the turn found it. Empty for the native engine, which holds the
+    /// session itself (see [`NativeTurn`]).
     history: &'a [Value],
+    /// The native engine's turn state, taken out once by [`TurnCx::native`].
+    ///
+    /// It is behind a `Mutex` so that a `TurnCx` stays `Sync`: it holds a `&mut Session`
+    /// (the session task is `Send`, not `Sync`), and every engine future that keeps a
+    /// `&TurnCx` across an await (any `&self` method) must be `Send`. The lock is never
+    /// held across an await: the native engine takes the state out and owns it.
+    native: std::sync::Mutex<Option<NativeTurn<'a>>>,
     cancel: CancelToken,
+    force: CancelToken,
     caller_tool_timeout: Duration,
 }
 
+/// What the native engine sees through its [`TurnCx`]: the session's turn state and the
+/// turn's clock. Crate-private: only the native engine is ever handed one, and the public
+/// port never names it.
+pub(crate) struct NativeTurn<'a> {
+    pub(crate) session: &'a mut Session,
+    pub(crate) clock: Clock,
+}
+
 impl<'a> TurnCx<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         input: TurnInput,
         out: Arc<Emitter>,
         pending: Arc<PendingCallerCalls>,
         model: String,
         history: &'a [Value],
+        native: Option<NativeTurn<'a>>,
         cancel: CancelToken,
+        force: CancelToken,
         caller_tool_timeout: Duration,
     ) -> Self {
         Self {
@@ -190,7 +229,9 @@ impl<'a> TurnCx<'a> {
             pending,
             model,
             history,
+            native: std::sync::Mutex::new(native),
             cancel,
+            force,
             caller_tool_timeout,
         }
     }
@@ -208,9 +249,22 @@ impl<'a> TurnCx<'a> {
     }
 
     /// The canonical history, as this turn found it. Read-only: only the session writes it.
+    /// (The native engine holds the session itself and reads it there.)
     #[must_use]
     pub fn history(&self) -> &[Value] {
         self.history
+    }
+
+    /// The native engine's way into the session: its turn state, taken out (once).
+    /// `None` for a substituted engine, which only ever sees the validated path.
+    pub(crate) fn native(&mut self) -> Option<NativeTurn<'a>> {
+        self.native.get_mut().expect("turn state").take()
+    }
+
+    /// The token that ends the wait for tool calls (a second cancel, or the session
+    /// closing). Crate-private: a substituted engine only learns of the cancel.
+    pub(crate) fn force_token(&self) -> CancelToken {
+        self.force.clone()
     }
 
     /// The turn's stop token: it resolves, once, when the turn is cancelled.
@@ -302,6 +356,88 @@ fn is_turn_event(kind: &EventKind) -> bool {
             | EventKind::Notice(_)
             | EventKind::Error { .. }
     )
+}
+
+/// The most completed steps that wait for the session task at once.
+pub const COMPLETED_STEPS_CAPACITY: usize = 8;
+
+/// What the session task did with one completed step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepAck {
+    /// It is in the journal (or the session is not saved).
+    Recorded,
+    /// The journal could not be written: the step is not saved, and the turn goes on.
+    NotSaved,
+}
+
+/// One completed step of a turn, on its way from an engine to the session task.
+///
+/// A step is complete when its assistant message and its tool results are in the turn's
+/// history. The session task is the one journal writer: it takes the step, records it and
+/// acknowledges it ([`StepAck`]). An engine waits for the acknowledgement before its next
+/// model request, so the journal never falls behind the conversation.
+///
+/// TODO(agent-ports §4): the native loop still journals a step inline, as it runs
+/// (`Session::journal_step` in `engine/turn.rs`), so nothing uses this channel yet.
+/// Wiring it needs the journal split: the session's writer, its background sync, the
+/// history's stored position and the save-failed state must leave the turn state so the
+/// session task can record a step while the engine holds the turn. Half of that would let
+/// the journal fall behind the terminal event, which must not happen.
+#[derive(Debug)]
+pub struct CompletedStep {
+    /// The step number within the turn.
+    pub step: u32,
+    ack: oneshot::Sender<StepAck>,
+}
+
+impl CompletedStep {
+    /// The step is recorded (or cannot be): stop waiting for it.
+    pub fn acknowledge(self, ack: StepAck) {
+        let _ = self.ack.send(ack);
+    }
+}
+
+/// The engine's end of the completed-step channel. Bounded
+/// ([`COMPLETED_STEPS_CAPACITY`]): a step in flight is one the session has not recorded.
+#[derive(Debug, Clone)]
+pub struct CompletedSteps(mpsc::Sender<CompletedStep>);
+
+/// The session task's end of the completed-step channel. Dropping it cancels pending
+/// acknowledgements: a waiting engine's [`CompletedSteps::complete`] fails.
+#[derive(Debug)]
+pub struct CompletedStepQueue(mpsc::Receiver<CompletedStep>);
+
+/// A bounded completed-step channel between one engine and its session task.
+#[must_use]
+pub fn completed_steps() -> (CompletedSteps, CompletedStepQueue) {
+    let (tx, rx) = mpsc::channel(COMPLETED_STEPS_CAPACITY);
+    (CompletedSteps(tx), CompletedStepQueue(rx))
+}
+
+impl CompletedSteps {
+    /// Hand step `step` to the session task and wait for its acknowledgement. Fails when
+    /// the session is closing (its queue was dropped).
+    pub async fn complete(&self, step: u32) -> Result<StepAck, EngineStopped> {
+        let (ack, rx) = oneshot::channel();
+        self.0
+            .send(CompletedStep { step, ack })
+            .await
+            .map_err(|_| EngineStopped)?;
+        rx.await.map_err(|_| EngineStopped)
+    }
+}
+
+impl CompletedStepQueue {
+    /// The next completed step to record, if one is there now (`None`: nothing now, or
+    /// the engine is gone).
+    pub fn try_next(&mut self) -> Option<CompletedStep> {
+        self.0.try_recv().ok()
+    }
+
+    /// The next completed step to record (`None`: the engine is gone).
+    pub async fn next(&mut self) -> Option<CompletedStep> {
+        self.0.recv().await
+    }
 }
 
 #[cfg(test)]
@@ -403,6 +539,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A completed step is acknowledged exactly once, and a step nobody acknowledges
+    /// (or a closed session) ends the engine's wait instead of hanging it.
+    #[tokio::test]
+    async fn completed_steps_are_acknowledged_or_cancelled() {
+        let (steps, mut queue) = completed_steps();
+        let sending = tokio::spawn({
+            let steps = steps.clone();
+            async move { steps.complete(3).await }
+        });
+        let step = queue.next().await.expect("a step");
+        assert_eq!(step.step, 3);
+        step.acknowledge(StepAck::Recorded);
+        assert_eq!(sending.await.unwrap(), Ok(StepAck::Recorded));
+
+        // Dropped without an acknowledgement: the engine does not wait forever.
+        let sending = tokio::spawn({
+            let steps = steps.clone();
+            async move { steps.complete(4).await }
+        });
+        let step = queue.next().await.expect("a step");
+        drop(step);
+        assert_eq!(sending.await.unwrap(), Err(EngineStopped));
+
+        // The session closed: nothing more can be sent.
+        drop(queue);
+        assert_eq!(steps.complete(5).await, Err(EngineStopped));
     }
 
     /// The whole path through the public handle: a prompt, a caller tool wait and answer,

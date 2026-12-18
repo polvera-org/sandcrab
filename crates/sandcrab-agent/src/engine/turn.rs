@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
 
@@ -49,7 +50,9 @@ use crate::ports::context::{
     AppendedGroup, CompactionPlan, CompactionRequest, ContextProvider, HOST_COMPACTION_FULL,
     NativeContextProvider, PrepareReason, PrepareRequest, Prepared,
 };
-use crate::ports::engine::{AgentEngine, TurnCx, TurnInput, TurnResult};
+use crate::ports::engine::{
+    AgentEngine, EngineCapabilities, NativeTurn, TurnCx, TurnInput, TurnResult,
+};
 use crate::ports::store::JournalWriter;
 use crate::store::{
     BackgroundSync, Compaction, Record, SessionSummary, StepRecord, StoreError, TurnRecord, now_ts,
@@ -498,6 +501,10 @@ impl Session {
     }
 
     /// Run one user turn to completion: `TurnStarted` … `TurnFinished`.
+    ///
+    /// Every turn goes through [`Self::run_engine_turn`]: the native loop is the default
+    /// [`AgentEngine`] ([`NativeAgentEngine`]), a substituted one runs instead when the
+    /// session was assembled with it. The engine is chosen when the session opens.
     pub(crate) async fn run_turn(&mut self, prompt: Option<String>, stop: &TurnStop) {
         if prompt.is_none() && self.messages().last().is_none_or(|m| m["role"] != "user") {
             self.emit(EventKind::Error {
@@ -505,52 +512,64 @@ impl Session {
             });
             return;
         }
-        if let Some(engine) = self.engine.clone() {
-            let input = prompt.map_or(TurnInput::Continue, TurnInput::Prompt);
-            self.run_engine_turn(engine, input, stop).await;
-            return;
+        let input = prompt.map_or(TurnInput::Continue, TurnInput::Prompt);
+        match self.engine.clone() {
+            Some(engine) => self.run_engine_turn(engine, false, input, stop).await,
+            None => {
+                self.run_engine_turn(Arc::new(NativeAgentEngine), true, input, stop)
+                    .await;
+            }
         }
-        let clock = Clock::start();
-        let started = now_ts();
-        self.turns += 1;
-        let turn = self.turns;
-        self.emit(EventKind::TurnStarted { turn });
-        let before = self.usage.total();
+    }
+
+    /// The body of a turn on the native loop: the turn's state, the prompt, the loop
+    /// (model requests, tool rounds, compaction) and its timing marks. Called only by
+    /// [`NativeAgentEngine`], through the session's crate-private accessor.
+    pub(crate) async fn run_native_turn(
+        &mut self,
+        input: TurnInput,
+        cancel: CancelToken,
+        force: CancelToken,
+        clock: &Clock,
+    ) -> TurnResult {
+        let stop = TurnStop { cancel, force };
         let mut timings = TurnTimings::default();
         self.failure = None;
         self.guard = TurnGuard::new();
         self.context.begin_turn();
         self.compact_us = 0;
         self.turn_start = self.history.len();
-        if let Some(prompt) = prompt {
+        if let TurnInput::Prompt(prompt) = input {
             self.push_prompt(prompt);
         }
-        let (outcome, in_flight) = self.turn_loop(stop, &clock, &mut timings).await;
+        let (outcome, in_flight) = self.turn_loop(&stop, clock, &mut timings).await;
         timings.total_us = clock.now();
-        let usage = usage_since(&self.usage.total(), &before);
-        self.commit(turn, started, &outcome, in_flight.as_ref(), usage, &timings);
-        let failure = self.failure.take();
-        self.emit(EventKind::TurnFinished {
-            turn,
+        TurnResult {
             outcome,
-            usage,
-            timings,
+            // The loop accounted it into the session as it went.
+            usage: Usage::default(),
             in_flight,
-            failure,
-        });
+            failure: self.failure.take(),
+            timings: Some(timings),
+        }
     }
 
-    /// Run one turn through a substituted engine ([`AgentEngine`]): the session keeps
-    /// admission, the event sequence, caller-result routing, the journal and the one
-    /// terminal event; the engine is the turn.
+    /// Run one turn through an engine ([`AgentEngine`]): the session keeps admission, the
+    /// event sequence, caller-result routing, the journal and the one terminal event; the
+    /// engine is the turn.
     ///
-    /// Supervision: a panic or a forced stop (a second cancel, a close, or the cancel
-    /// grace running out) ends the turn here, with an error (panic) or as interrupted, and
-    /// the session emits exactly one [`EventKind::TurnFinished`] either way. The journal
-    /// record is written before it, as for the native loop.
+    /// `native`: the engine is the native turn loop. It holds the session's turn state and
+    /// enforces the cancel grace itself, so the session waits for it (a forced stop only
+    /// stops what it waits for). A substituted engine only sees the validated path, and the
+    /// session drops it once the cancel grace runs out.
+    ///
+    /// Supervision: a panic ends the turn here, with an error, and the session emits
+    /// exactly one [`EventKind::TurnFinished`] either way. The journal record is written
+    /// before it, as for the native loop.
     async fn run_engine_turn(
         &mut self,
         engine: Arc<dyn AgentEngine>,
+        native: bool,
         input: TurnInput,
         stop: &TurnStop,
     ) {
@@ -572,41 +591,72 @@ impl Session {
         let model = self.llm.model().to_owned();
         let (cancel_wait, caller_tool_timeout) = (self.cancel_wait, self.caller_tool_timeout);
         let end = {
+            let (out, pending) = (self.out.clone(), self.pending.clone());
+            let (history, native_turn) = if native {
+                (
+                    &[][..],
+                    Some(NativeTurn {
+                        session: &mut *self,
+                        clock,
+                    }),
+                )
+            } else {
+                (self.history.as_slice(), None)
+            };
             let mut cx = TurnCx::new(
                 input,
-                self.out.clone(),
-                self.pending.clone(),
+                out,
+                pending,
                 model.clone(),
-                self.history.as_slice(),
+                history,
+                native_turn,
                 stop.cancel.clone(),
+                stop.force.clone(),
                 caller_tool_timeout,
             );
             let fut = std::panic::AssertUnwindSafe(engine.run_turn(&mut cx)).catch_unwind();
             tokio::pin!(fut);
-            let cancel = stop.cancel.clone();
-            let force = stop.force.clone();
-            let mut cancel_seen = cancel.is_cancelled();
-            let mut deadline = cancel_seen.then(|| tokio::time::Instant::now() + cancel_wait);
-            loop {
-                tokio::select! {
-                    biased;
-                    r = &mut fut => break match r {
-                        Ok(result) => EngineEnd::Returned(result),
-                        Err(payload) => EngineEnd::Panicked(payload),
-                    },
-                    () = force.cancelled() => break EngineEnd::Forced,
-                    () = cancel.cancelled(), if !cancel_seen => {
-                        cancel_seen = true;
-                        deadline = Some(tokio::time::Instant::now() + cancel_wait);
+            if native {
+                // The native loop honours the stop tokens itself (it is where the cancel
+                // grace comes from): dropping it here would lose the results it records.
+                match fut.await {
+                    Ok(result) => EngineEnd::Returned(result),
+                    Err(payload) => EngineEnd::Panicked(payload),
+                }
+            } else {
+                let cancel = stop.cancel.clone();
+                let force = stop.force.clone();
+                let mut cancel_seen = cancel.is_cancelled();
+                let mut deadline = cancel_seen.then(|| tokio::time::Instant::now() + cancel_wait);
+                loop {
+                    tokio::select! {
+                        biased;
+                        r = &mut fut => break match r {
+                            Ok(result) => EngineEnd::Returned(result),
+                            Err(payload) => EngineEnd::Panicked(payload),
+                        },
+                        () = force.cancelled() => break EngineEnd::Forced,
+                        () = cancel.cancelled(), if !cancel_seen => {
+                            cancel_seen = true;
+                            deadline = Some(tokio::time::Instant::now() + cancel_wait);
+                        }
+                        () = wait_until(deadline), if deadline.is_some() => break EngineEnd::Forced,
                     }
-                    () = wait_until(deadline), if deadline.is_some() => break EngineEnd::Forced,
                 }
             }
         };
-        let (outcome, in_flight, failure) = match end {
+        let (outcome, in_flight, failure, timings) = match end {
             EngineEnd::Returned(result) => {
-                self.usage.add(&model, &result.usage);
-                (result.outcome, result.in_flight, result.failure)
+                // The native loop already accounted its usage into the session.
+                if !native {
+                    self.usage.add(&model, &result.usage);
+                }
+                (
+                    result.outcome,
+                    result.in_flight,
+                    result.failure,
+                    result.timings,
+                )
             }
             EngineEnd::Panicked(payload) => {
                 let message = format!(
@@ -616,15 +666,15 @@ impl Session {
                 self.emit(EventKind::Error {
                     message: message.clone(),
                 });
-                (TurnOutcome::Failed(message), None, None)
+                (TurnOutcome::Failed(message), None, None, None)
             }
-            EngineEnd::Forced => (TurnOutcome::Interrupted, None, None),
+            EngineEnd::Forced => (TurnOutcome::Interrupted, None, None, None),
         };
         let usage = usage_since(&self.usage.total(), &before);
-        let timings = TurnTimings {
+        let timings = timings.unwrap_or_else(|| TurnTimings {
             total_us: clock.now(),
             ..TurnTimings::default()
-        };
+        });
         self.commit(turn, started, &outcome, in_flight.as_ref(), usage, &timings);
         self.emit(EventKind::TurnFinished {
             turn,
@@ -1822,6 +1872,41 @@ impl Session {
             outcome: o.clone(),
             timing,
         });
+    }
+}
+
+/// The default engine: the native turn loop of a [`Session`].
+///
+/// It runs the session's own turn state ([`NativeTurn`], through
+/// [`TurnCx::native`](crate::ports::engine::TurnCx::native)); no other engine is handed
+/// one, and its public view stays the validated path.
+pub(crate) struct NativeAgentEngine;
+
+impl AgentEngine for NativeAgentEngine {
+    fn capabilities(&self) -> EngineCapabilities {
+        EngineCapabilities {
+            caller_tools: true,
+            context: true,
+            steering: false,
+        }
+    }
+
+    fn run_turn<'a>(&'a self, cx: &'a mut TurnCx<'_>) -> BoxFuture<'a, TurnResult> {
+        Box::pin(async move {
+            let input = cx.input().clone();
+            let cancel = cx.cancel_token();
+            let force = cx.force_token();
+            let Some(native) = cx.native() else {
+                return TurnResult::new(TurnOutcome::Failed(
+                    "the native engine was given no turn state".to_owned(),
+                ));
+            };
+            let clock = native.clock;
+            native
+                .session
+                .run_native_turn(input, cancel, force, &clock)
+                .await
+        })
     }
 }
 
