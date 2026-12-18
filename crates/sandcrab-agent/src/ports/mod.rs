@@ -362,29 +362,27 @@ mod tests {
         let owned = |feature| HostOwned::NONE.with(feature);
         let plugins = |memory, knowledge| ExtensionPlugins { memory, knowledge };
 
-        // Memory host-owned, knowledge a plugin.
-        let b =
-            ExtensionBindings::resolve(owned(HostFeature::Memory), plugins(memory(), knowledge()))
-                .unwrap();
+        // Memory host-owned, knowledge a plugin (no local memory plugin is injected).
+        let b = ExtensionBindings::resolve(owned(HostFeature::Memory), plugins(None, knowledge()))
+            .unwrap();
         assert!(b.memory.host_owned() && b.memory.plugin().is_none());
         assert!(b.knowledge.plugin().is_some() && !b.knowledge.host_owned());
 
         // The reverse: knowledge host-owned, memory a plugin.
-        let b = ExtensionBindings::resolve(
-            owned(HostFeature::Knowledge),
-            plugins(memory(), knowledge()),
-        )
-        .unwrap();
+        let b = ExtensionBindings::resolve(owned(HostFeature::Knowledge), plugins(memory(), None))
+            .unwrap();
         assert!(b.memory.plugin().is_some() && !b.memory.host_owned());
         assert!(b.knowledge.host_owned() && b.knowledge.plugin().is_none());
 
-        // Both host-owned: both active, neither with a local plugin.
+        // Both host-owned: both active, and no local plugin is injected (a plugin plus a
+        // host claim on the same extension is a conflict, refused before work starts).
         let b = ExtensionBindings::resolve(
             owned(HostFeature::Memory).with(HostFeature::Knowledge),
-            plugins(memory(), knowledge()),
+            plugins(None, None),
         )
         .unwrap();
         assert!(b.memory.host_owned() && b.knowledge.host_owned());
+        assert!(b.memory.plugin().is_none() && b.knowledge.plugin().is_none());
 
         // Neither claimed or injected: both disabled, so there is nothing to call.
         let b = ExtensionBindings::resolve(HostOwned::NONE, plugins(None, None)).unwrap();

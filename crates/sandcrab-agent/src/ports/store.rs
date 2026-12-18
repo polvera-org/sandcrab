@@ -1106,10 +1106,13 @@ mod tests {
             store.resume_locked("s1"),
             Err(StoreError::Locked { .. })
         ));
-        assert!(matches!(store.delete("s1"), Err(StoreError::Locked { .. })));
+        // Nothing is on disk yet: delete is NotFound, as for the file adapter.
+        assert!(matches!(store.delete("s1"), Err(StoreError::NotFound(_))));
 
         writer.append(&turn(1, 0, vec![user("a")])).unwrap();
         assert!(writer.started());
+        // Once the journal exists, a live writer holds its lock.
+        assert!(matches!(store.delete("s1"), Err(StoreError::Locked { .. })));
         let loaded = store.load("s1").unwrap();
         assert_eq!(loaded.messages, [user("a")]);
         assert_eq!((loaded.turns, loaded.header.id.as_str()), (1, "s1"));
