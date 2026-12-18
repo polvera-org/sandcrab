@@ -1,5 +1,5 @@
 ---
-section: sandcrab-agent (formerly crabagent)
+section: crab (formerly sandcrab-agent)
 issues: [151]
 ---
 The agent now reaches session storage, skills, context management, the turn engine, memory and knowledge
