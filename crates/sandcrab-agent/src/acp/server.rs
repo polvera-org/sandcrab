@@ -1639,6 +1639,7 @@ mod tests {
                 host: Arc::new(host),
                 opts: ServerOptions::default(),
                 sessions: Mutex::default(),
+                compaction_updates: Default::default(),
             }),
             initialized: false,
             opening: HashMap::new(),

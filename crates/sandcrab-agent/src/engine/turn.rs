@@ -2220,7 +2220,7 @@ mod tests {
 
         fn close(&mut self) {}
 
-        fn usage(&self, history: &[Value], _model: &str) -> ContextUsage {
+        fn usage(&self, history: &[Value], _model: &str, _stated: Option<u64>) -> ContextUsage {
             ContextUsage {
                 used: self.estimate(history),
                 window: 128_000,
