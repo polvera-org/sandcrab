@@ -24,6 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
 
@@ -48,6 +49,7 @@ use crate::ports::context::{
     AppendedGroup, CompactionPlan, CompactionRequest, ContextProvider, HOST_COMPACTION_FULL,
     NativeContextProvider, PrepareReason, PrepareRequest, Prepared,
 };
+use crate::ports::engine::{AgentEngine, TurnCx, TurnInput, TurnResult};
 use crate::ports::store::JournalWriter;
 use crate::store::{
     BackgroundSync, Compaction, Record, SessionSummary, StepRecord, StoreError, TurnRecord, now_ts,
@@ -77,6 +79,14 @@ async fn give_up(deadline: Option<tokio::time::Instant>, force: &CancelToken) {
             () = tokio::time::sleep_until(at) => {}
             () = force.cancelled() => {}
         },
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolves at `deadline`; never when there is none.
+async fn wait_until(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
     }
 }
@@ -137,6 +147,9 @@ pub(crate) struct Session {
     /// A lazy executor's sandbox ([`ToolExecutor::is_lazy`]): asked for since the last
     /// idle stop, and the id last reported in [`EventKind::SandboxReady`].
     sandbox: LazySandbox,
+    /// A substituted engine ([`crate::ports::engine::EngineServices`]): turns run through
+    /// it instead of the native loop. Chosen when the session opens, never switched.
+    engine: Option<Arc<dyn AgentEngine>>,
 }
 
 #[derive(Debug, Default)]
@@ -156,6 +169,14 @@ enum Reply {
     Budget(String),
 }
 
+/// How a substituted engine's turn ended, as the session supervises it.
+enum EngineEnd {
+    Returned(TurnResult),
+    Panicked(Box<dyn std::any::Any + Send>),
+    /// The future was dropped: a second cancel, a close, or the cancel grace ran out.
+    Forced,
+}
+
 /// Why a compaction did not happen. The conversation is unchanged.
 enum CompactFail {
     /// There is nothing old enough to summarise.
@@ -170,6 +191,18 @@ impl Session {
         cfg: EngineConfig,
         out: Arc<Emitter>,
         compaction: Arc<tokio::sync::RwLock<()>>,
+    ) -> Self {
+        Self::assemble(cfg, out, compaction, None, None)
+    }
+
+    /// A session with the services of [`crate::ports::engine::EngineServices`] chosen by
+    /// the caller: its engine and its context policy (`None`: the native ones).
+    pub(crate) fn assemble(
+        cfg: EngineConfig,
+        out: Arc<Emitter>,
+        compaction: Arc<tokio::sync::RwLock<()>>,
+        context: Option<Box<dyn ContextProvider>>,
+        engine: Option<Arc<dyn AgentEngine>>,
     ) -> Self {
         // A resumed conversation is what the store holds already.
         let mut history = History::stored(cfg.history);
@@ -193,10 +226,17 @@ impl Session {
                 .collect();
             history.push(json!({"role": "user", "content": blocks}));
         }
-        let context = NativeContextProvider::new(cfg.context.clone(), &cfg.system, &cfg.tools);
+        let context = match context {
+            Some(context) => context,
+            None => Box::new(NativeContextProvider::new(
+                cfg.context.clone(),
+                &cfg.system,
+                &cfg.tools,
+            )),
+        };
         Self {
             compaction,
-            context: Box::new(context),
+            context,
             ctx: cfg.context,
             budget: cfg.budget,
             guard: TurnGuard::new(),
@@ -230,6 +270,7 @@ impl Session {
             caller_tool_timeout: cfg.caller_tool_timeout,
             pending: Arc::default(),
             sandbox: LazySandbox::default(),
+            engine,
         }
     }
 
@@ -464,6 +505,11 @@ impl Session {
             });
             return;
         }
+        if let Some(engine) = self.engine.clone() {
+            let input = prompt.map_or(TurnInput::Continue, TurnInput::Prompt);
+            self.run_engine_turn(engine, input, stop).await;
+            return;
+        }
         let clock = Clock::start();
         let started = now_ts();
         self.turns += 1;
@@ -484,6 +530,102 @@ impl Session {
         let usage = usage_since(&self.usage.total(), &before);
         self.commit(turn, started, &outcome, in_flight.as_ref(), usage, &timings);
         let failure = self.failure.take();
+        self.emit(EventKind::TurnFinished {
+            turn,
+            outcome,
+            usage,
+            timings,
+            in_flight,
+            failure,
+        });
+    }
+
+    /// Run one turn through a substituted engine ([`AgentEngine`]): the session keeps
+    /// admission, the event sequence, caller-result routing, the journal and the one
+    /// terminal event; the engine is the turn.
+    ///
+    /// Supervision: a panic or a forced stop (a second cancel, a close, or the cancel
+    /// grace running out) ends the turn here, with an error (panic) or as interrupted, and
+    /// the session emits exactly one [`EventKind::TurnFinished`] either way. The journal
+    /// record is written before it, as for the native loop.
+    async fn run_engine_turn(
+        &mut self,
+        engine: Arc<dyn AgentEngine>,
+        input: TurnInput,
+        stop: &TurnStop,
+    ) {
+        let name = input.name();
+        if !self.caller_tools.is_empty() && !engine.capabilities().caller_tools {
+            self.emit(EventKind::Error {
+                message: format!(
+                    "`{name}` rejected: the session's engine does not support caller tools"
+                ),
+            });
+            return;
+        }
+        let clock = Clock::start();
+        let started = now_ts();
+        self.turns += 1;
+        let turn = self.turns;
+        self.emit(EventKind::TurnStarted { turn });
+        let before = self.usage.total();
+        let model = self.llm.model().to_owned();
+        let (cancel_wait, caller_tool_timeout) = (self.cancel_wait, self.caller_tool_timeout);
+        let end = {
+            let mut cx = TurnCx::new(
+                input,
+                self.out.clone(),
+                self.pending.clone(),
+                model.clone(),
+                self.history.as_slice(),
+                stop.cancel.clone(),
+                caller_tool_timeout,
+            );
+            let fut = std::panic::AssertUnwindSafe(engine.run_turn(&mut cx)).catch_unwind();
+            tokio::pin!(fut);
+            let cancel = stop.cancel.clone();
+            let force = stop.force.clone();
+            let mut cancel_seen = cancel.is_cancelled();
+            let mut deadline = cancel_seen.then(|| tokio::time::Instant::now() + cancel_wait);
+            loop {
+                tokio::select! {
+                    biased;
+                    r = &mut fut => break match r {
+                        Ok(result) => EngineEnd::Returned(result),
+                        Err(payload) => EngineEnd::Panicked(payload),
+                    },
+                    () = force.cancelled() => break EngineEnd::Forced,
+                    () = cancel.cancelled(), if !cancel_seen => {
+                        cancel_seen = true;
+                        deadline = Some(tokio::time::Instant::now() + cancel_wait);
+                    }
+                    () = wait_until(deadline), if deadline.is_some() => break EngineEnd::Forced,
+                }
+            }
+        };
+        let (outcome, in_flight, failure) = match end {
+            EngineEnd::Returned(result) => {
+                self.usage.add(&model, &result.usage);
+                (result.outcome, result.in_flight, result.failure)
+            }
+            EngineEnd::Panicked(payload) => {
+                let message = format!(
+                    "the session's engine panicked: {}",
+                    panic_message(&*payload)
+                );
+                self.emit(EventKind::Error {
+                    message: message.clone(),
+                });
+                (TurnOutcome::Failed(message), None, None)
+            }
+            EngineEnd::Forced => (TurnOutcome::Interrupted, None, None),
+        };
+        let usage = usage_since(&self.usage.total(), &before);
+        let timings = TurnTimings {
+            total_us: clock.now(),
+            ..TurnTimings::default()
+        };
+        self.commit(turn, started, &outcome, in_flight.as_ref(), usage, &timings);
         self.emit(EventKind::TurnFinished {
             turn,
             outcome,
@@ -1680,6 +1822,17 @@ impl Session {
             outcome: o.clone(),
             timing,
         });
+    }
+}
+
+/// What an engine panic carried, for the turn's error.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_owned()
     }
 }
 

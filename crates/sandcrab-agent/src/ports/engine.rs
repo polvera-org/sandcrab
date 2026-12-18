@@ -1,0 +1,519 @@
+//! The agent engine port: how one session runs a turn.
+//!
+//! This is the engine boundary of `docs/agent-ports.md` (port 4). The session task keeps
+//! what belongs to the session: admission, the ordered event stream and its sequence
+//! numbers, caller-result routing, persistence and the terminal event. An [`AgentEngine`]
+//! runs one turn at a time inside it, through a [`TurnCx`] and nothing else.
+//!
+//! The native loop is the default. [`EngineServices`] lets an assembled session substitute
+//! another engine (and another context policy) without changing the public
+//! [`EngineConfig`](crate::engine::EngineConfig) or its literals.
+//!
+//! What a turn may do through [`TurnCx`]: read its input, the model name and the history
+//! (read-only); append turn events to the session's stream ([`TurnCx::emit`]); announce a
+//! caller tool call and wait for its answer ([`TurnCx::wait_caller`]); observe the turn's
+//! stop token. It cannot open the journal, reach the sandbox backend, or emit an event of
+//! the session's own lifecycle (the terminal one included) out of order.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::future::BoxFuture;
+use serde_json::Value;
+
+use crate::engine::caller::{PendingCallerCalls, answer_of};
+use crate::engine::exec::CancelToken;
+use crate::engine::{Emitter, EventKind, InFlight, TurnOutcome};
+use crate::llm::{ErrorClass, Usage};
+use crate::tools::ToolOutcome;
+
+/// What starts a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnInput {
+    /// A new user message.
+    Prompt(String),
+    /// Run from the history as it is, which must end in a user message.
+    Continue,
+}
+
+impl TurnInput {
+    /// The operation's name, as refusals say it.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Prompt(_) => "prompt",
+            Self::Continue => "continue",
+        }
+    }
+}
+
+/// What an engine supports, declared before a turn starts.
+///
+/// The session checks what the turn will need (caller tools, when the session has any)
+/// and refuses the turn with an [`EventKind::Error`] before it has any effect.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EngineCapabilities {
+    /// It announces calls of the caller's own tools and waits for their answers
+    /// ([`TurnCx::wait_caller`]).
+    pub caller_tools: bool,
+    /// It uses the session's context policy (sizing, compaction) during a turn.
+    pub context: bool,
+    /// It takes input while a turn is running.
+    pub steering: bool,
+}
+
+impl EngineCapabilities {
+    /// Nothing beyond running a turn on the history.
+    pub const NONE: Self = Self {
+        caller_tools: false,
+        context: false,
+        steering: false,
+    };
+    /// Everything the trait can express.
+    pub const ALL: Self = Self {
+        caller_tools: true,
+        context: true,
+        steering: true,
+    };
+}
+
+/// How a turn ended, with what it spent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnResult {
+    /// The same outcomes the native loop reports ([`TurnOutcome`]).
+    pub outcome: TurnOutcome,
+    /// Token usage of the turn.
+    pub usage: Usage,
+    /// Set when the turn was cancelled while something was in flight.
+    pub in_flight: Option<InFlight>,
+    /// What kind of model failure ended the turn, when one did.
+    pub failure: Option<ErrorClass>,
+}
+
+impl TurnResult {
+    /// A turn that ended with `outcome`, having spent nothing.
+    #[must_use]
+    pub fn new(outcome: TurnOutcome) -> Self {
+        Self {
+            outcome,
+            usage: Usage::default(),
+            in_flight: None,
+            failure: None,
+        }
+    }
+
+    /// A turn that finished normally.
+    #[must_use]
+    pub fn done() -> Self {
+        Self::new(TurnOutcome::Done)
+    }
+
+    #[must_use]
+    pub fn with_usage(mut self, usage: Usage) -> Self {
+        self.usage = usage;
+        self
+    }
+
+    #[must_use]
+    pub fn with_in_flight(mut self, in_flight: Option<InFlight>) -> Self {
+        self.in_flight = in_flight;
+        self
+    }
+
+    #[must_use]
+    pub fn with_failure(mut self, failure: Option<ErrorClass>) -> Self {
+        self.failure = failure;
+        self
+    }
+}
+
+/// The engine of a session: it runs one turn at a time.
+///
+/// It is chosen when the session opens and never switched mid-turn. The session task
+/// supervises it: the event sequence, the journal before the terminal event,
+/// cancellation, caller-result routing and shutdown stay the session's, and every started
+/// turn ends with exactly one [`EventKind::TurnFinished`] (also when the engine panics, or
+/// is dropped after a cancel).
+pub trait AgentEngine: Send + Sync {
+    /// What this engine supports.
+    fn capabilities(&self) -> EngineCapabilities;
+
+    /// Run one turn. `cx` is the engine's only way into the session: read its input,
+    /// model and history; emit turn events; wait for caller tool answers; watch the stop
+    /// token.
+    ///
+    /// Cancellation is cooperative: when the stop token fires, return promptly with
+    /// [`TurnOutcome::Interrupted`] (or whatever the stop produced). After a cancel the
+    /// session may drop this future at any await point, so it must not leave anything
+    /// inconsistent behind.
+    fn run_turn<'a>(&'a self, cx: &'a mut TurnCx<'_>) -> BoxFuture<'a, TurnResult>;
+}
+
+/// What a session is assembled with. `None` fields are the native defaults.
+#[derive(Default)]
+pub struct EngineServices {
+    /// The engine of the session. `None`: the native turn loop.
+    pub engine: Option<Arc<dyn AgentEngine>>,
+    /// The context policy of the session. `None`:
+    /// [`NativeContextProvider`](crate::ports::context::NativeContextProvider).
+    pub context: Option<Box<dyn crate::ports::context::ContextProvider>>,
+}
+
+/// One turn as an engine sees it: the validated path into the session.
+///
+/// It holds the turn input, the stop token, the emitter (which appends to the session's
+/// one ordered event stream), the shared pending caller calls, the model name and a
+/// read-only view of the history. It holds no store and no executor.
+pub struct TurnCx<'a> {
+    input: TurnInput,
+    out: Arc<Emitter>,
+    pending: Arc<PendingCallerCalls>,
+    model: String,
+    history: &'a [Value],
+    cancel: CancelToken,
+    caller_tool_timeout: Duration,
+}
+
+impl<'a> TurnCx<'a> {
+    pub(crate) fn new(
+        input: TurnInput,
+        out: Arc<Emitter>,
+        pending: Arc<PendingCallerCalls>,
+        model: String,
+        history: &'a [Value],
+        cancel: CancelToken,
+        caller_tool_timeout: Duration,
+    ) -> Self {
+        Self {
+            input,
+            out,
+            pending,
+            model,
+            history,
+            cancel,
+            caller_tool_timeout,
+        }
+    }
+
+    /// What this turn runs.
+    #[must_use]
+    pub fn input(&self) -> &TurnInput {
+        &self.input
+    }
+
+    /// The model the session is configured with.
+    #[must_use]
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// The canonical history, as this turn found it. Read-only: only the session writes it.
+    #[must_use]
+    pub fn history(&self) -> &[Value] {
+        self.history
+    }
+
+    /// The turn's stop token: it resolves, once, when the turn is cancelled.
+    #[must_use]
+    pub fn cancel_token(&self) -> CancelToken {
+        self.cancel.clone()
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// Resolves when the turn is cancelled.
+    pub async fn cancelled(&self) {
+        self.cancel.cancelled().await;
+    }
+
+    /// Append one event of the turn to the session's ordered stream.
+    ///
+    /// Events of the session's own lifecycle ([`EventKind::Ready`], the sandbox ones,
+    /// [`EventKind::TurnStarted`], [`EventKind::TurnFinished`], [`EventKind::HistoryReset`],
+    /// [`EventKind::Closed`]) are ignored: the session emits those, exactly once each.
+    pub fn emit(&self, kind: EventKind) {
+        if is_turn_event(&kind) {
+            self.out.emit(kind);
+        } else {
+            tracing::warn!("the session's engine tried to emit a session-owned event");
+        }
+    }
+
+    /// Announce a call of a caller tool, wait for its answer (or the session's timeout,
+    /// or the cancel), and report the result: [`EventKind::ToolCallWaiting`], then
+    /// [`EventKind::ToolCallFinished`]. The outcome is the answer, or the reason there is
+    /// none.
+    pub async fn wait_caller(&self, id: &str, name: &str, input: Value) -> Arc<ToolOutcome> {
+        let Some(waiting) = self.pending.wait(id) else {
+            // Two calls with one id: an answer could not tell them apart.
+            let outcome = Arc::new(ToolOutcome::harness_error(
+                id,
+                name,
+                input,
+                "duplicate_call_id",
+                "another call of this response has the same id, so this one was not run",
+            ));
+            self.emit(EventKind::ToolCallFinished {
+                outcome: outcome.clone(),
+                timing: None,
+            });
+            return outcome;
+        };
+        self.emit(EventKind::ToolCallWaiting {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            input: input.clone(),
+        });
+        let outcome = Arc::new(
+            answer_of(
+                waiting,
+                self.cancel.clone(),
+                self.caller_tool_timeout,
+                (id, name, input),
+            )
+            .await,
+        );
+        self.emit(EventKind::ToolCallFinished {
+            outcome: outcome.clone(),
+            timing: None,
+        });
+        outcome
+    }
+}
+
+/// The events an engine may emit: what happens inside a turn. The session owns the rest
+/// (the start of the turn, its one end, the sandbox and the closing of the stream).
+fn is_turn_event(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::BlockStarted { .. }
+            | EventKind::TextDelta { .. }
+            | EventKind::ThinkingDelta { .. }
+            | EventKind::BlockFinished { .. }
+            | EventKind::Retry { .. }
+            | EventKind::Usage { .. }
+            | EventKind::Compacted { .. }
+            | EventKind::ToolCallStarted { .. }
+            | EventKind::ToolCallWaiting { .. }
+            | EventKind::ToolCallFinished { .. }
+            | EventKind::Notice(_)
+            | EventKind::Error { .. }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::engine::exec::fake::FakeExecutor;
+    use crate::engine::{self, EngineConfig, EngineHandle, Event, EventKind, Events};
+    use crate::llm::fake::ScriptedLlm;
+
+    const DEADLINE: Duration = Duration::from_secs(20);
+
+    /// What the scripted engine does, one entry per turn.
+    enum Script {
+        /// Announce a caller tool call and wait for its answer.
+        CallCaller {
+            id: &'static str,
+            name: &'static str,
+        },
+        /// Wait until the turn is cancelled.
+        WaitCancel,
+    }
+
+    /// An engine that runs a script instead of a model: it proves the session's half
+    /// (admission, caller routing, cancellation, terminal delivery) without either.
+    struct ScriptedEngine {
+        script: Mutex<VecDeque<Script>>,
+        turns: AtomicUsize,
+    }
+
+    impl ScriptedEngine {
+        fn new(script: Vec<Script>) -> Self {
+            Self {
+                script: Mutex::new(script.into()),
+                turns: AtomicUsize::new(0),
+            }
+        }
+
+        fn turns(&self) -> usize {
+            self.turns.load(Ordering::SeqCst)
+        }
+    }
+
+    impl AgentEngine for ScriptedEngine {
+        fn capabilities(&self) -> EngineCapabilities {
+            EngineCapabilities {
+                caller_tools: true,
+                ..EngineCapabilities::default()
+            }
+        }
+
+        fn run_turn<'a>(&'a self, cx: &'a mut TurnCx<'_>) -> BoxFuture<'a, TurnResult> {
+            Box::pin(async move {
+                self.turns.fetch_add(1, Ordering::SeqCst);
+                let next = self.script.lock().expect("script").pop_front();
+                match next {
+                    Some(Script::CallCaller { id, name }) => {
+                        let outcome = cx.wait_caller(id, name, json!({"q": "hi"})).await;
+                        assert_eq!(outcome.id, id);
+                        TurnResult::done()
+                    }
+                    Some(Script::WaitCancel) => {
+                        cx.cancelled().await;
+                        TurnResult::new(TurnOutcome::Interrupted)
+                    }
+                    None => TurnResult::done(),
+                }
+            })
+        }
+    }
+
+    struct Rig {
+        handle: EngineHandle,
+        events: Events,
+        seen: Vec<Event>,
+    }
+
+    impl Rig {
+        async fn next(&mut self) -> Event {
+            let ev = tokio::time::timeout(DEADLINE, self.events.recv())
+                .await
+                .expect("an event before the deadline")
+                .expect("the event stream is open");
+            self.seen.push(ev.clone());
+            ev
+        }
+
+        async fn until(&mut self, stop: impl Fn(&EventKind) -> bool) -> Event {
+            loop {
+                let ev = self.next().await;
+                if stop(&ev.kind) {
+                    return ev;
+                }
+            }
+        }
+    }
+
+    /// The whole path through the public handle: a prompt, a caller tool wait and answer,
+    /// a cancelled turn, and close. One terminal event per turn, one close, no gaps.
+    #[tokio::test]
+    async fn a_scripted_engine_drives_turns_and_the_session_keeps_its_guarantees() {
+        let llm = Arc::new(ScriptedLlm::new(Vec::new()));
+        let exec = Arc::new(FakeExecutor::new());
+        let engine = Arc::new(ScriptedEngine::new(vec![
+            Script::CallCaller {
+                id: "c1",
+                name: "lookup",
+            },
+            Script::WaitCancel,
+        ]));
+        let mut cfg = EngineConfig::new(llm.clone(), exec.clone(), "sys", Vec::new());
+        cfg.caller_tools = ["lookup".to_owned()].into_iter().collect();
+        let (handle, events) = engine::start_with(
+            cfg,
+            EngineServices {
+                engine: Some(engine.clone()),
+                context: None,
+            },
+        );
+        let mut rig = Rig {
+            handle,
+            events,
+            seen: Vec::new(),
+        };
+        rig.until(|k| matches!(k, EventKind::Ready { .. })).await;
+
+        // Turn 1: a caller tool waits, the answer comes back as its result.
+        rig.handle.prompt("hi").unwrap();
+        rig.until(|k| matches!(k, EventKind::TurnStarted { turn: 1 }))
+            .await;
+        let waiting = rig
+            .until(|k| matches!(k, EventKind::ToolCallWaiting { .. }))
+            .await;
+        let EventKind::ToolCallWaiting { id, name, .. } = waiting.kind else {
+            unreachable!()
+        };
+        assert_eq!((id.as_str(), name.as_str()), ("c1", "lookup"));
+        rig.handle
+            .submit_tool_result("c1", json!("answer"), false)
+            .unwrap();
+        let finished = rig
+            .until(|k| matches!(k, EventKind::ToolCallFinished { .. }))
+            .await;
+        let EventKind::ToolCallFinished { outcome, .. } = finished.kind else {
+            unreachable!()
+        };
+        assert_eq!(outcome.id, "c1");
+        assert_eq!(outcome.output, json!("answer"));
+        let done = rig
+            .until(|k| matches!(k, EventKind::TurnFinished { .. }))
+            .await;
+        assert!(matches!(
+            done.kind,
+            EventKind::TurnFinished {
+                turn: 1,
+                outcome: TurnOutcome::Done,
+                ..
+            }
+        ));
+
+        // Turn 2: cancelled, and still exactly one terminal event.
+        rig.handle.prompt("wait").unwrap();
+        rig.until(|k| matches!(k, EventKind::TurnStarted { turn: 2 }))
+            .await;
+        rig.handle.cancel().unwrap();
+        let end = rig
+            .until(|k| matches!(k, EventKind::TurnFinished { .. }))
+            .await;
+        assert!(matches!(
+            end.kind,
+            EventKind::TurnFinished {
+                turn: 2,
+                outcome: TurnOutcome::Interrupted,
+                ..
+            }
+        ));
+
+        // Close: one Closed, then the stream ends.
+        rig.handle.close().unwrap();
+        rig.until(|k| matches!(k, EventKind::Closed { .. })).await;
+        assert!(
+            tokio::time::timeout(DEADLINE, rig.events.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Gapless, one terminal per turn, and neither the model nor the sandbox ran.
+        let seqs: Vec<u64> = rig.seen.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
+        assert_eq!(
+            rig.seen
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::TurnFinished { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(
+            rig.seen
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::Closed { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(engine.turns(), 2);
+        assert!(llm.requests().is_empty());
+        assert!(exec.calls().is_empty());
+    }
+}

@@ -11,7 +11,11 @@
 //!   session's skills over the authorized roots), with a filesystem adapter over the
 //!   existing [`crate::skills`] discovery, a fake catalog source, and the optional
 //!   [`SkillStager`](skills::SkillStager).
+//! - [`engine`]: the [`AgentEngine`](engine::AgentEngine) (how one turn is orchestrated),
+//!   with the [`TurnCx`](engine::TurnCx) it sees the session through and the
+//!   [`EngineServices`](engine::EngineServices) a session is assembled with.
 
 pub mod context;
+pub mod engine;
 pub mod skills;
 pub mod store;

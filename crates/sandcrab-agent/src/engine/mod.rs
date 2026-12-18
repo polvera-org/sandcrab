@@ -20,7 +20,7 @@
 
 mod bash;
 pub mod budget;
-mod caller;
+pub(crate) mod caller;
 pub mod compact;
 pub mod context;
 pub mod events;
@@ -50,6 +50,7 @@ pub use self::timing::{StepTimings, ToolTiming, TurnTimings};
 use self::turn::{Session, TurnStop};
 use crate::cost::UsageTotals;
 use crate::llm::{ErrorClass, LlmClient, Usage};
+use crate::ports::engine::EngineServices;
 use crate::ports::store::{JournalWriter, SessionStore};
 use crate::store::{LoadedSession, SessionHeader, SessionSummary, StoreError};
 use crate::tools::ToolOutcome;
@@ -735,6 +736,13 @@ impl EngineHandle {
 /// With a store, the events are also written to it ([`SessionStore::events`]); a resumed
 /// session's go on from the last `seq` stored there.
 pub fn start(cfg: EngineConfig) -> (EngineHandle, Events) {
+    start_with(cfg, EngineServices::default())
+}
+
+/// [`start`], with the session's services chosen by the caller: its engine and its
+/// context policy. Front ends all go through [`start`] and its defaults; this is the one
+/// assembly path a test (or a future host) uses to substitute one.
+pub(crate) fn start_with(cfg: EngineConfig, services: EngineServices) -> (EngineHandle, Events) {
     let (ops_tx, ops_rx) = mpsc::unbounded_channel();
     let session: Arc<str> = Arc::from(cfg.session_id.as_str());
     let (last, sink, source, unsaved) = match &cfg.store {
@@ -760,7 +768,14 @@ pub fn start(cfg: EngineConfig) -> (EngineHandle, Events) {
     });
     let events = Events::new(log.clone(), last);
     let compaction = Arc::default();
-    tokio::spawn(run(cfg, ops_rx, out, unsaved, Arc::clone(&compaction)));
+    tokio::spawn(run(
+        cfg,
+        ops_rx,
+        out,
+        unsaved,
+        Arc::clone(&compaction),
+        services,
+    ));
     (
         EngineHandle {
             compaction,
@@ -778,11 +793,16 @@ async fn run(
     out: Arc<Emitter>,
     unsaved: Option<String>,
     compaction: Arc<tokio::sync::RwLock<()>>,
+    services: EngineServices,
 ) {
     let startup = cfg.process_start.map(|t| t.elapsed());
     let exec = cfg.exec.clone();
     let idle_timeout = cfg.sandbox_idle_timeout;
-    let mut s = Session::new(cfg, out.clone(), compaction);
+    let EngineServices { engine, context } = services;
+    let mut s = match (context, engine) {
+        (None, None) => Session::new(cfg, out.clone(), compaction),
+        (context, engine) => Session::assemble(cfg, out.clone(), compaction, context, engine),
+    };
     let pending = s.caller_calls();
     out.emit(EventKind::Ready { startup });
     if let Some(e) = unsaved {
