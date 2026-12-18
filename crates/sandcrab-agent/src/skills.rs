@@ -358,8 +358,7 @@ pub(crate) fn discover(roots: &[SkillRoot]) -> (Vec<FoundSkill>, Vec<String>) {
                     }
                     seen.insert(f.ident);
                     names.insert(f.skill.name.clone());
-                    f.skill.path =
-                        format!("{}/{d}/{FILE_NAME}", shown_guest.trim_end_matches('/'));
+                    f.skill.path = format!("{}/{d}/{FILE_NAME}", shown_guest.trim_end_matches('/'));
                     found.push(f);
                 }
             }

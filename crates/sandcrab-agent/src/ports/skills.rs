@@ -226,7 +226,13 @@ mod tests {
     fn triples(c: &SkillCatalog) -> Vec<(&str, &str, &str)> {
         c.entries
             .iter()
-            .map(|e| (e.name.as_str(), e.description.as_str(), e.guest_path.as_str()))
+            .map(|e| {
+                (
+                    e.name.as_str(),
+                    e.description.as_str(),
+                    e.guest_path.as_str(),
+                )
+            })
             .collect()
     }
 
@@ -308,9 +314,18 @@ mod tests {
         assert_eq!(fs.index().render(), expected.index().render());
         // The diagnostic of the broken skill is kept apart from the index.
         assert_eq!(fs.entries.len(), 3);
-        assert!(fs.diagnostics.iter().any(|d| d.ends_with("broken: no description")));
+        assert!(
+            fs.diagnostics
+                .iter()
+                .any(|d| d.ends_with("broken: no description"))
+        );
         assert_eq!(fs.index().skipped, Vec::<String>::new());
-        assert!(!fs.index().render().unwrap().contains(dir.path().to_str().unwrap()));
+        assert!(
+            !fs.index()
+                .render()
+                .unwrap()
+                .contains(dir.path().to_str().unwrap())
+        );
     }
 
     #[test]
@@ -439,7 +454,10 @@ mod tests {
         let s = scope(vec![flat(&root, "/s")]);
         let first = FileSkillSource.discover(&s).index();
         let history = vec![user(&[&first.render().unwrap(), "hi"])];
-        assert_eq!(FileSkillSource.discover(&s).index().update_since(&history), None);
+        assert_eq!(
+            FileSkillSource.discover(&s).index().update_since(&history),
+            None
+        );
 
         // Replaced.
         skill(&root, "a", "---\ndescription: two\n---\n");
@@ -460,7 +478,13 @@ mod tests {
         assert_eq!(skills::active_block(&next), None);
         // Added again after that: told again.
         skill(&root, "b", "---\ndescription: back\n---\n");
-        assert!(FileSkillSource.discover(&s).index().update_since(&next).is_some());
+        assert!(
+            FileSkillSource
+                .discover(&s)
+                .index()
+                .update_since(&next)
+                .is_some()
+        );
     }
 
     #[test]
@@ -472,11 +496,9 @@ mod tests {
         for i in 0..200 {
             let name = format!("skill-{i:04}");
             skill(&root, &name, &format!("---\ndescription: {long}\n---\n"));
-            expected.entries.push(entry(
-                &name,
-                &long,
-                &format!("/s/{name}/SKILL.md"),
-            ));
+            expected
+                .entries
+                .push(entry(&name, &long, &format!("/s/{name}/SKILL.md")));
         }
         let fs = FileSkillSource.discover(&scope(vec![flat(&root, "/s")]));
         let fake = FakeSkillSource::new(expected).discover(&scope(Vec::new()));
