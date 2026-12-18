@@ -36,6 +36,7 @@ pub mod login;
 pub mod mcp;
 pub mod media;
 pub mod names;
+pub mod ports;
 pub mod prompt;
 pub mod serve;
 pub mod session;
