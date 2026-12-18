@@ -1652,7 +1652,11 @@ mod tests {
         for prefix in [COMPACT_CANCELLED, COMPACT_NOTHING, COMPACT_AUTO_FAILED] {
             assert!(turn.contains(&format!("\"{prefix}")), "{prefix}");
         }
-        let engine = format!("{turn}{}", include_str!("../engine/mod.rs"));
+        let engine = format!(
+            "{turn}{}{}",
+            include_str!("../engine/mod.rs"),
+            include_str!("../engine/journal.rs")
+        );
         for prefix in NOT_A_COMPACTION_END {
             assert!(engine.contains(&format!("\"{prefix}")), "{prefix}");
         }
