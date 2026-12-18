@@ -21,7 +21,7 @@
 //! preceding history changed.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
@@ -38,10 +38,11 @@ use super::history::{
     History, count_images, echo_content, replace_images, short, strip_thinking_from,
     unanswered_calls,
 };
+use super::journal::JournalService;
 use super::timing::{Clock, StepTimings, ToolTiming, TurnTimings};
 use super::{
-    CompactReason, Emitter, EngineConfig, EventKind, IDLE_RESTART_NOTE, InFlight, Notice,
-    RESUME_NOTE, SandboxStopReason, TurnOutcome,
+    CompactReason, Emitter, EngineConfig, EngineStopped, EventKind, IDLE_RESTART_NOTE, InFlight,
+    Notice, RESUME_NOTE, SandboxStopReason, TurnOutcome,
 };
 use crate::cost::UsageTotals;
 use crate::llm::{ErrorClass, LlmClient, LlmError, LlmEvent, Request, Response, Usage};
@@ -51,12 +52,10 @@ use crate::ports::context::{
     NativeContextProvider, PrepareReason, PrepareRequest, Prepared,
 };
 use crate::ports::engine::{
-    AgentEngine, EngineCapabilities, NativeTurn, TurnCx, TurnInput, TurnResult,
+    AgentEngine, CompletedStepQueue, CompletedSteps, EngineCapabilities, NativeTurn, StepAck,
+    TurnCx, TurnInput, TurnResult, completed_steps,
 };
-use crate::ports::store::JournalWriter;
-use crate::store::{
-    BackgroundSync, Compaction, Record, SessionSummary, StepRecord, StoreError, TurnRecord, now_ts,
-};
+use crate::store::{Compaction, Record, StepRecord, TurnRecord, now_ts};
 use crate::tools::ToolOutcome;
 
 const MAX_TOKENS_TOOL: &str = "Your response hit the max_tokens limit while writing this tool \
@@ -117,7 +116,10 @@ pub(crate) struct Session {
     view: Option<Vec<Value>>,
     max_turns: u32,
     usage: UsageTotals,
-    store: Option<Arc<Mutex<Box<dyn JournalWriter>>>>,
+    /// The session's journal service: its one writer, its background flush and its
+    /// failure latch. The session task keeps a clone to record completed steps while a
+    /// turn runs.
+    journal: JournalService,
     preamble: Vec<String>,
     prompt_notes: Vec<String>,
     out: Arc<Emitter>,
@@ -125,8 +127,6 @@ pub(crate) struct Session {
     cancel_wait: Duration,
     /// What kind of model failure ended the running turn, for [`EventKind::TurnFinished`].
     failure: Option<ErrorClass>,
-    /// Flushes the step records to the disk off this task. Started with the first one.
-    sync: Option<BackgroundSync>,
     /// The context numbers the transforms that are still here read (a transitional copy:
     /// the provider owns the policy, see [`ContextProvider`]).
     ctx: ContextConfig,
@@ -178,6 +178,49 @@ enum EngineEnd {
     Panicked(Box<dyn std::any::Any + Send>),
     /// The future was dropped: a second cancel, a close, or the cancel grace ran out.
     Forced,
+}
+
+/// Drive the native turn while the session records its completed steps, and report how it
+/// ended.
+///
+/// The native loop honours the stop tokens itself (it is where the cancel grace comes
+/// from), so its future is never dropped here: that would lose the results it records.
+/// Completed steps are written and acknowledged while it runs. Once the turn is cancelled
+/// hard (a close, a second cancel) the queue is dropped: pending acknowledgements are
+/// cancelled, so a step waiting on one stops instead of hanging the turn.
+async fn drive_native<F>(
+    fut: &mut F,
+    mut queue: Option<CompletedStepQueue>,
+    journal: &JournalService,
+    out: &Emitter,
+    force: &CancelToken,
+) -> EngineEnd
+where
+    F: std::future::Future<Output = Result<TurnResult, Box<dyn std::any::Any + Send>>> + Unpin,
+{
+    let mut stop_queue = false;
+    loop {
+        if stop_queue {
+            queue = None;
+        }
+        tokio::select! {
+            biased;
+            r = &mut *fut => break match r {
+                Ok(result) => EngineEnd::Returned(result),
+                Err(payload) => EngineEnd::Panicked(payload),
+            },
+            () = force.cancelled(), if !stop_queue => stop_queue = true,
+            step = async {
+                match &mut queue {
+                    Some(queue) => queue.next().await,
+                    None => std::future::pending().await,
+                }
+            } => match step {
+                Some(step) => journal.record_completed(out, step),
+                None => stop_queue = true,
+            },
+        }
+    }
 }
 
 /// Why a compaction did not happen. The conversation is unchanged.
@@ -255,9 +298,7 @@ impl Session {
             view: None,
             max_turns: cfg.max_turns.max(1),
             usage: cfg.usage,
-            store: cfg
-                .store
-                .map(|storage| Arc::new(Mutex::new(storage.into_journal()))),
+            journal: JournalService::new(cfg.store.map(super::SessionStorage::into_journal)),
             preamble: cfg.preamble.into_iter().filter(|p| !p.is_empty()).collect(),
             prompt_notes: cfg
                 .prompt_notes
@@ -268,7 +309,6 @@ impl Session {
             turns: cfg.turns,
             cancel_wait: cfg.cancel_wait,
             failure: None,
-            sync: None,
             caller_tools: cfg.caller_tools,
             caller_tool_timeout: cfg.caller_tool_timeout,
             pending: Arc::default(),
@@ -325,105 +365,80 @@ impl Session {
         self.history.as_slice()
     }
 
-    pub(crate) fn writer(&self) -> Option<&Arc<Mutex<Box<dyn JournalWriter>>>> {
-        self.store.as_ref()
+    /// The session's journal service: the one writer, shared with the session task.
+    pub(crate) fn journal(&self) -> &JournalService {
+        &self.journal
     }
 
-    pub(crate) fn set_title(
-        writer: Option<&Mutex<Box<dyn JournalWriter>>>,
-        out: &Emitter,
-        title: Option<&str>,
-    ) -> Result<SessionSummary, StoreError> {
-        let writer = writer.ok_or_else(|| StoreError::NotSaved(out.session.to_string()))?;
-        let summary = writer.lock().expect("journal writer").set_title(title)?;
-        out.journal_started();
-        Ok(summary)
+    /// Append a record that does not borrow the history (a reset or end record).
+    fn append(&self, record: &Record<'_>) {
+        self.journal.append(&self.out, record);
     }
 
-    fn journal_started(&self) -> bool {
-        self.store
-            .as_ref()
-            .is_some_and(|store| store.lock().expect("journal writer").started())
-    }
-
-    /// The journal could not be written: say so once and stop saving. The session goes on.
-    fn store_failed(&mut self, e: &crate::store::StoreError) {
-        self.store = None;
-        // Its lock covered the events file too.
-        self.out.stop_saving();
-        self.emit(EventKind::Error {
-            message: format!("this session is no longer saved: {e}"),
-        });
-    }
-
-    /// Append a record that does not borrow the history.
-    fn append(&mut self, record: &Record<'_>) {
-        let Some(store) = &self.store else {
-            return;
-        };
-        let result = store.lock().expect("journal writer").append(record);
-        match result {
-            Ok(()) => self.out.journal_started(),
-            Err(e) => self.store_failed(&e),
-        }
-    }
-
-    /// Bring the journal up to date with the history inside a turn, as one `step` record:
-    /// "keep `base` messages, then these". Called whenever the history reached a state
-    /// worth keeping: after an assistant message, after a round of tool results.
+    /// The journal record of the history as it is now, as one `step` record: "keep
+    /// `base` messages, then these". `None`: nothing changed since the last record.
     ///
-    /// This is on the turn's hot path, so it is one `write` of what changed since the last
-    /// record (not of the history) and no wait for the disk: the record is in the file at
-    /// once, which is what a killed or crashed process leaves behind, and its `fdatasync`
-    /// runs on a blocking thread ([`BackgroundSync`]).
-    ///
-    /// A state between an assistant message and its tool results is written on purpose:
-    /// a resume answers the open calls as interrupted ([`Session::new`]).
-    fn journal_step(&mut self, step: u32) {
-        self.journal(step, None);
-    }
-
-    fn journal(&mut self, step: u32, compaction: Option<Compaction>) {
-        let Some(store) = &self.store else {
-            return;
-        };
+    /// The messages are copied: the record outlives this turn's borrow of the history
+    /// when it is handed to the session task through the completed-step queue.
+    fn step_record(
+        &self,
+        step: u32,
+        compaction: Option<Compaction>,
+    ) -> Option<StepRecord<'static>> {
         let (base, messages) = self.history.pending();
         if messages.is_empty() && base == self.history.len() && compaction.is_none() {
-            return;
+            return None;
         }
-        let mut store = store.lock().expect("journal writer");
-        let res = store.append_unsynced(&Record::Step(StepRecord {
+        Some(StepRecord {
             ts: now_ts(),
             turn: self.turns,
             step,
             model: self.llm.model().to_owned(),
             base,
-            messages: std::borrow::Cow::Borrowed(messages),
+            messages: std::borrow::Cow::Owned(messages.to_vec()),
             totals: self.usage.clone(),
             compaction,
             provider: None,
-        }));
-        let sync_target = res.is_ok().then(|| store.sync_target()).flatten();
-        drop(store);
-        match res {
-            Ok(()) => {
-                if let Some(target) = sync_target {
-                    self.sync
-                        .get_or_insert_with(BackgroundSync::start)
-                        .request(target);
-                }
-                self.history.mark_stored();
-                self.out.journal_started();
-            }
-            Err(e) => self.store_failed(&e),
+        })
+    }
+
+    /// Bring the journal up to date with the history inside a turn, as one `step` record.
+    /// Called whenever the history reached a state worth keeping: after an assistant
+    /// message, after a round of tool results.
+    ///
+    /// This is on the turn's hot path, so it is one `write` of what changed since the last
+    /// record (not of the history) and no wait for the disk: the record is in the file at
+    /// once, which is what a killed or crashed process leaves behind, and its `fdatasync`
+    /// runs off this task in the journal service ([`JournalService`]).
+    ///
+    /// A state between an assistant message and its tool results is written on purpose:
+    /// a resume answers the open calls as interrupted ([`Session::new`]).
+    fn journal_step(&mut self, step: u32) {
+        self.write_journal(step, None);
+    }
+
+    fn write_journal(&mut self, step: u32, compaction: Option<Compaction>) {
+        let Some(record) = self.step_record(step, compaction) else {
+            return;
+        };
+        if self.journal.write_step(&self.out, record) {
+            self.history.mark_stored();
         }
     }
 
-    /// The session is closing: wait for a background flush of the journal that is running.
-    /// After this nothing but the session's writer holds the journal.
-    pub(crate) async fn stop_sync(&mut self) {
-        if let Some(mut sync) = self.sync.take() {
-            sync.stop().await;
+    /// A completed step: its record goes to the session task (the journal's one writer)
+    /// through the bounded queue, and the turn waits for the acknowledgement before it
+    /// goes on, so the journal never falls behind the conversation.
+    ///
+    /// A session that is closing cancels the acknowledgement: the turn goes on, and its
+    /// turn record writes what is left.
+    async fn complete_step(&mut self, step: u32, steps: &CompletedSteps) {
+        let Some(record) = self.step_record(step, None) else {
+            return;
+        };
+        match steps.complete(record).await {
+            Ok(StepAck::Recorded) => self.history.mark_stored(),
+            Ok(StepAck::NotSaved) | Err(EngineStopped) => {}
         }
     }
 
@@ -439,32 +454,22 @@ impl Session {
         usage: Usage,
         timings: &TurnTimings,
     ) {
-        let Some(store) = &self.store else {
-            return;
-        };
         let (base, messages) = self.history.pending();
-        let res = store
-            .lock()
-            .expect("journal writer")
-            .append(&Record::Turn(TurnRecord {
-                ts: now_ts(),
-                started,
-                turn,
-                model: self.llm.model().to_owned(),
-                base,
-                messages: std::borrow::Cow::Borrowed(messages),
-                outcome: outcome.clone(),
-                in_flight: in_flight.cloned(),
-                usage,
-                totals: self.usage.clone(),
-                timings: timings.clone(),
-            }));
-        match res {
-            Ok(()) => {
-                self.history.mark_stored();
-                self.out.journal_started();
-            }
-            Err(e) => self.store_failed(&e),
+        let record = Record::Turn(TurnRecord {
+            ts: now_ts(),
+            started,
+            turn,
+            model: self.llm.model().to_owned(),
+            base,
+            messages: std::borrow::Cow::Borrowed(messages),
+            outcome: outcome.clone(),
+            in_flight: in_flight.cloned(),
+            usage,
+            totals: self.usage.clone(),
+            timings: timings.clone(),
+        });
+        if self.journal.append(&self.out, &record) {
+            self.history.mark_stored();
         }
     }
 
@@ -479,7 +484,7 @@ impl Session {
     /// The session is closing.
     pub(crate) fn end(&mut self) {
         // A session that never got an answer has no journal, and gets none now.
-        if self.journal_started() {
+        if self.journal.started() {
             let record = Record::End {
                 ts: now_ts(),
                 turns: self.turns,
@@ -495,7 +500,7 @@ impl Session {
         self.history.clear();
         self.appended(0);
         self.context.reset();
-        if self.journal_started() {
+        if self.journal.started() {
             self.append(&Record::Reset { ts: now_ts() });
         }
     }
@@ -531,6 +536,7 @@ impl Session {
         cancel: CancelToken,
         force: CancelToken,
         clock: &Clock,
+        steps: CompletedSteps,
     ) -> TurnResult {
         let stop = TurnStop { cancel, force };
         let mut timings = TurnTimings::default();
@@ -542,7 +548,7 @@ impl Session {
         if let TurnInput::Prompt(prompt) = input {
             self.push_prompt(prompt);
         }
-        let (outcome, in_flight) = self.turn_loop(&stop, clock, &mut timings).await;
+        let (outcome, in_flight) = self.turn_loop(&stop, clock, &mut timings, &steps).await;
         timings.total_us = clock.now();
         TurnResult {
             outcome,
@@ -590,22 +596,29 @@ impl Session {
         let before = self.usage.total();
         let model = self.llm.model().to_owned();
         let (cancel_wait, caller_tool_timeout) = (self.cancel_wait, self.caller_tool_timeout);
+        // Cloned before the turn future borrows the session: the session task
+        // records completed steps through it while the turn runs.
+        let journal = self.journal.clone();
         let end = {
             let (out, pending) = (self.out.clone(), self.pending.clone());
-            let (history, native_turn) = if native {
+            let (history, native_turn, queue) = if native {
+                let (steps, queue) = completed_steps();
                 (
                     &[][..],
                     Some(NativeTurn {
                         session: &mut *self,
                         clock,
+                        steps,
                     }),
+                    Some(queue),
                 )
             } else {
-                (self.history.as_slice(), None)
+                (self.history.as_slice(), None, None)
             };
             let mut cx = TurnCx::new(
                 input,
-                out,
+                // The queue servicing keeps one: the emitter is shared, not moved.
+                out.clone(),
                 pending,
                 model.clone(),
                 history,
@@ -617,12 +630,7 @@ impl Session {
             let fut = std::panic::AssertUnwindSafe(engine.run_turn(&mut cx)).catch_unwind();
             tokio::pin!(fut);
             if native {
-                // The native loop honours the stop tokens itself (it is where the cancel
-                // grace comes from): dropping it here would lose the results it records.
-                match fut.await {
-                    Ok(result) => EngineEnd::Returned(result),
-                    Err(payload) => EngineEnd::Panicked(payload),
-                }
+                drive_native(&mut fut, queue, &journal, &out, &stop.force).await
             } else {
                 let cancel = stop.cancel.clone();
                 let force = stop.force.clone();
@@ -719,6 +727,7 @@ impl Session {
         stop: &TurnStop,
         clock: &Clock,
         timings: &mut TurnTimings,
+        steps: &CompletedSteps,
     ) -> (TurnOutcome, Option<InFlight>) {
         for step in 1..=self.max_turns {
             timings.steps.push(StepTimings {
@@ -731,9 +740,10 @@ impl Session {
                 None => self.step(step, stop, clock, timings).await,
             };
             // The step's tool results (or whatever else it left) are in the journal before
-            // the next model request starts.
+            // the next model request starts: the session task records them and
+            // acknowledges, and the loop waits for that.
             if end.is_none() {
-                self.journal_step(step);
+                self.complete_step(step, steps).await;
             }
             if let Some(t) = timings.steps.last_mut() {
                 t.end_us = clock.now();
@@ -962,7 +972,7 @@ impl Session {
         self.context.on_commit(self.history.revision());
         self.turn_start = self.history.len();
         let after = self.context_usage();
-        self.journal(
+        self.write_journal(
             step,
             Some(Compaction {
                 reason: reason.as_str().to_owned(),
@@ -1904,7 +1914,7 @@ impl AgentEngine for NativeAgentEngine {
             let clock = native.clock;
             native
                 .session
-                .run_native_turn(input, cancel, force, &clock)
+                .run_native_turn(input, cancel, force, &clock, native.steps)
                 .await
         })
     }
@@ -2286,5 +2296,85 @@ mod tests {
             compacted,
             [(CompactReason::Manual, CompactMethod::Dropped, 1, 1)]
         );
+    }
+
+    /// A step record as the native loop builds one.
+    fn step_record(step: u32) -> StepRecord<'static> {
+        StepRecord {
+            ts: "2026-12-18T00:00:00Z".into(),
+            turn: 1,
+            step,
+            model: "fake-model".into(),
+            base: 0,
+            messages: std::borrow::Cow::Owned(vec![
+                json!({"role": "user", "content": format!("step {step}")}),
+            ]),
+            totals: UsageTotals::default(),
+            compaction: None,
+            provider: None,
+        }
+    }
+
+    /// Steps sent by a running turn are acknowledged by the session while the turn goes
+    /// on, in order: the turn's wait for each ack is served, not deadlocked.
+    #[tokio::test]
+    async fn completed_steps_are_acked_while_the_turn_runs() {
+        let out = Arc::new(Emitter::unsaved("s"));
+        let journal = JournalService::new(None);
+        let force = CancelSource::new();
+        let token = force.token();
+        let (steps, queue) = completed_steps();
+        let seen = Shared::new(SharedMutex::new(Vec::new()));
+        let mut fut = Box::pin({
+            let seen = seen.clone();
+            async move {
+                for step in [1, 2] {
+                    let ack = steps.complete(step_record(step)).await;
+                    seen.lock().expect("seen").push(ack);
+                }
+                Ok(TurnResult::done())
+            }
+        });
+        let end = tokio::time::timeout(
+            Duration::from_secs(5),
+            drive_native(&mut fut, Some(queue), &journal, &out, &token),
+        )
+        .await
+        .expect("the turn does not wait forever");
+        assert!(matches!(end, EngineEnd::Returned(_)));
+        assert_eq!(
+            *seen.lock().expect("seen"),
+            [Ok(StepAck::Recorded), Ok(StepAck::Recorded)]
+        );
+    }
+
+    /// A hard cancel (a close, a second cancel) drops the queue: a step waiting for its
+    /// acknowledgement is released, and the turn finishes instead of hanging.
+    #[tokio::test]
+    async fn a_hard_cancel_cancels_a_pending_ack() {
+        let out = Arc::new(Emitter::unsaved("s"));
+        let journal = JournalService::new(None);
+        let force = CancelSource::new();
+        let token = force.token();
+        let (steps, queue) = completed_steps();
+        let seen = Shared::new(SharedMutex::new(Vec::new()));
+        let mut fut = Box::pin({
+            let seen = seen.clone();
+            async move {
+                let ack = steps.complete(step_record(1)).await;
+                seen.lock().expect("seen").push(ack);
+                Ok(TurnResult::done())
+            }
+        });
+        // Cancelled hard before the turn runs: its step is never acknowledged.
+        force.cancel();
+        let end = tokio::time::timeout(
+            Duration::from_secs(5),
+            drive_native(&mut fut, Some(queue), &journal, &out, &token),
+        )
+        .await
+        .expect("the turn does not hang");
+        assert!(matches!(end, EngineEnd::Returned(_)));
+        assert_eq!(*seen.lock().expect("seen"), [Err(EngineStopped)]);
     }
 }

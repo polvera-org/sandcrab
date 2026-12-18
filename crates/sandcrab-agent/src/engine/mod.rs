@@ -26,6 +26,7 @@ pub mod context;
 pub mod events;
 pub mod exec;
 pub mod history;
+mod journal;
 pub mod timing;
 mod turn;
 
@@ -877,8 +878,9 @@ async fn run(
                     cancel: cancel.token(),
                     force: force.token(),
                 };
-                // Do not keep the journal alive if a write failure disables saving.
-                let writer = s.writer().map(Arc::downgrade);
+                // The turn's journal service: a write failure inside it drops the
+                // writer, so holding the service does not keep the journal alive.
+                let journal = s.journal().clone();
                 let work = async {
                     match op {
                         Op::Prompt { content } => s.run_turn(Some(content), &stop).await,
@@ -909,8 +911,7 @@ async fn run(
                             }
                             Some(op @ Op::History(_)) => deferred.push_back(op),
                             Some(Op::SetTitle { title, reply }) => {
-                                let writer = writer.as_ref().and_then(std::sync::Weak::upgrade);
-                                let _ = reply.send(Session::set_title(writer.as_deref(), &out, title.as_deref()));
+                                let _ = reply.send(journal.set_title(&out, title.as_deref()));
                             }
                             Some(Op::ToolResults { answers, reply }) => {
                                 let _ = reply.send(batch_result(&pending, answers));
@@ -941,11 +942,7 @@ async fn run(
                 let _ = reply.send(s.messages().to_vec());
             }
             Op::SetTitle { title, reply } => {
-                let _ = reply.send(Session::set_title(
-                    s.writer().map(Arc::as_ref),
-                    &out,
-                    title.as_deref(),
-                ));
+                let _ = reply.send(s.journal().set_title(&out, title.as_deref()));
             }
             op @ Op::Steer { .. } => unsupported(&out, &op),
             Op::ToolResults { answers, reply } => {
@@ -960,7 +957,7 @@ async fn run(
         }
     }
 
-    s.stop_sync().await;
+    s.journal().stop_sync().await;
     s.end();
     drop(s);
     // The watcher only reports; `close` itself waits for a spawn that is still in flight.
@@ -1033,6 +1030,7 @@ mod tests {
             include_str!("budget.rs"),
             include_str!("events.rs"),
             include_str!("caller.rs"),
+            include_str!("journal.rs"),
         ];
         for needle in [
             "crate::ui",

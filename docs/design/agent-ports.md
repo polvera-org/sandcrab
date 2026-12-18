@@ -46,10 +46,17 @@ provider; the defaults are the native loop and `NativeContextProvider`.
 
 - Compaction planning and transforms are behind `ContextProvider`, but the summary inference
   itself is still sent by the session, under the session's budget and retry/clip policy.
-- The native turn loop still runs inside the session task. The `AgentEngine` seam, supervision
-  (single terminal event, force/cancel deadline) and a scripted-engine test are in place;
-  moving the loop itself behind `NativeAgentEngine` and acknowledging completed steps through a
-  bounded queue remain incremental follow-ups.
+- The native turn loop runs inside the session task, behind `NativeAgentEngine`. The
+  `AgentEngine` seam, supervision (single terminal event, force/cancel deadline) and a
+  scripted-engine test are in place.
+- The journal service (`engine/journal.rs`) is split out of the turn state: it owns the one
+  writer, its background flush and the failed-write latch, so the session task can record
+  completed steps while the turn future holds the rest of the session. `CompletedStep`s go
+  through the bounded queue (`ports/engine.rs`, capacity 8) and the native loop waits for
+  each `StepAck` before its next model request; the session services the queue while the
+  turn runs and drops it on a hard cancel, which cancels pending acknowledgements. Ordinary
+  steps stay buffered (write now, flush off the task); turn, reset, title and end records
+  stay durable, and activations (compaction records) keep their inline flush path.
 - `skills.rs` keeps the prompt-facing rendering and resume comparison; the port covers discovery.
   The CLI's staging of user skills is a separate `SkillStager` capability tied to the catalog
   revision.

@@ -29,6 +29,7 @@ use crate::engine::{
     Emitter, EngineStopped, EventKind, InFlight, Session, TurnOutcome, TurnTimings,
 };
 use crate::llm::{ErrorClass, Usage};
+use crate::store::StepRecord;
 use crate::tools::ToolOutcome;
 
 /// What starts a turn.
@@ -202,12 +203,15 @@ pub struct TurnCx<'a> {
     caller_tool_timeout: Duration,
 }
 
-/// What the native engine sees through its [`TurnCx`]: the session's turn state and the
-/// turn's clock. Crate-private: only the native engine is ever handed one, and the public
-/// port never names it.
+/// What the native engine sees through its [`TurnCx`]: the session's turn state, the
+/// turn's clock, and the completed-step channel the session services while the turn runs.
+/// Crate-private: only the native engine is ever handed one, and the public port never
+/// names it.
 pub(crate) struct NativeTurn<'a> {
     pub(crate) session: &'a mut Session,
     pub(crate) clock: Clock,
+    /// The completed-step channel the session services while this turn runs.
+    pub(crate) steps: CompletedSteps,
 }
 
 impl<'a> TurnCx<'a> {
@@ -359,6 +363,11 @@ fn is_turn_event(kind: &EventKind) -> bool {
 }
 
 /// The most completed steps that wait for the session task at once.
+///
+/// An engine that follows the contract has one in flight (it waits for the ack), so this
+/// only bounds a burst: an engine that sends without waiting cannot make the session
+/// buffer unbounded work. Small on purpose: a step is a whole record, and backpressure is
+/// the point.
 pub const COMPLETED_STEPS_CAPACITY: usize = 8;
 
 /// What the session task did with one completed step.
@@ -377,23 +386,26 @@ pub enum StepAck {
 /// acknowledges it ([`StepAck`]). An engine waits for the acknowledgement before its next
 /// model request, so the journal never falls behind the conversation.
 ///
-/// TODO(agent-ports §4): the native loop still journals a step inline, as it runs
-/// (`Session::journal_step` in `engine/turn.rs`), so nothing uses this channel yet.
-/// Wiring it needs the journal split: the session's writer, its background sync, the
-/// history's stored position and the save-failed state must leave the turn state so the
-/// session task can record a step while the engine holds the turn. Half of that would let
-/// the journal fall behind the terminal event, which must not happen.
+/// The record is built by the engine, with the messages it carries owned: the session task
+/// can write it while the engine keeps the turn's history to itself. The native loop sends
+/// one at every step boundary (`Session::complete_step` in `engine/turn.rs`); the session
+/// task services the queue while the turn runs. When the turn is cancelled hard the queue
+/// is dropped: pending acknowledgements fail, and the turn goes on without them (its turn
+/// record writes what is left).
 #[derive(Debug)]
 pub struct CompletedStep {
     /// The step number within the turn.
     pub step: u32,
+    record: StepRecord<'static>,
     ack: oneshot::Sender<StepAck>,
 }
 
 impl CompletedStep {
-    /// The step is recorded (or cannot be): stop waiting for it.
-    pub fn acknowledge(self, ack: StepAck) {
-        let _ = self.ack.send(ack);
+    /// The record to write (what the history gained since the last journal record) and
+    /// its acknowledgement, so the session task can write the one and answer the other
+    /// without copying the messages. The ack is sent exactly once.
+    pub(crate) fn into_record(self) -> (StepRecord<'static>, oneshot::Sender<StepAck>) {
+        (self.record, self.ack)
     }
 }
 
@@ -415,12 +427,13 @@ pub fn completed_steps() -> (CompletedSteps, CompletedStepQueue) {
 }
 
 impl CompletedSteps {
-    /// Hand step `step` to the session task and wait for its acknowledgement. Fails when
-    /// the session is closing (its queue was dropped).
-    pub async fn complete(&self, step: u32) -> Result<StepAck, EngineStopped> {
+    /// Hand `record` to the session task and wait for its acknowledgement: it is written
+    /// before the ack. Fails when the session is closing (its queue was dropped).
+    pub async fn complete(&self, record: StepRecord<'static>) -> Result<StepAck, EngineStopped> {
         let (ack, rx) = oneshot::channel();
+        let step = record.step;
         self.0
-            .send(CompletedStep { step, ack })
+            .send(CompletedStep { step, record, ack })
             .await
             .map_err(|_| EngineStopped)?;
         rx.await.map_err(|_| EngineStopped)
@@ -541,6 +554,23 @@ mod tests {
         }
     }
 
+    /// A step record of a turn, as the native loop builds one.
+    fn record(step: u32) -> StepRecord<'static> {
+        StepRecord {
+            ts: "2026-12-18T00:00:00Z".into(),
+            turn: 1,
+            step,
+            model: "fake-model".into(),
+            base: step as usize,
+            messages: std::borrow::Cow::Owned(vec![
+                json!({"role": "user", "content": format!("step {step}")}),
+            ]),
+            totals: crate::cost::UsageTotals::default(),
+            compaction: None,
+            provider: None,
+        }
+    }
+
     /// A completed step is acknowledged exactly once, and a step nobody acknowledges
     /// (or a closed session) ends the engine's wait instead of hanging it.
     #[tokio::test]
@@ -548,25 +578,47 @@ mod tests {
         let (steps, mut queue) = completed_steps();
         let sending = tokio::spawn({
             let steps = steps.clone();
-            async move { steps.complete(3).await }
+            async move { steps.complete(record(3)).await }
         });
         let step = queue.next().await.expect("a step");
         assert_eq!(step.step, 3);
-        step.acknowledge(StepAck::Recorded);
+        let (rec, reply) = step.into_record();
+        assert_eq!(rec.step, 3);
+        assert_eq!(rec.messages.len(), 1);
+        reply.send(StepAck::Recorded).unwrap();
         assert_eq!(sending.await.unwrap(), Ok(StepAck::Recorded));
 
         // Dropped without an acknowledgement: the engine does not wait forever.
         let sending = tokio::spawn({
             let steps = steps.clone();
-            async move { steps.complete(4).await }
+            async move { steps.complete(record(4)).await }
         });
         let step = queue.next().await.expect("a step");
         drop(step);
         assert_eq!(sending.await.unwrap(), Err(EngineStopped));
 
-        // The session closed: nothing more can be sent.
+        // A refusal reaches the engine as it is.
+        let sending = tokio::spawn({
+            let steps = steps.clone();
+            async move { steps.complete(record(5)).await }
+        });
+        let step = queue.next().await.expect("a step");
+        let (_, reply) = step.into_record();
+        reply.send(StepAck::NotSaved).unwrap();
+        assert_eq!(sending.await.unwrap(), Ok(StepAck::NotSaved));
+
+        // A step the session never takes is cancelled when the queue closes, even while
+        // the engine keeps its end of the channel.
+        let sending = tokio::spawn({
+            let steps = steps.clone();
+            async move { steps.complete(record(6)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
         drop(queue);
-        assert_eq!(steps.complete(5).await, Err(EngineStopped));
+        assert_eq!(sending.await.unwrap(), Err(EngineStopped));
+
+        // The session closed: nothing more can be sent.
+        assert_eq!(steps.complete(record(7)).await, Err(EngineStopped));
     }
 
     /// The whole path through the public handle: a prompt, a caller tool wait and answer,
