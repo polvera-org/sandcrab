@@ -31,9 +31,10 @@ use crate::engine::{
 use crate::instructions;
 use crate::llm::LlmClient;
 use crate::mcp::{self, HttpServer, McpTools, RoutedExecutor};
+use crate::ports::skills::{FileSkillSource, SkillCatalog, SkillScope, SkillSource as _};
 use crate::ports::store::{FileSessionStore, SessionStore};
 use crate::session::{RESUME_NOTE, check_resumed_provider};
-use crate::skills::{self, Layout, SkillRoot, Skills};
+use crate::skills::{self, Layout, SkillRoot};
 use crate::store::{self, MountSource, MountSpec, Record, SessionHeader, SessionSpec, StoreError};
 
 /// The ACP protocol version this agent speaks.
@@ -587,26 +588,28 @@ impl Shared {
             let found = instructions::load(&roots);
             // Only the directories this session names, never `$HOME` or the state root: a
             // host that stages a skill root gets that root and the project, nothing else.
-            let skills = if owned.skills {
-                Skills::default()
+            let catalog = if owned.skills {
+                // Host-owned: no discovery, and nothing is staged.
+                SkillCatalog::default()
             } else {
-                skills::load(
-                    &dirs
-                        .all
+                let scope = SkillScope::new(
+                    dirs.all
                         .iter()
                         .map(|d| SkillRoot {
                             host: d.path.clone(),
                             guest: d.path.display().to_string(),
                             layout: Layout::DotAgents,
                         })
-                        .collect::<Vec<_>>(),
-                )
+                        .collect(),
+                );
+                FileSkillSource.discover(&scope)
             };
-            Ok((dirs, loaded, found, skills))
+            Ok((dirs, loaded, found, catalog))
         })
         .await
         .map_err(|e| blocking_failed(&e))?;
-        let (dirs, loaded, found, skills) = files?;
+        let (dirs, loaded, found, skill_catalog) = files?;
+        let skills = skill_catalog.index();
 
         let id = match &loaded {
             Some((l, _)) => l.header.id.clone(),
@@ -679,7 +682,7 @@ impl Shared {
         for s in &found.skipped {
             tracing::warn!(session = %id, "project instructions not loaded: {s}");
         }
-        for s in &skills.skipped {
+        for s in &skill_catalog.diagnostics {
             tracing::warn!(session = %id, "skill not loaded: {s}");
         }
 

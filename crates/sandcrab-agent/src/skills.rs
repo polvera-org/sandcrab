@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use rustix::fs::{Dir, Mode, OFlags, openat};
 use serde_json::Value;
 
-use crate::instructions::{open_below, read_capped};
+use crate::instructions::{capped, open_below, read_capped};
 
 /// The file that makes a directory a skill.
 pub const FILE_NAME: &str = "SKILL.md";
@@ -229,7 +229,35 @@ fn plain_name(n: &str) -> bool {
     !n.is_empty() && !n.starts_with('.') && !n.chars().any(|c| c.is_control() || c == '/')
 }
 
-fn read_skill(dir: &OwnedFd, dir_name: &str) -> Result<(Skill, (u64, u64)), String> {
+/// A short stable digest of `bytes` (SHA-256, first 8 bytes in hex): a revision name.
+fn short_digest(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(bytes)[..8]
+        .iter()
+        .fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
+/// The revision of a `SKILL.md` given as bytes: the digest of the bounded header that
+/// discovery reads from it (equal bytes, equal revision).
+pub(crate) fn revision_of(bytes: &[u8]) -> String {
+    short_digest(capped(bytes.to_vec(), MAX_HEADER_BYTES).0.as_bytes())
+}
+
+/// One skill found on disk, before a [`SkillSource`](crate::ports::skills::SkillSource)
+/// puts it in a catalog.
+pub(crate) struct FoundSkill {
+    /// The listed skill; its `path` is the guest path (set once it is kept).
+    pub skill: Skill,
+    /// `(dev, ino)` of its `SKILL.md`: the same file through two roots is one skill.
+    pub ident: (u64, u64),
+    /// A digest of the bounded header read: stable while name and description are.
+    pub revision: String,
+}
+
+fn read_skill(dir: &OwnedFd, dir_name: &str) -> Result<FoundSkill, String> {
     let rel = Path::new(dir_name).join(FILE_NAME);
     let fd = open_below(dir, &rel).map_err(|e| match e {
         rustix::io::Errno::NOENT => "no SKILL.md".to_owned(),
@@ -251,26 +279,29 @@ fn read_skill(dir: &OwnedFd, dir_name: &str) -> Result<(Skill, (u64, u64)), Stri
         .map(|n| cut(&one_line(&n), MAX_NAME_CHARS))
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| dir_name.to_owned());
-    Ok((
-        Skill {
+    Ok(FoundSkill {
+        skill: Skill {
             name,
             description: cut(&description, MAX_DESCRIPTION_CHARS),
             path: String::new(),
         },
-        (meta.dev(), meta.ino()),
-    ))
+        ident: (meta.dev(), meta.ino()),
+        revision: short_digest(header.as_bytes()),
+    })
 }
 
-/// Look for skills in `roots`.
+/// Look for skills in `roots`, as a catalog sees them: the entries in order (roots as
+/// given, names sorted inside a root, the first of a name wins), and a reason for
+/// everything found but not listed (for the user, never for the model).
 ///
 /// Every directory is reached through the one above it, never by its path a second time,
 /// and no link is followed: what is read is what lies below the root. A skill that two
 /// names lead to is listed once, and a name already taken by an earlier root is skipped.
 ///
 /// Blocking file I/O: call it off the async runtime.
-#[must_use]
-pub fn load(roots: &[SkillRoot]) -> Skills {
-    let mut out = Skills::default();
+pub(crate) fn discover(roots: &[SkillRoot]) -> (Vec<FoundSkill>, Vec<String>) {
+    let mut found = Vec::new();
+    let mut skipped = Vec::new();
     let mut names: HashSet<String> = HashSet::new();
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
     for root in roots {
@@ -293,7 +324,7 @@ pub fn load(roots: &[SkillRoot]) -> Skills {
             Ok(d) => d,
             Err(rustix::io::Errno::NOENT) => continue,
             Err(e) => {
-                out.skipped.push(format!("{}: {e}", shown_host.display()));
+                skipped.push(format!("{}: {e}", shown_host.display()));
                 continue;
             }
         };
@@ -309,7 +340,7 @@ pub fn load(roots: &[SkillRoot]) -> Skills {
             .collect();
         dirs.sort();
         if dirs.len() > MAX_DIRS_PER_ROOT {
-            out.skipped.push(format!(
+            skipped.push(format!(
                 "{}: {} entries; only the first {MAX_DIRS_PER_ROOT} were looked at",
                 shown_host.display(),
                 dirs.len()
@@ -320,22 +351,38 @@ pub fn load(roots: &[SkillRoot]) -> Skills {
             match read_skill(&dir, &d) {
                 // A name that has no SKILL.md is a directory like any other.
                 Err(m) if m == "no SKILL.md" => {}
-                Err(m) => out
-                    .skipped
-                    .push(format!("{}/{d}: {m}", shown_host.display())),
-                Ok((mut skill, ident)) => {
-                    if seen.contains(&ident) || names.contains(&skill.name) {
+                Err(m) => skipped.push(format!("{}/{d}: {m}", shown_host.display())),
+                Ok(mut f) => {
+                    if seen.contains(&f.ident) || names.contains(&f.skill.name) {
                         continue;
                     }
-                    seen.insert(ident);
-                    names.insert(skill.name.clone());
-                    skill.path = format!("{}/{d}/{FILE_NAME}", shown_guest.trim_end_matches('/'));
-                    out.skills.push(skill);
+                    seen.insert(f.ident);
+                    names.insert(f.skill.name.clone());
+                    f.skill.path =
+                        format!("{}/{d}/{FILE_NAME}", shown_guest.trim_end_matches('/'));
+                    found.push(f);
                 }
             }
         }
     }
-    out
+    (found, skipped)
+}
+
+/// Look for skills in `roots`, as the index lists them.
+///
+/// The reasons for what was not listed are kept in [`Skills::skipped`] (for the user);
+/// callers that want them apart from the index use
+/// [`discover`](crate::skills::discover) through the
+/// [`FileSkillSource`](crate::ports::skills::FileSkillSource).
+///
+/// Blocking file I/O: call it off the async runtime.
+#[must_use]
+pub fn load(roots: &[SkillRoot]) -> Skills {
+    let (found, skipped) = discover(roots);
+    Skills {
+        skills: found.into_iter().map(|f| f.skill).collect(),
+        skipped,
+    }
 }
 
 /// The files of a skills directory, read to be copied into a workspace the sandbox mounts.

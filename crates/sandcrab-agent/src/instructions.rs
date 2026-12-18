@@ -54,10 +54,9 @@ fn kib(n: u64) -> String {
     format!("{k:.1} KiB")
 }
 
-/// Read at most `cap` bytes of `file`, cut back to a character boundary.
-pub(crate) fn read_capped(file: std::fs::File, cap: usize) -> std::io::Result<(String, bool)> {
-    let mut buf = Vec::with_capacity(cap.min(8192) + 1);
-    file.take(cap as u64 + 1).read_to_end(&mut buf)?;
+/// The first `cap` bytes of `buf`, cut back to a character boundary and read lossily:
+/// what [`read_capped`] makes of a file. `truncated`: `buf` held more than `cap` bytes.
+pub(crate) fn capped(mut buf: Vec<u8>, cap: usize) -> (String, bool) {
     let truncated = buf.len() > cap;
     buf.truncate(cap);
     // Do not end in the middle of a character.
@@ -67,7 +66,14 @@ pub(crate) fn read_capped(file: std::fs::File, cap: usize) -> std::io::Result<(S
     {
         buf.truncate(e.valid_up_to());
     }
-    Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))
+    (String::from_utf8_lossy(&buf).into_owned(), truncated)
+}
+
+/// Read at most `cap` bytes of `file`, cut back to a character boundary.
+pub(crate) fn read_capped(file: std::fs::File, cap: usize) -> std::io::Result<(String, bool)> {
+    let mut buf = Vec::with_capacity(cap.min(8192) + 1);
+    file.take(cap as u64 + 1).read_to_end(&mut buf)?;
+    Ok(capped(buf, cap))
 }
 
 /// Why a file that exists was not opened.
