@@ -29,10 +29,7 @@ use tokio::task::JoinSet;
 
 use super::budget::{Budget, TurnGuard};
 use super::caller::{PendingCallerCalls, answer_of};
-use super::compact::{
-    MAX_TOKENS_CONTINUE, cut_index, drop_oldest_rounds, is_tool_results, rebuild, stub_old_results,
-    summary_request, summary_text,
-};
+use super::compact::{MAX_TOKENS_CONTINUE, summary_text};
 use super::context::{ContextConfig, ContextUsage, cap_result};
 use super::exec::{CancelToken, IdleStop, ToolCallRef, ToolExecutor};
 use super::history::{
@@ -41,15 +38,15 @@ use super::history::{
 };
 use super::timing::{Clock, StepTimings, ToolTiming, TurnTimings};
 use super::{
-    CompactMethod, CompactReason, Emitter, EngineConfig, EventKind, IDLE_RESTART_NOTE, InFlight,
-    Notice, RESUME_NOTE, SandboxStopReason, TurnOutcome,
+    CompactReason, Emitter, EngineConfig, EventKind, IDLE_RESTART_NOTE, InFlight, Notice,
+    RESUME_NOTE, SandboxStopReason, TurnOutcome,
 };
 use crate::cost::UsageTotals;
 use crate::llm::{ErrorClass, LlmClient, LlmError, LlmEvent, Request, Response, Usage};
 use crate::media;
 use crate::ports::context::{
-    AppendedGroup, ContextProvider, HOST_COMPACTION_FULL, NativeContextProvider, PrepareReason,
-    PrepareRequest, Prepared,
+    AppendedGroup, CompactionPlan, CompactionRequest, ContextProvider, HOST_COMPACTION_FULL,
+    NativeContextProvider, PrepareReason, PrepareRequest, Prepared,
 };
 use crate::ports::store::JournalWriter;
 use crate::store::{
@@ -157,21 +154,6 @@ enum Reply {
     Message(Box<Response>),
     /// The prompt's retry budget is used up.
     Budget(String),
-}
-
-const POST_COMPACT_TARGET_PCT: u128 = 60;
-
-fn post_compact_target(tokens: u64) -> u64 {
-    (u128::from(tokens) * POST_COMPACT_TARGET_PCT / 100) as u64
-}
-
-fn scaled_estimate(est: u64, raw_est: u64, before_used: u64) -> u64 {
-    if before_used > raw_est && raw_est > 0 {
-        let scaled = u128::from(est) * u128::from(before_used) / u128::from(raw_est);
-        u64::try_from(scaled).unwrap_or(u64::MAX)
-    } else {
-        est
-    }
 }
 
 /// Why a compaction did not happen. The conversation is unchanged.
@@ -734,99 +716,52 @@ impl Session {
         // request of a turn ends with the user's new prompt, one on request with nothing
         // to continue.
         let mid_turn = reason != CompactReason::Manual && self.history.len() > self.turn_start + 1;
-        let mut keep = self.ctx.keep_tokens(before.window);
-        if reason != CompactReason::Auto {
-            // Asked for, or the provider says it does not fit whatever the meter says:
-            // compact also a conversation that is far from the threshold.
-            keep = keep.min(before.used / 4);
-        }
-        let raw = self.history.as_slice();
-        let Some(k) = cut_index(raw, keep) else {
+        let plan = self.context.plan_compaction(CompactionRequest {
+            history: self.history.as_slice(),
+            model: self.llm.model(),
+            window: before.window,
+            usable: self.ctx.usable(before.window),
+            compact_at: self.ctx.compact_at(before.window),
+            keep: self.ctx.keep_tokens(before.window),
+            used: before.used,
+            revision,
+            reason,
+            mid_turn,
+            compaction_disabled: self.ctx.compaction_disabled,
+        });
+        if plan.is_nothing() {
             return Err(CompactFail::Nothing);
-        };
-        let raw_est = self.context.estimate(raw);
-        // Candidates are measured in the units of `original`: estimates scaled up to the
-        // provider's count when it counted more, plain estimates when it counted less.
-        // Limits taken from the conversation's own size use the same units, so a provider
-        // count below the estimate cannot make stubbing look insufficient.
-        let original = raw_est.max(before.used);
-        let usable = self.ctx.usable(before.window);
-        let (hard_limit, target) = match reason {
-            CompactReason::Auto => {
-                let threshold = self
-                    .ctx
-                    .compact_at(before.window)
-                    .expect("automatic trigger");
-                (threshold, post_compact_target(threshold))
-            }
-            CompactReason::Overflow => (
-                usable.min(original.saturating_sub(1)),
-                usable.min(post_compact_target(original)),
-            ),
-            CompactReason::Manual => (original.saturating_sub(1), post_compact_target(original)),
-        };
-        let stub_end = if reason != CompactReason::Overflow
-            && k == raw.len()
-            && raw.last().is_some_and(is_tool_results)
-        {
-            k.saturating_sub(2)
-        } else {
-            k
-        };
-        let stubbed = stub_old_results(raw, stub_end).map(|stub| stub.messages);
-        let estimate = |context: &dyn ContextProvider, messages: &[Value]| {
-            scaled_estimate(context.estimate(messages), raw_est, before.used)
-        };
-        let stub_tokens = stubbed
-            .as_deref()
-            .map(|m| estimate(self.context.as_ref(), m));
-        let (new, method) = if stub_tokens.is_some_and(|n| n <= target && n < original) {
-            (
-                stubbed.expect("estimated stub candidate"),
-                CompactMethod::Stubbed,
-            )
-        } else {
-            // The summary forks from the original messages, including any tool outputs
-            // considered for stubbing. The prior request's cached prefix is still warm.
-            let summary = self.request_summary(k, stop, step).await?;
-            let raw = self.history.as_slice();
-            let drop = |base: &[Value], why: &str| {
-                drop_oldest_rounds(base, target, hard_limit, original, mid_turn, |m| {
-                    estimate(self.context.as_ref(), m)
-                })
-                .map(|messages| (messages, CompactMethod::Dropped))
-                .ok_or_else(|| {
-                    CompactFail::Failed(format!("{why}; the remaining conversation does not fit"))
-                })
-            };
-            match summary {
-                Ok(text) => {
-                    let candidate = rebuild(raw, k, &text, mid_turn);
-                    if estimate(self.context.as_ref(), &candidate) <= hard_limit {
-                        (candidate, CompactMethod::Summary)
-                    } else if stub_tokens.is_some_and(|n| n <= hard_limit && n < original) {
-                        // The summary came back too long, but the stubbed conversation
-                        // fits: keep all the prose rather than drop rounds.
-                        (
-                            stubbed.expect("estimated stub candidate"),
-                            CompactMethod::Stubbed,
-                        )
-                    } else {
-                        // Last resort. Drop from the stubbed (or original) history, not
-                        // from the summary candidate, whose first round is the summary.
-                        drop(
-                            stubbed.as_deref().unwrap_or(raw),
-                            "the summarised conversation exceeds the limit",
-                        )?
-                    }
+        }
+        let plan_revision = plan.revision();
+        // The provider chose what to summarise; the session makes the inference, through
+        // its retry and clip path and against the same budget.
+        let mut summary_err = None;
+        let summary = if plan.needs_summary() {
+            match self.request_summary(&plan, stop, step).await? {
+                Ok(text) => Some(text),
+                Err(why) => {
+                    summary_err = Some(why);
+                    None
                 }
-                Err(_) if stub_tokens.is_some_and(|n| n <= hard_limit && n < original) => (
-                    stubbed.expect("estimated stub candidate"),
-                    CompactMethod::Stubbed,
-                ),
-                Err(why) => drop(stubbed.as_deref().unwrap_or(raw), &why)?,
+            }
+        } else {
+            None
+        };
+        let result = self.context.finish_compaction(plan, summary.as_deref());
+        let (new, method) = match result.committed() {
+            Ok((messages, method, _kept)) => (messages, method),
+            Err(why) => {
+                return Err(CompactFail::Failed(match summary_err {
+                    Some(error) => format!("{error}; {why}"),
+                    None => why,
+                }));
             }
         };
+        if self.history.revision() != plan_revision {
+            return Err(CompactFail::Failed(
+                "the conversation changed after the compaction was prepared".into(),
+            ));
+        }
         // An automatic trigger may run before the first request of a new turn. Persist
         // any pending originals before writing the replacement record.
         self.journal_step(step);
@@ -860,13 +795,16 @@ impl Session {
 
     async fn request_summary(
         &mut self,
-        k: usize,
+        plan: &CompactionPlan,
         stop: &TurnStop,
         step: u32,
     ) -> Result<Result<String, String>, CompactFail> {
+        let Some(summary) = plan.summary() else {
+            return Ok(Err("the context provider planned no summary".into()));
+        };
         let mut clipped = false;
         loop {
-            let req = summary_request(&self.history.as_slice()[..k], clipped);
+            let req = summary.messages(clipped);
             match self.summarise(&req, stop).await {
                 Reply::Message(resp) => {
                     self.account(step, &resp, None);
@@ -1806,9 +1744,11 @@ mod tests {
     use super::super::history::tests::{assistant_with_thinking, image_result};
     use super::*;
     use crate::engine::CancelSource;
+    use crate::engine::CompactMethod;
     use crate::engine::SessionStorage;
     use crate::engine::context::{DEFAULT_MAX_RESULT_BYTES, estimate_tokens};
     use crate::llm::fake::{ScriptedLlm, reply, text, tool_use};
+    use crate::ports::context::CompactionResult;
     use crate::ports::store::{MemorySessionStore, SessionStore};
     use crate::store::{SessionHeader, SessionSpec};
 
@@ -1993,5 +1933,120 @@ mod tests {
         assert!(seen.of().contains(&"reset".to_string()));
         s.end();
         assert!(seen.of().contains(&"close".to_string()));
+    }
+
+    /// A provider that plans its own compaction and commits its own replacement.
+    struct CompactProvider;
+
+    impl ContextProvider for CompactProvider {
+        fn on_append(&mut self, _group: AppendedGroup<'_>) {}
+
+        fn prepare(&mut self, req: PrepareRequest<'_>) -> Prepared {
+            match req.reason {
+                PrepareReason::Compact(reason) => Prepared::Compact { reason },
+                PrepareReason::Request => Prepared::AsIs,
+            }
+        }
+
+        fn plan_compaction(&mut self, req: CompactionRequest<'_>) -> CompactionPlan {
+            CompactionPlan::ready(
+                req.reason,
+                req.revision,
+                0,
+                CompactMethod::Dropped,
+                vec![json!({"role": "user", "content": "[planned]"})],
+            )
+        }
+
+        fn finish_compaction(
+            &mut self,
+            _plan: CompactionPlan,
+            _summary: Option<&str>,
+        ) -> CompactionResult {
+            CompactionResult::done(
+                vec![json!({"role": "user", "content": "[custom]"})],
+                CompactMethod::Dropped,
+                0,
+            )
+        }
+
+        fn on_usage(&mut self, _model: &str, _usage: &Usage, _covers: Option<usize>) {}
+
+        fn on_commit(&mut self, _revision: u64) {}
+
+        fn estimate(&self, history: &[Value]) -> u64 {
+            history.iter().map(estimate_tokens).sum()
+        }
+
+        fn reset(&mut self) {}
+
+        fn close(&mut self) {}
+
+        fn usage(&self, history: &[Value], _model: &str) -> ContextUsage {
+            ContextUsage {
+                used: self.estimate(history),
+                window: 128_000,
+            }
+        }
+
+        fn result_cap(&self, _window: u64, _used: u64, _calls: usize) -> usize {
+            DEFAULT_MAX_RESULT_BYTES
+        }
+    }
+
+    /// A provider's own replacement still goes through the session: journaled as a
+    /// compaction and emitted with the session's numbers.
+    #[tokio::test]
+    async fn a_provider_compaction_is_journaled_and_emitted_by_the_session() {
+        let store = Arc::new(MemorySessionStore::new());
+        let mut cfg = EngineConfig::new(
+            Arc::new(ScriptedLlm::new(Vec::new())),
+            Arc::new(FakeExecutor::new()),
+            "sys",
+            Vec::new(),
+        );
+        cfg.session_id = "custom".into();
+        cfg.store = Some(
+            SessionStorage::create(
+                store.clone(),
+                SessionHeader::new("custom", "fake-model", "sys", SessionSpec::default()),
+            )
+            .unwrap(),
+        );
+        let out = Arc::new(Emitter::unsaved("custom"));
+        let mut events = out.events();
+        let mut s = Session::new(cfg, out, Arc::default());
+        s.context = Box::new(CompactProvider);
+        s.history.push(json!({"role": "user", "content": "hello"}));
+        let (cancel, force) = (CancelSource::new(), CancelSource::new());
+        let stop = TurnStop {
+            cancel: cancel.token(),
+            force: force.token(),
+        };
+        s.run_compact(&stop).await;
+
+        // The provider's replacement is the history now, in memory and in the journal.
+        let replacement = vec![json!({"role": "user", "content": "[custom]"})];
+        assert_eq!(s.messages(), replacement.as_slice());
+        assert_eq!(store.load("custom").unwrap().messages, replacement);
+
+        // And the event says so, with the session's numbers.
+        let mut compacted = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            if let EventKind::Compacted {
+                reason,
+                method,
+                messages_before,
+                messages_after,
+                ..
+            } = ev.kind
+            {
+                compacted.push((reason, method, messages_before, messages_after));
+            }
+        }
+        assert_eq!(
+            compacted,
+            [(CompactReason::Manual, CompactMethod::Dropped, 1, 1)]
+        );
     }
 }

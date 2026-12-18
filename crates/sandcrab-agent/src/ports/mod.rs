@@ -3,7 +3,7 @@
 //! touching the engine's loop (see `docs/agent-ports.md`).
 //!
 //! - [`context`]: the [`ContextProvider`](context::ContextProvider) (the sizing, trigger
-//!   policy and outgoing request view of a session), with the native provider.
+//!   policy, compaction and outgoing request view of a session), with the native provider.
 //! - [`store`]: the [`SessionStore`](store::SessionStore) (persistence, recovery and
 //!   replay of a session's journal and event stream), with a filesystem adapter over the
 //!   existing [`crate::store`] and an in-memory one.

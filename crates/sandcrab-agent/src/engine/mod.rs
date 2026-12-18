@@ -426,6 +426,12 @@ impl Emitter {
         }
     }
 
+    /// A reader of the events emitted so far, for tests that hold the emitter.
+    #[cfg(test)]
+    pub(crate) fn events(&self) -> Events {
+        Events::new(self.log.clone(), 0)
+    }
+
     /// The session's journal was written: its events are saved from here on (those held
     /// until now first). Cheap to call again.
     pub(crate) fn journal_started(&self) {
