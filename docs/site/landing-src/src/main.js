@@ -3,7 +3,9 @@ import 'lenis/dist/lenis.css';
 import './style.css';
 
 const root = document.documentElement;
-root.classList.add('js');
+// `html.js` gates the poster fallback in style.css. It is added only once the film
+// really starts, so the posters stay visible while this module loads and if WebGL
+// turns out to be unavailable.
 
 /* ── Theme: light by default; dark only when chosen here. Saved in localStorage. ── */
 const themeBtn = document.getElementById('theme');
@@ -70,12 +72,19 @@ if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
     const a = e.target.closest?.('a[href^="#"]');
     if (!a || a.classList.contains('skip') || e.defaultPrevented || e.metaKey || e.ctrlKey) return;
     const hash = a.getAttribute('href');
-    const target = hash === '#top' ? 0 : document.querySelector(hash);
+    let target;
+    try { target = hash === '#top' ? 0 : document.querySelector(hash); } catch { target = null; }
     if (target == null) return;
     e.preventDefault();
     const offset = -((bar?.getBoundingClientRect().height ?? 72) + 8);
     lenis.scrollTo(target, { offset: target === 0 ? 0 : offset, duration: 1.6 });
     history.pushState(null, '', hash);
+    // A prevented link no longer moves the sequential focus point, so keep keyboard
+    // focus with the reader (no scroll: Lenis is already animating there).
+    if (target instanceof Element) {
+      if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
+      target.focus({ preventScroll: true });
+    }
   });
 }
 
@@ -86,6 +95,7 @@ const film = document.getElementById('crab-film');
 function no3d(err) {
   if (err) console.warn('3D film unavailable, showing posters instead', err);
   root.classList.add('no-3d');
+  document.body.classList.remove('film-on');
   film?.replaceChildren();
   driveLenis();
 }
@@ -95,7 +105,11 @@ function hasWebGL2() {
 if (!film || !hasWebGL2()) no3d();
 else {
   const go = () => import('./narrative.js')
-    .then(({ startFilm }) => { releaseLenis(); if (!startFilm(film, { onFail: no3d, lenis })) no3d(); })
+    .then(({ startFilm }) => {
+      releaseLenis();
+      if (startFilm(film, { onFail: no3d, lenis })) root.classList.add('js');
+      else no3d();
+    })
     .catch(no3d);
   if (document.readyState === 'complete') go(); else addEventListener('load', go, { once: true });
 }
