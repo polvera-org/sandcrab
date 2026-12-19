@@ -715,9 +715,7 @@ impl Shared {
         cfg.deferred = Some(Arc::new(catalog));
         cfg.session_id.clone_from(&id);
         cfg.max_turns = self.opts.max_turns.max(1);
-        cfg.context = self.opts.limits.context.clone();
-        cfg.context.compaction_disabled = owned.compaction;
-        cfg.budget = self.opts.limits.budget.clone();
+        cfg.apply_policy(&self.opts.limits, owned);
         cfg.preamble = found.render().into_iter().chain(skills.render()).collect();
         cfg.process_start = self.opts.process_start;
         let mut prior = UsageTotals::default();
@@ -742,19 +740,9 @@ impl Shared {
                 if how == Open::Load {
                     history.clone_from(&l.messages);
                 }
-                cfg.history = l.messages;
-                cfg.usage = l.totals;
-                cfg.turns = l.turns;
-                // The skills may have changed since the session was saved. The index it
-                // holds stays as it is (the cached history does not move); a change comes
-                // as a note with the next prompt.
-                cfg.prompt_notes = std::iter::once(RESUME_NOTE.to_owned())
-                    .chain(
-                        (!owned.skills)
-                            .then(|| skills.update_since(&cfg.history))
-                            .flatten(),
-                    )
-                    .collect();
+                cfg.restore(l);
+                cfg.prompt_notes.push(RESUME_NOTE.to_owned());
+                cfg.resume_skills(&skills, owned);
                 cfg.store = Some(storage);
             }
             None => {

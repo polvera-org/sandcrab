@@ -522,6 +522,31 @@ pub const DEFAULT_CANCEL_WAIT: Duration = Duration::from_secs(2);
 pub const DEFAULT_CALLER_TOOL_TIMEOUT: Duration = Duration::from_secs(300);
 
 impl EngineConfig {
+    /// Apply session policy independently of the front end that supplied it.
+    pub(crate) fn apply_policy(&mut self, limits: &Limits, owned: crate::host_mode::HostOwned) {
+        self.context = limits.context.clone();
+        self.context.compaction_disabled |= owned.compaction;
+        self.budget = limits.budget.clone();
+    }
+
+    /// Restore the three parts of the journal checkpoint together. Transport
+    /// replay and provider migration happen before handing the checkpoint here.
+    pub(crate) fn restore(&mut self, loaded: LoadedSession) {
+        self.history = loaded.messages;
+        self.usage = loaded.totals;
+        self.turns = loaded.turns;
+    }
+
+    pub(crate) fn resume_skills(
+        &mut self,
+        skills: &crate::skills::Skills,
+        owned: crate::host_mode::HostOwned,
+    ) {
+        if !owned.skills {
+            self.prompt_notes.extend(skills.update_since(&self.history));
+        }
+    }
+
     #[must_use]
     pub fn new(
         llm: Arc<dyn LlmClient>,

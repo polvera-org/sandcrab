@@ -1897,24 +1897,15 @@ async fn drive(
     cfg.deferred = Some(Arc::new(catalog));
     cfg.session_id = session;
     cfg.max_turns = opts.max_turns.max(1);
-    cfg.context = opts.limits.context.clone();
-    cfg.budget = opts.limits.budget.clone();
+    cfg.apply_policy(&opts.limits, opts.host_owned);
     cfg.store = storage;
-    cfg.context.compaction_disabled = opts.host_owned.compaction;
     cfg.preamble = preamble.into_iter().chain(skills.render()).collect();
     cfg.process_start = opts.process_start;
     if let Some(loaded) = seed {
         // The index the journal holds stays as it is; what changed since comes as a note.
-        cfg.prompt_notes = std::iter::once(RESUME_NOTE.to_owned())
-            .chain(
-                (!opts.host_owned.skills)
-                    .then(|| skills.update_since(&loaded.messages))
-                    .flatten(),
-            )
-            .collect();
-        cfg.history = loaded.messages;
-        cfg.usage = loaded.totals;
-        cfg.turns = loaded.turns;
+        cfg.restore(loaded);
+        cfg.prompt_notes.push(RESUME_NOTE.to_owned());
+        cfg.resume_skills(&skills, opts.host_owned);
     }
     let (engine, mut events) = engine::start(cfg);
 

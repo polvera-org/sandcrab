@@ -928,9 +928,7 @@ impl ServeCore {
                             .map_err(stored)?
                             .last()
                             .map_or(0, |e| e.seq);
-                        cfg.history = loaded.messages;
-                        cfg.turns = loaded.turns;
-                        cfg.usage = loaded.totals;
+                        cfg.restore(loaded);
                         (storage, seq)
                     }
                     None => {
