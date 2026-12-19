@@ -18,7 +18,7 @@
       dark only via the toggle (theme.js sets data-theme="dark"). ── */
 :root {
   --bg:#FAFAF7; --bg-2:#F0EFEA; --surface:#FFFFFF; --surface-2:#F0EFEA;
-  --ink:#1D2529; --ink-2:#4E585D; --ink-3:#6F787C; --line:#DCDBD4; --line-2:#C9C8C0;
+  --ink:#1D2529; --ink-2:#4E585D; --ink-3:#5F686C; --line:#DCDBD4; --line-2:#C9C8C0;
   --rust:#CF4B26; --rust-text:#B33E1C; --rust-soft:#F7E3DB;
   --teal:#1F7A8C; --teal-text:#17616F; --teal-deep:#0F4C5C; --teal-soft:#DCEBEE;
   --sand:#E8D5B0; --sand-soft:#F3EDE0; --sky:#A9C4DB;
@@ -65,8 +65,7 @@ a { color:var(--rust-text); text-decoration-thickness:1.5px; text-underline-offs
 code, kbd, pre { font-family:var(--mono); }
 :focus-visible { outline:2px solid var(--rust); outline-offset:3px; border-radius:4px; }
 .sr-only { position:absolute; width:1px; height:1px; margin:-1px; padding:0; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; border:0; }
-/* --ink-3 is 4.32:1 on --bg in light (below AA for small text): use --ink-2 (6.98:1). */
-.kicker, .eyebrow { font:400 11.5px/1.4 var(--mono); text-transform:uppercase; letter-spacing:.16em; color:var(--ink-2); }
+.kicker, .eyebrow { font:400 11.5px/1.4 var(--mono); text-transform:uppercase; letter-spacing:.16em; color:var(--ink-3); }
 
 /* ── Header (same as the landing page) ── */
 .site-bar { position:sticky; top:0; z-index:50; background:var(--bg); box-shadow:0 1px 0 transparent; transition:box-shadow .2s; }
