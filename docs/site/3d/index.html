@@ -30,7 +30,7 @@ body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.6 Inter, sy
 h1,h2 { font-family:"Space Grotesk", Inter, system-ui, sans-serif; letter-spacing:-.01em; line-height:1.15; margin:0; }
 code { white-space:nowrap; font:12.5px/1.4 "JetBrains Mono", ui-monospace, Menlo, monospace; background:var(--surface-2); border:1px solid var(--line); border-radius:6px; padding:1px 6px; color:var(--ink); }
 .top { display:flex; justify-content:space-between; align-items:center; padding:20px 0; }
-.brand { font-family:"Space Grotesk",sans-serif; font-weight:700; font-size:18px; }
+.brand { font-family:"Space Grotesk",sans-serif; font-weight:700; font-size:18px; color:inherit; text-decoration:none; }
 .btn { font:500 14px/1 Inter, system-ui, sans-serif; color:var(--ink); background:var(--surface); border:1px solid var(--line); border-radius:999px; padding:9px 14px; cursor:pointer; }
 .btn:hover { border-color:var(--teal); }
 .btn[aria-pressed="true"] { background:var(--ink); color:var(--surface); border-color:var(--ink); }
@@ -70,7 +70,7 @@ footer { border-top:1px solid var(--line); color:var(--ink-2); font-size:14px; p
 <body>
 <div class="wrap">
   <header class="top">
-    <div class="brand">Sandcrab</div>
+    <a class="brand" href="../" aria-label="Sandcrab home">Sandcrab</a>
     <div role="group" aria-label="Theme" style="display:flex;gap:6px">
       <button class="btn" data-theme-set="auto">Auto</button>
       <button class="btn" data-theme-set="light">Light</button>
@@ -82,7 +82,7 @@ footer { border-top:1px solid var(--line); color:var(--ink-2); font-size:14px; p
     <p>Seven small three.js scenes, one idea each. Procedural, offline, under 5k triangles apiece. Mount any of them with <code>mount(el, 'jar')</code>; add <code>?tune</code> to this URL for the tuning panel.</p>
   </section>
   <main class="grid" id="grid"></main>
-  <footer>three.js r186 vendored under <code>vendor/</code>. API: <code>README.md</code>.</footer>
+  <footer>three.js r186 vendored under <code>vendor/</code>. API: <a href="https://github.com/polvera-org/sandcrab/blob/main/docs/site/3d/README.md" target="_blank" rel="noopener" aria-label="3D kit README on GitHub (opens in a new tab)"><code>README.md</code></a>.</footer>
 </div>
 
 <script type="module">

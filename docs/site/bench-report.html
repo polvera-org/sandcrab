@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sandcrab Benchmark Report</title>
-<meta name="description" content="Sandcrab backend benchmarks on three hosts: Docker on a 2-vCPU VPS, Docker vs Firecracker vs libkrun on a bare-metal KVM host, libkrun on an Apple M2. Every number is rendered from the committed results JSON, with its caveats beside it.">
+<meta name="description" content="Sandcrab backend benchmarks on four hosts: libkrun and Docker on a bare-metal AMD workstation, Docker on a 2-vCPU VPS, Docker vs Firecracker vs libkrun on a bare-metal KVM host, libkrun on an Apple M2. Every number is rendered from the committed results JSON, with its caveats beside it.">
 <meta name="color-scheme" content="light">
 <meta name="theme-color" content="#FAFAF7">
 <link rel="icon" href="assets/brand/favicon.svg" type="image/svg+xml">
@@ -193,10 +193,11 @@ details.more[open] summary { margin-bottom:8px; }
 <main id="main">
 
 <div class="wrap hero">
-  <p class="kicker">Backend benchmark · three hosts · Docker, Firecracker, libkrun</p>
-  <h1>Three hosts. Three backends. Caveats inline.</h1>
+  <p class="kicker">Backend benchmark · four hosts · Docker, Firecracker, libkrun</p>
+  <h1>Four hosts. Three backends. Caveats inline.</h1>
   <p class="lede" id="lede"></p>
   <div class="cite" id="cite"></div>
+  <p class="small muted" id="scope">Every number below is measured from the committed results JSON, on the host, date and commit each run records: backend workloads (spawn → ready, tool calls, one agent turn, teardown, resources, density) in ms or s, MiB and ms of CPU. This page does not measure the agent's own context cost (see <a href="../sessions.md">Sessions</a>), and three of the four shipped backends appear here (see <a href="../execution.md">Execution</a>; Vercel Sandbox is not benchmarked).</p>
 </div>
 
 <div class="toc"><div class="wrap" id="toc"></div></div>

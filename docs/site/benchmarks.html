@@ -178,13 +178,14 @@ section { padding:clamp(48px,6vw,88px) 0 0; }
   <p class="lede" id="lede"></p>
   <div class="hstats" id="hstats"></div>
   <p class="hnote">Each number is that host's own fastest backend. Hosts have different hardware, so they are never ranked against each other.</p>
+  <p class="hnote">Measured workloads only: spawn → ready, first tool call, one agent turn (spawn, 10 tool calls, teardown), teardown, idle memory and CPU, and density; latencies are in ms or s, memory in MiB, CPU in ms. Each host panel names its hardware, and the footer lists each run's date and commit. Agent context costs are documented in <a href="../sessions.md">Sessions</a>; supported backends and their isolation in <a href="../execution.md">Execution</a>. Vercel Sandbox is supported but not measured here.</p>
 </div>
 
 <div class="wrap">
 
 <section id="speed">
   <div class="sec-head"><span class="g" data-glyph="tide-clock"></span><div><span class="num">01 · Speed</span><h2>Time to a ready sandbox</h2></div></div>
-  <p class="muted intro">Median (p50) from <code>spawn()</code> until the agent inside the sandbox answers, p95 in small print. Backends are compared within a host only; each host is labelled with its hardware.</p>
+  <p class="muted intro">Median (p50), in ms or s, from <code>spawn()</code> until the agent inside the sandbox answers, with p95 in small print. Backends are compared within a host only; each host is labelled with its hardware.</p>
   <div id="hosts"></div>
 </section>
 
