@@ -1,5 +1,14 @@
 # crab (crate `sandcrab-agent`)
 
+## Embed the agent in Rust
+
+Start with [AgentBuilder](../../docs/design/agent-ports.md#embedding-a-session).
+Run `cargo run -p sandcrab-agent --example memory_provider` for an offline example
+with an application-defined provider and scripted model. The
+[mixed-provider test](tests/builder_engine.rs) replaces all six ports together.
+
+## Run the CLI
+
 The binary is `crab` since 0.5.0. It was `sandcrab-agent` in 0.4.x (still a binary through 0.5.x) and `crabagent`
 before 0.4.0 (the binary and the `CRABAGENT_*` variables are gone). This crate, its Cargo package and the
 `SANDCRAB_AGENT_*` variables keep their names ([Names](../../docs/crab.md#names)).

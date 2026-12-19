@@ -19,10 +19,57 @@ writer can never be handed a history it did not come from. `EngineConfig::store`
 HTTP response receipts stay in `serve/replay.rs` and join the event stream by session id and
 sequence numbers.
 
-`engine::start` is the public entry. It delegates to a crate-private `start_with(cfg,
+The public `AgentBuilder` assembles dependencies for an application.
+`engine::start` remains the low-level entry. It delegates to a crate-private `start_with(cfg,
 EngineServices)`, so CLI, ACP and HTTP share one assembly path and no public configuration
 literal gained a required field. `EngineServices` carries the optional engine and context
 provider; the defaults are the native loop and `NativeContextProvider`.
+
+## Embedding a session
+
+Use `sandcrab_agent::{AgentBuilder, SessionOptions}` in an application.
+The builder takes a shared `Arc<dyn LlmClient>`. Choose one execution mode.
+
+- `sandbox(spawner)` creates a lazy SDK executor with the built-in tool catalog. The application
+  supplies a `SandboxSpawner` with an explicit backend and workspace policy.
+- `executor_factory(factory)` calls trusted application code once per session. Register its
+  schemas with `tools` or `deferred_tool`. The executor decides which actions require approval.
+  A staged skill mount must be attached read-only by this factory.
+- `without_tools()` disables executor tools. Caller tools and extension reads are independent.
+  Answer `ToolCallWaiting` for each `caller_tool` via the session handle.
+
+The [builder module](../../crates/sandcrab-agent/src/builder.rs) has a runnable example.
+`build()` checks registrations and host ownership without opening a session. Start with
+`agent.start(SessionOptions::new()).await`. A session gets its own engine state, executor,
+journal writer and context. Use `engine_factory` for mutable engines, `engine` for a shared
+engine and `context_factory` for a fresh context provider. A custom `SkillSource` owns its
+discovery policy. The default reads only explicitly granted roots. To stage a catalog,
+implement `SkillStager` including cleanup in `release`.
+
+Sessions are unsaved until you supply `session_store` or `file_store`. For a multi-user store,
+set a stable `SessionOptions::scope` key covering the application principal, tenant and
+workspace permissions. The journal's embedded session spec contains a digest of that key
+and the provider scopes and skill roots. Keep builder journals in a dedicated store.
+On resume, check your application's authorization for the session ID first. Then pass
+`agent.resume(id, options.authorize_resume(id)).await` with fresh grants. This acknowledgement
+records the caller's decision. The host performs access control. The builder also checks
+the locked journal's scope and model provider before returning history. Wait for `Closed`
+before reopening. The [session tests](../../crates/sandcrab-agent/tests/builder.rs) demonstrate
+concurrent sessions, failed opens and replay.
+
+### Optional reads
+
+Attach `memory_provider` and pass `memory_scope` to enable `memory_recall`. Attach
+`knowledge_provider` and pass `knowledge_scope` with authorized collections to enable
+`knowledge_search` and `knowledge_read`. The [offline example](../../crates/sandcrab-agent/examples/memory_provider.rs)
+uses a scripted model. Neither registration grants write access. No long-term store ships here.
+
+Providers must enforce access on each call. Lookups run on the host with a ten-second timeout.
+Results are untrusted. A successful lookup puts a receipt in history and supplies the bounded
+evidence to the next ordinary model request once, expiring after 60 seconds or cancellation.
+A new request after a failed send, a replay or a resume needs a fresh lookup. Summary inference
+receives the receipt. Tool queries and model-generated text can still be journaled, including
+anything the model quotes. Keep credentials and confidential identifiers out of tool arguments.
 
 ## Ownership rules
 
@@ -31,7 +78,15 @@ provider; the defaults are the native loop and `NativeContextProvider`.
   then swaps the view. A provider never emits events or calls tools.
 - `TurnCx` (`ports/engine.rs`) gives an engine the validated path only: turn input, stop token,
   the emitter (sequence numbers stay the session's), the shared pending caller calls, read-only
-  history, and caller-tool waiting. It exposes no store, executor or raw event access. The
+  history, and caller-tool waiting. Native and custom engines use `TurnCx::step` for one
+  supervised round. This operation prepares context, runs budgeted inference, dispatches
+  tools and acknowledges intermediate journal records. The engine decides when to run
+  another round. Inspect `step_history()` between rounds and return the terminal result
+  unchanged when `step()` returns `Some`. The session has already accounted for its usage.
+  See the [external engine test](../../crates/sandcrab-agent/tests/builder_engine.rs).
+  A builder-supplied engine must declare `uses_session_services()` and support the
+  capabilities selected by the application.
+  The facade exposes no store, executor or raw event access. The
   session emits exactly one terminal event even if an engine panics, is cancelled or drops.
 - `MemoryProvider` and `KnowledgeProvider` are scope-bound in trusted host code. A model supplies
   a query or a source reference, never a principal, tenant or credential. Knowledge text is
