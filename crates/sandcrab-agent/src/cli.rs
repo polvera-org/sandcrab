@@ -593,8 +593,8 @@ pub struct AcpArgs {
 #[command(
     name = "crab",
     version,
-    about = "Minimal coding agent working inside a Sandcrab sandbox",
-    long_about = "Minimal coding agent working inside a Sandcrab sandbox.\n\n\
+    about = "Coding agent for Sandcrab sandboxes",
+    long_about = "Coding agent for Sandcrab sandboxes.\n\n\
         One ephemeral sandbox per session; persistent workspaces survive across sessions. \
         Without -p: interactive REPL (/exit, /reset, /compact, /ports, /cost, /login, \
         /logout, /model, /help). \
@@ -1173,7 +1173,7 @@ mod tests {
         let help = cmd.render_long_help().to_string();
         assert!(!help.contains("Claude working"), "{help}");
         assert!(
-            help.contains("Minimal coding agent working inside a Sandcrab sandbox"),
+            help.contains("Coding agent for Sandcrab sandboxes"),
             "{help}"
         );
         let model = cmd

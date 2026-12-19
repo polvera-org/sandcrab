@@ -1,5 +1,8 @@
 //! Embed a modular coding agent with [AgentBuilder], or use the `crab` front ends.
-//! See [builder] for session ownership and an offline example.
+//! [SessionOptions] carries the application's scope and grants; [builder] explains
+//! session ownership. For an offline example (scripted model, one caller tool, resume,
+//! no sandbox or network), run `cargo run -p sandcrab-agent --example review_session`
+//! (source: `examples/review_session.rs`).
 //!
 //! The engine (a library, no terminal code):
 //!
