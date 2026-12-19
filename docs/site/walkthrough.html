@@ -221,7 +221,7 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
       <span class="fact"><b>2</b> SDK layers: agent · execution</span>
     </div>
   </div>
-  <div class="stage" id="hero-stage" aria-label="Illustration: one wire carries every request between host and sandbox">
+  <div class="stage" id="hero-stage" role="group" aria-label="Illustration: one wire carries every request between host and sandbox">
     <img id="hero-fallback" src="assets/crab/one-wire.webp" alt="A crab messenger walking along a single wire between the host and a sealed jar">
     <span class="cap">one wire: every request and result travels the same protocol</span>
   </div>
@@ -481,7 +481,7 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
       <h3>Application code: name the task, the model and the store</h3>
       <p>The application owns the model client, the tool implementations and the store. Here it scripts the model so the example runs offline, keeps the journal in memory, and states one stable authorization boundary (<code>SCOPE</code>) that it will present again on resume.</p>
       <figure class="code"><figcaption><a href="../../crates/sandcrab-agent/examples/review_session.rs">crates/sandcrab-agent/examples/review_session.rs:112</a><span>Rust · trimmed</span></figcaption>
-<pre><span class="k">let</span> model = <span class="t">Arc</span>::new(<span class="t">ScriptedLlm</span>::new(<span class="k">vec!</span>[
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-agent/examples/review_session.rs:112"><span class="k">let</span> model = <span class="t">Arc</span>::new(<span class="t">ScriptedLlm</span>::new(<span class="k">vec!</span>[
     reply(<span class="k">vec!</span>[tool_use(<span class="s">"call-1"</span>, <span class="s">"issue_lookup"</span>, json!({<span class="s">"issue"</span>: 151}))], <span class="s">"tool_use"</span>),
     reply(<span class="k">vec!</span>[text(<span class="s">"Issue 151 is open and needs two approvals. …"</span>)], <span class="s">"end_turn"</span>),
     <span class="e">// … one more reply for the resumed turn …</span>
@@ -503,7 +503,7 @@ handle.prompt(<span class="s">"Review PR 42 against the policy and check issue 1
       <h3>Builder: compose once, open nothing</h3>
       <p><code>AgentBuilder</code> is a single-use configuration; <code>build()</code> is synchronous and returns a reusable <code>Agent</code>. It rejects a duplicate setter, a missing execution choice, a conflicting ownership declaration, and malformed or duplicate tool names before any session exists.</p>
       <figure class="code"><figcaption><a href="../../crates/sandcrab-agent/src/builder.rs">crates/sandcrab-agent/src/builder.rs:284</a><span>Rust · trimmed</span></figcaption>
-<pre><span class="k">pub fn</span> build(self) -&gt; <span class="t">Result</span>&lt;<span class="t">Agent</span>, <span class="t">BuildError</span>&gt; {
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-agent/src/builder.rs:284"><span class="k">pub fn</span> build(self) -&gt; <span class="t">Result</span>&lt;<span class="t">Agent</span>, <span class="t">BuildError</span>&gt; {
     <span class="k">if let</span> <span class="t">Some</span>(field) = self.duplicate {
         <span class="k">return</span> <span class="t">Err</span>(<span class="t">BuildError</span>::Duplicate(field));
     }
@@ -523,7 +523,7 @@ handle.prompt(<span class="s">"Review PR 42 against the policy and check issue 1
       <h3>Scoped session: one authorization boundary, one journal</h3>
       <p><code>start</code> delegates to <code>open(None, options)</code>; <code>resume</code> first refuses unless a store exists and <code>authorize_resume(id)</code> names this exact id. <code>SessionOptions::spec</code> hashes the scope, the memory and knowledge grants and the skill roots into a <code>SessionSpec</code>: only the digest is stored, never the raw principal or tenant. The store is then opened on a blocking thread (create, or lock and replay on resume), the executor is built, and <code>engine::start_with</code> spawns the session task and returns its handle and event stream.</p>
       <figure class="code"><figcaption><a href="../../crates/sandcrab-agent/src/builder/session.rs">crates/sandcrab-agent/src/builder/session.rs:122</a><span>Rust · trimmed</span></figcaption>
-<pre><span class="k">pub async fn</span> start(&amp;<span class="k">self</span>, options: <span class="t">SessionOptions</span>)
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-agent/src/builder/session.rs:122"><span class="k">pub async fn</span> start(&amp;<span class="k">self</span>, options: <span class="t">SessionOptions</span>)
     -&gt; <span class="t">Result</span>&lt;(<span class="t">EngineHandle</span>, <span class="t">Events</span>), <span class="t">OpenError</span>&gt; {
     <span class="k">self</span>.open(<span class="t">None</span>, options).<span class="k">await</span>
 }
@@ -549,7 +549,7 @@ handle.prompt(<span class="s">"Review PR 42 against the policy and check issue 1
       <h3>Engine step: operations in, ordered events out</h3>
       <p><code>handle.prompt(...)</code> sends <code>Op::Prompt</code>. The session task in <a class="ref" href="../../crates/sandcrab-agent/src/engine/mod.rs">crates/sandcrab-agent/src/engine/mod.rs:827</a> accepts it, opens a cancel token pair, and runs <code>run_turn</code>. The default <code>NativeAgentEngine</code> drives <code>TurnCx::step</code> (<a class="ref" href="../../crates/sandcrab-agent/src/ports/engine.rs">crates/sandcrab-agent/src/ports/engine.rs:284</a>), which calls <code>run_supervised_step</code> → <code>next_step</code> → <code>before_request</code> (budget and context) → <code>step</code>.</p>
       <figure class="code"><figcaption><a href="../../crates/sandcrab-agent/src/engine/turn.rs">crates/sandcrab-agent/src/engine/turn.rs:762</a><span>Rust</span></figcaption>
-<pre><span class="k">let</span> (end, in_flight) = <span class="k">match</span> <span class="k">self</span>.before_request(step, stop).<span class="k">await</span> {
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-agent/src/engine/turn.rs:762"><span class="k">let</span> (end, in_flight) = <span class="k">match</span> <span class="k">self</span>.before_request(step, stop).<span class="k">await</span> {
     <span class="t">Some</span>(end) =&gt; (<span class="t">Some</span>(end.0), end.1),
     <span class="t">None</span> =&gt; <span class="k">self</span>.step(step, stop, clock, timings).<span class="k">await</span>,
 };
@@ -564,7 +564,7 @@ handle.prompt(<span class="s">"Review PR 42 against the policy and check issue 1
       <h3>Model: one request, one reply, journaled before tools</h3>
       <p><code>step</code> sends the request through <code>LlmClient::send</code>; here <code>ScriptedLlm</code> returns the first canned reply, a <code>tool_use</code> block for <code>issue_lookup</code>. The assistant message is appended to the canonical history and a <code>step</code> record is written <em>before any tool runs</em>, so a process killed here resumes with the model's message and its open calls are answered as interrupted.</p>
       <figure class="code"><figcaption><a href="../../crates/sandcrab-agent/src/engine/turn.rs">crates/sandcrab-agent/src/engine/turn.rs:1295</a><span>Rust</span></figcaption>
-<pre><span class="k">if</span> !content.is_empty() {
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-agent/src/engine/turn.rs:1295"><span class="k">if</span> !content.is_empty() {
     <span class="k">let</span> at = <span class="k">self</span>.history.len();
     <span class="k">self</span>.history.push(json!({<span class="s">"role"</span>: <span class="s">"assistant"</span>, <span class="s">"content"</span>: content}));
     <span class="k">self</span>.appended(at);
@@ -578,7 +578,7 @@ handle.prompt(<span class="s">"Review PR 42 against the policy and check issue 1
       <h3>Caller result: the application answers by call id</h3>
       <p>A caller tool belongs to the application: the engine advertises its schema but never runs it. <code>run_tools</code> sees the name in <code>EngineConfig::caller_tools</code>, registers the call in <code>PendingCallerCalls</code> and emits <code>ToolCallWaiting { id, name, input }</code>. The application loop validates the name and input, then answers the exact id with <code>submit_tool_result</code> (an <code>Op::ToolResult</code>), which wakes the waiting oneshot. The resulting <code>ToolOutcome</code> is emitted as <code>ToolCallFinished</code>, pushed into the history as a user message in call order, and the completed step is acknowledged by the session task before the next model request.</p>
       <figure class="code"><figcaption><a href="../../crates/sandcrab-agent/src/engine/turn.rs">crates/sandcrab-agent/src/engine/turn.rs:1889</a><span>Rust · trimmed</span></figcaption>
-<pre><span class="k">self</span>.emit(<span class="t">EventKind</span>::ToolCallWaiting {
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-agent/src/engine/turn.rs:1889"><span class="k">self</span>.emit(<span class="t">EventKind</span>::ToolCallWaiting {
     id: id.clone(),
     name: name.clone(),
     input: input.clone(),
@@ -590,7 +590,7 @@ set.spawn(<span class="k">async move</span> {
     (i, o, start, <span class="t">Instant</span>::now())
 });</pre></figure>
       <figure class="code"><figcaption><a href="../../crates/sandcrab-agent/examples/review_session.rs">crates/sandcrab-agent/examples/review_session.rs:53</a><span>Rust · trimmed</span></figcaption>
-<pre><span class="t">EventKind</span>::ToolCallWaiting { id, name, input } =&gt; {
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-agent/examples/review_session.rs:53"><span class="t">EventKind</span>::ToolCallWaiting { id, name, input } =&gt; {
     <span class="e">// … validate the name and input, build output and is_error …</span>
     handle
         .submit_tool_result(&amp;id, output, is_error)
@@ -602,7 +602,7 @@ set.spawn(<span class="k">async move</span> {
       <h3>Read the history, close, and resume</h3>
       <p><code>history()</code> returns a copy of the conversation between turns, which is how the application checks that the caller's answer reached the model. <code>close()</code> ends the session and destroys the executor; <code>Closed</code> is the last event. Then the application checks its own access to the saved id and authorizes the resume: without the store or without <code>authorize_resume(id)</code>, <code>resume</code> returns <code>Unauthorized</code>; a different scope digest or provider returns <code>Incompatible</code>. The journal is replayed, the earlier history is restored, and the resumed turn needs no second lookup.</p>
       <figure class="code"><figcaption><a href="../../crates/sandcrab-agent/examples/review_session.rs">crates/sandcrab-agent/examples/review_session.rs:162</a><span>Rust</span></figcaption>
-<pre><span class="k">let</span> saved = store.summarize(&amp;id)?;
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-agent/examples/review_session.rs:162"><span class="k">let</span> saved = store.summarize(&amp;id)?;
 assert_eq!(saved.id, id);
 <span class="k">let</span> (resumed, <span class="k">mut</span> resumed_events) = agent
     .resume(&amp;id, <span class="t">SessionOptions</span>::new().scope(SCOPE).authorize_resume(&amp;id))
@@ -641,13 +641,13 @@ assert_eq!(resumed.history().<span class="k">await</span>?, history, <span class
   <p>Everything above ran without a sandbox. The other execution choice is <code>.sandbox(spawner)</code> instead of <code>.without_tools()</code> (<a class="ref" href="../../crates/sandcrab-agent/src/builder.rs">builder.rs:177</a>): it installs the Sandcrab tool catalog and a <code>SandboxExecutor</code> that is <strong>lazy</strong> per session (<a class="ref" href="../../crates/sandcrab-agent/src/engine/exec.rs">engine/exec.rs:346</a>). Nothing starts when the session opens; the first round with a call that needs the sandbox waits for it, starts it and emits <code>SandboxReady</code> inside that turn. A start failure ends the turn as <code>SandboxLost</code>. The application supplies an <code>Arc&lt;dyn SandboxSpawner&gt;</code>; <code>serve/runtime.rs</code>'s <code>Spawner</code> and the builder tests are in-repo implementations to read.</p>
   <p>From there the path is the next chapter, <a href="#toolcall">Life of a tool call</a>: the executor dispatches through <code>CrabdClient</code>, the frame crosses the one wire, <code>crabd</code> runs the tool, and the result comes back the same way. Prerequisites are real: a backend that starts on this host, a <code>crabd</code> for the guest architecture, a template image. The example starts none of that, and these commands are the repository's real-backend tests, not something this page ran:</p>
   <figure class="code"><figcaption><span>shell</span><span>not run for this walkthrough</span></figcaption>
-<pre>cargo test -p sandcrab-agent --test docker_e2e -- --ignored    <span class="c"># needs Docker</span>
+<pre tabindex="0" role="group" aria-label="Shell commands: real-backend end-to-end tests">cargo test -p sandcrab-agent --test docker_e2e -- --ignored    <span class="c"># needs Docker</span>
 cargo test -p sandcrab-agent --test libkrun_e2e -- --ignored   <span class="c"># needs libkrun</span></pre></figure>
 
   <h3 id="review-execution">Execution only: start from the sandbox SDK</h3>
   <p>If the application already has its own loop, skip the agent layer and start at <code>sandcrab-sdk</code> (<a class="ref" href="../../crates/sandcrab-sdk/src/lib.rs">crates/sandcrab-sdk/src/lib.rs</a>). The backend is always explicit: there is no default and no fallback.</p>
   <figure class="code"><figcaption><a href="../../crates/sandcrab-sdk/src/lib.rs">crates/sandcrab-sdk/src/lib.rs:7</a><span>Rust · trimmed</span></figcaption>
-<pre><span class="k">let</span> sandcrab = <span class="t">Sandcrab</span>::builder()
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-sdk/src/lib.rs:7"><span class="k">let</span> sandcrab = <span class="t">Sandcrab</span>::builder()
     .docker(<span class="t">DockerConfig</span>::default())   <span class="c">// explicit: no default, no fallback</span>
     .templates_dir(<span class="s">"templates"</span>)
     .build()?;
@@ -688,7 +688,7 @@ sandbox.destroy().<span class="k">await</span>?;</pre></figure>
       <h3>SDK: a typed method, or an LLM's JSON</h3>
       <p><code>Sandbox::bash</code> builds a <code>BashParams</code> and calls the typed path. An agent loop uses <code>tool_dispatch</code> instead, which parses <code>(name, input)</code> into a <code>ToolCall</code> and turns recoverable failures into a JSON <code>{"error":{…}}</code> for the model, keeping <code>Err</code> for fatal ones (sandbox gone, transport lost).</p>
       <figure class="code"><figcaption><a href="../../crates/sandcrab-sdk/src/sandbox.rs">crates/sandcrab-sdk/src/sandbox.rs:333</a><span>Rust</span></figcaption>
-<pre><span class="k">pub async fn</span> bash(&amp;<span class="k">self</span>, command: <span class="k">impl</span> <span class="t">Into</span>&lt;<span class="t">String</span>&gt;) -&gt; <span class="t">Result</span>&lt;<span class="t">BashResult</span>&gt; {
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-sdk/src/sandbox.rs:333"><span class="k">pub async fn</span> bash(&amp;<span class="k">self</span>, command: <span class="k">impl</span> <span class="t">Into</span>&lt;<span class="t">String</span>&gt;) -&gt; <span class="t">Result</span>&lt;<span class="t">BashResult</span>&gt; {
     <span class="k">self</span>.bash_with(<span class="t">BashParams</span> {
         command: command.into(),
         cwd: <span class="t">None</span>,
@@ -698,7 +698,7 @@ sandbox.destroy().<span class="k">await</span>?;</pre></figure>
     .<span class="k">await</span>
 }</pre></figure>
       <figure class="code"><figcaption><a href="../../crates/sandcrab-sdk/src/dispatch.rs">crates/sandcrab-sdk/src/dispatch.rs:139</a><span>Rust</span></figcaption>
-<pre><span class="k">pub async fn</span> tool_dispatch(&amp;<span class="k">self</span>, name: &amp;<span class="t">str</span>, input: <span class="t">Value</span>) -&gt; <span class="t">Result</span>&lt;<span class="t">Value</span>, <span class="t">ToolError</span>&gt; {
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-sdk/src/dispatch.rs:139"><span class="k">pub async fn</span> tool_dispatch(&amp;<span class="k">self</span>, name: &amp;<span class="t">str</span>, input: <span class="t">Value</span>) -&gt; <span class="t">Result</span>&lt;<span class="t">Value</span>, <span class="t">ToolError</span>&gt; {
     <span class="k">match</span> <span class="k">self</span>.tool_call(name, input).<span class="k">await</span> {
         <span class="t">Ok</span>(v) =&gt; <span class="t">Ok</span>(v),
         <span class="t">Err</span>(e) <span class="k">if</span> !e.fatal =&gt; <span class="t">Ok</span>(e.to_json()),
@@ -710,7 +710,7 @@ sandbox.destroy().<span class="k">await</span>?;</pre></figure>
       <h3>Core: the live sandbox</h3>
       <p><code>sandcrab_core::Sandbox::call_tool</code> refuses calls on a destroyed sandbox, forwards to the per-sandbox <code>CrabdClient</code>, and records the <code>FirstCall</code> timing mark on the first response (success or tool error).</p>
       <figure class="code"><figcaption><a href="../../crates/sandcrab-core/src/manager.rs">crates/sandcrab-core/src/manager.rs:1794</a><span>Rust</span></figcaption>
-<pre><span class="k">pub async fn</span> call_tool(&amp;<span class="k">self</span>, call: <span class="t">ToolCall</span>) -&gt; <span class="t">Result</span>&lt;<span class="t">ToolResult</span>&gt; {
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-core/src/manager.rs:1794"><span class="k">pub async fn</span> call_tool(&amp;<span class="k">self</span>, call: <span class="t">ToolCall</span>) -&gt; <span class="t">Result</span>&lt;<span class="t">ToolResult</span>&gt; {
     <span class="k">if</span> <span class="k">self</span>.is_destroyed() {
         <span class="k">return</span> <span class="t">Err</span>(<span class="t">SandboxError</span>::not_found(<span class="s">"sandbox"</span>, <span class="k">self</span>.id()));
     }
@@ -725,7 +725,7 @@ sandbox.destroy().<span class="k">await</span>?;</pre></figure>
       <h3>CrabdClient: id, frame, wait</h3>
       <p>The client is multiplexed: each request gets a fresh <code>i64</code> id and a <code>oneshot</code> waiter; a writer task sends frames and a reader task routes responses by id, so concurrent calls on one sandbox may complete out of order. The timeout is the default call timeout (150 s), or a bash <code>timeout_ms</code> plus 10 s of grace when that is longer (<a class="ref" href="../../crates/sandcrab-core/src/client.rs">client.rs:452</a> <code>effective_timeout</code>). A timed-out call does not poison the connection.</p>
       <figure class="code"><figcaption><a href="../../crates/sandcrab-core/src/client.rs">crates/sandcrab-core/src/client.rs:227</a><span>Rust · trimmed</span></figcaption>
-<pre><span class="k">pub async fn</span> request(&amp;<span class="k">self</span>, call: &amp;<span class="t">Call</span>, timeout: <span class="t">Duration</span>) -&gt; <span class="t">Result</span>&lt;<span class="t">Value</span>&gt; {
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-core/src/client.rs:227"><span class="k">pub async fn</span> request(&amp;<span class="k">self</span>, call: &amp;<span class="t">Call</span>, timeout: <span class="t">Duration</span>) -&gt; <span class="t">Result</span>&lt;<span class="t">Value</span>&gt; {
     <span class="k">let</span> id = <span class="k">self</span>.next_id.fetch_add(<span class="s">1</span>, <span class="t">Ordering</span>::Relaxed);
     <span class="k">let</span> frame = encode_frame(&amp;call.to_request(id)).map_err(<span class="t">ProtocolError</span>::from)?;
     <span class="e">// … grab the outbox sender …</span>
@@ -742,12 +742,12 @@ sandbox.destroy().<span class="k">await</span>?;</pre></figure>
     <li>
       <h3>The frame on the wire</h3>
       <p>ADR 0001 §2 fixed the format: a 4-byte big-endian <code>u32</code> payload length, then that many bytes of JSON-RPC 2.0, with <code>method</code> = tool name and <code>params</code> = the typed params. Zero-length frames and frames over 16 MiB (<code>MAX_FRAME_LEN</code>) are rejected before allocation.</p>
-      <div class="bytes" aria-label="Frame layout">
+      <div class="bytes" role="group" aria-label="Frame layout">
         <span class="byte h">00 00 00 42<small>u32 BE length</small></span>
         <span class="byte">{"jsonrpc":"2.0","id":7,"method":"bash","params":{"command":"ls"}}<small>JSON-RPC 2.0 payload (illustrative: 0x42 = 66 bytes)</small></span>
       </div>
       <figure class="code"><figcaption><a href="../../crates/sandcrab-protocol/src/framing.rs">crates/sandcrab-protocol/src/framing.rs:64</a><span>Rust</span></figcaption>
-<pre><span class="k">pub fn</span> parse_header(header: [<span class="t">u8</span>; HEADER_LEN]) -&gt; <span class="t">Result</span>&lt;<span class="t">usize</span>, <span class="t">FrameError</span>&gt; {
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-protocol/src/framing.rs:64"><span class="k">pub fn</span> parse_header(header: [<span class="t">u8</span>; HEADER_LEN]) -&gt; <span class="t">Result</span>&lt;<span class="t">usize</span>, <span class="t">FrameError</span>&gt; {
     <span class="k">let</span> len = <span class="t">u32</span>::from_be_bytes(header) <span class="k">as</span> <span class="t">usize</span>;
     <span class="k">if</span> len == <span class="s">0</span> {
         <span class="k">return</span> <span class="t">Err</span>(<span class="t">FrameError</span>::Empty);
@@ -763,7 +763,7 @@ sandbox.destroy().<span class="k">await</span>?;</pre></figure>
       <h3>crabd: read, spawn, answer by id</h3>
       <p><code>serve_connection</code> reads frames under a semaphore of <code>max_inflight</code> slots and runs each request on its own task (inside an inner <code>tokio::spawn</code>, so a panicking tool still produces an <code>Internal</code> error response for its id). <code>handle_request</code> answers <code>hello</code> and <code>ping</code> itself and hands every tool to <code>tools::dispatch</code>, a single exhaustive <code>match</code>.</p>
       <figure class="code"><figcaption><a href="../../crates/sandcrab-guest/src/server.rs">crates/sandcrab-guest/src/server.rs:211</a><span>Rust</span></figcaption>
-<pre><span class="k">pub async fn</span> handle_request(ctx: &amp;<span class="t">ToolContext</span>, req: <span class="t">RpcRequest</span>) -&gt; <span class="t">RpcResponse</span> {
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-guest/src/server.rs:211"><span class="k">pub async fn</span> handle_request(ctx: &amp;<span class="t">ToolContext</span>, req: <span class="t">RpcRequest</span>) -&gt; <span class="t">RpcResponse</span> {
     <span class="k">let</span> outcome = <span class="k">match</span> <span class="t">Call</span>::from_request(&amp;req) {
         <span class="t">Ok</span>(<span class="t">Call</span>::Hello(p)) =&gt; <span class="t">Ok</span>(<span class="t">Reply</span>::Hello(hello(ctx, &amp;p))),
         <span class="t">Ok</span>(<span class="t">Call</span>::Ping) =&gt; <span class="t">Ok</span>(<span class="t">Reply</span>::Ping(<span class="t">PingResult</span> {})),
@@ -778,7 +778,7 @@ sandbox.destroy().<span class="k">await</span>?;</pre></figure>
     <span class="t">RpcResponse</span>::from_outcome(req.id, outcome)
 }</pre></figure>
       <figure class="code"><figcaption><a href="../../crates/sandcrab-guest/src/tools/mod.rs">crates/sandcrab-guest/src/tools/mod.rs:29</a><span>Rust · trimmed</span></figcaption>
-<pre><span class="k">pub async fn</span> dispatch(ctx: &amp;<span class="t">ToolContext</span>, call: <span class="t">ToolCall</span>) -&gt; <span class="t">Result</span>&lt;<span class="t">ToolResult</span>, <span class="t">ProtocolError</span>&gt; {
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-guest/src/tools/mod.rs:29"><span class="k">pub async fn</span> dispatch(ctx: &amp;<span class="t">ToolContext</span>, call: <span class="t">ToolCall</span>) -&gt; <span class="t">Result</span>&lt;<span class="t">ToolResult</span>, <span class="t">ProtocolError</span>&gt; {
     <span class="k">use</span> <span class="t">ToolCall</span> <span class="k">as</span> C;
     <span class="t">Ok</span>(<span class="k">match</span> call {
         C::Bash(p) =&gt; exec::bash(ctx, p).<span class="k">await</span>?.into(),
@@ -809,7 +809,7 @@ sandbox.destroy().<span class="k">await</span>?;</pre></figure>
         </ul></div>
       </div>
       <figure class="code"><figcaption><a href="../../crates/sandcrab-guest/src/tools/exec.rs">crates/sandcrab-guest/src/tools/exec.rs:105</a><span>Rust · trimmed</span></figcaption>
-<pre><span class="k">let mut</span> cmd = <span class="t">Command</span>::new(<span class="s">"bash"</span>);
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-guest/src/tools/exec.rs:105"><span class="k">let mut</span> cmd = <span class="t">Command</span>::new(<span class="s">"bash"</span>);
 cmd.arg(<span class="s">"-c"</span>)
     .arg(&amp;p.command)
     .current_dir(&amp;cwd)
@@ -907,7 +907,7 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
   </div>
 
   <figure class="code"><figcaption><span><a href="../../crates/sandcrab-backend-firecracker/src/backend.rs">crates/sandcrab-backend-firecracker/src/backend.rs:318</a> · spawn_vm</span><span>Rust · trimmed</span></figcaption>
-<pre><span class="k">let</span> init = <span class="t">InitConfig</span> {
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-backend-firecracker/src/backend.rs:318"><span class="k">let</span> init = <span class="t">InitConfig</span> {
     sandbox_id: spec.id.to_string(),
     hostname: format!(<span class="s">"sc-{}"</span>, &amp;spec.id.to_string()[..<span class="s">8</span>]),
     user: <span class="t">InitUser</span> { uid: user.uid, gid: user.gid, home: <span class="t">None</span>, name: <span class="t">None</span> },
@@ -924,7 +924,7 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
   <h3>Destroy: single-flight</h3>
   <p>Explicit <code>destroy</code>, the SDK drop guard, the TTL reaper and <code>shutdown</code> can all race. <code>SandboxShared::start_teardown</code> takes the live handle out of a <code>Mutex&lt;Option&lt;Live&gt;&gt;</code>, so exactly one caller starts the teardown; it runs on a runtime task (a cancelled caller cannot abort it) and everyone awaits the same outcome on a <code>watch</code> channel. A <code>TeardownGuard</code> publishes an outcome even on panic or runtime shutdown, and removes the sandbox from the active list <em>before</em> waking waiters. If the backend teardown fails, rw leases are released as failed and the workspace is marked dirty.</p>
   <figure class="code"><figcaption><a href="../../crates/sandcrab-core/src/manager.rs">crates/sandcrab-core/src/manager.rs:1179</a><span>Rust</span></figcaption>
-<pre><span class="k">async fn</span> wait_teardown(<span class="k">self</span>: &amp;<span class="t">Arc</span>&lt;<span class="t">Self</span>&gt;) -&gt; <span class="t">Result</span>&lt;<span class="t">TimingMarks</span>&gt; {
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-core/src/manager.rs:1179"><span class="k">async fn</span> wait_teardown(<span class="k">self</span>: &amp;<span class="t">Arc</span>&lt;<span class="t">Self</span>&gt;) -&gt; <span class="t">Result</span>&lt;<span class="t">TimingMarks</span>&gt; {
     <span class="k">let mut</span> rx = <span class="k">self</span>.teardown.subscribe();
     <span class="k">match</span> rx.wait_for(<span class="t">Option</span>::is_some).<span class="k">await</span> {
         <span class="t">Ok</span>(outcome) =&gt; outcome.clone().expect(<span class="s">"checked by wait_for"</span>),
@@ -997,7 +997,7 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
     <li>Any symlink on the path, even one pointing inside the workspace, is refused with <code>PathEscape</code>.</li>
   </ul>
   <figure class="code"><figcaption><span><a href="../../crates/sandcrab-core/src/fsx.rs">crates/sandcrab-core/src/fsx.rs:170</a> · open_dir</span><span>Rust · trimmed</span></figcaption>
-<pre><span class="k">match</span> rustix::fs::openat2(
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-core/src/fsx.rs:170"><span class="k">match</span> rustix::fs::openat2(
     root,
     &amp;path,
     DIR_FLAGS,
@@ -1080,7 +1080,7 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
   <h3>Docker hardening</h3>
   <p>Built as pure data in <code>build_container_spec</code>, so the whole matrix is unit-tested without a daemon:</p>
   <figure class="code"><figcaption><a href="../../crates/sandcrab-backend-docker/src/spec.rs">crates/sandcrab-backend-docker/src/spec.rs:441</a><span>Rust · trimmed</span></figcaption>
-<pre>host_config: <span class="t">Some</span>(<span class="t">HostConfig</span> {
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-backend-docker/src/spec.rs:441">host_config: <span class="t">Some</span>(<span class="t">HostConfig</span> {
     network_mode: <span class="t">Some</span>(mode.to_owned()),          <span class="c">// "none" unless unrestricted</span>
     cap_drop: <span class="t">Some</span>(vec![<span class="s">"ALL"</span>.into()]),
     security_opt: <span class="t">Some</span>(vec![<span class="s">"no-new-privileges:true"</span>.into()]),
@@ -1145,7 +1145,7 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
     </tbody>
   </table></div>
   <figure class="code"><figcaption><a href="../../templates/python-dev/sandcrab.toml">templates/python-dev/sandcrab.toml</a><span>TOML</span></figcaption>
-<pre>[template]
+<pre tabindex="0" role="group" aria-label="Code: templates/python-dev/sandcrab.toml">[template]
 name = <span class="s">"python-dev"</span>
 version = <span class="s">"0.1.0"</span>
 image = <span class="s">"sandcrab/python-dev:0.1.0"</span>
@@ -1170,7 +1170,7 @@ tiers = [<span class="s">"core"</span>, <span class="s">"process"</span>]</pre><
 
   <h3>Rootfs pipeline (Firecracker)</h3>
   <figure class="code"><figcaption><span><a href="../../docs/design/firecracker-backend.md">docs/design/firecracker-backend.md</a> §2</span><span>pipeline</span></figcaption>
-<pre>sandcrab/&lt;tpl&gt;:0.1.0 ─docker create+export─▶ rootfs.tar ─augment─▶ rootfs+crabd.tar ─mke2fs -d─▶ rootfs.ext4 (ro, shared)</pre></figure>
+<pre tabindex="0" role="group" aria-label="Code: docs/design/firecracker-backend.md">sandcrab/&lt;tpl&gt;:0.1.0 ─docker create+export─▶ rootfs.tar ─augment─▶ rootfs+crabd.tar ─mke2fs -d─▶ rootfs.ext4 (ro, shared)</pre></figure>
   <ul class="tight">
     <li><code>rootfs::augment</code> appends <code>/sbin/crabd</code> (static musl, sha-pinned) and the needed empty dirs; ownership stays root.</li>
     <li><code>rootfs::mkfs</code> runs <code>mke2fs -t ext4 -d &lt;tar&gt;</code> (rootless; strategies <code>native | container | fakeroot</code>).</li>
@@ -1192,6 +1192,7 @@ tiers = [<span class="s">"core"</span>, <span class="s">"process"</span>]</pre><
 <circle cx="-5" cy="-12" r="1.9" fill="currentColor" stroke="none"/><circle cx="5" cy="-12" r="1.9" fill="currentColor" stroke="none"/>
 </g><rect x="13" y="37" width="38" height="9" rx="2.5" fill="#1F7A8C"/><path d="M18 39.5l2.5 2 -2.5 2M23 43.5h3.5" stroke="#F5ECD9" stroke-width="1.6"/><circle cx="33" cy="41" r="2" stroke="#F5ECD9" stroke-width="1.5"/><path d="M34.5 42.5l1.8 1.8" stroke="#F5ECD9" stroke-width="1.5"/><path d="M41 39.5h6M41 42h6M41 44.5h4" stroke="#F5ECD9" stroke-width="1.3"/>
 </svg></span><div><span class="num">09</span><h2>crab &amp; the bench harness</h2></div></div>
+  <h3>Two harnesses around the same engine</h3>
   <div class="pair">
     <div class="card"><h4><span class="glyph sm"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="glyph-svg" aria-hidden="true" focusable="false">
 <g transform="translate(32 30) scale(1.45)" stroke-width="1.72">
@@ -1231,7 +1232,7 @@ tiers = [<span class="s">"core"</span>, <span class="s">"process"</span>]</pre><
 </svg></span><div><span class="num">10</span><h2>Where to start</h2></div></div>
   <h3>Build, test, lint</h3>
   <figure class="code"><figcaption><span>shell</span><span>from the repo root</span></figcaption>
-<pre><span class="c"># unit tests: protocol, core (fake backend), guest tools</span>
+<pre tabindex="0" role="group" aria-label="Shell commands: build, test and lint"><span class="c"># unit tests: protocol, core (fake backend), guest tools</span>
 cargo test --workspace
 <span class="c"># Docker end-to-end suites (need a Docker daemon, built templates and a static crabd)</span>
 cargo test --workspace -- --ignored
