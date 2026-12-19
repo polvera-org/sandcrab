@@ -28,8 +28,7 @@ are [sessions.md](sessions.md).
 
 `AgentBuilder` is not in a published crate today. The only source that resolves it is this
 checkout: v0.5.1 predates it, and no `sandcrab-*` crate is on crates.io. v0.5.2 is the
-release line, and these docs deploy after it releases, so the crates.io line is marked
-unverifiable until publication.
+release line; the crates.io line below is marked unverifiable until 0.5.2 is published.
 
 | Source | `Cargo.toml` line | Status |
 | --- | --- | --- |
