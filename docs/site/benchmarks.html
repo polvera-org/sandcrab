@@ -44,6 +44,7 @@ section { padding:clamp(48px,6vw,88px) 0 0; }
 .hstat .v small, .fp-v small, .mini .mv small { font-size:.36em; font-weight:600; font-stretch:100%; letter-spacing:0; color:var(--ink-2); margin-left:.2em; }
 .hstat .w { font:400 12px/1.5 var(--mono); color:var(--ink-3); }
 .hnote { font:400 12px/1.5 var(--mono); color:var(--ink-3); margin:14px 0 0; }
+.note { max-width:64em; font:400 12px/1.5 var(--mono); color:var(--ink-2); margin:14px 0 0; }
 .bdot { display:inline-block; width:10px; height:10px; border-radius:3px; flex:none; }
 .iso { font:500 10px/1 var(--mono); letter-spacing:.08em; padding:4px 7px; border-radius:999px; border:1px solid var(--line-2); color:var(--ink-2); white-space:nowrap; }
 .iso.hw { border-color:var(--teal); color:var(--teal-text); background:var(--teal-soft); }
@@ -89,8 +90,8 @@ section { padding:clamp(48px,6vw,88px) 0 0; }
 /* also measured: three small bar charts */
 .minis { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:0 28px; margin-top:6px; }
 .mini { padding:16px 0 6px; border-bottom:1px solid var(--line); min-width:0; }
-.mini h4 { margin:0 0 10px; font:400 11px/1.4 var(--mono); text-transform:uppercase; letter-spacing:.14em; color:var(--ink-3); }
-.mini h4 em { display:block; font-style:normal; letter-spacing:.02em; text-transform:none; margin-top:2px; }
+.mini h3 { margin:0 0 10px; font:400 11px/1.4 var(--mono); text-transform:uppercase; letter-spacing:.14em; color:var(--ink-3); }
+.mini h3 em { display:block; font-style:normal; letter-spacing:.02em; text-transform:none; margin-top:2px; }
 .mrow { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:2px 10px; align-items:end; margin-bottom:9px; }
 .mrow .mn { display:flex; align-items:center; gap:7px; font:600 13px/1.2 var(--font); color:var(--ink-2); }
 .mini .mv { font:800 21px/1 var(--display); font-stretch:82%; letter-spacing:-.01em; font-variant-numeric:tabular-nums; }
@@ -178,7 +179,7 @@ section { padding:clamp(48px,6vw,88px) 0 0; }
   <p class="lede" id="lede"></p>
   <div class="hstats" id="hstats"></div>
   <p class="hnote">Each number is that host's own fastest backend. Hosts have different hardware, so they are never ranked against each other.</p>
-  <p class="hnote">Measured workloads only: spawn → ready, first tool call, one agent turn (spawn, 10 tool calls, teardown), teardown, idle memory and CPU, and density; latencies are in ms or s, memory in MiB, CPU in ms. Each host panel names its hardware, and the footer lists each run's date and commit. Agent context costs are documented in <a href="../sessions.md">Sessions</a>; supported backends and their isolation in <a href="../execution.md">Execution</a>. Vercel Sandbox is supported but not measured here.</p>
+  <p class="note">Measured workloads only: spawn → ready, first tool call, one agent turn (spawn, 10 tool calls, teardown), teardown, idle memory and CPU, and density; latencies are in ms or s, memory in MiB, CPU in ms. Each host panel names its hardware, and the footer lists each run's date and commit. Agent context costs are documented in <a href="../sessions.md">Sessions</a>; supported backends and their isolation in <a href="../execution.md">Execution</a>. Vercel Sandbox is supported but not measured here.</p>
 </div>
 
 <div class="wrap">
@@ -349,7 +350,7 @@ function minisHtml(shown) {
       return `<div class="mrow"><span class="mn">${bdot(c.backend)}${BLABEL[c.backend]}</span><span class="mv">${m ? cuEl('ns', m.p50, big(nsParts(m.p50))) : '—'}</span>
         ${m ? `<span class="mbar" aria-hidden="true"><i class="b" style="--w:${Math.max(0.012, m.p50 / max).toFixed(4)};--d:${(i * 0.12).toFixed(2)}s;background:${BCOLOR[c.backend]}"></i></span>` : ''}</div>`;
     }).join('');
-    return `<div class="mini reveal"><h4>${title}<em>${sub}</em></h4>${rows}</div>`;
+    return `<div class="mini reveal"><h3>${title}<em>${sub}</em></h3>${rows}</div>`;
   }).join('')}</div>`;
 }
 
