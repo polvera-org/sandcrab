@@ -1,5 +1,9 @@
 # Sandcrab protocol and tool reference
 
+**Use this when** you implement or debug a host, a `crabd`, or a client of `sandcrab server`:
+this is the wire contract, not a user guide. The interfaces it serves are the rows of
+[execution.md](execution.md#choose-an-interface); the sandbox daemon is [server.md](server.md).
+
 Protocol version **`0.4`** (`sandcrab_protocol::PROTOCOL_VERSION`; `0.2` added the
 [`auth`](#authentication-auth) frame and the `UNAUTHORIZED` error code; `0.3` added
 [`process.open`](#processes-processopen-and-processcancel), [forwards](#forwards-forwardlisten-forwardaccept-forwardstats),

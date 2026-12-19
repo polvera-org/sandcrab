@@ -1,5 +1,11 @@
 # Host setup
 
+**Use this when** you are preparing a host to run sandboxes, or a `doctor` line failed: this
+page has the packages, permissions, signing and network setup per backend. The capability
+matrix is [execution.md](execution.md#backends) (the **Docker**, **Firecracker**, **libkrun**
+and **Vercel** rows), and the interfaces that use these hosts are in
+[execution.md](execution.md#choose-an-interface).
+
 Sandcrab has three backends that run on your own host. Each runs the same templates, the same
 static `crabd` and the same protocol; they differ in what isolates the sandbox and in what host
 they need. A fourth, Vercel Sandbox, runs sandboxes at a cloud provider and needs no host setup
@@ -10,11 +16,13 @@ beyond a config file and a token: [6](#6-vercel-sandbox-cloud-backend).
 | **Docker** | Linux with Docker Engine; macOS with Docker Desktop (local development) | Shared host kernel, hardened (`hardware_isolated = false`, `multi_tenant_safe = false`) | [1](#1-docker-host-linux), [2.3](#23-docker-on-macos-docker-desktop) |
 | **libkrun** | macOS on Apple Silicon (Hypervisor.framework); Linux x86_64 with KVM | Hardware (own guest kernel), `multi_tenant_safe = false` | [2](#2-macos-apple-silicon), [3.4](#34-libkrun-on-linux), [4](#4-libkrun-reference) |
 | **Firecracker** | Linux x86_64 with KVM | Hardware (own guest kernel), `multi_tenant_safe = false` until `jailer` confinement lands | [3](#3-linux-kvm-host) |
+| **Vercel** | Any host that reaches the provider (no Docker, no KVM) | Provider microVM, `hardware_isolated = true`, `multi_tenant_safe = true` for one server uid | [6](#6-vercel-sandbox-cloud-backend) |
 
 The backend is always chosen explicitly (`--backend`, `SANDCRAB_BACKEND`, or the SDK builder).
 Sandcrab never falls back from one to another. Docker is for your own agents and trusted code.
-None of the three reports `multi_tenant_safe = true` yet, so none of them is meant for hostile
-multi-tenant code today; Firecracker is the one on the path to it (`jailer`).
+None of the three local backends reports `multi_tenant_safe = true` yet, so none of them is
+meant for hostile multi-tenant code today; Firecracker is the one on the path to it (`jailer`).
+The Vercel backend reports it for one server uid per tenant ([6](#6-vercel-sandbox-cloud-backend)).
 
 To run `sandcrab server` (the daemon behind the SDKs) on a prepared host, as a systemd service
 on Linux or as a child of its client on macOS, see [server.md](server.md). Which host for which
@@ -24,7 +32,8 @@ server backend:
 | --- | --- | --- | --- |
 | Docker | Any Linux with Docker Engine, an ordinary VPS without KVM included | [1](#1-docker-host-linux) | [server.md: a root service](server.md#linux-a-root-service) |
 | libkrun | Linux x86_64 with KVM, or macOS on Apple Silicon | [3.4](#34-libkrun-on-linux) or [2.2](#22-libkrun-on-macos) | On macOS [a child of the client](server.md#macos-a-child-of-the-client). On Linux the server was verified as an ordinary user's process (the e2e starts it as a child); a libkrun systemd unit was not tested. At most 4 mounts per sandbox on x86_64 |
-| Firecracker | Not served | | It refuses forwards, mounts and the server's process options |
+| Vercel | Any host that can reach the provider | [6](#6-vercel-sandbox-cloud-backend) | [server.md: the Vercel backend](server.md#the-vercel-backend-synced-mounts); one server per user |
+| Firecracker | Not served | | It refuses forwards, mounts and the server's process options ([execution.md](execution.md#where-each-backend-runs-and-how-it-is-chosen)) |
 
 Docker on macOS (Docker Desktop, the `tcp` transport) was not run through the server.
 
@@ -767,9 +776,11 @@ during install (step 2), then notarize the installed binary.
 `--backend vercel` runs each sandbox in a microVM at the provider. Nothing runs on this host but
 `sandcrab` itself, so there is no host to harden for it; what it needs is a config file and a token. Design:
 [`design/cloud-backend-vercel.md`](design/cloud-backend-vercel.md). The operator guide, with credentials, cost and the
-list of what is not verified, is [`cloud-vercel.md`](cloud-vercel.md); this section is the host side only. Status: verified against real sandboxes
-on 2026-12-03 in upload mode on the provider's managed image (the on-demand suite in
-[ci.md](ci.md#live-vercel-e2e-e2e-vercelyml)); image mode is not.
+list of what is not verified, is [`cloud-vercel.md`](cloud-vercel.md); this section is the host side only. Status:
+verified against real sandboxes on 2026-12-03 on the Hobby plan, in upload mode on the provider's managed image and
+in image mode with the `base` template image only (the live suite is
+[ci.md](ci.md#live-vercel-e2e-e2e-vercelyml)). Other templates as images, the 2 s spawn target, scale and the
+soak are not verified: [`cloud-vercel.md`](cloud-vercel.md#not-verified).
 
 What differs from the local backends:
 
@@ -826,8 +837,8 @@ token_file = "/home/dev/.sandcrab/vercel-token"   # mode 0600; or leave out and 
 region = "iad1"
 max_session_secs = 2700                           # the plan's session limit (Hobby: 45 min; default 86400)
 
-# How crabd gets in. "upload" is the only mode proven against the provider so far: a static
-# linux/amd64 crabd on this host, checked against its SHA-256, is uploaded into every sandbox.
+# How crabd gets in. "upload": a static linux/amd64 crabd on this host, checked against its
+# SHA-256, is uploaded into every sandbox. "image" (the default): the image carries it.
 crabd = "upload"
 crabd_path = "/home/dev/sandcrab/target/x86_64-unknown-linux-musl/release/crabd"
 crabd_sha256 = "<64 hex digits, printed by scripts/build-crabd.sh x86_64>"
@@ -842,8 +853,9 @@ base = "<repository>@sha256:<64 hex digits>"
 The token is never a flag and never in this file. A token file that group or others can read is refused.
 
 The default delivery, `crabd = "image"` (the images of `[vercel.images]` carry `crabd` at
-`/opt/sandcrab/crabd`), is compiled in but **not verified**: no image has been pushed to the provider's
-registry yet. `doctor` warns when it is selected.
+`/opt/sandcrab/crabd`), is verified with the `base` template image only: push each template you
+spawn with [`templates/push-vercel.sh`](cloud-vercel.md#push-a-template-image), and `doctor`
+warns for an image entry that lacks the image's `env`.
 
 ### Check and run
 

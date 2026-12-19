@@ -1,13 +1,18 @@
 # `sandcrab` CLI reference
 
+**Use this when** you run one command in one sandbox from the shell, or start the sandbox
+daemon. This is the execution layer's operator and developer CLI, not the agent command:
+`crab` is the agent ([crab.md](crab.md), [execution.md](execution.md#choose-an-interface),
+**Sandbox CLI** row).
+
 The operator and developer CLI (crate [`sandcrab-cli`](../crates/sandcrab-cli/)). Build it
 with `cargo build --release -p sandcrab-cli`; the binary is `target/release/sandcrab`.
-Everything below matches `sandcrab --help` for version 0.1.0.
+Everything below matches `sandcrab --help` for version 0.5.2.
 
 ```text
 sandcrab [GLOBAL OPTIONS] <COMMAND>
 
-  doctor     Check the host (crabd, Docker, template pins, Firecracker and libkrun prerequisites, state dir)
+  doctor     Check the host (crabd, Docker, template pins, Firecracker and libkrun prerequisites, the vercel backend when configured, state dir)
   workspace  Manage persistent workspaces
   template   List, build or pin templates
   rootfs     Firecracker rootfs images (ext4) built from templates (Linux builds)
@@ -15,7 +20,9 @@ sandcrab [GLOBAL OPTIONS] <COMMAND>
              (macOS Apple Silicon and Linux builds)
   run        Spawn a sandbox, run a command, print its output, destroy the sandbox
   tool       Spawn a sandbox, make one tool call, print the JSON result, destroy the sandbox
+  server     Run the host daemon: a Unix-socket API for clients (SDKs) on one explicit backend
   tools      Tool catalog
+  selftest   Prove a template's isolation on this host
 ```
 
 ## Global options
@@ -26,10 +33,11 @@ Accepted by every command.
 | --- | --- | --- |
 | `--state-dir <DIR>` | `$SANDCRAB_HOME`, else `~/.sandcrab` | State root: workspace registry, sandbox sockets, caches |
 | `--templates-dir <DIR>` | `./templates`, then `<state root>/templates` | Repeatable; first match wins |
-| `--backend <docker\|firecracker\|libkrun>` | none (`$SANDCRAB_BACKEND`) | Runtime backend. **Explicit, no fallback.** `firecracker` (alias `fc`) exists only in Linux builds; `libkrun` (alias `krun`) in macOS Apple Silicon and Linux builds. A backend not compiled in is an error naming the ones that are. `docker-dev`, the pre-rename name, is still accepted as an alias of `docker` |
+| `--backend <docker\|firecracker\|libkrun\|vercel>` | none (`$SANDCRAB_BACKEND`) | Runtime backend. **Explicit, no fallback.** `firecracker` (alias `fc`) exists only in Linux builds; `libkrun` (alias `krun`) in macOS Apple Silicon and Linux builds; `vercel` when the `vercel` feature is on (the default in `sandcrab-cli`), with a `[vercel]` config (`--vercel-config`, else `<state root>/vercel.toml`) and a provider token. A backend not compiled in is an error naming the ones that are. `docker-dev`, the pre-rename name, is still accepted as an alias of `docker` |
 | `--allow-unpinned` | off | `docker` only: run template images that have no host-local pin (refused by default; see [template-pins.md](template-pins.md)) |
 | `--crabd <PATH>` | `$SANDCRAB_CRABD`, else `<target dir>/<arch>-unknown-linux-musl/release/crabd` (target dir: `$CARGO_TARGET_DIR`, else `target/`) | Host path of the static musl `crabd` that gets injected |
 | `--libkrun-tsi` | off | **Deprecated**, `libkrun` only: run `--network unrestricted` through libkrun's TSI socket proxy instead of the pinned userspace netstack. With TSI the guest can reach services on the host's loopback and LAN. An installed netstack wins: the flag is then ignored, with an error-level log on every spawn. It only applies where no netstack is installed. Never used implicitly |
+| `--vercel-config <FILE>` | `$SANDCRAB_VERCEL_CONFIG`, else `<state root>/vercel.toml` | `vercel` backend: TOML file with the `[vercel]` table. The token comes from `token_file` (mode 0600) or `SANDCRAB_VERCEL_TOKEN`, never from a flag ([cloud-vercel.md](cloud-vercel.md)) |
 | `--json` | off | Machine-readable JSON output |
 | `-v`, `-vv` | off | Lifecycle timings to stderr (`-vv`: debug logs) |
 | `-h`, `-V` | | Help, version |
@@ -60,10 +68,16 @@ compiled into the build:
   workspace volumes, the cgroup parent (Linux), the netstack, and orphaned run dirs of dead
   processes, which it always reaps. What each line means and how to fix it:
   [hosting.md §4.2](hosting.md#42-sandcrab-doctor---backend-libkrun).
+- **Vercel** (when the backend is compiled in): the `vercel:*` lines for the config it finds
+  (`--vercel-config`, a server config, or `<state root>/vercel.toml`), or one info line when
+  none is configured: the config file, the `crabd` pin, the token and project with one list
+  call to the provider, an image per template, and the longest TTL the session limit allows.
+  It creates no sandbox. What each line means:
+  [cloud-vercel.md](cloud-vercel.md#check-then-run).
 
-Exit code 1 if any check fails. Missing libkrun prerequisites fail only when libkrun is the
-selected backend (`sandcrab doctor --backend libkrun`); otherwise they are warnings. A libkrun
-install that is present but does not match its pins always fails.
+Exit code 1 if any check fails. Missing libkrun or vercel prerequisites fail only when that
+backend is the selected one (for example `sandcrab doctor --backend libkrun`); otherwise
+they are warnings. A libkrun install that is present but does not match its pins always fails.
 
 | Flag | |
 | --- | --- |
@@ -102,10 +116,10 @@ sandbox with it mounted `rw`). Reads are always allowed.
 | `template pin [NAMES]... [--all]` | Adopt the images already present: record their current IDs as host-local pins without rebuilding (prints a warning) |
 
 The same build is available as `templates/build.sh [--no-pin] [NAMES...]`. Pins live in
-`~/.sandcrab/template-pins/` (or `$SANDCRAB_TEMPLATE_PINS`), never in `sandcrab.toml`. A
-pin is the *local* image ID: it proves the image is unchanged since this host built it, not
-where it came from, because image IDs do not reproduce across hosts yet. See
-[template-pins.md](template-pins.md).
+`$SANDCRAB_HOME` (else `~/.sandcrab`)/`template-pins/` (or `$SANDCRAB_TEMPLATE_PINS`), never in
+`sandcrab.toml`. A pin is the *local* image ID: it proves the image is unchanged since this
+host built it, not where it came from, because image IDs do not reproduce across hosts yet.
+See [template-pins.md](template-pins.md).
 
 ## `rootfs`
 
@@ -179,6 +193,8 @@ argv (`-- bash -c 'exit 3'`). Exits with the command's exit code.
 | `--network disabled\|unrestricted` | template's (all four: `disabled`) | Network policy. On libkrun, `unrestricted` needs the netstack from `sandcrab libkrun install` (refused without it) |
 | `-p, --port <PORT>` | | Publish a guest port on host `127.0.0.1:<random>`. Repeatable |
 | `--ttl <SECS>` | 1800, none with `--keep` | Sandbox TTL (`0` = none) |
+| `--vcpu <N>` | the template's | vCPUs. The vercel backend takes 1 or an even number |
+| `--memory-mb <MIB>` | the template's | Memory. The vercel backend takes exactly 2048 MiB per vCPU and refuses anything else |
 | `--keep` | off | After the command, keep the sandbox and its ports alive until Ctrl-C, then destroy it |
 
 Examples:
@@ -205,6 +221,16 @@ sandcrab --backend docker tool -m site:/workspace grep '{"pattern":"TODO","glob"
 echo '{"path":"README.md","limit":20}' | sandcrab --backend docker tool -m site:/workspace file_read -
 ```
 
+## `server`
+
+```sh
+sandcrab --backend <BACKEND> server --config FILE [FLAGS]
+```
+
+Runs the sandbox daemon: a JSON-RPC API on a Unix socket over one explicitly chosen backend,
+for the SDKs. No backend is picked for you. Config keys, flags, the Linux service and the
+macOS child-of-client setup: [server.md](server.md).
+
 ## `tools schema`
 
 ```sh
@@ -215,16 +241,72 @@ Prints the LLM tool definitions: name, description, input and output JSON Schema
 16 tools. Feed it to any tool-calling LLM or MCP adapter. Reference:
 [protocol.md](protocol.md#tools). No backend needed.
 
+## `selftest`
+
+```sh
+sandcrab --backend <BACKEND> selftest --template <NAME> [--scratch-root <DIR>]
+```
+
+Proves a template's isolation on this host with two real sandboxes and fifteen named probes:
+a line passes only on a specific refusal, and the command exits 1 unless every line passes.
+The server's `server.selftest` is the same report ([server.md](server.md#self-test)).
+
+## A sandbox lifecycle, end to end
+
+One sandbox with the Docker backend: check, mount, execute, persist, clean up. The same
+lifecycle through the Rust SDK is the **Rust sandbox SDK** row of
+[execution.md](execution.md#choose-an-interface); this is its command-line form.
+
+```sh
+# 0. Prerequisites: crabd, Docker, pinned template images, the state dir.
+sandcrab doctor --backend docker
+
+# 1. A persistent workspace, which outlives the sandbox.
+sandcrab workspace create review
+printf 'no TODOs\n' | sandcrab workspace put review notes.txt -
+
+# 2. Mount it read-write, run one command; run destroys the sandbox afterwards.
+sandcrab --backend docker run -t base -m review:/workspace -- \
+  'cat /workspace/notes.txt && echo from-sandbox >> /workspace/notes.txt'
+
+# 3. Persistence: the sandbox is gone, the workspace is not.
+sandcrab workspace cat review notes.txt
+
+# 4. Clean up what you made.
+sandcrab workspace rm review --delete-data
+sandcrab doctor --fix     # only if a killed process left a sandbox container behind
+```
+
+Between the commands: `run` spawns the sandbox, waits for `crabd`'s `hello`, runs the command
+with `bash`, prints its output and destroys the sandbox. The mount is a live bind mount, so
+the write in step 2 is on the host before the sandbox ends; `--keep` leaves the sandbox and
+its ports alive until Ctrl-C. On the vercel backend the same trace needs `--vercel-config`, a
+TTL and `--vcpu 1 --memory-mb 2048`, and the mount is a synced copy: copied in at spawn,
+copied back at destroy ([cloud-vercel.md](cloud-vercel.md)).
+
+Expected failures, and what they mean:
+
+| Symptom | Cause and fix |
+| --- | --- |
+| `no backend selected: pass --backend <...>` | The CLI never picks a backend: name a compiled one (`--backend docker`, table above) |
+| A backend not compiled in | The error names the backends this build has: use one, or rebuild with its feature |
+| `UnpinnedImage` or a digest mismatch | The template image is not pinned on this host, or changed since: `templates/build.sh base` ([template-pins.md](template-pins.md)) |
+| A failing `doctor` line | The named prerequisite is missing; the line says the fix ([hosting.md](hosting.md)) |
+| `run` exits with the command's code | Not a Sandcrab error: the command failed (or `128 + signal`) |
+| A workspace error on `put` | The workspace is not registered, or a read-write sandbox currently holds its lease |
+
 ## Environment variables
 
 | Variable | Used by | |
 | --- | --- | --- |
 | `SANDCRAB_HOME` | CLI, SDK, crab | State root (default `~/.sandcrab`) |
-| `SANDCRAB_BACKEND` | CLI, crab | `docker`, `firecracker` (Linux) or `libkrun` (macOS Apple Silicon, Linux) |
+| `SANDCRAB_BACKEND` | CLI, crab | `docker`, `firecracker` (Linux), `libkrun` (macOS Apple Silicon, Linux) or `vercel` |
 | `SANDCRAB_ALLOW_INSECURE` | CLI, crab | **Deprecated no-op**: prints a warning, no other effect |
 | `SANDCRAB_CRABD` | CLI, SDK, crab, bench | Path of the static `crabd` |
-| `SANDCRAB_TEMPLATE_PINS` | CLI, SDK, `templates/build.sh` | Host-local template pin directory (default `<state root>/template-pins`; [template-pins.md](template-pins.md)) |
+| `SANDCRAB_TEMPLATE_PINS` | CLI, SDK, `templates/build.sh` | Host-local template pin directory. Default: `$SANDCRAB_HOME` (else `~/.sandcrab`)/`template-pins`; `--state-dir` does not move it ([template-pins.md](template-pins.md)) |
 | `SANDCRAB_DOCKER_TRANSPORT` | Docker backend (CLI, SDK, crab, bench) | `unix` or `tcp`. Default `tcp` on macOS (Docker Desktop), `unix` elsewhere ([hosting.md](hosting.md#23-docker-on-macos-docker-desktop)) |
+| `SANDCRAB_VERCEL_CONFIG` | CLI, vercel backend | Path of the `[vercel]` config file (default `<state root>/vercel.toml`) |
+| `SANDCRAB_VERCEL_TOKEN` | vercel backend (CLI, SDK, server) | Provider token, read when the config has no `token_file`. Never a flag, never a config key ([cloud-vercel.md](cloud-vercel.md#credentials)) |
 | `SANDCRAB_LIBKRUN_CGROUP` | libkrun backend on Linux (CLI, SDK, crab, bench) | Delegated cgroup v2 parent for the per-helper leaves. Unset: no host-side cap, with a warning. Set but unusable: the backend refuses to start ([hosting.md](hosting.md#host-side-cap-cgroup-v2-delegation-recommended)) |
 | `SANDCRAB_SIGN_IDENTITY` | `sandcrab libkrun install`, `scripts/sign-krun-helper.sh` (macOS) | codesign identity for the helper. Default `-` (ad hoc) |
 | `SANDCRAB_SIGN_RUNTIME` | same | `1`: hardened runtime even ad hoc |
@@ -247,7 +329,8 @@ Prints the LLM tool definitions: name, description, input and output JSON Schema
   artifacts/libkrun/<version>/   # pinned libkrun + libkrunfw, manifest.json (sandcrab libkrun install)
   artifacts/libkrun-net/         # pinned netstack: gvproxy (macOS) or passt (Linux)
   bin/sandcrab-krun              # signed libkrun helper + sandcrab-krun.pin.json
-  template-pins/                 # host-local template image pins
+  template-pins/                 # host-local template image pins ($SANDCRAB_TEMPLATE_PINS moves it)
+  vercel-instance-id             # this installation's id in vercel sandbox names
   recovery/                      # Firecracker drives whose sync-back failed
   transcripts/                   # crab transcripts
 ```
