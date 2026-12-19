@@ -3,13 +3,20 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Sandcrab: open-source sandboxes for AI agents</title>
-<meta name="description" content="Ephemeral environments, persistent work. Sandcrab gives every agent turn a fresh, locked-down sandbox in about 250 ms, then throws it away. Workspaces survive every molt. One tiny Rust daemon (crabd), one protocol for every backend: Docker in production today, Firecracker microVMs built. Apache-2.0.">
+<title>Sandcrab: build agents into your Rust application</title>
+<meta name="description" content="Sandcrab is an open-source Rust SDK for building agents and running their tools. Embed the agent with AgentBuilder, try the crab command, or use the sandbox SDK on its own. Apache-2.0.">
 <meta name="color-scheme" content="light">
 <meta name="theme-color" content="#FAFAF7">
-<meta property="og:title" content="Sandcrab: open-source sandboxes for AI agents">
-<meta property="og:description" content="Ephemeral environments, persistent work. Apache-2.0, self-hostable.">
-<meta property="og:image" content="assets/sandcrab-hero.jpg">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Sandcrab">
+<meta property="og:title" content="Sandcrab: build agents into your Rust application">
+<meta property="og:description" content="An open-source Rust SDK for building agents and running their tools. Embed the agent, or use the execution layer on its own.">
+<meta property="og:image" content="https://sandcrab.polvera.org/assets/sandcrab-hero.jpg">
+<meta property="og:image:alt" content="The Sandcrab mascot: a coral crab.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Sandcrab: build agents into your Rust application">
+<meta name="twitter:description" content="An open-source Rust SDK for building agents and running their tools.">
+<meta name="twitter:image" content="https://sandcrab.polvera.org/assets/sandcrab-hero.jpg">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="icon" href="favicon-32.png" type="image/png" sizes="32x32">
 <link rel="apple-touch-icon" href="apple-touch-icon.png" sizes="180x180">
@@ -38,13 +45,14 @@
       <svg class="logo" viewBox="-21 -17 42 31" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M-9 4l-5 5M-5 6l-3 6M9 4l5 5M5 6l3 6"/><path d="M-9 -1l-5 -5M9 -1l5 -5"/><circle cx="-16" cy="-8" r="4.2" fill="currentColor"/><circle cx="16" cy="-8" r="4.2" fill="currentColor"/><path d="M-4 -7l-1 -4M4 -7l1 -4"/><path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="currentColor"/><g stroke="none"><circle cx="-5" cy="-12" r="2.8" fill="currentColor"/><circle cx="5" cy="-12" r="2.8" fill="currentColor"/><circle class="eye" cx="-5" cy="-12" r="1.15"/><circle class="eye" cx="5" cy="-12" r="1.15"/></g></svg>
       <span class="brand-name">Sandcrab</span>
     </a>
-    <nav class="links" aria-label="Sections">
+    <nav class="links" aria-label="Primary">
       <a href="#workspaces">Workspaces</a>
       <a href="#backends">Backends</a>
       <a href="#tools">Tools</a>
       <a href="#protocol">Protocol</a>
-      <a href="https://github.com/polvera-org/sandcrab/tree/main/docs" target="_blank" rel="noopener">Docs<span class="sr-only"> (opens in a new tab)</span></a>
+      <a href="../walkthrough.html">Walkthrough</a>
       <a href="../benchmarks.html">Benchmarks</a>
+      <a href="../docs.html">Docs</a>
     </nav>
     <div class="bar-actions">
       <a class="icon-btn" href="https://github.com/polvera-org/sandcrab" target="_blank" rel="noopener" aria-label="Sandcrab on GitHub (opens in a new tab)"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.52-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.76 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.58.23 2.75.11 3.04.74.81 1.18 1.83 1.18 3.09 0 4.42-2.7 5.4-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg></a>
@@ -61,25 +69,26 @@
 <main id="main">
 
 <!-- ───────────── HERO · crab in a glass jar · crab right ───────────── -->
-<section class="hero station" data-station="hero" data-side="right" aria-labelledby="hero-h">
+<section class="hero station" data-station="hero" data-side="right" data-station-label="Overview" aria-labelledby="hero-h">
   <div class="wrap">
     <div class="masthead">
-      <h1 id="hero-h"><span>Ephemeral environments,</span> <span>persistent work.</span></h1>
+      <h1 id="hero-h"><span>Build agents into</span> <span>your Rust application.</span></h1>
     </div>
     <div class="narr">
       <div class="col hero-copy">
-        <p class="tagline"><span>Open-source sandboxing for AI agents.</span> <span>Written in Rust, licensed Apache-2.0.</span></p>
-        <p class="hero-lede">Give every agent turn a fresh, locked-down sandbox in about 250&nbsp;ms (Docker on an SSD VPS), then throw it away. The workspace survives every molt. One tiny Rust daemon, <code>crabd</code>, speaks the same protocol on every backend.</p>
-        <p class="sr-only">Scene: a coral crab sits inside a sealed glass jar. The jar is one sandbox.</p>
+        <p class="tagline"><span>Sandcrab is an open-source Rust SDK for building agents and running their tools.</span> <span>Written in Rust, licensed Apache-2.0.</span></p>
+        <p class="hero-lede">Pair a modular agent with a portable execution environment. Start with Crab&rsquo;s native loop, sessions, skills and context management. Let your application own the parts it already handles, or use the execution layer on its own.</p>
+        <p class="sr-only">Scene: a coral crab sits inside a sealed glass jar. Outside the jar, a host application hands the crab a paper request card.</p>
         <div class="cta-row">
-          <a class="pill" href="#start">Quickstart</a>
-          <a class="pill pill-quiet" href="https://github.com/polvera-org/sandcrab" target="_blank" rel="noopener">Star on GitHub<span class="sr-only"> (opens in a new tab)</span></a>
+          <a class="pill" href="../../embedding.md">Embed the agent</a>
+          <a class="pill" href="../../crab.md#zero-config-start">Try crab</a>
+          <a class="pill pill-quiet" href="../../execution.md">Use the sandbox SDK</a>
         </div>
-        <dl class="status">
-          <div><dt>Docker</dt><dd>Production-ready</dd></div>
-          <div><dt>Firecracker</dt><dd>KVM tests pass</dd></div>
-          <div><dt>libkrun</dt><dd>microVMs on macOS and Linux</dd></div>
-          <div><dt>Spawn</dt><dd>About 250&nbsp;ms (Docker, SSD VPS)</dd></div>
+        <dl class="status" aria-label="One review request in the example application">
+          <div><dt>Application</dt><dd>asks the agent to review PR 42 against the team policy</dd></div>
+          <div><dt>Agent</dt><dd>calls the host&rsquo;s <code>issue_lookup</code> tool for issue 151</dd></div>
+          <div><dt>Application</dt><dd>answers with made-up issue data: open, two approvals needed</dd></div>
+          <div><dt>Agent</dt><dd>recommends changes until the second approval is recorded</dd></div>
         </dl>
       </div>
       <div class="aside" aria-hidden="true"><img class="poster" src="assets/crab/isolation.webp" width="1536" height="1030" alt="" fetchpriority="high"></div>
@@ -88,26 +97,30 @@
 </section>
 
 <!-- ───────────── A TURN · the molt · crab left ───────────── -->
-<section class="section station" id="turn" data-station="turn" data-side="left" aria-labelledby="turn-h">
+<section class="section station" id="turn" data-station="turn" data-side="left" data-station-label="One turn" aria-labelledby="turn-h">
   <div class="wrap">
     <div class="narr">
       <div class="col">
-        <h2 id="turn-h">Spawn. Work. Molt.</h2>
-        <p class="kicker">One agent turn: spawn → work → molt</p>
-        <p class="lede">A sandbox lives for exactly one turn of your agent. It starts from a pinned template, does the work through <code>crabd</code>, and is destroyed. Whatever it wrote to the workspace is still there for the next turn.</p>
-        <p class="sr-only">Scene, scrubbed by scrolling: the jar opens and sinks into the sand, the crab works and leaves a teal cube of output behind, then sheds its shell. The empty shell stays as a pale ghost and crumbles to sand. A fresh crab steps out.</p>
+        <h2 id="turn-h">One request, one ordered stream</h2>
+        <p class="kicker">One agent turn</p>
+        <p class="lede">A prompt enters the session. The engine asks the model, the model calls a tool, the result goes back, and every step is recorded in order. A sandbox is lazy: it starts only when a tool needs one, and the session keeps it for the following turns.</p>
+        <p class="sr-only">Scene, scrubbed by scrolling: the crab works inside one shell while teal result cubes stack in order. The shell cracks only when the sandbox changes, not on every turn.</p>
         <ol class="steps">
           <li>
-            <h3><span class="n" aria-hidden="true">1</span>Spawn</h3>
-            <p>Ask for a sandbox from a pinned template (<code>python-dev</code>, <code>ts-dev</code>, <code>render</code>), mount your workspace read-write or read-only, and wait for <code>crabd</code> to say hello.</p>
+            <h3><span class="n" aria-hidden="true">1</span>Prompt</h3>
+            <p>The session adds your message to its history and sends the request: the fixed prefix, the history and this round&rsquo;s tool results.</p>
           </li>
           <li>
-            <h3><span class="n" aria-hidden="true">2</span>Work</h3>
-            <p>The agent calls tools: <code>bash</code>, <code>file_edit</code>, <code>grep</code>. Each call is a frame on the same wire, answered by <code>crabd</code> inside the sandbox.</p>
+            <h3><span class="n" aria-hidden="true">2</span>Model and tools</h3>
+            <p>The model answers with text or a tool call. A caller tool is announced to your application; a sandbox tool goes to <code>crabd</code> inside the sandbox.</p>
           </li>
           <li>
-            <h3><span class="n" aria-hidden="true">3</span>Molt</h3>
-            <p>Destroy the sandbox. Processes, scratch files and memory vanish. What was written to the workspace stays, ready for the next turn.</p>
+            <h3><span class="n" aria-hidden="true">3</span>Result</h3>
+            <p>The tool result is appended to the conversation and the model is asked again. A tool call in one turn does not restart the sandbox.</p>
+          </li>
+          <li>
+            <h3><span class="n" aria-hidden="true">4</span>Ordered events</h3>
+            <p>Your loop reads gapless events in order: tool waits, usage, step acknowledgements and one terminal <code>TurnFinished</code> with an outcome such as <code>Done</code>.</p>
           </li>
         </ol>
       </div>
@@ -117,49 +130,44 @@
 </section>
 
 <!-- ───────────── SDK + STATS · stacking blocks · crab right ───────────── -->
-<section class="section station" id="sdk" data-station="sdk" data-side="right" aria-labelledby="sdk-h">
+<section class="section station" id="sdk" data-station="sdk" data-side="right" data-station-label="Agent code" aria-labelledby="sdk-h">
   <div class="wrap">
     <div class="narr">
       <div class="col">
-        <h2 id="sdk-h">The whole loop, a dozen lines</h2>
-        <p class="kicker">Rust SDK</p>
-        <p class="lede">Name a backend, create a workspace, spawn a sandbox with it mounted, run a command, throw the sandbox away. The file stays.</p>
-        <p class="sr-only">Scene: beside the crab, labelled blocks stack up as the code reads: builder, workspace, spawn, bash. On destroy, the spawn and bash blocks vanish and a file card is left on the workspace block.</p>
+        <h2 id="sdk-h">The agent loop, in your application</h2>
+        <p class="kicker">Rust agent library: <code>sandcrab-agent</code></p>
+        <p class="lede">Build once with <code>AgentBuilder</code>, open a session with a scope, and consume ordered events. This is the review application from the embedding guide: a scripted model, an in-memory store and one caller tool, so it runs offline.</p>
+        <p class="sr-only">Scene: labelled blocks stack as the code reads: builder, start, caller wait. The sandbox and bash blocks vanish while a file card remains on the workspace block.</p>
         <figure class="code" id="code-sdk">
-        <figcaption><span>main.rs</span><button class="copy" type="button" data-copy-target="#code-sdk pre" aria-label="Copy the Rust example">Copy</button></figcaption>
-<pre><code><span class="k">use</span> sandcrab_sdk::{DockerConfig, MountMode, SandboxConfig, Sandcrab};
+        <figcaption><span>review_session.rs</span><button class="copy" type="button" data-copy-target="#code-sdk pre" aria-label="Copy the Rust example">Copy</button></figcaption>
+<pre><code><span class="k">let</span> agent = AgentBuilder::new(model)
+    .<span class="f">system</span>(
+        <span class="s">"You review changes. Check the linked issue, apply the team review policy and \
+         recommend an action."</span>,
+    )
+    .<span class="f">without_tools</span>()
+    .<span class="f">caller_tool</span>(issue_lookup_tool())
+    .<span class="f">session_store</span>(store.clone())
+    .<span class="f">build</span>()?;
 
-#[tokio::main]
-<span class="k">async</span> <span class="k">fn</span> main() -&gt; sandcrab_sdk::Result&lt;()&gt; {
-    <span class="k">let</span> crab = Sandcrab::builder()
-        .<span class="f">docker</span>(DockerConfig::default())
-        .<span class="f">templates_dir</span>(<span class="s">"templates"</span>)
-        .<span class="f">build</span>()?;
-    crab.<span class="f">workspaces</span>().<span class="f">create</span>(<span class="s">"project"</span>)?; <span class="c">// outlives every sandbox</span>
-
-    <span class="k">let</span> config = SandboxConfig::from_template(<span class="s">"base"</span>)
-        .<span class="f">mount</span>(<span class="s">"project"</span>, <span class="s">"/workspace"</span>, MountMode::ReadWrite);
-    <span class="k">let</span> sandbox = crab.<span class="f">spawn</span>(config).<span class="k">await</span>?;
-
-    <span class="k">let</span> out = sandbox.<span class="f">bash</span>(<span class="s">"echo 42 | tee answer.txt"</span>).<span class="k">await</span>?;
-    <span class="m">println!</span>(<span class="s">"{}"</span>, out.stdout);
-
-    sandbox.<span class="f">destroy</span>().<span class="k">await</span>?; <span class="c">// answer.txt stays in the workspace</span>
-    <span class="k">Ok</span>(())
-}</code></pre>
-      </figure>
+<span class="c">// Start: one build, one stable application scope.</span>
+<span class="k">let</span> (handle, <span class="k">mut</span> events) = agent.<span class="f">start</span>(SessionOptions::new().<span class="f">scope</span>(SCOPE)).<span class="k">await</span>?;
+handle.<span class="f">prompt</span>(<span class="s">"Review PR 42 against the policy and check issue 151."</span>)?;</code></pre>
+        </figure>
+        <p>Elided: imports, the scripted model, the store and the tool definition. <a class="link" href="https://github.com/polvera-org/sandcrab/blob/main/crates/sandcrab-agent/examples/review_session.rs" target="_blank" rel="noopener">The complete file<span class="sr-only"> (opens in a new tab)</span></a> is the source of truth. Run it with <code>cargo run -p sandcrab-agent --example review_session</code>.</p>
+        <p>Only need the sandbox and its tools? <a class="link" href="../../execution.md">Use the execution layer on its own</a>.</p>
 
         <div class="measure">
-          <h2 id="stats-h">Measured, not promised</h2>
-          <p class="kicker">Docker backend, 2-vCPU VPS, n=30</p>
-          <p class="lede">Every number below comes from one canonical Docker run on a 2-vCPU SSD VPS, kept in the repo with its raw JSON. Spawn time depends on the host: on a bare-metal KVM box with HDD storage, Docker was several times slower. Firecracker and libkrun have been benchmarked too, on other hosts; the report shows every host with its caveats.</p>
-          <p><a class="link" href="../benchmarks.html">See the benchmarks</a></p>
+          <h2 id="stats-h">Measured context, not promised savings</h2>
+          <p class="kicker">Fixed prefix at this revision, measured in CI</p>
+          <p class="lede">Every request resends the session prefix. The budget test builds it with the agent&rsquo;s own code, with 0, 20 and 100 fake MCP tools, and counts it with the local <code>o200k_base</code> tokenizer.</p>
+          <p><a class="link" href="../../sessions.md#context-budget">How the context budget works</a> &middot; <a class="link" href="../../bench/agent-baseline.md">Historical v0.3.0 baseline</a></p>
           <ul class="stats">
-            <li><span class="stat-v">~250<small>ms</small></span><span class="stat-k">Spawn to ready, p50</span><span class="stat-s">227–258 ms across templates</span></li>
-            <li><span class="stat-v">~100<small>ms</small></span><span class="stat-k">Teardown</span><span class="stat-s">until the sandbox is verified gone</span></li>
-            <li><span class="stat-v">~3.7<small>ms</small></span><span class="stat-k">First tool call</span><span class="stat-s">round trip after <code>hello</code></span></li>
-            <li><span class="stat-v">16</span><span class="stat-k">Native tools</span><span class="stat-s">written in Rust, inside <code>crabd</code></span></li>
+            <li><span class="stat-v">2,208<small>tok</small></span><span class="stat-k">Prefix, host sandbox</span><span class="stat-s">Same at 0, 20 and 100 MCP tools</span></li>
+            <li><span class="stat-v">2,321<small>tok</small></span><span class="stat-k">Prefix, sandboxed base</span><span class="stat-s">One template</span></li>
+            <li><span class="stat-v">2,500<small>tok</small></span><span class="stat-k">CI ceiling</span><span class="stat-s">Enforced by <code>cargo test -p sandcrab-bench agent::budget</code></span></li>
           </ul>
+          <p>Limits: the counts are local, over JSON parts. Providers render schemas and message framing differently, so this is not a billing count. The v0.3.0 baseline (2,983 tok at 0 MCP tools, measured 2026-12-08) is historical, not current cost.</p>
         </div>
       </div>
       <div class="aside" aria-hidden="true"><span class="glyph glyph-poster"><!--glyph:tide-clock--></span></div>
@@ -168,32 +176,32 @@
 </section>
 
 <!-- ───────────── WORKSPACES · the burrow · crab left ───────────── -->
-<section class="section station" id="workspaces" data-station="workspaces" data-side="left" aria-labelledby="ws-h">
+<section class="section station" id="workspaces" data-station="workspaces" data-side="left" data-station-label="Workspace" aria-labelledby="ws-h">
   <div class="wrap">
     <div class="narr">
       <div class="col">
-        <h2 id="ws-h">The sandbox goes. The files stay.</h2>
-        <p class="kicker">Persistent workspaces</p>
-        <p class="lede"><b>Compute is disposable. Files are not.</b> A workspace is durable storage that lives apart from compute: a directory you already have, or one Sandcrab manages for you. Sandboxes mount it, change it, and disappear. Nothing runs while it waits, so an idle workspace costs nothing.</p>
-        <p class="sr-only">Scene: the crab stands on a cutaway burrow. Crates and pebbles in the chamber below stay put while pale shells appear on the surface and fade away again.</p>
+        <h2 id="ws-h">Tear down the sandbox. Keep the work.</h2>
+        <p class="kicker">Ephemeral environments, persistent work</p>
+        <p class="lede"><b>Compute is disposable. Files and records are not.</b> A workspace is host-side storage whose lifetime outlives a sandbox. A session journal is the record of the conversation. Destroying the sandbox ends processes and scratch files; it touches neither.</p>
+        <p class="sr-only">Scene: the crab stands on a cutaway burrow. The sandbox shell disappears while crates and a session-record card stay in the chamber below.</p>
         <ul class="rows">
-          <li><b>The host can reach in between turns.</b> Put, read or delete files while no sandbox is running: drop in an attachment, collect an output.</li>
-          <li><b>Read-only window, read-write door.</b> Each mount is <code>ReadOnly</code> or <code>ReadWrite</code>, enforced by the kernel. One writer at a time.</li>
-          <li><b>Swap the shell, keep the burrow.</b> Turn one in <code>python-dev</code>, turn two in <code>render</code>, same workspace.</li>
-          <li><b>Built for hostile files.</b> Host-side file operations are fd-relative and refuse symlink escapes, because a workspace is attacker-controlled.</li>
+          <li><b>Workspace files stay.</b> Mounted read-write or read-only, changed from the host between turns, and mounted again on resume as they were left.</li>
+          <li><b>Session records stay if you store them.</b> A file-backed journal lives under <code>&lt;state root&gt;/agent/sessions/</code>. A builder session is unsaved by default, and the in-memory store ends with the process.</li>
+          <li><b>Processes do not.</b> A resume starts a new sandbox and tells the model that earlier processes and everything outside the mounts are gone.</li>
+          <li><b>Resume is authorized.</b> The application checks access to the saved id, then calls <code>authorize_resume(id)</code> with the same scope.</li>
         </ul>
         <div class="cards">
           <figure class="card">
             <img src="assets/crab/molting.webp" width="1536" height="1030" loading="lazy" alt="A crab stepping out of its old shell, carrying a teal cube, while the empty shell crumbles to sand.">
-            <figcaption><h3>Molting</h3><p>The shell is the sandbox. The cube is the work you keep.</p></figcaption>
+            <figcaption><h3>The shell goes</h3><p>Processes, scratch files and memory end with the sandbox.</p></figcaption>
           </figure>
           <figure class="card">
             <img src="assets/crab/window-door.webp" width="1536" height="1030" loading="lazy" alt="A sandcastle with a sealed porthole through which crates are visible but unreachable, and an open door a crab carries a crate through.">
-            <figcaption><h3>Window and door</h3><p>Read-only mounts let you look. Read-write mounts let you change things.</p></figcaption>
+            <figcaption><h3>The files stay</h3><p>A read-only mount looks; a read-write mount changes. Both are host-side.</p></figcaption>
           </figure>
           <figure class="card">
             <img src="assets/crab/handoff.webp" width="1536" height="1030" loading="lazy" alt="A hermit crab swapping between a python shell and a rendering shell above the same burrow of crates.">
-            <figcaption><h3>Switch shells, same burrow</h3><p>Templates are swappable. The workspace is the constant.</p></figcaption>
+            <figcaption><h3>The record stays</h3><p>A file-backed journal replays into the next sandbox, in the same scope.</p></figcaption>
           </figure>
         </div>
       </div>
@@ -203,83 +211,106 @@
 </section>
 
 <!-- ───────────── BACKENDS · open jar vs sealed sphere · crab right ───────────── -->
-<section class="section station" id="backends" data-station="backends" data-side="right" aria-labelledby="be-h">
+<section class="section station" id="backends" data-station="backends" data-side="right" data-station-label="Backends" aria-labelledby="be-h">
   <div class="wrap">
     <div class="narr">
       <div class="col">
-        <h2 id="be-h">Pick your shell: fast container or sealed microVM</h2>
-        <p class="kicker">Backends</p>
-        <p class="lede">Backends plug in behind one trait and report what they actually isolate. You choose explicitly. Sandcrab never moves you from a jar to a tide pool behind your back.</p>
-        <p class="sr-only">Scene: the crab stands between two shells. On one side an open glass jar on a shared shore, where two grey crabs already live: the container. On the other a sealed glass sphere with its own teal core: the microVM. The crab looks from one to the other.</p>
+        <h2 id="be-h">Four backends, one explicit choice</h2>
+        <p class="kicker">Execution choices</p>
+        <p class="lede">Every backend runs the same templates, the same static <code>crabd</code> and protocol 0.4. What differs is what isolates the sandbox and what host it needs. You name the backend; Sandcrab never moves you from one to another behind your back.</p>
+        <p class="sr-only">Scene: the crab turns between an open jar where two grey crabs share the shore and a sealed sphere with its own teal core. The crab looks from one to the other.</p>
         <ul class="chooser" aria-label="Which backend when">
           <li><span>Running your own agents</span><b>Docker</b></li>
           <li><span>A microVM on your Mac</span><b>libkrun</b></li>
-          <li><span>Running strangers’ code</span><b>Firecracker</b></li>
+          <li><span>A Linux KVM host</span><b>Firecracker</b></li>
+          <li><span>No Docker or KVM host</span><b>Vercel Sandbox</b></li>
         </ul>
 
         <figure class="card card-wide">
           <img src="assets/crab/isolation.webp" width="1536" height="1030" loading="lazy" alt="Left: a crab in its own sealed glass jar. Right, behind a caution barrier: several crabs crowded in one shared tide pool.">
-          <figcaption><h3>Sealed jar or tide pool</h3><p>A microVM gives each sandbox its own kernel. A container shares the host’s.</p></figcaption>
+          <figcaption><h3>Sealed jar or tide pool</h3><p>A microVM gives each sandbox its own kernel. A container shares the host&rsquo;s.</p></figcaption>
         </figure>
 
         <div class="backends">
           <article class="be">
-            <p class="be-status be-live">Production</p>
+            <p class="be-status be-live">Officially supported</p>
             <h3>Docker</h3>
             <p class="be-tag">Shared kernel, for single-tenant and trusted hosts</p>
-            <p>Officially supported and hardened: all capabilities dropped, <code>no-new-privileges</code>, pinned images, loopback-only ports. Spawn to ready in about 230–260&nbsp;ms, teardown in about 100&nbsp;ms. It shares the host kernel, so it is not hardware isolation: use it for your own agents and trusted workloads, not strangers’ code.</p>
+            <p>Hardened and supported: all capabilities dropped, <code>no-new-privileges</code>, pinned images, loopback-only ports. It shares the host kernel, so it is not hardware isolation: use it for your own agents and trusted workloads, not strangers&rsquo; code.</p>
             <ul class="ticks">
               <li>Explicit selection only: you name the backend, every time</li>
               <li>All capabilities dropped, <code>no-new-privileges</code>, never privileged</li>
               <li>Network off by default; PID, memory and CPU limits; no swap</li>
               <li>Runs as your uid, so workspace files stay editable on the host</li>
               <li>Template image must match its pinned SHA-256</li>
+              <li><b>Measured:</b> spawn to ready p50 256&nbsp;ms, teardown p50 115&nbsp;ms, first tool call p50 3.6&nbsp;ms</li>
             </ul>
+            <p>Base template, n=30, 2-vCPU AMD EPYC VPS with SSD, 2026-11-23. Not a Full-tier valid run (spawn p50 drifted 61.5%); the host was shared.</p>
           </article>
           <article class="be">
-            <p class="be-status">KVM tests pass</p>
+            <p class="be-status">KVM e2e passes</p>
             <h3>Firecracker microVMs</h3>
             <p class="be-tag">Own kernel behind KVM, hardware isolation</p>
-            <p>Its own kernel per sandbox, for hostile multi-tenant code. First real-KVM benchmarks are in the bench report: one bare-metal host whose HDD storage skews the Docker comparison, so no general speed claim yet.</p>
+            <p>Its own kernel per sandbox, for hostile multi-tenant code. Multi-tenant safety waits for <code>jailer</code> confinement. Workspaces are block drives: copied in at spawn, synced back at destroy. No live mounts, and the sandbox server does not serve it.</p>
             <ul class="ticks">
               <li>Same <code>crabd</code>, same frames, same tools</li>
-              <li>Workspaces become block drives, synced back at teardown</li>
               <li>Hostile archives are rejected on the way out</li>
-              <li>Jailer confinement for multi-tenant hosts is still to land</li>
+              <li>Network off or unrestricted; private, metadata and reserved ranges blocked</li>
+              <li><b>Measured:</b> spawn to ready p50 685&nbsp;ms, teardown p50 62&nbsp;ms</li>
             </ul>
+            <p>Base template, n=30, 8-core Xeon D-2141I bare metal with HDD storage, 2026-11-24. Not a Full-tier valid run (drift &minus;11.9%); the HDD storage skews any Docker comparison.</p>
           </article>
           <article class="be be-wide">
             <p class="be-status">macOS and Linux tests pass</p>
             <h3>libkrun microVMs</h3>
             <p class="be-tag">Own kernel on Apple Silicon or Linux KVM</p>
-            <p>A real guest kernel on a developer Mac (Hypervisor.framework) or a Linux KVM host, with your workspace shared live over virtio-fs. Spawn to ready in about 160&nbsp;ms on an M2 laptop (indicative: a busy desktop). Its device model runs as your user, so it is not for hostile multi-tenant code.</p>
+            <p>A real guest kernel on a developer Mac (Hypervisor.framework) or a Linux KVM host, with your workspace shared live over virtio-fs. Its device model runs as your user, so it is not for hostile multi-tenant code.</p>
             <ul class="ticks">
               <li>Same <code>crabd</code>, same frames, same tools</li>
               <li>Live workspaces: no copy in, no sync back</li>
-              <li>Network off by default; <code>unrestricted</code> goes through a pinned netstack behind a filter that blocks host and private addresses</li>
+              <li>Network off or unrestricted; <code>unrestricted</code> goes through a pinned netstack behind a default-deny egress filter</li>
               <li>libkrun, its kernel and the helper are SHA-256 pinned</li>
+              <li><b>Measured:</b> spawn to ready p50 156&nbsp;ms, teardown p50 29&nbsp;ms</li>
             </ul>
+            <p>Base template, n=30, Apple M2 laptop, 2026-11-24. Indicative only: the host was busy (1-min load 4.37) and the run is not Full-tier valid.</p>
+          </article>
+          <article class="be be-wide">
+            <p class="be-status">Live e2e: image mode with <code>base</code></p>
+            <h3>Vercel Sandbox</h3>
+            <p class="be-tag">Cloud microVM, synced mounts</p>
+            <p>One provider microVM per sandbox: hardware-isolated and multi-tenant safe for one server uid per tenant. Mounts are synced, not live. No forwards, no published ports, and the self-test cannot run.</p>
+            <ul class="ticks">
+              <li>Needs no Docker or KVM host, only a token (<code>0600</code> file or <code>SANDCRAB_VERCEL_TOKEN</code>)</li>
+              <li>Egress denied at create, or the allowlist policy through the Rust SDK only</li>
+              <li>Image mode is the default (<code>base</code> verified); upload mode is the development alternative</li>
+              <li><b>Measured:</b> spawn 2.6&ndash;3.8&nbsp;s in image mode through a relay (about 1.5&nbsp;s of it provider calls), 5.8&ndash;8.2&nbsp;s in upload mode</li>
+            </ul>
+            <p>From the Vercel results, 2026-12-03. The 2&nbsp;s spawn target is not shown without a relay; paid plans, the soak and the other templates as images are unverified.</p>
           </article>
         </div>
         <p class="planned"><b>Planned:</b> Cloud Hypervisor.</p>
 
         <div class="table-wrap" role="region" aria-label="Backend capability comparison" tabindex="0">
       <table class="cmp">
-        <thead><tr><th scope="col">Capability</th><th scope="col">Docker</th><th scope="col">Firecracker</th><th scope="col">libkrun</th></tr></thead>
+        <thead><tr><th scope="col">Capability</th><th scope="col">Docker</th><th scope="col">Firecracker</th><th scope="col">libkrun</th><th scope="col">Vercel</th></tr></thead>
         <tbody>
-          <tr><th scope="row">Status</th><td>Production-ready</td><td>KVM tests pass</td><td>macOS and Linux tests pass</td></tr>
-          <tr><th scope="row">Hosts</th><td>Linux, macOS (Docker Desktop)</td><td>Linux KVM</td><td>Apple Silicon macOS, Linux KVM</td></tr>
-          <tr><th scope="row">Hardware isolated</th><td>No, shares the host kernel</td><td>Yes, own kernel</td><td>Yes, own kernel</td></tr>
-          <tr><th scope="row">Multi-tenant safe</th><td>No</td><td>Not yet</td><td>No</td></tr>
-          <tr><th scope="row">Host-directory mounts</th><td>Live bind mount</td><td>Copy in, sync back</td><td>Live virtio-fs</td></tr>
-          <tr><th scope="row">Network policies</th><td colspan="3">Off or unrestricted. Anything stricter is refused at spawn, never faked.</td></tr>
+          <tr><th scope="row">Status</th><td>Officially supported</td><td>KVM e2e passes</td><td>macOS and Linux tests pass</td><td>Live e2e: image mode, <code>base</code></td></tr>
+          <tr><th scope="row">Hosts</th><td>Linux; macOS with Docker Desktop</td><td>Linux KVM</td><td>Apple Silicon macOS; Linux KVM</td><td>Any host that reaches Vercel (<code>iad1</code> by default)</td></tr>
+          <tr><th scope="row">Hardware isolated</th><td>No: shares the host kernel</td><td>Yes: own guest kernel</td><td>Yes: own guest kernel</td><td>Yes: provider microVM</td></tr>
+          <tr><th scope="row">Multi-tenant safe</th><td>No</td><td>Not yet: needs <code>jailer</code></td><td>No: device model as the user</td><td>Yes, for one server uid per tenant</td></tr>
+          <tr><th scope="row">Host-directory mounts</th><td>Live bind mount</td><td>Copy in, sync back</td><td>Live virtio-fs</td><td>Synced only</td></tr>
+          <tr><th scope="row">Network</th><td>Off or unrestricted</td><td>Off or unrestricted</td><td>Off or unrestricted</td><td>Off, unrestricted, or egress allowlist (Rust SDK)</td></tr>
+          <tr><th scope="row">Chosen by</th><td><code>--backend docker</code>, <code>.docker()</code></td><td><code>--backend firecracker</code>, <code>.firecracker()</code></td><td><code>--backend libkrun</code>, <code>.libkrun()</code></td><td><code>--backend vercel</code>, <code>.vercel()</code></td></tr>
         </tbody>
       </table>
     </div>
 
+        <p class="kicker">How the startup numbers were measured</p>
+        <p>Spawn-to-ready and teardown are p50 from the lifecycle scenario of <code>sandcrab-bench</code> runs kept in the repository with their raw JSON, n=30 unless stated. One run is Full-tier valid: on a 16-core Strix Halo host with NVMe storage (2026-12-06), Docker spawned in 130&nbsp;ms p50 and libkrun in 227&nbsp;ms p50. Hosts differ, so compare backends within one host, not across rows. The Vercel figures come from the operator guide. Every host and caveat is on the <a class="link" href="../benchmarks.html">benchmarks page</a>.</p>
+
         <div class="cta-row cta-mid">
-          <a class="pill" href="#start">Quickstart</a>
-          <a class="pill pill-quiet" href="https://github.com/polvera-org/sandcrab" target="_blank" rel="noopener">Star on GitHub<span class="sr-only"> (opens in a new tab)</span></a>
+          <a class="pill" href="../../execution.md">Choose an execution path</a>
+          <a class="pill pill-quiet" href="../benchmarks.html">See every benchmark</a>
         </div>
       </div>
       <div class="aside" aria-hidden="true"><img class="poster" src="assets/crab/isolation.webp" width="1536" height="1030" alt="" loading="lazy"></div>
@@ -288,14 +319,14 @@
 </section>
 
 <!-- ───────────── TOOLS · the toolbelt · crab left ───────────── -->
-<section class="section station" id="tools" data-station="tools" data-side="left" aria-labelledby="tools-h">
+<section class="section station" id="tools" data-station="tools" data-side="left" data-station-label="Tools" aria-labelledby="tools-h">
   <div class="wrap">
     <div class="narr">
       <div class="col">
-        <h2 id="tools-h">The tools an agent actually needs</h2>
-        <p class="kicker">Sixteen native tools</p>
-        <p class="lede">All sixteen live inside <code>crabd</code>. File and search tools are native Rust (<code>ignore</code>, <code>globset</code>, <code>grep-searcher</code>), not shell-outs to <code>sed</code> and <code>find</code>. Their schemas are generated from the protocol crate, so they reach your model as they are. Recoverable failures come back as JSON for the model to read; fatal ones stay a Rust error.</p>
-        <p class="sr-only">Scene: the crab buckles on a belt of small tool cards and holds one card up in its claw. As you scroll, the card flips through bash, file_read, file_edit, grep, glob and list_dir.</p>
+        <h2 id="tools-h">Guest tools in the sandbox, caller tools in your app</h2>
+        <p class="kicker">Tools and ownership</p>
+        <p class="lede">Sixteen tools run inside <code>crabd</code> in the sandbox: shell, files, search, processes and transfer. They are native Rust, with schemas generated from the protocol crate. Tools that belong to your application never enter the sandbox: the engine advertises them and waits for your answer.</p>
+        <p class="sr-only">Scene: the crab wears a belt of tool cards. The held card flips between a guest <code>file_read</code> and a host <code>issue_lookup</code>; the host card stays docked at the host tower, off the belt.</p>
         <dl class="toolrows">
           <div><dt>Shell</dt><dd><code>bash</code></dd></div>
           <div><dt>Files</dt><dd><code>file_read</code> <code>file_write</code> <code>file_edit</code> <code>file_delete</code> <code>file_move</code> <code>list_dir</code></dd></div>
@@ -304,16 +335,32 @@
           <div><dt>Transfer</dt><dd><code>upload</code> <code>download</code></dd></div>
         </dl>
 
+        <ul class="rows">
+          <li><b>Guest <code>file_read</code>.</b> Runs in the sandbox through <code>crabd</code>. It reaches what the sandbox reaches, nothing on your host.</li>
+          <li><b>Host <code>issue_lookup</code>.</b> Your application validates the input and answers the exact call id. The sandbox never holds your tracker credentials.</li>
+        </ul>
+
+        <h3>One ownership change: host-owned sessions</h3>
+        <p>Claim the session store for the host and Sandcrab writes no journal. The consequence is immediate: <code>--resume</code> and <code>--continue</code> are refused, and the host supplies persistence, listing and authorization itself.</p>
+        <figure class="code" id="code-own">
+        <figcaption><span>host-owned sessions</span><button class="copy" type="button" data-copy-target="#code-own pre" aria-label="Copy the host ownership example">Copy</button></figcaption>
+<pre><code><span class="c">// Rust: from the ownership matrix</span>
+AgentBuilder::<span class="f">host_owned</span>(HostOwned::NONE.<span class="f">with</span>(HostFeature::Sessions))
+
+<span class="c">// The same claim on the command line</span>
+crab --host-owned sessions</code></pre>
+        </figure>
+
         <div class="guards">
           <article class="guard">
             <span class="glyph"><!--glyph:tide-clock--></span>
             <h3>Timeouts kill the whole tree</h3>
-            <p>Every <code>bash</code> call has a timeout. When it expires, <code>crabd</code> signals the entire process group, so forked children don’t outlive the call. Sandboxes also carry a TTL.</p>
+            <p>Every <code>bash</code> call has a timeout. When it expires, <code>crabd</code> signals the entire process group, so forked children don&rsquo;t outlive the call. Sandboxes also carry a TTL.</p>
           </article>
           <article class="guard">
             <span class="glyph"><!--glyph:few-grains--></span>
             <h3>Output is bounded</h3>
-            <p>A runaway log can’t flood the context window. <code>crabd</code> keeps a capped head and tail (32&nbsp;KiB per stream by default), drops the middle and tells the model it did.</p>
+            <p>A runaway log can&rsquo;t flood the context window. <code>crabd</code> keeps a capped head and tail (32&nbsp;KiB per stream by default), drops the middle and tells the model it did.</p>
           </article>
         </div>
       </div>
@@ -323,26 +370,28 @@
 </section>
 
 <!-- ───────────── PROTOCOL · one wire · crab right ───────────── -->
-<section class="section station" id="protocol" data-station="protocol" data-side="right" aria-labelledby="protocol-h">
+<section class="section station" id="protocol" data-station="protocol" data-side="right" data-station-label="Protocol" aria-labelledby="protocol-h">
   <div class="wrap">
     <div class="narr">
       <div class="col">
-        <h2 id="protocol-h">One wire, every backend</h2>
-        <p class="kicker">One guest protocol</p>
-        <p class="lede">A static, musl-linked daemon called <code>crabd</code> runs inside every sandbox. The host always talks to it the same way: a 4-byte big-endian length, then a JSON-RPC 2.0 message whose <code>method</code> is the tool name.</p>
-        <p class="lede">The transport changes with the backend. The bytes don’t. What you test on a laptop is what runs on your servers, and nothing reaches for <code>docker exec</code>.</p>
-        <p class="sr-only">Scene: a host server and the crab are joined by a single cable on the sand. Request cards travel out to the crab and teal result cubes travel back.</p>
+        <h2 id="protocol-h">One wire to the sandbox, many front doors</h2>
+        <p class="kicker">Protocol 0.4 and server API 1.1</p>
+        <p class="lede">Inside every sandbox, the host and <code>crabd</code> speak the same protocol: a 4-byte big-endian length, then a JSON-RPC 2.0 message whose <code>method</code> is the tool name. Around it, each caller has its own entry point.</p>
+        <p class="lede">The transport changes with the backend. The bytes don&rsquo;t. What you test on a laptop is what runs on your servers, and nothing reaches for <code>docker exec</code>.</p>
+        <p class="sr-only">Scene: a host tower with three labelled callers. One cable draws itself to the crab, carrying request cards and teal result cubes. The frames do not change with the caller.</p>
         <dl class="transports">
-          <div><dt>Unix socket</dt><dd>Docker</dd></div>
-          <div><dt>vsock</dt><dd>Firecracker</dd></div>
-          <div><dt>TCP</dt><dd>Local testing</dd></div>
+          <div><dt>ACP</dt><dd><code>crab acp</code>: newline-delimited JSON-RPC on stdin/stdout, for an editor</dd></div>
+          <div><dt>Responses HTTP</dt><dd><code>crab serve</code>: the OpenAI Responses API on a Unix socket or authenticated loopback</dd></div>
+          <div><dt>Sandbox server</dt><dd><code>sandcrab server</code>: JSON-RPC over a Unix socket; one backend, many clients</dd></div>
+          <div><dt>TypeScript client</dt><dd><code>@sandcrab/sdk</code> connects to the sandbox server, never to a sandbox</dd></div>
+          <div><dt>crabd</dt><dd>Protocol 0.4 in the sandbox: vsock, Unix socket, TCP relay or WebSocket</dd></div>
         </dl>
         <figure class="frame" aria-label="Anatomy of one frame on the wire">
           <div class="frame-row">
             <div class="seg seg-len"><span class="seg-name">Length, u32</span><span class="seg-bytes">00 00 00 42</span></div>
             <div class="seg seg-body"><span class="seg-name">JSON-RPC 2.0 request, 66 bytes</span><code class="seg-bytes">{"jsonrpc":"2.0","id":7,"method":"bash","params":{"command":"ls"}}</code></div>
           </div>
-          <figcaption>One frame for <code>bash("ls")</code>, for illustration. Empty frames and frames over 16&nbsp;MiB are rejected before anything is allocated.</figcaption>
+          <figcaption>One frame for <code>bash("ls")</code>, for illustration, on protocol 0.4. Empty frames and frames over 16&nbsp;MiB are rejected before anything is allocated.</figcaption>
         </figure>
       </div>
       <div class="aside" aria-hidden="true"><img class="poster" src="assets/crab/one-wire.webp" width="1536" height="1030" alt="" loading="lazy"></div>
@@ -351,33 +400,29 @@
 </section>
 
 <!-- ───────────── CRABAGENT · building a sandcastle · crab left ───────────── -->
-<section class="section station" id="crabagent" data-station="crabagent" data-side="left" aria-labelledby="ca-h">
+<section class="section station" id="crabagent" data-station="crabagent" data-side="left" data-station-label="Try crab" aria-labelledby="ca-h">
   <div class="wrap">
     <div class="narr">
       <div class="col">
-        <h2 id="ca-h">The agent that built this page</h2>
-        <p class="kicker">crabagent</p>
-        <p class="lede">It wrote this page from inside a Sandcrab sandbox. <code>crabagent</code> is a small coding agent, Claude working inside a sandbox, whose tools are exactly Sandcrab’s tools. Every <code>bash</code>, <code>file_edit</code> and <code>grep</code> it issues runs in the sandbox, never on your machine. The API key stays on the host.</p>
-        <p class="sr-only">Scene: the crab builds a small sandcastle block by block, finishing with a paper page on its front and a flag on top.</p>
+        <h2 id="ca-h">Try crab, then resume it</h2>
+        <p class="kicker">crab</p>
+        <p class="lede"><code>crab</code> is the coding agent this library powers. Run it in a project directory: with no mount, workspace or resume, it mounts that directory read-write at <code>/work/&lt;dir&gt;</code>, picks the platform&rsquo;s backend (libkrun on Apple Silicon macOS, Docker elsewhere) and prints the choice and the reason. A backend that is not ready exits 1; it never falls back.</p>
+        <p class="sr-only">Scene: the crab builds a sandcastle, places a page on its front and a flag on top. A prompt card, a resume loop and a tide-clock usage meter appear.</p>
         <ul class="rows">
-          <li>Name a persistent workspace with <code>-w</code>, or mount a host directory with <code>--mount-host</code></li>
-          <li>An interactive REPL by default, or one task to completion with <code>-p</code></li>
-          <li>Uses the <code>ts-dev</code> template unless you pick another with <code>-t</code></li>
-          <li>Tested against a scripted fake model, so the loop is verified without an API key</li>
+          <li><code>crab --continue</code> resumes the most recent session from this directory; <code>crab --resume &lt;id&gt;</code> a named one (<code>crab sessions</code> lists them).</li>
+          <li><code>/cost</code> in the REPL shows token usage, estimated cost and how full the context is.</li>
+          <li><code>crab -p &quot;&hellip;&quot;</code> runs one task to completion; its tools still execute in the sandbox, not on your machine.</li>
+          <li><code>crab acp --host-sandbox</code> is the explicit no-sandbox exception, for a caller that already isolates the process.</li>
         </ul>
-        <figure class="term" aria-label="Illustrative crabagent session">
-<pre><code><span class="p">$</span> crabagent -w my-project --backend docker -p <span class="s">"make the tests pass"</span>
-
-<span class="d">sandbox up, template ts-dev, workspace /workspace (rw)</span>
-<span class="t">grep</span>       <span class="d">"parseConfig" src/</span>
-<span class="t">file_read</span>  <span class="d">src/config.ts</span>
-<span class="t">file_edit</span>  <span class="d">src/config.ts</span>
-<span class="t">bash</span>       <span class="d">pnpm test</span>
-<span class="d">           exit 0, 38 passed</span>
-
-<span class="ok">done</span> <span class="d">sandbox destroyed, workspace kept</span></code></pre>
-          <figcaption>Illustrative session; the real output is more verbose.</figcaption>
+        <figure class="term" aria-label="crab commands">
+<pre><code><span class="p">$</span> crab                        <span class="d"># zero-config start in this directory</span>
+<span class="p">$</span> crab -p <span class="s">"make the failing test pass"</span>
+<span class="p">$</span> crab --continue             <span class="d"># resume the latest session here</span>
+<span class="p">$</span> crab --resume <span class="s">&lt;id&gt;</span>          <span class="d"># or a named one</span>
+<span class="p">&gt;</span> /cost                      <span class="d"># in the REPL: tokens, cost, context fullness</span></code></pre>
+          <figcaption>Documented invocations from the crab guide.</figcaption>
         </figure>
+        <p>This page was built with <code>crab</code>, running in a Sandcrab sandbox.</p>
       </div>
       <div class="aside" aria-hidden="true"><img class="poster" src="assets/crab/window-door.webp" width="1536" height="1030" alt="" loading="lazy"></div>
     </div>
@@ -385,62 +430,53 @@
 </section>
 
 <!-- ───────────── QUICKSTART + CLOSING · the open shore · crab right ───────────── -->
-<section class="section station" id="start" data-station="start" data-side="right" aria-labelledby="start-h">
+<section class="section station" id="start" data-station="start" data-side="right" data-station-label="Start" aria-labelledby="start-h">
   <div class="wrap">
     <div class="narr">
       <div class="col">
-        <h2 id="start-h">Your shore, your rules. Apache-2.0.</h2>
-        <p class="kicker">Quickstart</p>
-        <p class="lede">Sandcrab is a Rust workspace you build and host on your own machines. State lives in a directory you own: <code>~/.sandcrab</code>, or <code>$SANDCRAB_HOME</code>. You need Rust with the musl target and Docker.</p>
-        <p class="sr-only">Scene: the crab rests on an open shore by the water, waving a claw.</p>
+        <h2 id="start-h">Start from the layer you need</h2>
+        <p class="kicker">Four routes, one repository</p>
+        <p class="lede">Embed the agent, integrate a host, run the command, or use execution alone. All four come from this checkout today: no Sandcrab crate is on crates.io yet.</p>
+        <p class="sr-only">Scene: the crab waves on an open shore beside four stepping stones marked Embed, Host, CLI and Execute.</p>
+        <ul class="rows">
+          <li><b>Embed the agent.</b> <a class="link" href="../../embedding.md">Rust embedding tutorial</a>, built around the tested review example.</li>
+          <li><b>Integrate a host.</b> <a class="link" href="../../crab.md#acp-mode">ACP</a> for editors, <a class="link" href="../../crab.md#serve-mode">Responses HTTP</a> for applications, and <a class="link" href="../../ownership.md">the ownership matrix</a> for what the host supplies.</li>
+          <li><b>Try crab.</b> <a class="link" href="../../crab.md#zero-config-start">Zero-config start</a>, then resume and usage in <a class="link" href="../../crab.md#sessions-and-resume">sessions and resume</a>.</li>
+          <li><b>Execute only.</b> <a class="link" href="../../execution.md">The execution guide</a>: CLI, server, Rust SDK, TypeScript client, ACP and Responses.</li>
+        </ul>
         <figure class="code" id="code-start">
         <figcaption><span>shell</span><button class="copy" type="button" data-copy-target="#code-start pre" aria-label="Copy the quickstart commands">Copy</button></figcaption>
-<pre><code><span class="c"># get the code and build the CLI</span>
-git clone https://github.com/polvera-org/sandcrab
-cd sandcrab
-cargo build --release -p sandcrab-cli
-export PATH="$PWD/target/release:$PATH"
+<pre><code><span class="c"># offline: no key, no sandbox, no network</span>
+cargo run -p sandcrab-agent --example review_session
 
-<span class="c"># the static musl crabd that runs in every sandbox</span>
-scripts/build-crabd.sh
-
-<span class="c"># build the templates and pin them on this host</span>
-templates/build.sh
-
-<span class="c"># pick the backend once, then check the host</span>
-export SANDCRAB_BACKEND=docker
-sandcrab doctor
-
-<span class="c"># a workspace with one file in it</span>
-sandcrab workspace create demo
-echo <span class="s">'print("hello from the host")'</span> | sandcrab workspace put demo hello.py -
-
-<span class="c"># run it in a throwaway sandbox</span>
-sandcrab run -t python-dev -m demo:/workspace -- <span class="s">'python3 hello.py'</span></code></pre>
-      </figure>
+<span class="c"># the command, in any project directory</span>
+crab</code></pre>
+        </figure>
 
         <dl class="facts">
+          <div><dt>Source today</dt><dd>This checkout: <code>sandcrab-agent = { path = "crates/sandcrab-agent" }</code>. The git form works once the 0.5.2 branch is pushed.</dd></div>
+          <div><dt>Release line</dt><dd>0.5.2. v0.5.1 predates <code>AgentBuilder</code>; the crates.io line is unverifiable until publication.</dd></div>
+          <div><dt>Toolchain</dt><dd>Stable Rust. The workspace is edition 2024, MSRV 1.89.</dd></div>
           <div><dt>Apache-2.0</dt><dd>Use it, fork it, ship it.</dd></div>
-          <div><dt>Self-hosted</dt><dd>Docker on your hosts today; Firecracker microVMs on your KVM hosts once validated.</dd></div>
-          <div><dt>Pinned templates</dt><dd>A Dockerfile and a manifest, with the image checked against its SHA-256.</dd></div>
-          <div><dt>Open about limits</dt><dd>Known gaps and deferred work are listed in the repo.</dd></div>
         </dl>
         <div class="notyet">
           <h3>Not yet</h3>
           <ul>
-            <li><b>Egress allowlist.</b> Network is off or unrestricted, nothing in between.</li>
+            <li><b>Published packages.</b> No Sandcrab crate is on crates.io; the TypeScript SDK ships as a tarball, and the Python SDK is the next milestone.</li>
+            <li><b>Egress allowlist.</b> Docker, Firecracker and libkrun are off or unrestricted; the Vercel Rust SDK has an allowlist, the server API does not.</li>
             <li><b>Snapshots.</b> Every sandbox starts fresh from its template.</li>
-            <li><b>TypeScript &amp; Python SDKs.</b> Rust SDK and CLI today; TypeScript and Python are next.</li>
+            <li><b>Background compaction and observational memory.</b> Proposals, not shipped features.</li>
           </ul>
         </div>
 
         <section class="closing" aria-labelledby="closing-h">
           <h2 id="closing-h" class="sr-only">Get started</h2>
           <div class="cta-row">
-            <a class="pill" href="#start">Spawn your first sandbox</a>
-            <a class="pill pill-quiet" href="https://github.com/polvera-org/sandcrab" target="_blank" rel="noopener">Star on GitHub<span class="sr-only"> (opens in a new tab)</span></a>
+            <a class="pill" href="../../embedding.md">Embed the agent</a>
+            <a class="pill" href="../../crab.md#zero-config-start">Try crab</a>
+            <a class="pill pill-quiet" href="../../execution.md">Use the sandbox SDK</a>
           </div>
-          <p class="closing-note">Docker in production today. Firecracker and libkrun microVMs pass their end-to-end tests.</p>
+          <p class="closing-note">Four backends ship: Docker, Firecracker, libkrun and Vercel Sandbox. Choose one explicitly; there is no fallback.</p>
           <blockquote class="epigraph">
             <p>An architect of the impermanent, born of iron and grit, carving safe harbors from the chaotic shoreline.</p>
           </blockquote>
@@ -462,11 +498,12 @@ sandcrab run -t python-dev -m demo:/workspace -- <span class="s">'python3 hello.
         <a href="#backends">Backends</a>
         <a href="#tools">Tools</a>
         <a href="#protocol">Protocol</a>
-        <a href="https://github.com/polvera-org/sandcrab/tree/main/docs" target="_blank" rel="noopener">Docs<span class="sr-only"> (opens in a new tab)</span></a>
+        <a href="../walkthrough.html">Walkthrough</a>
         <a href="../benchmarks.html">Benchmarks</a>
+        <a href="../docs.html">Docs</a>
         <a href="https://github.com/polvera-org/sandcrab" target="_blank" rel="noopener">GitHub<span class="sr-only"> (opens in a new tab)</span></a>
       </nav>
-      <p class="foot-note">Sandcrab is open-source sandboxing for AI agents, licensed Apache-2.0.</p>
+      <p class="foot-note">Sandcrab is an open-source Rust SDK for building agents and running their tools. Licensed Apache-2.0.</p>
     </div></div>
   </div>
 </footer>
