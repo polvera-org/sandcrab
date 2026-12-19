@@ -827,7 +827,7 @@ impl Session {
             usable: self.ctx.usable(c.window),
             compact_at: self.ctx.compact_at(c.window),
             keep: self.ctx.keep_tokens(c.window),
-            used: c.used,
+            used: c.used.saturating_add(self.llm.pending_input_tokens()),
             revision,
             reason: PrepareReason::Request,
             compaction_disabled: self.ctx.compaction_disabled,
@@ -913,6 +913,10 @@ impl Session {
         step: u32,
         revision: u64,
     ) -> Result<(), CompactFail> {
+        // A provider may propose compaction, but the session enforces ownership.
+        if self.ctx.compaction_disabled {
+            return Err(CompactFail::Nothing);
+        }
         let began = Instant::now();
         let _exclusive = self.compaction.clone().write_owned().await;
         let res = self.compact_inner(reason, stop, step, revision).await;
@@ -1102,7 +1106,7 @@ impl Session {
     /// Send `messages` (a request for a summary) and wait for the answer. Only retries are
     /// reported to the front end.
     async fn summarise(&mut self, messages: &[Value], stop: &TurnStop) -> Reply {
-        let mut stream = self.llm.send(&Request {
+        let mut stream = self.llm.send_summary(&Request {
             system: &self.system,
             tools: &self.tools,
             messages,

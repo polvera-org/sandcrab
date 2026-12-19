@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 pub mod context;
 pub mod engine;
+pub(crate) mod extensions;
 pub mod knowledge;
 pub mod memory;
 pub mod skills;

@@ -167,6 +167,10 @@ impl SkillSource for FakeSkillSource {
 pub trait SkillStager {
     /// Stage `catalog` and say what can be served.
     fn stage(&self, catalog: &SkillCatalog) -> StagedSkills;
+
+    /// Release a session's staged mount. The builder calls this once, even
+    /// when opening is abandoned. Implementations should enqueue slow cleanup.
+    fn release(&self, _mount: &StagedMount) {}
 }
 
 /// What [`SkillStager::stage`] produced.
