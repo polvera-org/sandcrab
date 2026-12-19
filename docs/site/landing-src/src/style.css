@@ -16,7 +16,7 @@
   --bg-2:#F0EFEA;      /* sand in shade */
   --ink:#1D2529;       /* block shadow */
   --ink-2:#4E585D;
-  --ink-3:#6F787C;
+  --ink-3:#656E72;
   --line:#DCDBD4;
   --rust:#CF4B26;      /* the crab; also focus + small marks */
   --rust-text:#B33E1C;
@@ -45,7 +45,10 @@
 /* ── Base ── */
 *, *::before, *::after { box-sizing:border-box; }
 html { scroll-behavior:smooth; scroll-padding-top:72px; scrollbar-gutter:stable; -webkit-text-size-adjust:100%; }
-body { margin:0; background:var(--bg); color:var(--ink); font:400 17px/1.6 var(--font); -webkit-font-smoothing:antialiased; overflow-x:hidden; }
+/* No overflow clip on html or body: a clipped root makes Chrome composite the
+   fixed #crab-film canvas above the copy at mobile widths (G02-F2). The page has
+   no horizontal overflow from 375 to 1440 px. */
+body { margin:0; background:var(--bg); color:var(--ink); font:400 17px/1.6 var(--font); -webkit-font-smoothing:antialiased; }
 h1, h2, h3 { margin:0; font-weight:500; text-wrap:balance; }
 p { margin:0 0 1em; text-wrap:pretty; }
 a { color:inherit; }
