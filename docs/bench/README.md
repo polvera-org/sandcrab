@@ -12,10 +12,15 @@ libkrun helper) shows up in the results as `{"status": "unavailable", "reason": 
 both in `backends[]` and on every matrix cell. It is never replaced by another backend. Current
 results: strix-halo (libkrun, Docker; the only run valid for Full), dev-vps (Docker), kvm-dedicated (Docker,
 Firecracker, libkrun) and mac-m2 (libkrun, Docker); see [`results/README.md`](results/README.md).
+Backend support, isolation and trust boundaries are in
+[`docs/execution.md`](../execution.md); Vercel Sandbox is a supported backend that this harness
+does not measure yet. What the agent sends to the model, and how its context budget is managed, is
+in [`docs/sessions.md`](../sessions.md).
 
 **The agent:** `sandcrab-bench agent` measures `crab` itself (context sent to the model, memory, start
-time, binary size) with a fake model, no backend and no provider. See [`agent-baseline.md`](agent-baseline.md);
-its results go to `agent/`.
+time, binary size) with a fake model, no backend and no provider. See [`agent-baseline.md`](agent-baseline.md)
+(historical: v0.3.0 measurements of the older `crabagent` binary) and
+[`docs/sessions.md`](../sessions.md) for the current context budget; its results go to `agent/`.
 
 ## Prerequisites
 
@@ -166,8 +171,8 @@ Teardown counts as finished only once the resources are verified gone. On Docker
 
 ## Reading results
 
-A results file is `results/<UTC>-<host>.json` (schema: `results/schema.json`). Check these
-first:
+A results file is `results/<UTC>-<host>.json` (schema: `results/schema.json`); `<UTC>` is the run's
+start timestamp (`started_at`). Check these first:
 
 - **`tier` / `valid_for_tier` / `tier_invalid_reasons`**: the run judged against its own tier
   ([Validity per tier](#validity-per-tier)). Report Standard runs as "valid for Standard", not as

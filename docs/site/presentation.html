@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>How Sandcrab Works</title>
-<meta name="description" content="An interactive 3D presentation of how Sandcrab works: sandboxes, the one wire protocol, crabd's tools, workspaces, isolation, safety and benchmark numbers.">
+<title>Sandcrab · Build agents in Rust</title>
+<meta name="description" content="An interactive 3D tour of the Sandcrab agent SDK: the application problem, a first session, provider substitution, ownership, execution choices and the measured numbers.">
 <meta name="color-scheme" content="light">
 <meta name="theme-color" content="#FAFAF7">
 <link rel="icon" href="assets/brand/favicon.svg" type="image/svg+xml">
@@ -130,123 +130,109 @@ img.fb { display:none; }
 </style>
 </head>
 <body>
-<div id="stage" aria-label="3D scene. Click the right side for the next slide, the left side for the previous one."></div>
 <div id="labels" aria-hidden="true"></div>
 
 <!-- SITE-HEADER:BEGIN -->
 <a class="sr-only" href="#main" onfocus="this.classList.remove('sr-only')" onblur="this.classList.add('sr-only')">Skip to content</a>
 <header class="site-bar">
   <div class="site-bar-in">
-    <a class="site-brand" href="landing/index.html" aria-label="Sandcrab home"><svg class="site-logo" viewBox="-21 -17 42 31" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M-9 4l-5 5M-5 6l-3 6M9 4l5 5M5 6l3 6"/><path d="M-9 -1l-5 -5M9 -1l5 -5"/><circle cx="-16" cy="-8" r="4.2" fill="currentColor"/><circle cx="16" cy="-8" r="4.2" fill="currentColor"/><path d="M-4 -7l-1 -4M4 -7l1 -4"/><path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="currentColor"/><g stroke="none"><circle cx="-5" cy="-12" r="2.8" fill="currentColor"/><circle cx="5" cy="-12" r="2.8" fill="currentColor"/><circle class="eye" cx="-5" cy="-12" r="1.15"/><circle class="eye" cx="5" cy="-12" r="1.15"/></g></svg><span>Sandcrab</span></a>
-    <nav class="site-nav" aria-label="Site"><a href="landing/index.html">Home</a><a href="walkthrough.html">Walkthrough</a><a href="benchmarks.html">Benchmarks</a><a href="https://github.com/polvera-org/sandcrab/tree/main/docs" target="_blank" rel="noopener">Docs<span class="sr-only"> (opens in a new tab)</span></a></nav>
-    <div class="site-actions"><a class="icon-btn" href="https://github.com/polvera-org/sandcrab" target="_blank" rel="noopener" aria-label="Sandcrab on GitHub (opens in a new tab)"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.52-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.76 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.58.23 2.75.11 3.04.74.81 1.18 1.83 1.18 3.09 0 4.42-2.7 5.4-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg></a><button class="icon-btn" type="button" data-theme-toggle aria-pressed="false" aria-label="Light theme on. Switch to dark theme"><svg class="ico ico-light" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8"/></svg><svg class="ico ico-dark" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg></button><a class="pill pill-sm" href="landing/index.html#start">Quickstart</a></div>
+    <a class="site-brand" href="./" aria-label="Sandcrab home"><svg class="site-logo" viewBox="-21 -17 42 31" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M-9 4l-5 5M-5 6l-3 6M9 4l5 5M5 6l3 6"/><path d="M-9 -1l-5 -5M9 -1l5 -5"/><circle cx="-16" cy="-8" r="4.2" fill="currentColor"/><circle cx="16" cy="-8" r="4.2" fill="currentColor"/><path d="M-4 -7l-1 -4M4 -7l1 -4"/><path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="currentColor"/><g stroke="none"><circle cx="-5" cy="-12" r="2.8" fill="currentColor"/><circle cx="5" cy="-12" r="2.8" fill="currentColor"/><circle class="eye" cx="-5" cy="-12" r="1.15"/><circle class="eye" cx="5" cy="-12" r="1.15"/></g></svg><span>Sandcrab</span></a>
+    <nav class="site-nav" aria-label="Site"><a href="./">Home</a><a href="walkthrough.html">Walkthrough</a><a href="benchmarks.html">Benchmarks</a><a href="docs.html">Docs</a></nav>
+    <div class="site-actions"><a class="icon-btn" href="https://github.com/polvera-org/sandcrab" target="_blank" rel="noopener" aria-label="Sandcrab on GitHub (opens in a new tab)"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.52-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.76 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.58.23 2.75.11 3.04.74.81 1.18 1.83 1.18 3.09 0 4.42-2.7 5.4-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg></a><button class="icon-btn" type="button" data-theme-toggle aria-pressed="false" aria-label="Light theme on. Switch to dark theme"><svg class="ico ico-light" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8"/></svg><svg class="ico ico-dark" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg></button><a class="pill pill-sm" href="./#start">Quickstart</a></div>
   </div>
 </header>
 <!-- SITE-HEADER:END -->
 
-<main id="deck">
+<main id="main">
+  <div id="stage"></div>
+
   <section class="slide" data-scene="shore" data-title="Sandcrab" aria-roledescription="slide">
-    <img class="fb" data-src="assets/crab/molting.webp" alt="The Sandcrab crab">
+    <img class="fb" data-src="assets/crab/reef.webp" alt="The Sandcrab crab waving on the shoreline">
     <div class="cap">
-      <p class="eyebrow">Sandcrab · how it works</p>
+      <p class="eyebrow">Sandcrab · Rust agent SDK</p>
       <h1>Sandcrab</h1>
-      <p class="epigraph">An architect of the impermanent, born of iron and grit, carving safe harbors from the chaotic shoreline.</p>
-      <p>Sandboxes for AI agents. Press → to begin.</p>
+      <p class="epigraph">Build agents into your Rust application.</p>
+      <p>A modular agent over a portable execution environment. Press → to begin.</p>
     </div>
   </section>
 
-  <section class="slide" data-scene="sharedbox" data-title="The problem" aria-roledescription="slide">
+  <section class="slide" data-scene="sharedbox" data-title="The application problem" aria-roledescription="slide">
     <img class="fb" data-src="assets/crab/isolation.webp" alt="Crabs crowded in a shared tide pool beside a sealed jar">
     <div class="cap">
-      <p class="eyebrow">02 · The problem</p>
-      <h2>Agents need real computers</h2>
-      <p>Agents install packages, edit files and run code. Put them all on one shared box and one bad command breaks everyone’s work.</p>
+      <p class="eyebrow">02 · The application problem</p>
+      <h2>An agent is more than a model call</h2>
+      <p>Your application already owns the model client, the tools, the data and the users. What it needs around them is the loop: context, sessions, retries, a journal and somewhere safe to run code. One shared process is not that place: one bad command reaches a neighbour’s files.</p>
     </div>
   </section>
 
-  <section class="slide" data-scene="lifeline" data-title="Sandbox lifecycle" aria-roledescription="slide">
+  <section class="slide" data-scene="lifeline" data-title="First session" aria-roledescription="slide">
     <img class="fb" data-src="assets/crab/molting.webp" alt="A crab steps out of its old shell carrying a teal cube">
     <div class="cap">
-      <p class="eyebrow">03 · Molting</p>
-      <h2>One sandbox per turn</h2>
-      <p>Spawn, wait for crabd’s hello, call tools, destroy. On Docker: spawn → ready p50 <span data-v="spawnRange">227–258 ms</span>, destroy p50 <span data-v="tearRange">96–104 ms</span>.</p>
+      <p class="eyebrow">03 · First session</p>
+      <h2>One build, one scoped session</h2>
+      <p><code>AgentBuilder</code> validates once; <code>start</code> opens a session with its own history, tools and journal. Prompt in, ordered events out: caller tools wait for your answer, sandbox tools go to <code>crabd</code>, and <code>TurnFinished</code> ends the turn. The sandbox is lazy: it starts on the first call that needs it.</p>
+      <p class="src">Warm Docker sandbox on dev-vps: spawn → ready p50 <span data-v="spawnRange">227–258 ms</span> · destroy p50 <span data-v="tearRange">96–104 ms</span> (range over <span data-v="cells">5</span> lifecycle cells)</p>
     </div>
   </section>
 
-  <section class="slide" data-scene="frames" data-title="One protocol" aria-roledescription="slide">
-    <img class="fb" data-src="assets/crab/one-wire.webp" alt="A single cable from a host server to a crab in a jar">
-    <div class="cap">
-      <p class="eyebrow">04 · One wire</p>
-      <h2>One protocol, every backend</h2>
-      <p>SDK, CLI and crabagent send the same frames: a 4-byte length, then JSON-RPC. Unix socket into Docker, vsock into Firecracker.</p>
-    </div>
-  </section>
-
-  <section class="slide" data-scene="tools" data-title="Tools inside crabd" aria-roledescription="slide">
+  <section class="slide" data-scene="tools" data-title="Replace a provider" aria-roledescription="slide">
     <img class="fb" data-src="assets/crab/toolbelt.webp" alt="A crab wearing a toolbelt of tools">
     <div class="cap">
-      <p class="eyebrow">05 · Toolbelt &amp; tide clock</p>
-      <h2>Tools inside crabd</h2>
-      <p>Sixteen native Rust tools. A bash timeout kills the whole process group. Output keeps head and tail, 32&nbsp;KiB per stream.</p>
+      <p class="eyebrow">04 · Replace a provider</p>
+      <h2>Swap one piece at a time</h2>
+      <p>Two boundaries, the model client and the tool executor, and six ports: context, store, skills, engine, memory, knowledge. Each is one builder call, shared as an <code>Arc</code> or rebuilt per session by a factory; <code>build()</code> rejects a duplicate or a conflicting combination instead of guessing.</p>
+      <p class="src">Executor: sandbox(spawner) · executor_factory(...) · without_tools() (caller tools still run)</p>
     </div>
   </section>
 
-  <section class="slide" data-scene="mounts" data-title="Workspaces" aria-roledescription="slide">
+  <section class="slide" data-scene="mounts" data-title="Ownership" aria-roledescription="slide">
     <img class="fb" data-src="assets/crab/burrow.webp" alt="Cutaway of a burrow full of crates">
     <div class="cap">
-      <p class="eyebrow">06 · Burrow · window &amp; door</p>
-      <h2>Workspaces outlive sandboxes</h2>
-      <p>The burrow stays while shells molt. Mounts are read-only windows or read-write doors. Hosts edit between turns; Firecracker syncs an ext4 drive back.</p>
+      <p class="eyebrow">05 · Ownership</p>
+      <h2>The host owns what it already has</h2>
+      <p>Host-owned features suppress the agent’s copy; they never make it call back into your code, and a missing flag is never consent. Workspaces are the durable half: read-only windows or read-write doors, edited by the host between turns while the sandbox is gone.</p>
     </div>
   </section>
 
-  <section class="slide" data-scene="isolation" data-title="Isolation" aria-roledescription="slide">
+  <section class="slide" data-scene="isolation" data-title="Execution choices" aria-roledescription="slide">
     <img class="fb" data-src="assets/crab/isolation.webp" alt="A shared tide pool beside a sealed jar">
     <div class="cap">
-      <p class="eyebrow">07 · Tide pool vs. sealed jar</p>
-      <h2>What isolates what</h2>
-      <p>Docker: a hardened container on the shared host kernel, for single-tenant, trusted hosts. Firecracker: its own kernel behind KVM, built, first real-KVM benchmarks in the report.</p>
+      <p class="eyebrow">06 · Execution choices</p>
+      <h2>Pick where the code runs</h2>
+      <p><code>sandbox(spawner)</code> runs tools through <code>crabd</code> in a real sandbox, <code>executor_factory</code> trusts your executor and <code>without_tools()</code> runs none. Four backends ship: Docker, Firecracker, libkrun and Vercel. Each declares its isolation, and a request a backend cannot honour is refused, never silently weakened.</p>
     </div>
   </section>
 
-  <section class="slide" data-scene="safety" data-title="Safety" aria-roledescription="slide">
+  <section class="slide" data-scene="safety" data-title="Trust boundaries" aria-roledescription="slide">
     <img class="fb" data-src="assets/crab/window-door.webp" alt="A read-only window and a read-write door">
     <div class="cap">
-      <p class="eyebrow">08 · Refuse, never downgrade</p>
+      <p class="eyebrow">07 · Trust boundaries</p>
       <h2>Unsafe requests fail loudly</h2>
-      <p>No silent backend fallback. Symlink and rename-swap tricks hit fd-relative <code>openat2</code>; overlapping workspace roots are refused. Three review rounds ended in PASS.</p>
+      <p>No silent backend fallback, no rewritten network policy, no live mount turned into a copy; an option a backend does not declare is refused by name. Workspace guards walk fd-relatively and check the root’s identity, but two registries with different <code>SANDCRAB_HOME</code> can still nest roots, and the Docker bind / Firecracker pack paths resolve the workspace path by name after verification: documented limits, not solved guarantees.</p>
     </div>
   </section>
 
-  <section class="slide" data-scene="bars" data-title="Numbers" aria-roledescription="slide">
+  <section class="slide" data-scene="bars" data-title="Measured evidence" aria-roledescription="slide">
     <img class="fb" data-src="assets/crab/few-grains.webp" alt="A few grains of sand kept from a large pile">
     <div class="cap">
-      <p class="eyebrow">09 · The numbers</p>
-      <h2>Measured, and what isn’t yet</h2>
-      <p>Canonical Docker run on dev-vps (2-vCPU SSD VPS): n=<span data-v="benchN">30</span> per cell, p50 bars, p95 whiskers. Firecracker and libkrun were measured on other hosts (bare-metal KVM, Apple M2), so they stay dashed here; the full report compares them host by host.</p>
-      <p class="src"><span data-v="benchFile">results.json</span> · commit <span data-v="benchCommit">—</span> · <a href="bench-report.html">full report</a></p>
+      <p class="eyebrow">08 · Measured evidence</p>
+      <h2>Numbers with their limits</h2>
+      <p>Canonical Docker run: p50 bars, p95 whiskers, n=<span data-v="benchN">30</span> per cell. Dashed slots are unmeasured, not zero: this run is Docker-only. Firecracker and libkrun were measured on other hosts (Cloud Hypervisor is still planned), so the numbers stay separate.</p>
+      <p class="src"><span data-v="benchFile">20261123T091401Z-dev-vps.json</span> · commit <span data-v="benchCommit">0d85b83</span> · <a href="bench-report.html">full report</a> · <a href="../bench/agent-baseline.md">agent baseline (historical)</a></p>
     </div>
   </section>
 
-  <section class="slide" data-scene="screen" data-title="crabagent built this" aria-roledescription="slide">
-    <img class="fb" data-src="assets/crab/handoff.webp" alt="A hermit crab moving between shells over one burrow">
+  <section class="slide" data-scene="shore" data-title="Start" aria-roledescription="slide">
+    <img class="fb" data-src="assets/crab/reef.webp" alt="The Sandcrab crab waving on the shoreline">
     <div class="cap">
-      <p class="eyebrow">10 · Live check</p>
-      <h2>crabagent built the landing page</h2>
-      <p>Our test agent wrote it from inside Sandcrab sandboxes: <span data-v="toolCalls">188</span> tool calls, <span data-v="wall">36 minutes</span>, <span data-v="cost">$4.51</span>, <span data-v="toolErrors">zero</span> tool errors.</p>
-      <p class="go"><a class="pill pill-sm" href="landing/index.html">Open the landing page</a></p>
+      <p class="eyebrow">09 · Next actions</p>
+      <h2>Start where your app is</h2>
+      <p>Embed the loop, run the command, or take only the execution layer. These guides describe the 0.5.2 line: the agent SDK is not in v0.5.1 or a published crate yet.</p>
+      <p class="go"><a class="pill pill-sm" href="../embedding.md">Embed the agent</a><a class="pill pill-sm" href="../crab.md#zero-config-start">Try crab</a><a class="pill pill-sm" href="../execution.md">Use the sandbox SDK</a></p>
+      <p class="src"><a href="../ownership.md">Ownership map</a> · <a href="../sessions.md">Sessions and context</a> · <a href="docs.html">All guides</a></p>
     </div>
   </section>
 
-  <section class="slide" data-scene="roadmap" data-title="Roadmap" aria-roledescription="slide">
-    <img class="fb" data-src="assets/crab/reef.webp" alt="A reef of many crabs">
-    <div class="cap">
-      <p class="eyebrow">11 · Next</p>
-      <h2>Stepping stones</h2>
-      <p>Publish a valid microVM-vs-Docker run on an SSD KVM host, add Cloud Hypervisor, then build the control plane.</p>
-      <p class="go"><a class="pill pill-sm" href="walkthrough.html">Read the walkthrough</a></p>
-    </div>
-  </section>
 </main>
 
 <nav class="ctrl" aria-label="Slides">

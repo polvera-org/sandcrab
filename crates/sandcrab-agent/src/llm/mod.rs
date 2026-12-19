@@ -465,6 +465,18 @@ pub trait LlmClient: Send + Sync {
     /// it is finished; retries happen inside and show up as [`LlmEvent::Retry`]. Must be
     /// called inside a Tokio runtime. Dropping the stream cancels the request.
     fn send(&self, req: &Request<'_>) -> LlmStream;
+
+    /// Extra input the next live request will include beyond its visible messages.
+    /// Used when sizing context before inference, never for summary requests.
+    fn pending_input_tokens(&self) -> u64 {
+        0
+    }
+
+    /// Summary inference uses the same prefix as a turn. Middleware that supplies
+    /// transient evidence for live requests must leave it out of this path.
+    fn send_summary(&self, req: &Request<'_>) -> LlmStream {
+        self.send(req)
+    }
 }
 
 #[cfg(test)]

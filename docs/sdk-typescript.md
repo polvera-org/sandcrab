@@ -1,5 +1,9 @@
 # TypeScript SDK on server API 1.1
 
+**Use this when** you already use the TypeScript SDK against a 1.0 server and want what 1.1
+adds. In [execution.md](execution.md#choose-an-interface) it is the **TypeScript client**
+row; a full lifecycle is in the [package README](../sdk/typescript/README.md#a-server-lifecycle-end-to-end).
+
 `@sandcrab/sdk` (`sdk/typescript`) is the TypeScript client for `sandcrab server`. Its
 reference, with every call and option, is the package README:
 [sdk/typescript/README.md](../sdk/typescript/README.md). This page is the short version of what

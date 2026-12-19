@@ -1,5 +1,10 @@
 # Template image pins
 
+**Use this when** a spawn is refused as unpinned or with a pin mismatch, or you build or
+adopt template images. A pin is one input of a spawn: the execution interfaces are the rows of
+[execution.md](execution.md#choose-an-interface), and the backend view is
+[execution.md](execution.md#backends).
+
 Sandcrab refuses to start a sandbox from a template image it has not pinned. This page says
 what a pin is, what it does and does not prove, and how to create one.
 
@@ -8,7 +13,7 @@ what a pin is, what it does and does not prove, and how to create one.
 | Input | Pinned how | Where |
 | --- | --- | --- |
 | Template base images (`FROM debian:…@sha256:…`, `node`, `uv`, `bun`) | OCI digest, reproducible | Committed `templates/*/Dockerfile` |
-| Built template images (`sandcrab/<name>:<version>`) | Local Docker image ID, **per host** | `~/.sandcrab/template-pins/` (not committed) |
+| Built template images (`sandcrab/<name>:<version>`) | Local Docker image ID, **per host** | `${SANDCRAB_HOME:-~/.sandcrab}/template-pins/` (not committed; `$SANDCRAB_TEMPLATE_PINS` moves it) |
 | Template images pushed for the Vercel backend | Registry digest, printed by `templates/push-vercel.sh` | The operator's `[vercel.images]` ([below](#pushing-a-template-image-to-the-vercel-registry)) |
 | microVM rootfs, Firecracker kernel and binary, libkrun libraries, `crabd` | SHA-256 | Rootfs cache manifests, compiled-in artifact pins |
 | The built rootfs image, libkrun/libkrunfw, the netstack, the libkrun helper | SHA-256 + stat stamp, checked per spawn through the fd that is then used | Rootfs cache `manifest.json` (`rootfs_stamp`), artifact `manifest.json` (`stamp`), `<helper>.pin.json` |

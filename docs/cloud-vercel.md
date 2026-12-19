@@ -1,5 +1,10 @@
 # The Vercel Sandbox backend: operator guide
 
+**Use this when** you run sandboxes at Vercel Sandbox, through `--backend vercel`, the Rust
+SDK or `sandcrab server`: credentials, config, cost and what is verified. In
+[execution.md](execution.md#backends) it is the **Vercel** row of the backend tables; the
+local backends are [hosting.md](hosting.md).
+
 `--backend vercel` (and `backend = "vercel"` in a server config) runs every sandbox as a
 microVM at a cloud provider, Vercel Sandbox. Nothing runs on your host but `sandcrab` itself:
 no Docker, no KVM. This page is for the person who sets it up and pays for it.

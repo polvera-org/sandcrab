@@ -8,14 +8,13 @@ use sandcrab_agent::cost::UsageTotals;
 use sandcrab_agent::engine::exec::fake::FakeExecutor;
 use sandcrab_agent::engine::history::count_images;
 use sandcrab_agent::engine::{
-    self, EngineConfig, EngineHandle, Event, EventKind, Events, InFlight, Notice, Op, ToolTiming,
-    TurnOutcome, TurnTimings,
+    self, EngineConfig, EngineHandle, Event, EventKind, Events, InFlight, Notice, Op,
+    SessionStorage, ToolTiming, TurnOutcome, TurnTimings,
 };
 use sandcrab_agent::llm::fake::{ScriptedLlm, bad_request, reply, text, tool_use};
 use sandcrab_agent::llm::{EventSink, LlmClient, LlmEvent, LlmStream, Request, Response};
-use sandcrab_agent::store::{
-    Record, SessionHeader, SessionSpec, SessionWriter, StepRecord, now_ts,
-};
+use sandcrab_agent::ports::store::FileSessionStore;
+use sandcrab_agent::store::{Record, SessionHeader, SessionSpec, StepRecord, now_ts};
 use serde_json::{Value, json};
 
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -839,7 +838,7 @@ impl Overhead {
 }
 
 /// 20 turns of 10 tool rounds (two calls each) and a final answer, with the journal given.
-async fn measure_overhead(store: Option<SessionWriter>) -> Overhead {
+async fn measure_overhead(store: Option<SessionStorage>) -> Overhead {
     const TURNS: usize = 20;
     const STEPS: usize = 10;
     let mut script = Vec::new();
@@ -918,7 +917,8 @@ async fn step_journaling_stays_inside_the_per_step_budget() {
     let path = dir.path().join("bench.jsonl");
     let header = SessionHeader::new("bench", "fake-model", "sys", SessionSpec::default());
     let plain = measure_overhead(None).await;
-    let journaled = measure_overhead(Some(SessionWriter::create(&path, header))).await;
+    let store = Arc::new(FileSessionStore::new(dir.path().to_path_buf()));
+    let journaled = measure_overhead(Some(SessionStorage::create(store, header).unwrap())).await;
     plain.print("no journal");
     journaled.print("step journal");
     let records = std::fs::read_to_string(&path).unwrap().lines().count();
@@ -930,11 +930,11 @@ async fn step_journaling_stays_inside_the_per_step_budget() {
     assert_eq!(records, 1 + 20 * (10 * 2 + 2) + 1);
     // The write itself, measured alone: a step record with a 4 KiB tool result, appended
     // to a journal that the background flush is working on.
-    let bench = dir.path().join("append.jsonl");
-    let mut w = SessionWriter::create(
-        &bench,
+    let mut w = SessionStorage::create(
+        Arc::new(FileSessionStore::new(dir.path().to_path_buf())),
         SessionHeader::new("append", "fake-model", "sys", SessionSpec::default()),
-    );
+    )
+    .unwrap();
     let mut sync = sandcrab_agent::store::BackgroundSync::start();
     let message = json!({"role": "user", "content": [
         {"type": "tool_result", "tool_use_id": "t1", "content": "x".repeat(4096)},
@@ -953,9 +953,9 @@ async fn step_journaling_stays_inside_the_per_step_budget() {
             provider: None,
         });
         let at = Instant::now();
-        w.append_unsynced(&record).unwrap();
-        if let Some(file) = w.sync_file() {
-            sync.request(file);
+        w.journal_mut().append_unsynced(&record).unwrap();
+        if let Some(target) = w.journal_mut().sync_target() {
+            sync.request(target);
         }
         appends.push(at.elapsed().as_micros() as u64);
         if n % 50 == 0 {

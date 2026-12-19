@@ -24,16 +24,18 @@ from pathlib import Path
 SITE = Path(__file__).resolve().parent.parent / "docs/site"
 REPO = "https://github.com/polvera-org/sandcrab"
 
-# (key, label, href relative to docs/site/)
+# (key, label, href relative to docs/site/). Home is the canonical staged root "./"
+# (the promoted landing); Docs is the staged hub docs.html, not the GitHub tree.
+# The route table is docs/design/site-labels-and-routes.md (B05).
 NAV = [
-    ("home", "Home", "landing/index.html"),
+    ("home", "Home", "./"),
     ("walkthrough", "Walkthrough", "walkthrough.html"),
     ("bench", "Benchmarks", "benchmarks.html"),
-    ("docs", "Docs", f"{REPO}/tree/main/docs"),
+    ("docs", "Docs", "docs.html"),
 ]
 # page file → the nav item it marks as current (None: no item)
 PAGES = {
-    "index.html": None,
+    "index.html": "docs",  # the hub, staged as docs.html
     "walkthrough.html": "walkthrough",
     "bench-report.html": "bench",
     "benchmarks.html": "bench",
@@ -75,9 +77,9 @@ def header(current: str | None) -> str:
         '<a class="sr-only" href="#main" onfocus="this.classList.remove(\'sr-only\')" onblur="this.classList.add(\'sr-only\')">Skip to content</a>\n'
         '<header class="site-bar">\n'
         '  <div class="site-bar-in">\n'
-        f'    <a class="site-brand" href="landing/index.html" aria-label="Sandcrab home">{LOGO}<span>Sandcrab</span></a>\n'
+        f'    <a class="site-brand" href="./" aria-label="Sandcrab home">{LOGO}<span>Sandcrab</span></a>\n'
         f'    <nav class="site-nav" aria-label="Site">{nav}</nav>\n'
-        f'    <div class="site-actions">{GITHUB}{THEME_BTN}<a class="pill pill-sm" href="landing/index.html#start">Quickstart</a></div>\n'
+        f'    <div class="site-actions">{GITHUB}{THEME_BTN}<a class="pill pill-sm" href="./#start">Quickstart</a></div>\n'
         '  </div>\n'
         '</header>\n'
     )
@@ -96,7 +98,10 @@ def footer(note: str) -> str:
     )
 
 
-DEFAULT_NOTE = "Sandcrab is open-source sandboxing for AI agents, licensed Apache-2.0."
+DEFAULT_NOTE = (
+    "Sandcrab is an open-source Rust SDK for building agents and running their tools. "
+    "Licensed Apache-2.0."
+)
 BLOCK = re.compile(r"(<!-- SITE-(HEADER|FOOTER):BEGIN(?: note=\"(.*?)\")? -->\n?)(.*?)(<!-- SITE-\2:END -->)", re.S)
 
 

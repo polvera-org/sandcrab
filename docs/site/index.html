@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sandcrab Docs Site</title>
-<meta name="description" content="Index of the local Sandcrab documentation site: walkthrough, 3D presentation, benchmark report, 3D kit and the crabagent-built landing page.">
+<title>Sandcrab Documentation</title>
+<meta name="description" content="The Sandcrab documentation hub: build an agent in Rust, run the Crab coding agent, integrate a host, run sandbox tools and operate Sandcrab.">
 <meta name="color-scheme" content="light">
 <meta name="theme-color" content="#FAFAF7">
 <link rel="icon" href="assets/brand/favicon.svg" type="image/svg+xml">
@@ -14,29 +14,39 @@
 <script src="assets/brand/theme.js"></script>
 <style>
 .wrap { max-width:1280px; margin:0 auto; padding:0 var(--gutter); }
-.intro { padding:clamp(40px,7vw,96px) 0 0; max-width:900px; }
-.intro h1 { margin:0; font-size:clamp(44px,7vw,96px); font-stretch:78%; line-height:.9; letter-spacing:-.01em; text-transform:uppercase; }
-.intro p { margin:28px 0 0; color:var(--ink-2); font-size:clamp(18px,1.6vw,21px); line-height:1.5; max-width:36em; }
-.note { margin:40px 0 0; max-width:900px; border-top:2px solid var(--ink); padding-top:18px; color:var(--ink-2); font-size:15.5px; }
+h1, h2, h3, h4, p { margin:0; }
+.intro { padding:clamp(40px,7vw,96px) 0 0; max-width:980px; }
+.intro h1 { font-size:clamp(44px,7vw,96px); font-stretch:78%; line-height:.9; letter-spacing:-.01em; text-transform:uppercase; }
+.intro .lede { margin-top:28px; color:var(--ink-2); font-size:clamp(18px,1.6vw,21px); line-height:1.5; max-width:40em; }
+.actions { display:flex; flex-wrap:wrap; gap:10px; margin-top:30px; }
+.note { margin-top:40px; max-width:900px; border-top:2px solid var(--ink); padding-top:18px; color:var(--ink-2); font-size:15.5px; }
 .note strong { color:var(--ink); }
 .note pre { margin:12px 0 0; background:var(--code-bg); color:var(--code-ink); border-radius:14px; padding:16px 20px; overflow-x:auto; font:13px/1.6 var(--mono); }
 .note pre code { background:none; color:inherit; padding:0; font-size:inherit; }
-.grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,330px),1fr)); gap:clamp(36px,4vw,56px) clamp(20px,3vw,40px); margin-top:clamp(64px,8vw,112px); }
-.card { display:flex; flex-direction:column; text-decoration:none; color:var(--ink); }
-.card figure { margin:0; aspect-ratio:1536/1030; border-radius:14px; overflow:hidden; background:var(--bg-2); box-shadow:var(--shadow); }
-.card img { display:block; width:100%; height:100%; object-fit:cover; filter:var(--img-filter); transition:transform .3s; }
-.card:hover img { transform:scale(1.03); }
-.card:hover h2 { text-decoration:underline; text-decoration-color:var(--rust); text-decoration-thickness:2px; text-underline-offset:5px; }
-.card .body { padding:20px 2px 0; display:flex; flex-direction:column; gap:8px; }
-.card h2 { margin:0; font-size:27px; }
-.card p { margin:0; color:var(--ink-2); font-size:15.5px; line-height:1.55; }
-.tag { font:400 11px/1.4 var(--mono); text-transform:uppercase; letter-spacing:.16em; color:var(--rust-text); }
-section.docs { margin-top:clamp(80px,10vw,128px); max-width:900px; }
-section.docs h2 { margin:0 0 6px; font-size:clamp(32px,4vw,48px); }
-.docs ul { list-style:none; padding:0; margin:20px 0 0; border-bottom:1px solid var(--line); }
-.docs li { padding:13px 0; border-top:1px solid var(--line); color:var(--ink-2); }
-.docs li a { color:var(--ink); font-weight:600; text-decoration-color:var(--rust); }
-@media (prefers-reduced-motion: reduce) { .card img { transition:none; } }
+.jump { display:flex; flex-wrap:wrap; align-items:baseline; gap:8px 18px; margin-top:36px; padding-top:18px; border-top:1px solid var(--line); }
+.jump-label { font:400 11px/1.4 var(--mono); text-transform:uppercase; letter-spacing:.16em; color:var(--ink-3); }
+.jump a { color:var(--ink-2); font-size:14.5px; text-decoration:none; }
+.jump a:hover { color:var(--ink); text-decoration:underline; text-decoration-color:var(--rust); text-underline-offset:4px; }
+.group { margin-top:clamp(56px,7vw,96px); }
+.group > h2 { font-size:clamp(30px,3.6vw,44px); }
+.group > .lede { margin-top:10px; max-width:64em; color:var(--ink-2); font-size:16.5px; }
+.cards { list-style:none; margin:24px 0 0; padding:0; display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,320px),1fr)); gap:16px; }
+.card { display:flex; flex-direction:column; gap:9px; padding:20px 22px 22px; border:1px solid var(--line); border-radius:14px; background:var(--surface); }
+.card:hover { border-color:var(--line-2); }
+.card .tag { font:400 11px/1.4 var(--mono); text-transform:uppercase; letter-spacing:.16em; color:var(--rust-text); }
+.card h3, .card h4 { font-size:22px; }
+.card h3 a, .card h4 a { color:var(--ink); text-decoration:none; }
+.card:hover h3 a, .card:hover h4 a { text-decoration:underline; text-decoration-color:var(--rust); text-decoration-thickness:2px; text-underline-offset:5px; }
+.card p { color:var(--ink-2); font-size:15px; line-height:1.55; }
+.card .prereq { color:var(--ink-3); font-size:14.5px; }
+.label { display:inline-block; margin-right:6px; font:400 10.5px/1.4 var(--mono); text-transform:uppercase; letter-spacing:.12em; color:var(--ink-3); }
+.card .outcome .label { color:var(--teal-text); }
+.proposal { margin-top:28px; padding-top:22px; border-top:1px dashed var(--line-2); }
+.proposal > h3 { font-size:20px; color:var(--ink-2); }
+.proposal > p { margin-top:6px; max-width:70em; color:var(--ink-3); font-size:14.5px; }
+.proposal .card { border-style:dashed; }
+.proposal .tag { color:var(--warn); }
+@media (max-width:560px) { .actions .pill { width:100%; } }
 </style>
 </head>
 <body>
@@ -44,72 +54,272 @@ section.docs h2 { margin:0 0 6px; font-size:clamp(32px,4vw,48px); }
 <a class="sr-only" href="#main" onfocus="this.classList.remove('sr-only')" onblur="this.classList.add('sr-only')">Skip to content</a>
 <header class="site-bar">
   <div class="site-bar-in">
-    <a class="site-brand" href="landing/index.html" aria-label="Sandcrab home"><svg class="site-logo" viewBox="-21 -17 42 31" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M-9 4l-5 5M-5 6l-3 6M9 4l5 5M5 6l3 6"/><path d="M-9 -1l-5 -5M9 -1l5 -5"/><circle cx="-16" cy="-8" r="4.2" fill="currentColor"/><circle cx="16" cy="-8" r="4.2" fill="currentColor"/><path d="M-4 -7l-1 -4M4 -7l1 -4"/><path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="currentColor"/><g stroke="none"><circle cx="-5" cy="-12" r="2.8" fill="currentColor"/><circle cx="5" cy="-12" r="2.8" fill="currentColor"/><circle class="eye" cx="-5" cy="-12" r="1.15"/><circle class="eye" cx="5" cy="-12" r="1.15"/></g></svg><span>Sandcrab</span></a>
-    <nav class="site-nav" aria-label="Site"><a href="landing/index.html">Home</a><a href="walkthrough.html">Walkthrough</a><a href="benchmarks.html">Benchmarks</a><a href="https://github.com/polvera-org/sandcrab/tree/main/docs" target="_blank" rel="noopener">Docs<span class="sr-only"> (opens in a new tab)</span></a></nav>
-    <div class="site-actions"><a class="icon-btn" href="https://github.com/polvera-org/sandcrab" target="_blank" rel="noopener" aria-label="Sandcrab on GitHub (opens in a new tab)"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.52-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.76 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.58.23 2.75.11 3.04.74.81 1.18 1.83 1.18 3.09 0 4.42-2.7 5.4-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg></a><button class="icon-btn" type="button" data-theme-toggle aria-pressed="false" aria-label="Light theme on. Switch to dark theme"><svg class="ico ico-light" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8"/></svg><svg class="ico ico-dark" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg></button><a class="pill pill-sm" href="landing/index.html#start">Quickstart</a></div>
+    <a class="site-brand" href="./" aria-label="Sandcrab home"><svg class="site-logo" viewBox="-21 -17 42 31" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M-9 4l-5 5M-5 6l-3 6M9 4l5 5M5 6l3 6"/><path d="M-9 -1l-5 -5M9 -1l5 -5"/><circle cx="-16" cy="-8" r="4.2" fill="currentColor"/><circle cx="16" cy="-8" r="4.2" fill="currentColor"/><path d="M-4 -7l-1 -4M4 -7l1 -4"/><path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="currentColor"/><g stroke="none"><circle cx="-5" cy="-12" r="2.8" fill="currentColor"/><circle cx="5" cy="-12" r="2.8" fill="currentColor"/><circle class="eye" cx="-5" cy="-12" r="1.15"/><circle class="eye" cx="5" cy="-12" r="1.15"/></g></svg><span>Sandcrab</span></a>
+    <nav class="site-nav" aria-label="Site"><a href="./">Home</a><a href="walkthrough.html">Walkthrough</a><a href="benchmarks.html">Benchmarks</a><a href="docs.html" aria-current="page">Docs</a></nav>
+    <div class="site-actions"><a class="icon-btn" href="https://github.com/polvera-org/sandcrab" target="_blank" rel="noopener" aria-label="Sandcrab on GitHub (opens in a new tab)"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.52-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.76 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.58.23 2.75.11 3.04.74.81 1.18 1.83 1.18 3.09 0 4.42-2.7 5.4-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg></a><button class="icon-btn" type="button" data-theme-toggle aria-pressed="false" aria-label="Light theme on. Switch to dark theme"><svg class="ico ico-light" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8"/></svg><svg class="ico ico-dark" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg></button><a class="pill pill-sm" href="./#start">Quickstart</a></div>
   </div>
 </header>
 <!-- SITE-HEADER:END -->
 <main id="main" class="wrap">
   <div class="intro">
-    <p class="kicker">Docs site</p>
-    <h1>Sandcrab, explained</h1>
-    <p>Ephemeral environments with persistent workspaces for AI agents. These pages explain the V1 code, its results and its visual language.</p>
+    <p class="kicker">Documentation</p>
+    <h1>Sandcrab docs</h1>
+    <p class="lede">Sandcrab is an open-source Rust SDK for building agents and running their tools. Start with the layer you need: the agent in your application, the Crab command, a host integration, the sandbox tools, or the operator setup. Every card says what you get and what to read first.</p>
+    <nav class="actions" aria-label="Primary actions">
+      <a class="pill" href="../embedding.md">Embed the agent</a>
+      <a class="pill" href="../crab.md#zero-config-start">Try crab</a>
+      <a class="pill pill-quiet" href="../execution.md">Use the sandbox SDK</a>
+    </nav>
   </div>
 
-  <div class="note">
-    <strong>Serve this folder over HTTP.</strong> The 3D scenes and the landing page load ES modules, which browsers block on <code>file://</code>. From the repo root:
+  <aside class="note" aria-label="Local preview">
+    <strong>Previewing the site locally?</strong> The 3D pages load ES modules, which browsers block on <code>file://</code>. From the repository root:
     <pre><code>python3 -m http.server -d docs/site 8000</code></pre>
-    then open <code>http://127.0.0.1:8000/</code>.
-  </div>
+    then open <code>http://127.0.0.1:8000/</code>. Guide links resolve into the repository.
+  </aside>
 
-  <div class="grid">
-    <a class="card" href="walkthrough.html">
-      <figure><img src="assets/crab/one-wire.webp" alt="A crab messenger running along a single wire" loading="lazy"></figure>
-      <div class="body"><span class="tag">Read first</span><h2>Repo walkthrough</h2>
-        <p>Crate map, the request path from host to <code>crabd</code>, workspace lifecycle, security gates, with links into the code.</p></div>
-    </a>
-    <a class="card" href="presentation.html">
-      <figure><img src="assets/crab/molting.webp" alt="A crab leaving its old shell behind" loading="lazy"></figure>
-      <div class="body"><span class="tag">3D</span><h2>How Sandcrab works</h2>
-        <p>Interactive three.js presentation: sandbox lifecycle, protocol path, workspace mounts, Docker vs. Firecracker isolation, benchmark results.</p></div>
-    </a>
-    <a class="card" href="benchmarks.html">
-      <figure><img src="assets/crab/tide-clock.webp" alt="A crab beside a tide clock" loading="lazy"></figure>
-      <div class="body"><span class="tag">Results</span><h2>Benchmarks</h2>
-        <p>The short version: spawn time per backend and host (Docker, Firecracker, libkrun on VPS, bare-metal KVM, Apple M2), with a link to the full report and each host's caveats.</p></div>
-    </a>
-    <a class="card" href="landing/index.html">
-      <figure><img src="assets/brand/landing-shot.webp" alt="Screenshot of the landing page: the headline and the crab in its glass jar" loading="lazy"></figure>
-      <div class="body"><span class="tag">Built by crabagent</span><h2>Landing page</h2>
-        <p>The public landing page: one crab walks the reader through spawn, work and molt.</p></div>
-    </a>
-    <a class="card" href="3d/index.html">
-      <figure><img src="assets/crab/toolbelt.webp" alt="A crab wearing a tool belt" loading="lazy"></figure>
-      <div class="body"><span class="tag">Kit</span><h2>3D kit</h2>
-        <p>The reusable three.js crab scenes (vendored, no CDN) used by the presentation and the landing page. Add <code>?tune</code> for the tuning panel.</p></div>
-    </a>
-  </div>
+  <nav class="jump" aria-label="Documentation groups">
+    <span class="jump-label">Jump to</span>
+    <a href="#build-an-agent">Build an agent</a>
+    <a href="#run-crab">Run Crab</a>
+    <a href="#integrate-a-host">Integrate a host</a>
+    <a href="#run-tools">Run tools</a>
+    <a href="#operate-sandcrab">Operate Sandcrab</a>
+  </nav>
 
-  <section class="docs">
-    <h2>Reference docs</h2>
-    <ul>
-      <li><a href="../../README.md">README</a>: status, quickstart, SDK example</li>
-      <li><a href="../protocol.md">Protocol and tool reference</a></li>
-      <li><a href="../cli.md">CLI reference</a></li>
-      <li><a href="../crabagent.md">crabagent guide</a></li>
-      <li><a href="../hosting.md">Host setup: Docker, macOS (libkrun), Linux KVM (Firecracker, libkrun)</a></li>
-      <li><a href="../ROADMAP.md">Roadmap and status</a></li>
-      <li><a href="../bench/live-check.md">Live check report</a></li>
+  <section class="group" id="build-an-agent" aria-labelledby="build-an-agent-h">
+    <h2 id="build-an-agent-h">Build an agent</h2>
+    <p class="lede">Compose <code>sandcrab-agent</code> into your application: a session engine, six replaceable ports and explicit host ownership.</p>
+    <ul class="cards">
+      <li class="card">
+        <span class="tag">Rust library · tutorial</span>
+        <h3><a href="../embedding.md">Embedding the agent in Rust</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>An <code>AgentBuilder</code> session that runs the code-review example offline, answers one caller tool and resumes with its history.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>A stable Rust toolchain (1.89+) and this checkout at the 0.5.2 line. The example needs no key, sandbox or network.</p>
+      </li>
+      <li class="card">
+        <span class="tag">Rust library · reference</span>
+        <h3><a href="../ownership.md">Ownership and capability map</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>Predict what runs, what is stored and what is rejected when you replace a provider or claim a host-owned feature.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>The first session in the embedding guide, and the code in <code>sandcrab-agent/src/ports/</code> for the exact cells.</p>
+      </li>
+      <li class="card">
+        <span class="tag">Rust library · guide</span>
+        <h3><a href="../sessions.md">Sessions: lifecycle, survival and context</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>Know what survives a close, restart or resume, and how one turn is budgeted, capped and compacted.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>The embedding guide for builder terms; the Crab guide if you use the CLI.</p>
+      </li>
+      <li class="card">
+        <span class="tag">Design record · as built</span>
+        <h3><a href="../design/agent-ports.md">The port design behind the builder</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>The rationale for the six ports, the session-owned engine and the boundaries a provider cannot cross.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>The ownership map first. This is a design record, not the API reference.</p>
+      </li>
+    </ul>
+    <div class="proposal">
+      <h3>Proposals, not shipped</h3>
+      <p>Plans are labelled here so they are not mistaken for current behavior.</p>
+      <ul class="cards">
+        <li class="card">
+          <span class="tag">Proposal</span>
+          <h4><a href="../background-compaction.md">Background compaction and session memory</a></h4>
+          <p class="outcome"><span class="label">Outcome</span>Understand the proposed background compaction and bounded observational memory.</p>
+          <p class="prereq"><span class="label">Prerequisite</span>The context-budget section of the sessions guide. The compaction and memory parts do not ship today.</p>
+        </li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="group" id="run-crab" aria-labelledby="run-crab-h">
+    <h2 id="run-crab-h">Run Crab</h2>
+    <p class="lede"><code>crab</code> is the coding agent command: a REPL or one-shot run in a sandbox, with saved settings, model providers and two host front ends.</p>
+    <ul class="cards">
+      <li class="card">
+        <span class="tag">CLI · first run</span>
+        <h3><a href="../crab.md#zero-config-start">Zero-config start</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>One <code>crab</code> call mounts the current directory read-write at <code>/work/&lt;dir&gt;</code> and prints the chosen backend with its reason.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>A supported platform with a ready backend. A backend that is not ready exits 1; there is no fallback.</p>
+      </li>
+      <li class="card">
+        <span class="tag">CLI · reference</span>
+        <h3><a href="../crab.md">The <code>crab</code> guide</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>Every command, flag, mount, provider, session behavior and front end in one place.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>None. Skim the quick start, then return for the section you need.</p>
+      </li>
+      <li class="card">
+        <span class="tag">CLI · configuration</span>
+        <h3><a href="../crab.md#model-providers">Models and providers</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>Choose the model source: Anthropic, OpenAI, OpenRouter, a compatible server, <code>opencode-go</code> or <code>chatgpt</code>.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>A provider key or saved settings, and the precedence rules for flags, environment and files.</p>
+      </li>
+    </ul>
+  </section>
+
+  <section class="group" id="integrate-a-host" aria-labelledby="integrate-a-host-h">
+    <h2 id="integrate-a-host-h">Integrate a host</h2>
+    <p class="lede">Put Sandcrab behind an editor, an HTTP client or a TypeScript application, or run the execution layer without the agent.</p>
+    <ul class="cards">
+      <li class="card">
+        <span class="tag">Host integration · matrix</span>
+        <h3><a href="../execution.md">Execution: choose an interface and a backend</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>Pick the Rust agent, Rust sandbox SDK, CLI, <code>sandcrab server</code>, TypeScript client, ACP or Responses service, and see each one's trust boundary.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>None. This is the execution-only entry point; every row links its setup guide.</p>
+      </li>
+      <li class="card">
+        <span class="tag">Daemon · server</span>
+        <h3><a href="../server.md">Run <code>sandcrab server</code></a></h3>
+        <p class="outcome"><span class="label">Outcome</span>Serve many sandboxes from one daemon over a Unix socket, with per-uid ownership and one explicit backend.</p>
+        <p class="prereq"><span class="label">Prerequisite</span><code>crabd</code>, a configured backend and host setup. Linux runs it as a root service; macOS runs it as a child of the client.</p>
+      </li>
+      <li class="card">
+        <span class="tag">TypeScript · client</span>
+        <h3><a href="../sdk-typescript.md">Use the TypeScript SDK</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>Create sandboxes, spawn processes, mount workspaces, forward ports and run the server self-test from Node.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>A running <code>sandcrab server</code> socket and Node 26+. The package is not on a registry yet; install the tarball.</p>
+      </li>
+      <li class="card">
+        <span class="tag">ACP · editor</span>
+        <h3><a href="../crab.md#acp-mode">Drive the agent with <code>crab acp</code></a></h3>
+        <p class="outcome"><span class="label">Outcome</span>An ACP server on stdio with one sandbox per session, permission requests and host MCP tools.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>An explicit backend (<code>--backend</code> or <code>SANDCRAB_BACKEND</code>), or the host-sandbox opt-in, plus your editor's ACP configuration.</p>
+      </li>
+      <li class="card">
+        <span class="tag">HTTP · Responses API</span>
+        <h3><a href="../crab.md#serve-mode">Expose the agent with <code>crab serve</code></a></h3>
+        <p class="outcome"><span class="label">Outcome</span>The Responses API, model listing and session management on a private Unix socket or authenticated loopback TCP.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>A backend, provider credentials and a socket path or bearer token. <code>chatgpt</code> sign-in is never offered here.</p>
+      </li>
+      <li class="card">
+        <span class="tag">ACP · opt-in boundary</span>
+        <h3><a href="../crab.md#host-sandbox-mode---host-sandbox">Host-sandbox mode</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>Run the sandbox tools in the agent process when the caller already isolates the agent: no <code>crabd</code>, no sandbox.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>The <code>host-sandbox</code> cargo feature and a caller-provided sandbox. Pass a proxy token, not a real key; <code>bash</code> can still read the process environment.</p>
+      </li>
+    </ul>
+  </section>
+
+  <section class="group" id="run-tools" aria-labelledby="run-tools-h">
+    <h2 id="run-tools-h">Run tools</h2>
+    <p class="lede">The wire between host and <code>crabd</code>, the tools a sandbox executes, and the transports they cross.</p>
+    <ul class="cards">
+      <li class="card">
+        <span class="tag">Protocol · reference</span>
+        <h3><a href="../protocol.md">Protocol and tool reference</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>The JSON-RPC envelope, handshake, errors, tunnels, records and the server API in one reference.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>None for readers; a sandbox and <code>crabd</code> if you want to run the calls.</p>
+      </li>
+      <li class="card">
+        <span class="tag">Protocol · tools</span>
+        <h3><a href="../protocol.md#tools">Tool catalog and limits</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>Exact inputs, outputs and default limits for <code>bash</code>, file, search and process tools.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>The protocol overview, and a sandbox if you want to execute them.</p>
+      </li>
+      <li class="card">
+        <span class="tag">Protocol · transport</span>
+        <h3><a href="../protocol.md#transports">Transports and tunnels</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>Know which transport each backend uses (vsock, Unix socket, loopback, WebSocket) and how port forwarding rides on it.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>A backend from host setup; the transport follows the backend, not your preference.</p>
+      </li>
+      <li class="card">
+        <span class="tag">CLI · one tool call</span>
+        <h3><a href="../cli.md#tool">Run one tool in a sandbox</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>Spawn a sandbox, call one guest tool with JSON parameters, print the result and destroy it.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>A built <code>sandcrab</code> CLI, <code>crabd</code>, a backend and <code>--backend</code>.</p>
+      </li>
+      <li class="card">
+        <span class="tag">CLI · schemas</span>
+        <h3><a href="../cli.md#tools-schema">Export tool schemas</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>Print the 16 LLM tool definitions with JSON Schema, ready for a tool-calling model or MCP adapter.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>A built CLI only; no backend or sandbox is needed.</p>
+      </li>
+    </ul>
+  </section>
+
+  <section class="group" id="operate-sandcrab" aria-labelledby="operate-sandcrab-h">
+    <h2 id="operate-sandcrab-h">Operate Sandcrab</h2>
+    <p class="lede">Prepare a host, run the daemon and CLI, pin templates, then read the tour and the measured results.</p>
+    <ul class="cards">
+      <li class="card">
+        <span class="tag">Operations · host setup</span>
+        <h3><a href="../hosting.md">Backend setup by host</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>Host prerequisites for Docker on Linux, libkrun on macOS and Linux KVM, and the Vercel cloud backend, with the security notes.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>A supported host and the backend you intend to run. Every command that starts a sandbox names it.</p>
+      </li>
+      <li class="card">
+        <span class="tag">Operations · CLI reference</span>
+        <h3><a href="../cli.md">The <code>sandcrab</code> CLI</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>Every operator command: <code>doctor</code>, <code>workspace</code>, <code>template</code>, <code>rootfs</code>, <code>run</code>, <code>tool</code>, <code>server</code> and <code>selftest</code>.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>A built CLI and <code>crabd</code>. Most sandbox commands require <code>--backend</code>.</p>
+      </li>
+      <li class="card">
+        <span class="tag">Operations · cloud</span>
+        <h3><a href="../cloud-vercel.md">Run on Vercel Sandbox</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>Use the cloud backend: one provider microVM per sandbox, synced mounts and a digest-pinned image.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>A Vercel token and config. It costs money; image mode is verified with the <code>base</code> template only.</p>
+      </li>
+      <li class="card">
+        <span class="tag">Operations · templates</span>
+        <h3><a href="../template-pins.md">Understand template pins</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>Know what a host-local pin proves, why it is not provenance, and why an unpinned image is not trusted.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>Templates built with <code>templates/build.sh</code> or pinned with <code>sandcrab template pin</code>.</p>
+      </li>
+      <li class="card">
+        <span class="tag">Tour · codebase</span>
+        <h3><a href="walkthrough.html">Repository walkthrough</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>A guided path from the crate map through a tool call, a sandbox, workspaces, security gates and templates, with source links.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>None. It is the best first read for a contributor.</p>
+      </li>
+      <li class="card">
+        <span class="tag">Deck · 3D</span>
+        <h3><a href="presentation.html">How Sandcrab works, the deck</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>An interactive three.js presentation of the lifecycle, protocol, mounts, isolation choices and results.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>Serve the site over HTTP. WebGL is needed for the full scene; the deck has a fallback.</p>
+      </li>
+      <li class="card">
+        <span class="tag">Measurements · summary</span>
+        <h3><a href="benchmarks.html">Benchmarks</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>Spawn time and footprint per backend and host (Docker, Firecracker, libkrun on VPS, bare-metal KVM, Apple M2), with each host's caveats.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>None. Keep sandbox startup numbers separate from agent context costs.</p>
+      </li>
+      <li class="card">
+        <span class="tag">Measurements · full report</span>
+        <h3><a href="bench-report.html">Full benchmark report</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>The method, scenarios and every committed measurement, not just the headline.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>The summary first; a result is only comparable on the same host and backend.</p>
+      </li>
+      <li class="card">
+        <span class="tag">Measurements · agent (historical)</span>
+        <h3><a href="../bench/agent-baseline.md">Agent context and resource baseline</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>Context and resource measurements for the v0.3.0 agent, with units, workload and limits.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>The sessions guide. This is historical evidence, not a current cost promise.</p>
+      </li>
+      <li class="card">
+        <span class="tag">Site · 3D kit</span>
+        <h3><a href="3d/index.html">3D kit gallery</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>The reusable crab scenes behind the presentation and the landing, vendored with no CDN.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>Serve over HTTP; add <code>?tune</code> for the tuning panel.</p>
+      </li>
+      <li class="card">
+        <span class="tag">Project · status</span>
+        <h3><a href="../ROADMAP.md">Roadmap and status</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>What is done, what is next and which review items are still open.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>None; status is dated, so compare it with the current release.</p>
+      </li>
+      <li class="card">
+        <span class="tag">Project · front door</span>
+        <h3><a href="../../README.md">Repository README</a></h3>
+        <p class="outcome"><span class="label">Outcome</span>Install, quickstart and the project's own summary.</p>
+        <p class="prereq"><span class="label">Prerequisite</span>None.</p>
+      </li>
     </ul>
   </section>
 </main>
-<!-- SITE-FOOTER:BEGIN note="Sandcrab V1 · Apache-2.0 · a local static site: nothing here is fetched at runtime." -->
+<!-- SITE-FOOTER:BEGIN note="Sandcrab documentation · Apache-2.0 · a local static site: nothing here is fetched at runtime." -->
 <footer class="site-foot">
   <div class="site-foot-in">
     <svg class="site-logo" viewBox="-21 -17 42 31" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M-9 4l-5 5M-5 6l-3 6M9 4l5 5M5 6l3 6"/><path d="M-9 -1l-5 -5M9 -1l5 -5"/><circle cx="-16" cy="-8" r="4.2" fill="currentColor"/><circle cx="16" cy="-8" r="4.2" fill="currentColor"/><path d="M-4 -7l-1 -4M4 -7l1 -4"/><path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="currentColor"/><g stroke="none"><circle cx="-5" cy="-12" r="2.8" fill="currentColor"/><circle cx="5" cy="-12" r="2.8" fill="currentColor"/><circle class="eye" cx="-5" cy="-12" r="1.15"/><circle class="eye" cx="5" cy="-12" r="1.15"/></g></svg>
-    <nav aria-label="Footer"><a href="landing/index.html">Home</a><a href="walkthrough.html">Walkthrough</a><a href="benchmarks.html">Benchmarks</a><a href="https://github.com/polvera-org/sandcrab/tree/main/docs" target="_blank" rel="noopener">Docs<span class="sr-only"> (opens in a new tab)</span></a><a href="https://github.com/polvera-org/sandcrab" target="_blank" rel="noopener">GitHub<span class="sr-only"> (opens in a new tab)</span></a></nav>
-    <p>Sandcrab V1 · Apache-2.0 · a local static site: nothing here is fetched at runtime.</p>
+    <nav aria-label="Footer"><a href="./">Home</a><a href="walkthrough.html">Walkthrough</a><a href="benchmarks.html">Benchmarks</a><a href="docs.html">Docs</a><a href="https://github.com/polvera-org/sandcrab" target="_blank" rel="noopener">GitHub<span class="sr-only"> (opens in a new tab)</span></a></nav>
+    <p>Sandcrab documentation · Apache-2.0 · a local static site: nothing here is fetched at runtime.</p>
   </div>
 </footer>
 <!-- SITE-FOOTER:END -->

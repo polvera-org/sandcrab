@@ -1,5 +1,10 @@
 # @sandcrab/sdk
 
+**Use this when** you build a TypeScript client of `sandcrab server`: sandboxes, processes,
+mounts and forwards. In [execution.md](../../docs/execution.md#choose-an-interface) this is
+the **TypeScript client** row; what server API 1.1 added over 1.0 is
+[docs/sdk-typescript.md](../../docs/sdk-typescript.md).
+
 TypeScript client for `sandcrab server`: sandboxes, processes with an exact argv and
 environment, host folders at the same path, and forwards whose targets stay in your process.
 Node 26 or later, ESM only, no native code, no runtime dependency. Server API version `1.1`;
@@ -267,6 +272,69 @@ request was sent and its answer is unknown. `ConnectionLostError` is the server'
 
 Two codes are both named `LIMIT_EXCEEDED`: the server's (`rpcCode` -32104) and the guest's
 process limit (-32011). Compare `rpcCode` when the difference matters.
+
+## A server lifecycle, end to end
+
+One sandbox through a real server: setup, mount, execution, persistence and cleanup, with
+the checks to run first and the failures you will meet.
+
+```sh
+# 0. Prerequisites: the server's config and backend, then the template images it serves.
+sandcrab doctor --server-config /etc/sandcrab/server.toml
+# The daemon itself (one explicit backend, never a default): docs/server.md.
+sandcrab server --config /etc/sandcrab/server.toml
+```
+
+```ts
+import { connect } from "@sandcrab/sdk";
+
+// 1. Setup: connect. Your uid is checked against the server's allow list.
+const client = await connect({ socketPath: "/run/sandcrab-server/server.sock" });
+const caps = await client.capabilities("ts-dev");
+// caps.mountsLive / caps.mountsSynced: which delivery this server's backend serves.
+
+// 2. Mount and execute. A live mount is the host folder at the same path.
+const sandbox = await client.createSandbox({
+  template: "ts-dev",
+  labels: { run: "42" },
+  mounts: [{ path: "/srv/sandcrab/run-42", mode: "rw" }],
+});
+const cwd = sandbox.mounts[0].resolvedPath; // resolved: /tmp is /private/tmp on macOS
+const out = await sandbox.exec({
+  argv: ["bash", "-c", "date > stamp && cat stamp"],
+  env: { PATH: "/usr/bin:/bin" }, // exact environment; nothing inherited
+  cwd,
+  timeoutMs: 10_000,
+});
+console.log(out.code, Buffer.from(out.stdout).toString());
+
+// 3. Persistence: the sandbox outlives this connection and this process.
+await sandbox.setTtl(3_600_000);
+client.on("sandboxDestroyed", ({ sandboxId, reason, mountsLost }) => {
+  console.error("sandbox", sandboxId, reason, mountsLost ?? []);
+});
+
+// 4. Cleanup: destroy() copies synced mounts back first; close() ends the client.
+await sandbox.destroy();
+await client.close();
+```
+
+The sandbox lives on the server, not in your process: a client that exits leaves it running
+until its TTL, and another client of the same uid finds it with `listSandboxes()`. With a live
+mount a write like `stamp` is on the host as soon as it happens; with a synced mount the host
+copy is stale until `sync()` or `destroy()`.
+
+Expected failures:
+
+| What you see | Cause, and what to do |
+| --- | --- |
+| `ServerError` `UNAUTHORIZED` on `connect` | Your uid is not in the server's `allow_uids`: ask the operator, or fix the socket group |
+| `MOUNT_NOT_ALLOWED` | The path is not under a `[[mount_roots]]` entry, mounts nest, a symlink is in the path (send the resolved one), or it is over `max_mounts`: `data.reason` says which |
+| `POLICY_UNENFORCEABLE` on a mount | A live mount on a backend that only syncs (ask for `delivery: "synced"`), or a synced one on a backend with live mounts (drop `delivery`): the server never converts one into the other |
+| `TEMPLATE_ERROR` | The template is missing or unpinned on the server's host: build and pin it there |
+| `SyncFailedError` from `destroy()` | The copy back failed and the sandbox was **kept**: `sync()` names the mount, or give the changes up with `destroy({ sync: "skip" })` |
+| `lost: true`, or `ConnectionLostError` | The link to the sandbox dropped mid-call: **the call may have run**. Do not retry blindly; destroy the sandbox if `treeClean` is false |
+| `UNSUPPORTED_FEATURE` | The server does not offer `mounts`, `forwards`, `selftest` or `sync`: check `client.server.features` |
 
 ## Testing your own code
 

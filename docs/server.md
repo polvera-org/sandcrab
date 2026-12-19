@@ -1,5 +1,9 @@
 # Running `sandcrab server`
 
+**Use this when** you operate the sandbox daemon behind the SDKs, or connect a client to it.
+In [execution.md](execution.md#choose-an-interface) it is the **Sandbox server** row. It is
+not `crab serve`, the agent's Responses API service ([crab.md](crab.md#serve-mode)).
+
 `sandcrab server` is the host daemon behind the SDKs: a JSON-RPC API on a Unix socket, over one
 backend you name. The API is in [design/server-and-sdk.md](design/server-and-sdk.md) §5; this
 page is for the operator. Host prerequisites per backend are in [hosting.md](hosting.md).
@@ -82,7 +86,7 @@ program in the sandbox sees its connection closed).
 | `socket_mode` | `"0600"` | Socket mode, octal |
 | `socket_group` | none | Socket group (name or gid), for a client in another uid with `0660` |
 | `allow_uids` | the server's own uid | Peer uids admitted, checked on every connection. A root server must list the client's uid |
-| `backend` | (required) | `docker`, `libkrun`, `firecracker` or `vercel`. Never a fallback |
+| `backend` | (required) | `docker`, `libkrun`, `vercel`, or `firecracker` (Linux builds). Never a fallback. Firecracker parses but is not a served backend: it refuses forwards, mounts and the server's process options, so use it through the CLI or SDK directly ([hosting.md](hosting.md#host-setup), [execution.md](execution.md#where-each-backend-runs-and-how-it-is-chosen)) |
 | `state_dir` | `$SANDCRAB_HOME`, else `~/.sandcrab` | The backend's state |
 | `templates_dirs` | `./templates`, `<state>/templates` | Template directories, first wins |
 | `default_template` | none | Used when a create names no template |
@@ -280,7 +284,7 @@ image = "<repo>@sha256:<digest>"
 env = ["PATH=...", "HOME=/home/sandcrab"]   # the image's ENV
 ```
 
-This example is image mode, which is **not verified** yet. The mode that is verified adds
+This example is image mode, verified with the `base` template only. Upload mode adds
 `crabd = "upload"`, `crabd_path` and `crabd_sha256` to `[vercel]`, with the provider's managed
 image under `[vercel.images]`: [cloud-vercel.md](cloud-vercel.md#config). On the Hobby plan
 `max_session_secs` is 2700.

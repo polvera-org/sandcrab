@@ -25,18 +25,22 @@ use crate::cost::UsageTotals;
 use crate::engine::timing::{human_us, us};
 use crate::engine::{
     self, EngineConfig, EngineHandle, Event, EventKind, Events, ExecutorInfo, SandboxExecutor,
-    ToolExecutor as _, TurnOutcome,
+    SessionStorage, ToolExecutor as _, TurnOutcome,
 };
 use crate::instructions;
 use crate::interrupt::Interrupt;
 use crate::llm::provider;
 use crate::llm::{LlmClient, ProviderId};
 use crate::login;
+use crate::ports::skills::{
+    FileSkillSource, SkillCatalog, SkillEntry, SkillScope, SkillSource as _, SkillStager,
+    StagedMount, StagedSkills,
+};
+use crate::ports::store::{FileSessionStore, JournalWriter, SessionStore};
 use crate::prompt::{MountInfo, PromptContext, system_prompt};
 use crate::skills::{self, Layout, SkillRoot, Skills};
 use crate::store::{
-    self, LoadedSession, MountSource, MountSpec, Record, SessionHeader, SessionSpec,
-    SessionSummary, SessionWriter,
+    self, LoadedSession, MountSource, MountSpec, Record, SessionHeader, SessionSpec, SessionSummary,
 };
 use crate::tools::anthropic_tools;
 use crate::ui::Ui;
@@ -640,7 +644,7 @@ pub(crate) const REMOVED_CODEX: &str = "codex";
 /// the reasoning of the turns run on `chatgpt`. Nothing to do for any other session.
 pub(crate) fn move_codex_session(
     loaded: &mut LoadedSession,
-    writer: &mut SessionWriter,
+    writer: &mut dyn JournalWriter,
     now: &ProviderId,
 ) -> Result<(), store::StoreError> {
     if loaded.header.provider != REMOVED_CODEX || now.name.is_empty() {
@@ -770,11 +774,12 @@ pub async fn run_session(
     // 0. A stored session to continue: it says which mounts this run has. Its journal is
     // opened (and locked) before anything is spawned.
     let sessions = store::sessions_dir(sc.state_dir());
+    let session_store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(sessions.clone()));
     let resumed = match resolve_resume(&sessions, &mut opts)? {
         Some(mut loaded) => {
             let id = loaded.header.id.clone();
             check_resumed_workspaces(&ws, &id, &mount_specs(&opts))?;
-            let mut writer = SessionWriter::resume(&loaded.path, loaded.valid_len)?;
+            let mut storage = SessionStorage::resume_loaded(Arc::clone(&session_store), &loaded)?;
             ui.info(&format!(
                 "resuming session {id}: {} turn(s), {} message(s)",
                 loaded.turns,
@@ -789,7 +794,7 @@ pub async fn run_session(
             check_resumed_provider(&id, &loaded.header, &llm.provider())?
                 .into_iter()
                 .for_each(|w| ui.line(&w));
-            move_codex_session(&mut loaded, &mut writer, &llm.provider())?;
+            move_codex_session(&mut loaded, storage.journal_mut(), &llm.provider())?;
             if loaded.model != llm.model() {
                 ui.line(&format!(
                     "warning: the session ran on model {}, this run uses {}",
@@ -797,7 +802,7 @@ pub async fn run_session(
                     llm.model()
                 ));
             }
-            Some((loaded, writer))
+            Some((loaded, storage))
         }
         None => None,
     };
@@ -867,7 +872,8 @@ pub async fn run_session(
     // mounted read-only outside the session's mount list (adding a skill must not make a
     // stored session's mounts differ, and the system prompt stays the same).
     let (skills, user_skills) = if opts.host_owned.skills {
-        (Skills::default(), None)
+        // Host-owned: no discovery, no staging; the host supplies the index itself.
+        (SkillCatalog::default().index(), None)
     } else {
         find_skills(&ws, &opts, sc.state_dir(), &mounts, &mut ui)
     };
@@ -1605,8 +1611,10 @@ impl Front {
 const NO_ACCOUNT: &str = "not available here: /login, /logout, /model and /usage belong to the \
                           crab command line";
 
-/// Look for skills in the mounted host directories and in the user's skills directory.
-/// Returns them with the mount the user's directory needs, when it has skills.
+/// Look for skills in the mounted host directories and in the user's skills directory,
+/// and stage the user's directory when it has skills.
+///
+/// The roots are this front end's decision ([`SkillScope`]): nothing else is scanned.
 fn find_skills(
     ws: &WorkspaceClient,
     opts: &SessionOptions,
@@ -1614,15 +1622,16 @@ fn find_skills(
     mounts: &[WorkspaceMount],
     ui: &mut Ui,
 ) -> (Skills, Option<WorkspaceMount>) {
-    let mut roots: Vec<SkillRoot> = opts
-        .host_mounts
-        .iter()
-        .map(|h| SkillRoot {
-            host: h.host.clone(),
-            guest: h.guest.display().to_string(),
-            layout: Layout::DotAgents,
-        })
-        .collect();
+    let mut scope = SkillScope::new(
+        opts.host_mounts
+            .iter()
+            .map(|h| SkillRoot {
+                host: h.host.clone(),
+                guest: h.guest.display().to_string(),
+                layout: Layout::DotAgents,
+            })
+            .collect(),
+    );
     let user_dir = skills::user_dir(state_root);
     let guest = PathBuf::from(skills::USER_GUEST);
     let taken = mounts
@@ -1638,51 +1647,99 @@ fn find_skills(
             ));
         }
     } else {
-        roots.push(SkillRoot {
+        scope.roots.push(SkillRoot {
             host: user_dir.clone(),
             guest: skills::USER_GUEST.to_owned(),
             layout: Layout::Flat,
         });
     }
-    let mut found = skills::load(&roots);
-    for s in &found.skipped {
+    let catalog = FileSkillSource.discover(&scope);
+    for s in &catalog.diagnostics {
         ui.line(&format!("warning: skill not loaded: {s}"));
     }
-    let from_user = |k: &skills::Skill| k.path.starts_with(&format!("{}/", skills::USER_GUEST));
-    if !found.skills.iter().any(from_user) {
-        return (found, None);
+    if !catalog.entries.iter().any(is_user_skill) {
+        return (catalog.index(), None);
     }
-    match user_skills_mount(ws, &user_dir) {
-        Ok((name, snap)) => {
-            for s in &snap.skipped {
-                ui.line(&format!("warning: skill file not copied: {s}"));
+    let staged = UserSkillsStager {
+        ws,
+        user_dir: &user_dir,
+    }
+    .stage(&catalog);
+    for s in &staged.diagnostics {
+        ui.line(&format!("warning: {s}"));
+    }
+    let mount = staged.mount.map(|m| WorkspaceMount {
+        workspace: WorkspaceRef::parse(&m.workspace),
+        guest_path: PathBuf::from(m.guest_path),
+        mode: MountMode::ReadOnly,
+        sync: None,
+    });
+    (staged.catalog.index(), mount)
+}
+
+/// Is `entry` read at the CLI user's skills directory?
+fn is_user_skill(entry: &SkillEntry) -> bool {
+    user_relative(entry).is_some()
+}
+
+/// The path of `entry` below [`skills::USER_GUEST`], when it is read there.
+fn user_relative(entry: &SkillEntry) -> Option<&str> {
+    entry
+        .guest_path
+        .strip_prefix(skills::USER_GUEST)?
+        .strip_prefix('/')
+}
+
+/// The CLI's staging of the user's skills: a managed read-only workspace, named by the
+/// digest of its content, mounted at [`skills::USER_GUEST`].
+struct UserSkillsStager<'a> {
+    ws: &'a WorkspaceClient,
+    user_dir: &'a Path,
+}
+
+impl SkillStager for UserSkillsStager<'_> {
+    fn stage(&self, catalog: &SkillCatalog) -> StagedSkills {
+        let (workspace, snap) = match user_skills_mount(self.ws, self.user_dir) {
+            Ok(staged) => staged,
+            Err(e) => {
+                let mut kept = catalog.clone();
+                kept.entries.retain(|k| !is_user_skill(k));
+                return StagedSkills {
+                    catalog: kept,
+                    mount: None,
+                    diagnostics: vec![format!(
+                        "skills in {} are not offered: {e:#}",
+                        self.user_dir.display()
+                    )],
+                };
             }
-            // The index names only what the model can read: a skill whose file was left
-            // out of the copy (limits, a change since it was found) is not listed.
-            let prefix = format!("{}/", skills::USER_GUEST);
-            found.skills.retain(|k| {
-                !from_user(k)
-                    || k.path
-                        .strip_prefix(&prefix)
-                        .is_some_and(|rel| snap.files.iter().any(|(p, _)| p == rel))
-            });
-            (
-                found,
-                Some(WorkspaceMount {
-                    workspace: WorkspaceRef::parse(&name),
-                    guest_path: guest,
-                    mode: MountMode::ReadOnly,
-                    sync: None,
-                }),
-            )
-        }
-        Err(e) => {
-            ui.line(&format!(
-                "warning: skills in {} are not offered: {e:#}",
-                user_dir.display()
-            ));
-            found.skills.retain(|k| !from_user(k));
-            (found, None)
+        };
+        let mut staged = catalog.clone();
+        // The index names only what the model can read: a skill whose file was left out
+        // of the copy (limits) or changed since it was found (another revision) is not
+        // listed. The staged workspace is named by the digest of the same content.
+        staged.entries.retain(|k| {
+            if !is_user_skill(k) {
+                return true;
+            }
+            let Some(rel) = user_relative(k) else {
+                return false;
+            };
+            snap.files
+                .iter()
+                .any(|(p, bytes)| p == rel && skills::revision_of(bytes) == k.revision)
+        });
+        StagedSkills {
+            catalog: staged,
+            mount: Some(StagedMount {
+                workspace,
+                guest_path: skills::USER_GUEST.to_owned(),
+            }),
+            diagnostics: snap
+                .skipped
+                .iter()
+                .map(|s| format!("skill file not copied: {s}"))
+                .collect(),
         }
     }
 }
@@ -1745,7 +1802,7 @@ struct Start {
     /// The skills found on the host (none when the host owns them).
     skills: Skills,
     /// The stored session to continue and its (locked) journal.
-    resumed: Option<(LoadedSession, SessionWriter)>,
+    resumed: Option<(LoadedSession, SessionStorage)>,
 }
 
 async fn drive(
@@ -1805,8 +1862,8 @@ async fn drive(
     });
     // The session store: the journal of the session being resumed, or a new one (its file
     // appears with the first finished turn).
-    let (session, writer, seed) = match resumed {
-        Some((loaded, mut writer)) => {
+    let (session, storage, seed) = match resumed {
+        Some((loaded, mut storage)) => {
             if loaded.spec != spec {
                 // Other mounts (or template, ...) than last time: the journal says so, and
                 // `--continue` finds the session under them from now on.
@@ -1814,11 +1871,11 @@ async fn drive(
                     ts: store::now_ts(),
                     spec,
                 };
-                if let Err(e) = writer.append(&record) {
+                if let Err(e) = storage.journal_mut().append(&record) {
                     front.ui.line(&format!("warning: {e}"));
                 }
             }
-            (loaded.header.id.clone(), Some(writer), Some(loaded))
+            (loaded.header.id.clone(), Some(storage), Some(loaded))
         }
         None if opts.host_owned.sessions => (store::new_session_id(), None, None),
         None => {
@@ -1826,35 +1883,29 @@ async fn drive(
             let provider = llm.provider();
             let header = SessionHeader::new(&id, llm.model(), &system, spec)
                 .with_provider(&provider.name, &provider.base_url);
-            let writer = SessionWriter::create(&store::journal_path(&sessions, &id), header);
-            (id, Some(writer), None)
+            let storage =
+                SessionStorage::create(Arc::new(FileSessionStore::new(sessions.clone())), header)?;
+            (id, Some(storage), None)
         }
     };
     front.session.clone_from(&session);
-    front.journal = writer.as_ref().map(|w| w.path().to_path_buf());
+    front.journal = storage
+        .as_ref()
+        .map(|_| store::journal_path(&sessions, &session));
 
     let mut cfg = EngineConfig::new(llm, exec, system, direct);
     cfg.deferred = Some(Arc::new(catalog));
     cfg.session_id = session;
     cfg.max_turns = opts.max_turns.max(1);
-    cfg.context = opts.limits.context.clone();
-    cfg.budget = opts.limits.budget.clone();
-    cfg.store = writer;
-    cfg.context.compaction_disabled = opts.host_owned.compaction;
+    cfg.apply_policy(&opts.limits, opts.host_owned);
+    cfg.store = storage;
     cfg.preamble = preamble.into_iter().chain(skills.render()).collect();
     cfg.process_start = opts.process_start;
     if let Some(loaded) = seed {
         // The index the journal holds stays as it is; what changed since comes as a note.
-        cfg.prompt_notes = std::iter::once(RESUME_NOTE.to_owned())
-            .chain(
-                (!opts.host_owned.skills)
-                    .then(|| skills.update_since(&loaded.messages))
-                    .flatten(),
-            )
-            .collect();
-        cfg.history = loaded.messages;
-        cfg.usage = loaded.totals;
-        cfg.turns = loaded.turns;
+        cfg.restore(loaded);
+        cfg.prompt_notes.push(RESUME_NOTE.to_owned());
+        cfg.resume_skills(&skills, opts.host_owned);
     }
     let (engine, mut events) = engine::start(cfg);
 
@@ -2420,14 +2471,14 @@ pub async fn main(mut cli: Cli, started: Instant) -> anyhow::Result<u8> {
                 }
             }
             Some(SessionsAction::Title { id, title, .. }) => {
-                let summary = store::set_title(&dir, id, title.as_deref())?;
+                let summary = FileSessionStore::new(dir.clone()).set_title(id, title.as_deref())?;
                 match summary.title {
                     Some(title) => println!("set title for session {id}: {title}"),
                     None => println!("cleared title for session {id}"),
                 }
             }
             Some(SessionsAction::Delete { id }) => {
-                store::delete(&dir, id)?;
+                FileSessionStore::new(dir.clone()).delete(id)?;
                 println!("deleted session {id}");
             }
         }
@@ -2700,11 +2751,13 @@ mod tests {
             })
         };
         let dir = tempfile::tempdir().unwrap();
-        let path = store::journal_path(dir.path(), "s1");
+        let root: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.path().to_path_buf()));
         let header = SessionHeader::new("s1", "m", "sys", store::SessionSpec::default())
             .with_provider("codex", "https://chatgpt.com/backend-api/codex");
-        let mut w = SessionWriter::create(&path, header);
-        w.append(&step(0, vec![reply("codex-enc", "one")])).unwrap();
+        let mut w = SessionStorage::create(Arc::clone(&root), header).unwrap();
+        w.journal_mut()
+            .append(&step(0, vec![reply("codex-enc", "one")]))
+            .unwrap();
         drop(w);
         let chatgpt = ProviderId {
             name: "chatgpt".into(),
@@ -2712,28 +2765,28 @@ mod tests {
         };
 
         // First resume: the codex reasoning goes, the move is recorded.
-        let mut loaded = store::load(&path).unwrap();
-        let mut w = SessionWriter::resume(&path, loaded.valid_len).unwrap();
-        move_codex_session(&mut loaded, &mut w, &chatgpt).unwrap();
+        let mut loaded = root.load("s1").unwrap();
+        let mut w = SessionStorage::resume_loaded(Arc::clone(&root), &loaded).unwrap();
+        move_codex_session(&mut loaded, w.journal_mut(), &chatgpt).unwrap();
         assert!(loaded.messages[0]["content"][0].get(key).is_none());
         assert_eq!(loaded.messages[0]["content"][1]["text"], "one");
         assert_eq!(loaded.header.provider, "chatgpt");
         // A turn on chatgpt, with its own reasoning.
         let mut next = loaded.messages.clone();
         next.push(reply("chatgpt-enc", "two"));
-        w.append(&step(0, next)).unwrap();
+        w.journal_mut().append(&step(0, next)).unwrap();
         drop(w);
 
         // Second resume: a chatgpt session, its reasoning kept.
-        let mut loaded = store::load(&path).unwrap();
+        let mut loaded = root.load("s1").unwrap();
         assert_eq!(loaded.header.provider, "chatgpt");
         assert_eq!(loaded.header.base_url, "https://api.openai.com/v1");
         assert_eq!(
             check_resumed_provider("s1", &loaded.header, &chatgpt).unwrap(),
             None
         );
-        let mut w = SessionWriter::resume(&path, loaded.valid_len).unwrap();
-        move_codex_session(&mut loaded, &mut w, &chatgpt).unwrap();
+        let mut w = SessionStorage::resume_loaded(root, &loaded).unwrap();
+        move_codex_session(&mut loaded, w.journal_mut(), &chatgpt).unwrap();
         assert!(loaded.messages[0]["content"][0].get(key).is_none());
         assert_eq!(
             loaded.messages[1]["content"][0][key]["encrypted_content"],

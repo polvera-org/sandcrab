@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sandcrab Repo Walkthrough</title>
-<meta name="description" content="A guided tour of the Sandcrab V1 codebase for new contributors: crates, the life of a tool call, the life of a sandbox, workspaces, security invariants, templates and where to start.">
+<meta name="description" content="A guided tour of the Sandcrab codebase: one offline review session from application code to the journal, the guest execution branch, the life of a tool call and a sandbox, workspaces, security invariants, templates and where to start.">
 <meta name="color-scheme" content="light">
 <meta name="theme-color" content="#FAFAF7">
 <link rel="icon" href="assets/brand/favicon.svg" type="image/svg+xml">
@@ -200,9 +200,9 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
 <a class="sr-only" href="#main" onfocus="this.classList.remove('sr-only')" onblur="this.classList.add('sr-only')">Skip to content</a>
 <header class="site-bar">
   <div class="site-bar-in">
-    <a class="site-brand" href="landing/index.html" aria-label="Sandcrab home"><svg class="site-logo" viewBox="-21 -17 42 31" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M-9 4l-5 5M-5 6l-3 6M9 4l5 5M5 6l3 6"/><path d="M-9 -1l-5 -5M9 -1l5 -5"/><circle cx="-16" cy="-8" r="4.2" fill="currentColor"/><circle cx="16" cy="-8" r="4.2" fill="currentColor"/><path d="M-4 -7l-1 -4M4 -7l1 -4"/><path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="currentColor"/><g stroke="none"><circle cx="-5" cy="-12" r="2.8" fill="currentColor"/><circle cx="5" cy="-12" r="2.8" fill="currentColor"/><circle class="eye" cx="-5" cy="-12" r="1.15"/><circle class="eye" cx="5" cy="-12" r="1.15"/></g></svg><span>Sandcrab</span></a>
-    <nav class="site-nav" aria-label="Site"><a href="landing/index.html">Home</a><a href="walkthrough.html" aria-current="page">Walkthrough</a><a href="benchmarks.html">Benchmarks</a><a href="https://github.com/polvera-org/sandcrab/tree/main/docs" target="_blank" rel="noopener">Docs<span class="sr-only"> (opens in a new tab)</span></a></nav>
-    <div class="site-actions"><a class="icon-btn" href="https://github.com/polvera-org/sandcrab" target="_blank" rel="noopener" aria-label="Sandcrab on GitHub (opens in a new tab)"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.52-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.76 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.58.23 2.75.11 3.04.74.81 1.18 1.83 1.18 3.09 0 4.42-2.7 5.4-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg></a><button class="icon-btn" type="button" data-theme-toggle aria-pressed="false" aria-label="Light theme on. Switch to dark theme"><svg class="ico ico-light" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8"/></svg><svg class="ico ico-dark" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg></button><a class="pill pill-sm" href="landing/index.html#start">Quickstart</a></div>
+    <a class="site-brand" href="./" aria-label="Sandcrab home"><svg class="site-logo" viewBox="-21 -17 42 31" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M-9 4l-5 5M-5 6l-3 6M9 4l5 5M5 6l3 6"/><path d="M-9 -1l-5 -5M9 -1l5 -5"/><circle cx="-16" cy="-8" r="4.2" fill="currentColor"/><circle cx="16" cy="-8" r="4.2" fill="currentColor"/><path d="M-4 -7l-1 -4M4 -7l1 -4"/><path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="currentColor"/><g stroke="none"><circle cx="-5" cy="-12" r="2.8" fill="currentColor"/><circle cx="5" cy="-12" r="2.8" fill="currentColor"/><circle class="eye" cx="-5" cy="-12" r="1.15"/><circle class="eye" cx="5" cy="-12" r="1.15"/></g></svg><span>Sandcrab</span></a>
+    <nav class="site-nav" aria-label="Site"><a href="./">Home</a><a href="walkthrough.html" aria-current="page">Walkthrough</a><a href="benchmarks.html">Benchmarks</a><a href="docs.html">Docs</a></nav>
+    <div class="site-actions"><a class="icon-btn" href="https://github.com/polvera-org/sandcrab" target="_blank" rel="noopener" aria-label="Sandcrab on GitHub (opens in a new tab)"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.52-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.76 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.58.23 2.75.11 3.04.74.81 1.18 1.83 1.18 3.09 0 4.42-2.7 5.4-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg></a><button class="icon-btn" type="button" data-theme-toggle aria-pressed="false" aria-label="Light theme on. Switch to dark theme"><svg class="ico ico-light" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8"/></svg><svg class="ico ico-dark" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg></button><a class="pill pill-sm" href="./#start">Quickstart</a></div>
   </div>
 </header>
 <!-- SITE-HEADER:END -->
@@ -210,18 +210,18 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
 
 <div class="hero" id="top">
   <div>
-    <p class="eyebrow">Contributor guide · branch <code>feat/phase-1</code></p>
+    <p class="eyebrow">Contributor guide · the 0.5.2 line</p>
     <h1>A guided tour of the Sandcrab codebase</h1>
-    <p class="lede">Follow one tool call from the SDK down a single wire into <code>crabd</code> and back, watch a sandbox molt, see how workspaces persist between turns, and learn which invariants every change must keep. Each claim links to the file and line it comes from.</p>
+    <p class="lede">Sandcrab is two layers: a Rust agent SDK (<code>sandcrab-agent</code>) for building agents into an application, and a portable execution environment (<code>sandcrab-sdk</code>, <code>sandcrab server</code>, <code>@sandcrab/sdk</code>) that runs their tools in an isolated sandbox. This tour follows one offline review session from application code to the journal, then takes the same path into a guest sandbox, and ends at the codebase itself: crates, workspaces, security invariants and where to start. Each claim links to the file it comes from.</p>
     <div class="facts">
-      <span class="fact"><b>9</b> crates</span>
+      <span class="fact"><b>14</b> crates</span>
       <span class="fact"><b>16</b> tools in <code>crabd</code></span>
-      <span class="fact"><b>2</b> backends: Docker · Firecracker</span>
+      <span class="fact"><b>4</b> backends: Docker · Firecracker · libkrun · Vercel</span>
       <span class="fact"><b>1</b> wire protocol</span>
-      <span class="fact">review: <b>PASS</b> after 3 rounds</span>
+      <span class="fact"><b>2</b> SDK layers: agent · execution</span>
     </div>
   </div>
-  <div class="stage" id="hero-stage" aria-label="Illustration: one wire carries every request between host and sandbox">
+  <div class="stage" id="hero-stage" role="group" aria-label="Illustration: one wire carries every request between host and sandbox">
     <img id="hero-fallback" src="assets/crab/one-wire.webp" alt="A crab messenger walking along a single wire between the host and a sealed jar">
     <span class="cap">one wire: every request and result travels the same protocol</span>
   </div>
@@ -233,13 +233,14 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
     <ol>
       <li><a href="#what"><span class="n">01</span>What Sandcrab is</a></li>
       <li><a href="#crates"><span class="n">02</span>Crate map</a></li>
-      <li><a href="#toolcall"><span class="n">03</span>Life of a tool call</a></li>
-      <li><a href="#sandbox"><span class="n">04</span>Life of a sandbox</a></li>
-      <li><a href="#workspaces"><span class="n">05</span>Workspaces</a></li>
-      <li><a href="#security"><span class="n">06</span>Security model</a></li>
-      <li><a href="#templates"><span class="n">07</span>Templates &amp; pinning</a></li>
-      <li><a href="#harnesses"><span class="n">08</span>crabagent &amp; bench</a></li>
-      <li><a href="#start"><span class="n">09</span>Where to start</a></li>
+      <li><a href="#review"><span class="n">03</span>One review session</a></li>
+      <li><a href="#toolcall"><span class="n">04</span>Life of a tool call</a></li>
+      <li><a href="#sandbox"><span class="n">05</span>Life of a sandbox</a></li>
+      <li><a href="#workspaces"><span class="n">06</span>Workspaces</a></li>
+      <li><a href="#security"><span class="n">07</span>Security model</a></li>
+      <li><a href="#templates"><span class="n">08</span>Templates &amp; pinning</a></li>
+      <li><a href="#harnesses"><span class="n">09</span>crab &amp; bench</a></li>
+      <li><a href="#start"><span class="n">10</span>Where to start</a></li>
     </ol>
   </nav>
 
@@ -249,12 +250,13 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
       <ol>
         <li><a href="#what">What Sandcrab is</a></li>
         <li><a href="#crates">Crate map</a></li>
+        <li><a href="#review">One review session</a></li>
         <li><a href="#toolcall">Life of a tool call</a></li>
         <li><a href="#sandbox">Life of a sandbox</a></li>
         <li><a href="#workspaces">Workspaces</a></li>
         <li><a href="#security">Security model</a></li>
         <li><a href="#templates">Templates &amp; pinning</a></li>
-        <li><a href="#harnesses">crabagent &amp; bench</a></li>
+        <li><a href="#harnesses">crab &amp; bench</a></li>
         <li><a href="#start">Where to start</a></li>
       </ol>
     </details>
@@ -264,13 +266,13 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
   <div class="chap-head"><span class="glyph lg"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="glyph-svg" aria-hidden="true" focusable="false">
 <path d="M4 28h56M4 50h56"/><path d="M5 28a7 7 0 0 1 14 0z"/><path d="M8.5 28l1-4M12 28v-5.5M15.5 28l-1-4" stroke-width="1.6"/><path d="M25 28a7 7 0 0 1 14 0z"/><path d="M28.5 28l1-4M32 28v-5.5M35.5 28l-1-4" stroke-width="1.6"/><path d="M45 28a7 7 0 0 1 14 0z"/><path d="M48.5 28l1-4M52 28v-5.5M55.5 28l-1-4" stroke-width="1.6"/><path d="M5 50a7 7 0 0 1 14 0z"/><path d="M8.5 50l1-4M12 50v-5.5M15.5 50l-1-4" stroke-width="1.6"/><path d="M25 50a7 7 0 0 1 14 0z" fill="#FF6B4A"/><path d="M28.5 50l1-4M32 50v-5.5M35.5 50l-1-4" stroke-width="1.6"/><path d="M45 50a7 7 0 0 1 14 0z"/><path d="M48.5 50l1-4M52 50v-5.5M55.5 50l-1-4" stroke-width="1.6"/><path d="M8 12h48" stroke-width="2" opacity=".55"/><path d="M12 12v4M32 12v4M52 12v4" stroke-width="2" opacity=".55"/>
 </svg></span><div><span class="num">01</span><h2>What Sandcrab is</h2></div></div>
-  <p>Sandcrab is a self-hostable Rust sandbox manager and SDK for running untrusted agent code. An agent (or the program driving it) asks for an <strong>ephemeral sandbox</strong> built from a pinned OCI template, mounts one or more <strong>persistent workspaces</strong> into it read-write or read-only, runs tools such as <code>bash</code>, <code>file_edit</code> and <code>grep</code>, and throws the sandbox away. The workspace survives, and the host may change its files before the next turn.</p>
-  <p>Isolation is pluggable through the <code>RuntimeBackend</code> trait. V1 ships two backends: <strong>Docker</strong> (a hardened shared-kernel container, officially supported, selected explicitly) and <strong>Firecracker</strong> (KVM microVMs, hardware isolated). Both talk to the same in-sandbox daemon, <code>crabd</code>, over the same length-prefixed JSON-RPC protocol, so tests on Docker exercise the protocol that production uses. Sandcrab never falls back from one backend to another without being told.</p>
+  <p>Sandcrab is an open-source Rust SDK for building agents and running their tools. The <strong>agent</strong> layer, <code>sandcrab-agent</code>, gives an application <code>AgentBuilder</code>: a model client, a tool executor and six replaceable ports (context, store, skills, engine, memory, knowledge). The <strong>execution</strong> layer, <code>sandcrab-sdk</code> with <code>sandcrab server</code> and the TypeScript <code>@sandcrab/sdk</code>, spawns an <strong>ephemeral sandbox</strong> from a pinned OCI template, mounts one or more <strong>persistent workspaces</strong> into it read-write or read-only, and runs tools such as <code>bash</code>, <code>file_edit</code> and <code>grep</code> inside it. Adopt either layer: a session can run without a sandbox (caller tools, host-answered tools), and an application with its own loop can use the execution layer alone.</p>
+  <p>Isolation is pluggable through the <code>RuntimeBackend</code> trait. Four backends ship: <strong>Docker</strong> (a hardened shared-kernel container, officially supported, selected explicitly), <strong>Firecracker</strong> (Linux KVM microVMs), <strong>libkrun</strong> (Apple Silicon macOS and Linux KVM) and <strong>Vercel Sandbox</strong> (cloud microVMs with synced mounts). Every backend talks to the same in-sandbox daemon, <code>crabd</code>, over the same length-prefixed JSON-RPC protocol, so tests on Docker exercise the protocol production uses. Sandcrab never falls back from one backend to another without being told.</p>
 
   <div class="diagram" role="img" aria-labelledby="arch-title arch-desc">
-    <svg viewBox="0 0 760 560" xmlns="http://www.w3.org/2000/svg">
-      <title id="arch-title">Sandcrab architecture</title>
-      <desc id="arch-desc">Callers (SDK, CLI, crabagent) use sandcrab-core, which holds the SandboxManager, WorkspaceRegistry and TemplateRegistry. The manager drives a RuntimeBackend, either Docker or Firecracker. Each backend starts a sandbox whose crabd daemon receives JSON-RPC frames over a Unix socket or vsock and runs the tools. Workspaces are bind-mounted (Docker) or attached as ext4 drives (Firecracker).</desc>
+    <svg viewBox="0 0 760 640" xmlns="http://www.w3.org/2000/svg">
+      <title id="arch-title">Sandcrab architecture: the agent and execution layers</title>
+      <desc id="arch-desc">Callers (an application, the crab front ends, sandcrab server) reach two layers: sandcrab-agent composes AgentBuilder, a session engine with six ports, and an LlmClient; sandcrab-sdk drives sandcrab-core to a RuntimeBackend, one of Docker, Firecracker, libkrun or Vercel. Each backend starts a sandbox whose crabd daemon receives JSON-RPC frames over a Unix socket, vsock or WebSocket and runs the tools. Workspaces are mounted read-write or read-only: live shares, ext4 drives or synced copies.</desc>
       <defs>
         <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="d-head"/></marker>
         <marker id="ahc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="d-head c"/></marker>
@@ -278,58 +280,80 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
       </defs>
       <!-- callers -->
       <text x="20" y="24" class="d-l">Callers</text>
-      <rect x="20" y="34" width="210" height="58" rx="12" class="d-box"/>
-      <text x="36" y="58" class="d-t">sandcrab-sdk</text><text x="36" y="78" class="d-s">Sandcrab · Sandbox</text>
-      <rect x="275" y="34" width="210" height="58" rx="12" class="d-box"/>
-      <text x="291" y="58" class="d-t">sandcrab-cli</text><text x="291" y="78" class="d-s">sandcrab run|doctor|…</text>
-      <rect x="530" y="34" width="210" height="58" rx="12" class="d-box"/>
-      <text x="546" y="58" class="d-t">crabagent</text><text x="546" y="78" class="d-s">tool_dispatch loop</text>
-      <path d="M380 92 V122" class="d-arrow" marker-end="url(#ah)"/>
-      <path d="M125 92 V108 H380" class="d-arrow"/>
-      <path d="M635 92 V108 H380" class="d-arrow"/>
-      <!-- core -->
-      <rect x="20" y="126" width="720" height="104" rx="14" class="d-box alt"/>
-      <text x="36" y="150" class="d-t">sandcrab-core</text>
-      <rect x="36" y="162" width="220" height="54" rx="10" class="d-box"/>
-      <text x="50" y="185" class="d-t" style="font-size:13px">SandboxManager</text><text x="50" y="204" class="d-s">spawn · call · destroy</text>
-      <rect x="270" y="162" width="220" height="54" rx="10" class="d-box"/>
-      <text x="284" y="185" class="d-t" style="font-size:13px">WorkspaceRegistry</text><text x="284" y="204" class="d-s">leases · fsx ops</text>
-      <rect x="504" y="162" width="220" height="54" rx="10" class="d-box"/>
-      <text x="518" y="185" class="d-t" style="font-size:13px">TemplateRegistry</text><text x="518" y="204" class="d-s">sandcrab.toml · pins</text>
-      <path d="M146 230 V262" class="d-arrow" marker-end="url(#ah)"/>
-      <text x="156" y="252" class="d-s">RuntimeBackend::spawn(&amp;ResolvedSpec)</text>
+      <rect x="20" y="34" width="230" height="58" rx="12" class="d-box"/>
+      <text x="36" y="58" class="d-t">Application</text><text x="36" y="78" class="d-s">AgentBuilder · Sandbox</text>
+      <rect x="265" y="34" width="230" height="58" rx="12" class="d-box"/>
+      <text x="281" y="58" class="d-t">crab</text><text x="281" y="78" class="d-s">CLI · ACP · serve</text>
+      <rect x="510" y="34" width="230" height="58" rx="12" class="d-box"/>
+      <text x="526" y="58" class="d-t">sandcrab CLI / server</text><text x="526" y="78" class="d-s">operator · JSON-RPC client</text>
+      <path d="M135 92 V126" class="d-arrow" marker-end="url(#ah)"/>
+      <path d="M380 92 V108 H200 V126" class="d-arrow" marker-end="url(#ah)"/>
+      <path d="M380 108 H570 V126" class="d-arrow" marker-end="url(#ah)"/>
+      <path d="M625 92 V126" class="d-arrow" marker-end="url(#ah)"/>
+      <!-- agent layer -->
+      <rect x="20" y="126" width="360" height="104" rx="14" class="d-box alt"/>
+      <text x="36" y="150" class="d-t">sandcrab-agent · agent layer</text>
+      <rect x="36" y="162" width="100" height="54" rx="10" class="d-box"/>
+      <text x="48" y="185" class="d-t" style="font-size:13px">AgentBuilder</text><text x="48" y="204" class="d-s">compose once</text>
+      <rect x="150" y="162" width="100" height="54" rx="10" class="d-box"/>
+      <text x="162" y="185" class="d-t" style="font-size:13px">session</text><text x="162" y="204" class="d-s">engine task</text>
+      <rect x="264" y="162" width="100" height="54" rx="10" class="d-box"/>
+      <text x="276" y="185" class="d-t" style="font-size:13px">ports</text><text x="276" y="204" class="d-s">6 boundaries</text>
+      <!-- execution layer -->
+      <rect x="400" y="126" width="340" height="104" rx="14" class="d-box alt"/>
+      <text x="416" y="150" class="d-t">sandcrab-sdk · execution layer</text>
+      <rect x="416" y="162" width="140" height="54" rx="10" class="d-box"/>
+      <text x="428" y="185" class="d-t" style="font-size:13px">Sandbox</text><text x="428" y="204" class="d-s">spawn · call · destroy</text>
+      <rect x="570" y="162" width="154" height="54" rx="10" class="d-box"/>
+      <text x="582" y="185" class="d-t" style="font-size:13px">WorkspaceClient</text><text x="582" y="204" class="d-s">files between turns</text>
+      <!-- model and core -->
+      <rect x="20" y="262" width="360" height="62" rx="12" class="d-box"/>
+      <text x="36" y="287" class="d-t">LlmClient</text><text x="36" y="307" class="d-s">provider presets: Anthropic · OpenAI · opencode-go · chatgpt</text>
+      <rect x="400" y="262" width="340" height="62" rx="12" class="d-box"/>
+      <text x="416" y="287" class="d-t">sandcrab-core</text><text x="416" y="307" class="d-s">manager · workspace registry · templates</text>
+      <path d="M200 230 V262" class="d-arrow" marker-end="url(#ah)"/>
+      <path d="M570 230 V262" class="d-arrow" marker-end="url(#ah)"/>
       <!-- backends -->
-      <text x="20" y="282" class="d-l">RuntimeBackend</text>
-      <rect x="20" y="292" width="340" height="62" rx="12" class="d-box"/>
-      <text x="36" y="317" class="d-t">Docker</text><text x="36" y="338" class="d-s">bollard · hardened container</text>
-      <rect x="400" y="292" width="340" height="62" rx="12" class="d-box"/>
-      <text x="416" y="317" class="d-t">Firecracker</text><text x="416" y="338" class="d-s">KVM microVM · crabd as PID 1</text>
-      <path d="M146 262 V276 H190 V292" class="d-arrow" marker-end="url(#ah)"/>
-      <path d="M146 276 H570 V292" class="d-arrow" marker-end="url(#ah)"/>
+      <text x="20" y="362" class="d-l">RuntimeBackend</text>
+      <rect x="20" y="372" width="170" height="62" rx="12" class="d-box"/>
+      <text x="34" y="397" class="d-t">Docker</text><text x="34" y="418" class="d-s">shared kernel</text>
+      <rect x="205" y="372" width="170" height="62" rx="12" class="d-box"/>
+      <text x="219" y="397" class="d-t">Firecracker</text><text x="219" y="418" class="d-s">Linux KVM</text>
+      <rect x="390" y="372" width="170" height="62" rx="12" class="d-box"/>
+      <text x="404" y="397" class="d-t">libkrun</text><text x="404" y="418" class="d-s">macOS · Linux KVM</text>
+      <rect x="575" y="372" width="165" height="62" rx="12" class="d-box"/>
+      <text x="589" y="397" class="d-t">Vercel</text><text x="589" y="418" class="d-s">cloud · synced mounts</text>
+      <path d="M570 324 V348" class="d-arrow"/>
+      <path d="M105 348 H657" class="d-arrow"/>
+      <path d="M105 348 V372" class="d-arrow" marker-end="url(#ah)"/>
+      <path d="M290 348 V372" class="d-arrow" marker-end="url(#ah)"/>
+      <path d="M475 348 V372" class="d-arrow" marker-end="url(#ah)"/>
+      <path d="M657 348 V372" class="d-arrow" marker-end="url(#ah)"/>
       <!-- the wire -->
-      <path d="M190 354 V412" class="d-wire" marker-end="url(#ahc)"/>
-      <path d="M570 354 V412" class="d-wire" marker-end="url(#ahc)"/>
-      <text x="200" y="384" class="d-s">UDS /run/sandcrab/crabd.sock</text>
-      <text x="580" y="378" class="d-s">vsock: CONNECT 1024</text>
-      <text x="580" y="396" class="d-s">(control port 1)</text>
+      <path d="M105 434 V470 H380" class="d-wire"/>
+      <path d="M290 434 V470" class="d-wire"/>
+      <path d="M475 434 V470" class="d-wire"/>
+      <path d="M657 434 V470 H380" class="d-wire"/>
+      <path d="M380 470 V500" class="d-wire" marker-end="url(#ahc)"/>
+      <text x="390" y="452" class="d-s">UDS · vsock · TCP / WebSocket</text>
+      <text x="390" y="488" class="d-s">one wire: u32 BE length + JSON-RPC 2.0</text>
       <!-- sandbox -->
-      <rect x="20" y="414" width="720" height="128" rx="14" class="d-group"/>
-      <text x="36" y="436" class="d-l">inside the sandbox</text>
-      <rect x="36" y="446" width="300" height="80" rx="12" class="d-box crab"/>
-      <text x="52" y="472" class="d-t">crabd (sandcrab-guest)</text>
-      <text x="52" y="492" class="d-s">serve_connection → dispatch</text>
-      <text x="52" y="510" class="d-s">bash · file_* · glob · grep · process_*</text>
-      <rect x="430" y="446" width="294" height="80" rx="12" class="d-box teal"/>
-      <text x="446" y="472" class="d-t">Workspaces</text>
-      <text x="446" y="492" class="d-s">/workspace/… (rw | ro)</text>
-      <text x="446" y="510" class="d-s">bind mount · ext4 drive</text>
-      <path d="M336 486 H426" class="d-arrow" marker-end="url(#ah)"/>
-      <!-- registry → workspace -->
-      <path d="M380 216 V223 H752 V486 H728" class="d-dash" marker-end="url(#aht)"/>
+      <rect x="20" y="500" width="720" height="118" rx="14" class="d-group"/>
+      <text x="36" y="522" class="d-l">inside the sandbox</text>
+      <rect x="36" y="532" width="300" height="70" rx="12" class="d-box crab"/>
+      <text x="52" y="556" class="d-t">crabd (sandcrab-guest)</text>
+      <text x="52" y="576" class="d-s">serve_connection → tools::dispatch</text>
+      <text x="52" y="592" class="d-s">bash · file_* · process_* · grep …</text>
+      <rect x="430" y="532" width="294" height="70" rx="12" class="d-box teal"/>
+      <text x="446" y="556" class="d-t">Workspaces</text>
+      <text x="446" y="576" class="d-s">/workspace/… (rw | ro)</text>
+      <text x="446" y="592" class="d-s">live share · ext4 drive · synced</text>
+      <path d="M336 566 H426" class="d-arrow" marker-end="url(#ah)"/>
+      <path d="M647 230 V240 H748 V566 H724" class="d-dash" marker-end="url(#aht)"/>
     </svg>
     <div class="d-legend"><span><i></i>Rust call</span><span><i class="c"></i>the one wire: u32 BE length + JSON-RPC 2.0</span><span><i class="t"></i>workspace host path → mount / drive</span></div>
   </div>
-  <p class="muted" style="font-size:14px">Source of the picture: <a class="ref" href="../../crates/sandcrab-core/src/backend.rs">crates/sandcrab-core/src/backend.rs:100</a> (the trait), <a class="ref" href="../../crates/sandcrab-core/src/manager.rs">crates/sandcrab-core/src/manager.rs:146</a> (spawn), <a class="ref" href="../../crates/sandcrab-guest/src/server.rs">crates/sandcrab-guest/src/server.rs:384</a> (the guest server). The README's mermaid chart also lists Cloud Hypervisor and libkrun; those are Phase 2 and have no crate yet.</p>
+  <p class="muted" style="font-size:14px">Source of the picture: <a class="ref" href="../../crates/sandcrab-agent/src/builder.rs">crates/sandcrab-agent/src/builder.rs:127</a> (the shared <code>Agent</code>), <a class="ref" href="../../crates/sandcrab-agent/src/engine/mod.rs">crates/sandcrab-agent/src/engine/mod.rs:782</a> (session assembly), <a class="ref" href="../../crates/sandcrab-core/src/backend.rs">crates/sandcrab-core/src/backend.rs:224</a> (the trait), <a class="ref" href="../../crates/sandcrab-core/src/manager.rs">crates/sandcrab-core/src/manager.rs:199</a> (spawn), <a class="ref" href="../../crates/sandcrab-guest/src/server.rs">crates/sandcrab-guest/src/server.rs:898</a> (the guest server). Backend availability is host-dependent; the CLI prints what it chose and why, and never substitutes another backend.</p>
 </section>
 
 <!-- ============================================================ 2 -->
@@ -344,20 +368,25 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
 <circle cx="-5" cy="-12" r="1.9" fill="currentColor" stroke="none"/><circle cx="5" cy="-12" r="1.9" fill="currentColor" stroke="none"/>
 </g><rect x="13" y="37" width="38" height="9" rx="2.5" fill="#1F7A8C"/><path d="M18 39.5l2.5 2 -2.5 2M23 43.5h3.5" stroke="#F5ECD9" stroke-width="1.6"/><circle cx="33" cy="41" r="2" stroke="#F5ECD9" stroke-width="1.5"/><path d="M34.5 42.5l1.8 1.8" stroke="#F5ECD9" stroke-width="1.5"/><path d="M41 39.5h6M41 42h6M41 44.5h4" stroke="#F5ECD9" stroke-width="1.3"/>
 </svg></span><div><span class="num">02</span><h2>Crate map</h2></div></div>
-  <p>Nine crates in one Cargo workspace. Dependencies point one way: protocol at the bottom, core above it, backends above core, SDK above backends, and the binaries on top. The rules in <a class="ref" href="../../AGENTS.md">AGENTS.md</a> §2 are enforced by the <code>[dependencies]</code> sections, which are summarised below as written (workspace-level crates such as <code>serde</code> are omitted).</p>
-  <div class="tbl">
+  <p>Fourteen crates in one Cargo workspace. Dependencies point one way: protocol and archive at the bottom, core above them, backends above core, SDK above backends, and the server, CLI, agent and bench binaries on top. The rules in <a class="ref" href="../../AGENTS.md">AGENTS.md</a> §2 are enforced by the <code>[dependencies]</code> sections, which are summarised below as written (workspace-level crates such as <code>serde</code> are omitted). The TypeScript client in <code>sdk/typescript</code> is outside the workspace.</p>
+  <div class="tbl" tabindex="0" role="region" aria-label="Sandcrab crate map">
   <table class="crate-table">
     <thead><tr><th>Crate (binary)</th><th>Role</th><th>Key types / entry points</th><th>Sandcrab deps · notable external deps</th></tr></thead>
     <tbody>
-      <tr><td data-label="Crate"><a href="../../crates/sandcrab-protocol/Cargo.toml"><code>sandcrab-protocol</code></a></td><td data-label="Role">Wire framing, JSON-RPC envelopes, typed tool params/results, JSON Schemas, the <code>init.*</code> control types.</td><td data-label="Key types"><code>encode_frame</code>, <code>FrameDecoder</code>, <code>RpcRequest</code>, <code>Call</code>, <code>ToolCall</code>, <code>ToolResult</code>, <code>ProtocolError</code>, <code>InitConfig</code>, <code>tool_definitions()</code></td><td data-label="Deps">none · <code>schemars</code>, <code>thiserror</code>, <code>uuid</code>. No tokio.</td></tr>
-      <tr><td data-label="Crate"><a href="../../crates/sandcrab-guest/Cargo.toml"><code>sandcrab-guest</code></a> (<code>crabd</code>)</td><td data-label="Role">Static musl daemon inside every sandbox: tool server, plus PID 1 <code>init</code> mode for microVMs.</td><td data-label="Key types"><code>serve_connection</code>, <code>handle_request</code>, <code>tools::dispatch</code>, <code>ToolContext</code>, <code>init::*</code></td><td data-label="Deps">protocol · tokio (only the features it uses), <code>rustix</code>, <code>pty-process</code>, <code>ignore</code>, <code>globset</code>, <code>grep-searcher</code>, <code>similar</code>, <code>tar</code>; <code>tokio-vsock</code> on Linux</td></tr>
-      <tr><td data-label="Crate"><a href="../../crates/sandcrab-core/Cargo.toml"><code>sandcrab-core</code></a></td><td data-label="Role">Backend trait, sandbox lifecycle, workspace registry and leases, templates, the crabd client, safe archive unpacking.</td><td data-label="Key types"><code>RuntimeBackend</code>, <code>SandboxHandle</code>, <code>BackendCapabilities</code>, <code>SandboxManager</code>, <code>SandboxConfig</code>, <code>WorkspaceRegistry</code>, <code>WorkspaceLease</code>, <code>TemplateRegistry</code>, <code>CrabdClient</code>, <code>unpack_safe</code></td><td data-label="Deps">protocol · <code>rustix</code> (fs), <code>tar</code>, <code>toml</code>. No backend crates.</td></tr>
-      <tr><td data-label="Crate"><a href="../../crates/sandcrab-backend-docker/Cargo.toml"><code>sandcrab-backend-docker</code></a></td><td data-label="Role">Docker backend: hardened containers running the host's <code>crabd</code> over a Unix socket. Dev/CI only.</td><td data-label="Key types"><code>DockerBackend</code>, <code>DockerConfig</code>, <code>build_container_spec</code>, orphan reaping</td><td data-label="Deps">core, protocol · <code>bollard</code>, <code>rustix</code>, <code>sha2</code></td></tr>
-      <tr><td data-label="Crate"><a href="../../crates/sandcrab-backend-firecracker/Cargo.toml"><code>sandcrab-backend-firecracker</code></a> (<code>sandcrab-rootfs</code>)</td><td data-label="Role">Firecracker microVMs: owned HTTP-over-UDS API client, vsock handshake, rootfs pipeline, workspace drives, tap pool, pinned artifacts.</td><td data-label="Key types"><code>FirecrackerBackend</code>, <code>FirecrackerConfig</code>, <code>ApiClient</code>, <code>vsock_connect</code>, <code>ControlClient</code>, <code>RootfsBuilder</code></td><td data-label="Deps">core, protocol · <code>flate2</code>, <code>tar</code>, <code>sha2</code>, <code>rustix</code>. No hyper.</td></tr>
-      <tr><td data-label="Crate"><a href="../../crates/sandcrab-sdk/Cargo.toml"><code>sandcrab-sdk</code></a></td><td data-label="Role">Public API: builder with explicit backend, typed sandbox methods, LLM <code>tool_dispatch</code>, workspace and template clients.</td><td data-label="Key types"><code>Sandcrab</code>, <code>SandcrabBuilder</code>, <code>Sandbox</code>, <code>WorkspaceClient</code>, <code>ToolError</code></td><td data-label="Deps">core, protocol; backend-docker (feature <code>docker</code>, default), backend-firecracker (feature <code>firecracker</code>, Linux only)</td></tr>
-      <tr><td data-label="Crate"><a href="../../crates/sandcrab-cli/Cargo.toml"><code>sandcrab-cli</code></a> (<code>sandcrab</code>)</td><td data-label="Role">Operator CLI: <code>doctor</code>, <code>workspace</code>, <code>template</code>, <code>rootfs</code>, <code>run</code>, <code>tool</code>.</td><td data-label="Key types"><code>Commands</code> in <code>main.rs</code>, <code>doctor.rs</code>, <code>run.rs</code></td><td data-label="Deps">sdk · <code>clap</code>, <code>anyhow</code></td></tr>
-      <tr><td data-label="Crate"><a href="../../crates/sandcrab-agent/Cargo.toml"><code>sandcrab-agent</code></a> (<code>crabagent</code>)</td><td data-label="Role">Test harness: a minimal coding agent that drives Claude over the sandbox tools.</td><td data-label="Key types"><code>agent</code>, <code>session</code>, <code>llm::anthropic</code>, <code>llm::fake</code></td><td data-label="Deps">sdk · <code>reqwest</code>, <code>rustyline</code>, <code>clap</code></td></tr>
-      <tr><td data-label="Crate"><a href="../../crates/sandcrab-bench/Cargo.toml"><code>sandcrab-bench</code></a></td><td data-label="Role">Benchmark runner across backends; emits schema-versioned JSON. <code>publish = false</code>.</td><td data-label="Key types"><code>Scenario</code> (lifecycle, calls, agent-turn, resources, density, drift)</td><td data-label="Deps">sdk · <code>bollard</code> (optional), <code>schemars</code>, <code>sha2</code></td></tr>
+      <tr><td data-label="Crate"><a href="../../crates/sandcrab-protocol/Cargo.toml"><code>sandcrab-protocol</code></a></td><td data-label="Role">Wire framing, JSON-RPC envelopes, typed tool params/results, JSON Schemas, the <code>init.*</code> control types, the server API types.</td><td data-label="Key types"><code>encode_frame</code>, <code>FrameDecoder</code>, <code>RpcRequest</code>, <code>Call</code>, <code>ToolCall</code>, <code>ToolResult</code>, <code>ProtocolError</code>, <code>InitConfig</code>, <code>tool_definitions()</code>, <code>api</code></td><td data-label="Deps">none · <code>schemars</code>, <code>thiserror</code>, <code>uuid</code>. No tokio.</td></tr>
+      <tr><td data-label="Crate"><a href="../../crates/sandcrab-archive/Cargo.toml"><code>sandcrab-archive</code></a></td><td data-label="Role">Workspace archives shared by host and guest: the one packer and the one safe unpacker for hostile input, ignore globs, chunk framing.</td><td data-label="Key types"><code>pack_tree</code>, <code>scan_tree</code>, <code>unpack_safe</code>, <code>PackOptions</code>, <code>UnpackLimits</code></td><td data-label="Deps">protocol · <code>tar</code>, <code>flate2</code>, <code>globset</code>, <code>rustix</code>. No tokio, no <code>thiserror</code>.</td></tr>
+      <tr><td data-label="Crate"><a href="../../crates/sandcrab-core/Cargo.toml"><code>sandcrab-core</code></a></td><td data-label="Role">Backend trait, sandbox lifecycle, workspace registry and leases, templates, the crabd client; re-exports archive.</td><td data-label="Key types"><code>RuntimeBackend</code>, <code>SandboxHandle</code>, <code>BackendCapabilities</code>, <code>SandboxManager</code>, <code>SandboxConfig</code>, <code>WorkspaceRegistry</code>, <code>WorkspaceLease</code>, <code>TemplateRegistry</code>, <code>CrabdClient</code></td><td data-label="Deps">protocol, archive · <code>rustix</code> (fs), <code>tar</code>, <code>toml</code>. No backend crates.</td></tr>
+      <tr><td data-label="Crate"><a href="../../crates/sandcrab-guest/Cargo.toml"><code>sandcrab-guest</code></a> (<code>crabd</code>)</td><td data-label="Role">Static musl daemon inside every sandbox: tool server, connection verbs, plus PID 1 <code>init</code> for microVMs and <code>prepare</code>/<code>seal</code> for cloud sandboxes.</td><td data-label="Key types"><code>serve_connection</code>, <code>handle_request</code>, <code>tools::dispatch</code>, <code>ToolContext</code>, <code>init::*</code></td><td data-label="Deps">protocol, archive · tokio (only the features it uses), <code>rustix</code>, <code>pty-process</code>, <code>ignore</code>, <code>globset</code>, <code>grep-searcher</code>, <code>similar</code>, <code>tar</code>; <code>tokio-vsock</code> on Linux</td></tr>
+      <tr><td data-label="Crate"><a href="../../crates/sandcrab-backend-docker/Cargo.toml"><code>sandcrab-backend-docker</code></a></td><td data-label="Role">Docker backend: hardened containers running the host's <code>crabd</code> over a Unix socket. Shared kernel; officially supported for single-tenant or trusted hosts.</td><td data-label="Key types"><code>DockerBackend</code>, <code>DockerConfig</code>, <code>build_container_spec</code>, orphan reaping</td><td data-label="Deps">core, protocol · <code>bollard</code>, <code>rustix</code>, <code>sha2</code></td></tr>
+      <tr><td data-label="Crate"><a href="../../crates/sandcrab-rootfs/Cargo.toml"><code>sandcrab-rootfs</code></a> (binary of the same name)</td><td data-label="Role">Shared microVM rootfs pipeline: OCI image → export → augment with <code>crabd</code> → read-only ext4, content-addressed cache.</td><td data-label="Key types"><code>RootfsBuilder</code>, <code>cache_key</code>, <code>Arch</code>, <code>MkfsStrategy</code>, <code>FileStamp</code></td><td data-label="Deps">std, <code>tar</code>, <code>sha2</code>, <code>serde</code>, <code>thiserror</code>; <code>clap</code>/<code>toml</code> for the bin. No VMM code, no tokio.</td></tr>
+      <tr><td data-label="Crate"><a href="../../crates/sandcrab-backend-firecracker/Cargo.toml"><code>sandcrab-backend-firecracker</code></a></td><td data-label="Role">Linux KVM <code>RuntimeBackend</code>: owned HTTP-over-UDS API client, vsock transport, pinned kernel and binary, block-volume workspaces, tap pool.</td><td data-label="Key types"><code>FirecrackerBackend</code>, <code>FirecrackerConfig</code>, <code>ApiClient</code>, <code>vsock_connect</code>, <code>ControlClient</code></td><td data-label="Deps">core, protocol, rootfs · <code>tokio</code>, <code>rustix</code>, <code>sha2</code>, <code>flate2</code>, <code>tar</code>. No hyper.</td></tr>
+      <tr><td data-label="Crate"><a href="../../crates/sandcrab-backend-libkrun/Cargo.toml"><code>sandcrab-backend-libkrun</code></a></td><td data-label="Role">macOS (Apple Silicon) and Linux KVM <code>RuntimeBackend</code> on libkrun: one signed helper process per sandbox, ext4 rootfs, live virtio-fs workspaces, never-implicit TSI.</td><td data-label="Key types"><code>LibkrunBackend</code>, <code>LibkrunConfig</code>, <code>HelperConfig</code>, <code>KrunLibs</code>, <code>CAPABILITIES</code></td><td data-label="Deps">core, protocol, rootfs · <code>tokio</code>, <code>rustix</code>, <code>sha2</code>, <code>nix</code>, <code>libloading</code> (helper only). No link-time libkrun.</td></tr>
+      <tr><td data-label="Crate"><a href="../../crates/sandcrab-backend-vercel/Cargo.toml"><code>sandcrab-backend-vercel</code></a></td><td data-label="Role">Cloud <code>RuntimeBackend</code> on Vercel Sandbox: one provider microVM per sandbox, synced mounts only, owned REST and WebSocket clients, never a fallback.</td><td data-label="Key types"><code>VercelBackend</code>, <code>VercelConfig</code>, <code>api</code>, <code>WsConnector</code></td><td data-label="Deps">core, protocol · <code>tokio</code>, <code>reqwest</code>, <code>tokio-tungstenite</code>, <code>tokio-rustls</code>, <code>httparse</code>, <code>sha2</code>. No provider SDK.</td></tr>
+      <tr><td data-label="Crate"><a href="../../crates/sandcrab-sdk/Cargo.toml"><code>sandcrab-sdk</code></a></td><td data-label="Role">Public execution API: explicit backend builder, typed sandbox methods, <code>tool_dispatch</code>, workspace and template clients.</td><td data-label="Key types"><code>Sandcrab</code>, <code>SandcrabBuilder</code>, <code>Sandbox</code>, <code>WorkspaceClient</code>, <code>ToolError</code></td><td data-label="Deps">core, protocol; backends only behind features (<code>docker</code> default; <code>firecracker</code>, <code>libkrun</code>, <code>vercel</code> opt-in)</td></tr>
+      <tr><td data-label="Crate"><a href="../../crates/sandcrab-server/Cargo.toml"><code>sandcrab-server</code></a></td><td data-label="Role">Host daemon behind <code>sandcrab server</code>: Unix-socket JSON-RPC, per-uid ownership, relayed processes and forwards, server API 1.1.</td><td data-label="Key types"><code>server::run</code>, <code>ServerConfig</code>; API types in <code>sandcrab-protocol::api</code></td><td data-label="Deps">sdk · <code>tokio</code>, <code>rustix</code>, <code>serde</code>, <code>toml</code>, <code>tracing</code>, <code>uuid</code>. No backend crate directly.</td></tr>
+      <tr><td data-label="Crate"><a href="../../crates/sandcrab-cli/Cargo.toml"><code>sandcrab-cli</code></a> (<code>sandcrab</code>)</td><td data-label="Role">Operator and developer CLI: <code>doctor</code>, <code>workspace</code>, <code>template</code>, <code>rootfs</code>, <code>run</code>, <code>tool</code>, <code>tools schema</code>, <code>server</code>, <code>selftest</code>.</td><td data-label="Key types"><code>Commands</code> in <code>main.rs</code>, <code>doctor.rs</code>, <code>run.rs</code></td><td data-label="Deps">sdk, server · <code>clap</code>, <code>anyhow</code>, <code>tokio</code>, <code>toml</code>, <code>sha2</code></td></tr>
+      <tr><td data-label="Crate"><a href="../../crates/sandcrab-agent/Cargo.toml"><code>sandcrab-agent</code></a> (<code>crab</code>; <code>sandcrab-agent</code> alias)</td><td data-label="Role">The agent library: <code>AgentBuilder</code> over six ports and two boundaries; plus the front ends <code>crab</code> (REPL / one-shot), <code>crab acp</code> and <code>crab serve</code>.</td><td data-label="Key types"><code>AgentBuilder</code>, <code>Agent</code>, <code>SessionOptions</code>, <code>EngineHandle</code>, <code>Events</code>, <code>TurnCx</code>, <code>AgentEngine</code>, <code>LlmClient</code>, <code>ToolExecutor</code>, ports <code>context</code>/<code>store</code>/<code>skills</code>/<code>engine</code>/<code>memory</code>/<code>knowledge</code></td><td data-label="Deps">sdk · <code>reqwest</code>, <code>rustyline</code>, <code>clap</code>, <code>dotenvy</code>, <code>rustix</code></td></tr>
+      <tr><td data-label="Crate"><a href="../../crates/sandcrab-bench/Cargo.toml"><code>sandcrab-bench</code></a></td><td data-label="Role">Benchmark runner across backends; emits schema-versioned JSON. <code>publish = false</code>. Its <code>agent</code> command measures <code>crab</code>'s context and resource baselines.</td><td data-label="Key types"><code>Scenario</code> (lifecycle, calls, agent-turn, resources, density, drift), <code>agent</code></td><td data-label="Deps">sdk · <code>clap</code>, <code>schemars</code>; <code>bollard</code> (optional, sampling), <code>tiktoken-rs</code> (local counts)</td></tr>
     </tbody>
   </table>
   </div>
@@ -374,6 +403,264 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
 </section>
 
 <!-- ============================================================ 3 -->
+<section class="chap" id="review">
+  <div class="chap-head"><span class="glyph lg"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="glyph-svg" aria-hidden="true" focusable="false">
+<g transform="translate(26 27) scale(1.05)" stroke-width="2.38">
+<path d="M-9 4l-5 5M-5 6l-3 6M9 4l5 5M5 6l3 6"/>
+<path d="M-9 -1l-5 -5M9 -1l5 -5"/>
+<circle cx="-16" cy="-8" r="4.2" fill="#FF6B4A"/><circle cx="16" cy="-8" r="4.2" fill="#FF6B4A"/>
+<path d="M-4 -7l-1 -4M4 -7l1 -4"/>
+<path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="#FF6B4A"/>
+<circle cx="-5" cy="-12" r="1.9" fill="currentColor" stroke="none"/><circle cx="5" cy="-12" r="1.9" fill="currentColor" stroke="none"/>
+</g><rect x="34" y="14" width="24" height="38" rx="3"/><path d="M38 20h16M38 25h12" /><path d="M38 32l2.5 2 -2.5 2M42 36h6" stroke-width="2"/><path d="M38 43h16M38 48h9" opacity=".55"/>
+</svg></span><div><span class="num">03</span><h2>One review session, end to end</h2></div></div>
+  <p>An application embeds the agent, not a terminal. The offline example <a class="ref" href="../../crates/sandcrab-agent/examples/review_session.rs">crates/sandcrab-agent/examples/review_session.rs</a> is the whole shape in 189 lines: a code-review application asks the agent to inspect a change, consult the team's review policy and return a recommendation, while the application itself answers an <code>issue_lookup</code> caller tool. Run it with <code>cargo run -p sandcrab-agent --example review_session</code>. The full tutorial is <a href="../embedding.md">docs/embedding.md</a>; the lifecycle and context semantics are <a href="../sessions.md">docs/sessions.md</a>.</p>
+
+  <div class="callout"><span class="glyph"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="glyph-svg" aria-hidden="true" focusable="false">
+<path d="M12 6h28l12 12v40H12z"/><path d="M40 6v12h12"/><path d="M20 28h24M20 36h24M20 44h14"/>
+</svg></span><div><p><strong>What the example simulates, and what is real.</strong> The simulated calls are the model requests and the issue lookup. Everything else on this page's first path is the real library code.</p>
+  <div class="tbl" tabindex="0" role="region" aria-label="Paths the review session example simulates"><table>
+    <thead><tr><th>Path</th><th>In <code>review_session.rs</code></th></tr></thead>
+    <tbody>
+      <tr><td>Model</td><td><strong>Simulated</strong>: <code>ScriptedLlm</code> replays three canned replies (a lookup, a recommendation, a resumed answer). No provider account, no network.</td></tr>
+      <tr><td>Caller tool <code>issue_lookup</code></td><td><strong>Simulated data</strong>: the application answers with a made-up issue 151. The wait, the routing by call id and the result path are real.</td></tr>
+      <tr><td>Builder, session open, engine loop, caller wait, resume</td><td><strong>Real</strong> library code.</td></tr>
+      <tr><td>Journal</td><td><strong>Real</strong> store code, but <code>MemorySessionStore</code> lives in this process: the resume path is proven, not durability across an exit.</td></tr>
+      <tr><td>Guest execution (<code>crabd</code>, sandbox tools)</td><td><strong>Not started</strong>: the example chooses <code>without_tools()</code>. The branch is below.</td></tr>
+      <tr><td>Memory / knowledge evidence receipts</td><td><strong>Not configured</strong>: explained below, never run by the example.</td></tr>
+      <tr><td>Cancellation</td><td><strong>Not in the example</strong>: an executable test covers it instead.</td></tr>
+    </tbody>
+  </table></div></div></div>
+
+  <div class="diagram" role="img" aria-labelledby="sess-title sess-desc">
+    <svg viewBox="0 0 760 450" xmlns="http://www.w3.org/2000/svg">
+      <title id="sess-title">Hops of one review session</title>
+      <desc id="sess-desc">The application builds an Agent, opens a scoped session, sends a prompt through EngineHandle, runs an engine step, requests the model, and routes the caller tool result back. Every step goes through one journal service into the session store. A dashed branch shows the optional guest execution path, which the example does not start.</desc>
+      <defs>
+        <marker id="sah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="d-head"/></marker>
+        <marker id="saht" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="d-head t"/></marker>
+      </defs>
+      <text x="20" y="24" class="d-l">one review session · the hops the example runs</text>
+      <rect x="20" y="36" width="220" height="64" rx="12" class="d-box"/>
+      <text x="34" y="60" class="d-t">1 · application</text><text x="34" y="80" class="d-s">review_session.rs · main()</text>
+      <rect x="270" y="36" width="220" height="64" rx="12" class="d-box"/>
+      <text x="284" y="60" class="d-t">2 · builder</text><text x="284" y="80" class="d-s">builder.rs · build()</text>
+      <rect x="520" y="36" width="220" height="64" rx="12" class="d-box"/>
+      <text x="534" y="60" class="d-t">3 · scoped session</text><text x="534" y="80" class="d-s">builder/session.rs · open()</text>
+      <path d="M240 68 H270" class="d-arrow" marker-end="url(#sah)"/>
+      <path d="M490 68 H520" class="d-arrow" marker-end="url(#sah)"/>
+      <rect x="520" y="146" width="220" height="64" rx="12" class="d-box"/>
+      <text x="534" y="170" class="d-t">4 · engine step</text><text x="534" y="190" class="d-s">engine/turn.rs · step()</text>
+      <rect x="270" y="146" width="220" height="64" rx="12" class="d-box"/>
+      <text x="284" y="170" class="d-t">5 · model</text><text x="284" y="190" class="d-s">llm/fake.rs · ScriptedLlm</text>
+      <rect x="20" y="146" width="220" height="64" rx="12" class="d-box crab"/>
+      <text x="34" y="170" class="d-t">6 · caller result</text><text x="34" y="190" class="d-s">engine/caller.rs · answer()</text>
+      <path d="M630 100 V146" class="d-arrow" marker-end="url(#sah)"/>
+      <path d="M520 178 H490" class="d-arrow" marker-end="url(#sah)"/>
+      <path d="M270 178 H240" class="d-arrow" marker-end="url(#sah)"/>
+      <path d="M130 146 V116 H630 V100" class="d-arrow" marker-end="url(#sah)"/>
+      <text x="292" y="132" class="d-s">next step, until the model ends the turn</text>
+      <rect x="20" y="250" width="340" height="64" rx="12" class="d-box teal"/>
+      <text x="34" y="274" class="d-t">journal service · one writer</text><text x="34" y="294" class="d-s">engine/journal.rs · completed-step queue</text>
+      <rect x="400" y="250" width="340" height="64" rx="12" class="d-box teal"/>
+      <text x="414" y="274" class="d-t">session store</text><text x="414" y="294" class="d-s">ports/store.rs · MemorySessionStore here</text>
+      <path d="M130 210 V250" class="d-arrow" marker-end="url(#sah)"/>
+      <path d="M360 282 H400" class="d-arrow" marker-end="url(#sah)"/>
+      <rect x="20" y="354" width="720" height="76" rx="14" class="d-group"/>
+      <text x="36" y="376" class="d-l">optional: guest execution branch (.sandbox)</text>
+      <text x="36" y="398" class="d-t">SandboxExecutor (lazy) → crabd → workspace</text>
+      <text x="36" y="418" class="d-s">not started by review_session.rs, which chooses without_tools()</text>
+      <path d="M630 210 V330 H380 V354" class="d-dash" marker-end="url(#saht)"/>
+    </svg>
+    <div class="d-legend"><span><i></i>Rust call</span><span><i class="t"></i>optional branch, not run by the example</span><span>teal boxes: the journal path every step takes</span></div>
+  </div>
+
+  <h3>The hop-by-hop path</h3>
+  <ol class="steps">
+    <li>
+      <h3>Application code: name the task, the model and the store</h3>
+      <p>The application owns the model client, the tool implementations and the store. Here it scripts the model so the example runs offline, keeps the journal in memory, and states one stable authorization boundary (<code>SCOPE</code>) that it will present again on resume.</p>
+      <figure class="code"><figcaption><a href="../../crates/sandcrab-agent/examples/review_session.rs">crates/sandcrab-agent/examples/review_session.rs:112</a><span>Rust · trimmed</span></figcaption>
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-agent/examples/review_session.rs:112"><span class="k">let</span> model = <span class="t">Arc</span>::new(<span class="t">ScriptedLlm</span>::new(<span class="k">vec!</span>[
+    reply(<span class="k">vec!</span>[tool_use(<span class="s">"call-1"</span>, <span class="s">"issue_lookup"</span>, json!({<span class="s">"issue"</span>: 151}))], <span class="s">"tool_use"</span>),
+    reply(<span class="k">vec!</span>[text(<span class="s">"Issue 151 is open and needs two approvals. …"</span>)], <span class="s">"end_turn"</span>),
+    <span class="e">// … one more reply for the resumed turn …</span>
+]));
+<span class="k">let</span> store = <span class="t">Arc</span>::new(<span class="t">MemorySessionStore</span>::new());
+<span class="k">let</span> agent = <span class="t">AgentBuilder</span>::new(model)
+    .system(<span class="s">"You review changes. …"</span>)
+    .without_tools()
+    .caller_tool(issue_lookup_tool())
+    .session_store(store.clone())
+    .build()?;
+
+<span class="k">let</span> (handle, <span class="k">mut</span> events) = agent.start(<span class="t">SessionOptions</span>::new().scope(SCOPE)).<span class="k">await</span>?;
+<span class="k">let</span> id = handle.session().to_owned();
+handle.prompt(<span class="s">"Review PR 42 against the policy and check issue 151."</span>)?;</pre></figure>
+      <p><code>ScriptedLlm</code> is a canned <code>LlmClient</code> (<a class="ref" href="../../crates/sandcrab-agent/src/llm/fake.rs">crates/sandcrab-agent/src/llm/fake.rs:13</a>); a real application passes a provider client instead. <code>LlmClient</code> is the only model boundary (<a class="ref" href="../../crates/sandcrab-agent/src/llm/mod.rs">crates/sandcrab-agent/src/llm/mod.rs:448</a>).</p>
+    </li>
+    <li>
+      <h3>Builder: compose once, open nothing</h3>
+      <p><code>AgentBuilder</code> is a single-use configuration; <code>build()</code> is synchronous and returns a reusable <code>Agent</code>. It rejects a duplicate setter, a missing execution choice, a conflicting ownership declaration, and malformed or duplicate tool names before any session exists.</p>
+      <figure class="code"><figcaption><a href="../../crates/sandcrab-agent/src/builder.rs">crates/sandcrab-agent/src/builder.rs:284</a><span>Rust · trimmed</span></figcaption>
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-agent/src/builder.rs:284"><span class="k">pub fn</span> build(self) -&gt; <span class="t">Result</span>&lt;<span class="t">Agent</span>, <span class="t">BuildError</span>&gt; {
+    <span class="k">if let</span> <span class="t">Some</span>(field) = self.duplicate {
+        <span class="k">return</span> <span class="t">Err</span>(<span class="t">BuildError</span>::Duplicate(field));
+    }
+    <span class="k">let</span> execution = s.execution.as_ref().ok_or(<span class="t">BuildError</span>::MissingExecution)?;
+    <span class="e">// … host-owned flags against providers, stores and compaction …</span>
+    <span class="k">for</span> tool <span class="k">in</span> s.tools.iter().chain(&amp;s.callers) {
+        <span class="k">let</span> name = tool[<span class="s">"name"</span>].as_str()<span class="e">…</span>.ok_or(<span class="t">BuildError</span>::InvalidTool)?;
+        <span class="k">if</span> !names.insert(name) {
+            <span class="k">return</span> <span class="t">Err</span>(<span class="t">BuildError</span>::ToolName(name.to_owned()));
+        }
+    }
+    <span class="t">Ok</span>(<span class="t">Agent</span> { model: self.model, settings: s, bindings })
+}</pre></figure>
+      <p>The execution choice is one of three: <code>sandbox(spawner)</code>, <code>executor_factory(...)</code> or <code>without_tools()</code> (<a class="ref" href="../../crates/sandcrab-agent/src/builder.rs">builder.rs:169</a>). The last one still allows caller tools and scoped provider reads; it only disables executor tools.</p>
+    </li>
+    <li>
+      <h3>Scoped session: one authorization boundary, one journal</h3>
+      <p><code>start</code> delegates to <code>open(None, options)</code>; <code>resume</code> first refuses unless a store exists and <code>authorize_resume(id)</code> names this exact id. <code>SessionOptions::spec</code> hashes the scope, the memory and knowledge grants and the skill roots into a <code>SessionSpec</code>: only the digest is stored, never the raw principal or tenant. The store is then opened on a blocking thread (create, or lock and replay on resume), the executor is built, and <code>engine::start_with</code> spawns the session task and returns its handle and event stream.</p>
+      <figure class="code"><figcaption><a href="../../crates/sandcrab-agent/src/builder/session.rs">crates/sandcrab-agent/src/builder/session.rs:122</a><span>Rust · trimmed</span></figcaption>
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-agent/src/builder/session.rs:122"><span class="k">pub async fn</span> start(&amp;<span class="k">self</span>, options: <span class="t">SessionOptions</span>)
+    -&gt; <span class="t">Result</span>&lt;(<span class="t">EngineHandle</span>, <span class="t">Events</span>), <span class="t">OpenError</span>&gt; {
+    <span class="k">self</span>.open(<span class="t">None</span>, options).<span class="k">await</span>
+}
+<span class="e">// … inside open():</span>
+<span class="k">let</span> spec = options.spec();
+<span class="k">if let</span> <span class="t">Some</span>(store) = s.store.clone() {
+    <span class="k">let</span> (session_id, journal, seed) = tokio::task::spawn_blocking(<span class="k">move</span> || {
+        <span class="k">if let</span> <span class="t">Some</span>(id) = resume {
+            <span class="k">let</span> (seed, journal) = <span class="t">SessionStorage</span>::resume_locked(store, &amp;id)?;
+            <span class="e">// … the stored scope digest, provider and base URL must match …</span>
+            <span class="t">Ok</span>((id, journal, <span class="t">Some</span>(seed)))
+        } <span class="k">else</span> {
+            <span class="k">let</span> (id, writer) = store.create(header)?;
+            <span class="t">Ok</span>((id, <span class="t">SessionStorage</span>::new(store, writer), <span class="t">None</span>))
+        }
+    }).<span class="k">await</span>??;
+}
+<span class="e">// … executor, tool catalog and EngineConfig …</span>
+<span class="t">Ok</span>(engine::start_with(cfg, <span class="t">EngineServices</span> { engine, context }))</pre></figure>
+      <p>Open failures are explicit (<a class="ref" href="../../crates/sandcrab-agent/src/builder/session.rs">session.rs:21</a>): <code>Unauthorized</code>, <code>Incompatible</code>, <code>Scope</code>, <code>Store</code>, <code>Configuration</code>, <code>Preparation</code>. A failed <code>start</code> leaves nothing running to close.</p>
+    </li>
+    <li>
+      <h3>Engine step: operations in, ordered events out</h3>
+      <p><code>handle.prompt(...)</code> sends <code>Op::Prompt</code>. The session task in <a class="ref" href="../../crates/sandcrab-agent/src/engine/mod.rs">crates/sandcrab-agent/src/engine/mod.rs:827</a> accepts it, opens a cancel token pair, and runs <code>run_turn</code>. The default <code>NativeAgentEngine</code> drives <code>TurnCx::step</code> (<a class="ref" href="../../crates/sandcrab-agent/src/ports/engine.rs">crates/sandcrab-agent/src/ports/engine.rs:284</a>), which calls <code>run_supervised_step</code> → <code>next_step</code> → <code>before_request</code> (budget and context) → <code>step</code>.</p>
+      <figure class="code"><figcaption><a href="../../crates/sandcrab-agent/src/engine/turn.rs">crates/sandcrab-agent/src/engine/turn.rs:762</a><span>Rust</span></figcaption>
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-agent/src/engine/turn.rs:762"><span class="k">let</span> (end, in_flight) = <span class="k">match</span> <span class="k">self</span>.before_request(step, stop).<span class="k">await</span> {
+    <span class="t">Some</span>(end) =&gt; (<span class="t">Some</span>(end.0), end.1),
+    <span class="t">None</span> =&gt; <span class="k">self</span>.step(step, stop, clock, timings).<span class="k">await</span>,
+};
+<span class="c">// The step's tool results are in the journal before the next request:</span>
+<span class="c">// the session task records them and acknowledges, and the loop waits.</span>
+<span class="k">if</span> end.is_none() {
+    <span class="k">self</span>.complete_step(step, steps).<span class="k">await</span>;
+}</pre></figure>
+      <p>The events carry a gapless <code>seq</code> and arrive in order: block and text deltas, <code>Usage</code>, <code>ToolCallStarted</code> / <code>ToolCallWaiting</code> / <code>ToolCallFinished</code>, <code>Error</code>, and exactly one <code>TurnFinished</code> per turn. <code>EngineHandle</code> also has <code>cancel</code>, <code>history</code>, <code>compact</code>, <code>close</code> and <code>subscribe(after_seq)</code> (<a class="ref" href="../../crates/sandcrab-agent/src/engine/mod.rs">engine/mod.rs:682</a>).</p>
+    </li>
+    <li>
+      <h3>Model: one request, one reply, journaled before tools</h3>
+      <p><code>step</code> sends the request through <code>LlmClient::send</code>; here <code>ScriptedLlm</code> returns the first canned reply, a <code>tool_use</code> block for <code>issue_lookup</code>. The assistant message is appended to the canonical history and a <code>step</code> record is written <em>before any tool runs</em>, so a process killed here resumes with the model's message and its open calls are answered as interrupted.</p>
+      <figure class="code"><figcaption><a href="../../crates/sandcrab-agent/src/engine/turn.rs">crates/sandcrab-agent/src/engine/turn.rs:1295</a><span>Rust</span></figcaption>
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-agent/src/engine/turn.rs:1295"><span class="k">if</span> !content.is_empty() {
+    <span class="k">let</span> at = <span class="k">self</span>.history.len();
+    <span class="k">self</span>.history.push(json!({<span class="s">"role"</span>: <span class="s">"assistant"</span>, <span class="s">"content"</span>: content}));
+    <span class="k">self</span>.appended(at);
+}
+<span class="c">// The provider's count covers the request and this answer.</span>
+<span class="k">self</span>.account(step, &amp;resp, <span class="t">Some</span>(<span class="k">self</span>.history.len()));
+<span class="c">// The prompt and the model's answer are in the journal before any tool runs.</span>
+<span class="k">self</span>.journal_step(step);</pre></figure>
+    </li>
+    <li>
+      <h3>Caller result: the application answers by call id</h3>
+      <p>A caller tool belongs to the application: the engine advertises its schema but never runs it. <code>run_tools</code> sees the name in <code>EngineConfig::caller_tools</code>, registers the call in <code>PendingCallerCalls</code> and emits <code>ToolCallWaiting { id, name, input }</code>. The application loop validates the name and input, then answers the exact id with <code>submit_tool_result</code> (an <code>Op::ToolResult</code>), which wakes the waiting oneshot. The resulting <code>ToolOutcome</code> is emitted as <code>ToolCallFinished</code>, pushed into the history as a user message in call order, and the completed step is acknowledged by the session task before the next model request.</p>
+      <figure class="code"><figcaption><a href="../../crates/sandcrab-agent/src/engine/turn.rs">crates/sandcrab-agent/src/engine/turn.rs:1889</a><span>Rust · trimmed</span></figcaption>
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-agent/src/engine/turn.rs:1889"><span class="k">self</span>.emit(<span class="t">EventKind</span>::ToolCallWaiting {
+    id: id.clone(),
+    name: name.clone(),
+    input: input.clone(),
+});
+<span class="k">let</span> (token, timeout) = (stop.cancel.clone(), <span class="k">self</span>.caller_tool_timeout);
+set.spawn(<span class="k">async move</span> {
+    <span class="k">let mut</span> o = answer_of(waiting, token, timeout, (&amp;id, &amp;name, input)).<span class="k">await</span>;
+    cap_result(&amp;name, &amp;mut o.output, cap);
+    (i, o, start, <span class="t">Instant</span>::now())
+});</pre></figure>
+      <figure class="code"><figcaption><a href="../../crates/sandcrab-agent/examples/review_session.rs">crates/sandcrab-agent/examples/review_session.rs:53</a><span>Rust · trimmed</span></figcaption>
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-agent/examples/review_session.rs:53"><span class="t">EventKind</span>::ToolCallWaiting { id, name, input } =&gt; {
+    <span class="e">// … validate the name and input, build output and is_error …</span>
+    handle
+        .submit_tool_result(&amp;id, output, is_error)
+        .expect(<span class="s">"the session is still open"</span>);
+}</pre></figure>
+      <p>A silent caller does not stall the turn for ever: the wait is <code>caller_tool_timeout</code> (300 s by default), after which the call is answered as a timeout error the model sees. <code>Cancel</code> and <code>Close</code> end it too. The second scripted reply is plain text with <code>end_turn</code>, so the turn ends <code>Done</code> and the turn record is committed before <code>TurnFinished</code>.</p>
+    </li>
+    <li>
+      <h3>Read the history, close, and resume</h3>
+      <p><code>history()</code> returns a copy of the conversation between turns, which is how the application checks that the caller's answer reached the model. <code>close()</code> ends the session and destroys the executor; <code>Closed</code> is the last event. Then the application checks its own access to the saved id and authorizes the resume: without the store or without <code>authorize_resume(id)</code>, <code>resume</code> returns <code>Unauthorized</code>; a different scope digest or provider returns <code>Incompatible</code>. The journal is replayed, the earlier history is restored, and the resumed turn needs no second lookup.</p>
+      <figure class="code"><figcaption><a href="../../crates/sandcrab-agent/examples/review_session.rs">crates/sandcrab-agent/examples/review_session.rs:162</a><span>Rust</span></figcaption>
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-agent/examples/review_session.rs:162"><span class="k">let</span> saved = store.summarize(&amp;id)?;
+assert_eq!(saved.id, id);
+<span class="k">let</span> (resumed, <span class="k">mut</span> resumed_events) = agent
+    .resume(&amp;id, <span class="t">SessionOptions</span>::new().scope(SCOPE).authorize_resume(&amp;id))
+    .<span class="k">await</span>?;
+assert_eq!(resumed.history().<span class="k">await</span>?, history, <span class="s">"the earlier conversation is restored"</span>);</pre></figure>
+    </li>
+  </ol>
+
+  <h3 id="review-journal">The single journal writer</h3>
+  <p>A session has exactly one <code>JournalService</code> (<a class="ref" href="../../crates/sandcrab-agent/src/engine/journal.rs">crates/sandcrab-agent/src/engine/journal.rs:25</a>) and every record goes through it in write order: the turn's own records, the session loop's reset and end records, and the completed steps. The turn writes its step records through that shared handle on the hot path; the session task services the completed-step queue. The turn hands each completed <code>StepRecord</code> over the queue (capacity 8, <a class="ref" href="../../crates/sandcrab-agent/src/ports/engine.rs">ports/engine.rs:413</a>) and waits for the acknowledgement before its next model request, so the journal never falls behind the conversation.</p>
+  <ul class="tight">
+    <li><code>step</code> records are <code>base + messages</code>: keep the first <code>base</code> messages, replace the rest. One record is one <code>write</code>; its <code>fdatasync</code> runs off the session task (<code>BackgroundSync</code>, at most every 250 ms).</li>
+    <li><code>turn</code>, <code>reset</code>, <code>spec</code>, <code>title</code> and <code>end</code> records are synced before the engine goes on. <code>TurnFinished</code> is emitted only after the turn record is durable.</li>
+    <li>A failed write latches: saving stops for good, the session goes on unsaved, and it says so once (<code>EventKind::Error</code>). A failed title write is only the caller's error.</li>
+    <li>The record types are <code>Record::{Session, Step, Turn, Reset, Spec, Title, End}</code> (<a class="ref" href="../../crates/sandcrab-agent/src/store.rs">crates/sandcrab-agent/src/store.rs:336</a>); the writer is the <code>JournalWriter</code> port (<a class="ref" href="../../crates/sandcrab-agent/src/ports/store.rs">ports/store.rs:56</a>).</li>
+  </ul>
+  <p class="muted" style="font-size:14px">More: <a href="../sessions.md#session-storage">sessions.md · Session storage</a> and <a href="../sessions.md#one-turn">sessions.md · One turn</a>.</p>
+
+  <h3 id="review-cancel">Cancellation</h3>
+  <p><code>EngineHandle::cancel</code> sends <code>Op::Cancel</code> (<a class="ref" href="../../crates/sandcrab-agent/src/engine/mod.rs">engine/mod.rs:711</a>). During a turn it fires the cancel token: a model request is dropped (nothing of that response is kept), tool calls are told to stop where they run, and the turn waits <code>cancel_wait</code> (2 s by default) for them to return. Calls that do not return are dropped and answered as interrupted, either <code>ABANDONED</code> (they ran, effects unknown) or <code>NOT_STARTED</code>; their ids are listed as <code>unconfirmed</code> in <code>InFlight</code>. A second <code>Cancel</code> or <code>Close</code> stops the wait at once. The turn still commits: what completed stays in history and journal, and <code>TurnFinished</code> carries <code>Interrupted</code> with <code>in_flight</code>. Cancel between turns does nothing.</p>
+  <p>The example does not cancel; an executable test does: <code>cargo test -p sandcrab-agent --test engine cancel</code> (for example <code>cancel_or_close_ends_the_wait_for_a_caller_answer_at_once</code>).</p>
+
+  <h3 id="review-context">Context budgeting</h3>
+  <p>Before every model request, <code>before_request</code> checks the prompt's budget and asks the context provider to prepare the request (<code>PrepareRequest</code> carries the window, the usable size, the compaction threshold, the keep budget and the used tokens). The provider answers <code>AsIs</code>, an outgoing-only <code>View</code> (never written to history or journal), <code>Compact { reason }</code> or <code>CannotFit</code>. Compaction is stub → summary → drop; a compaction is journaled as a <code>step</code> record with <code>base: 0</code> and its metadata, so a resume replays it without another inference.</p>
+  <p>Tool results are sized from the room left: together a twelfth of the remaining usable window, shared across the round's calls, at 2 bytes per token, never more than <code>max_result_bytes</code> (96 KiB default) and never below 2 KiB (<code>ContextConfig::result_cap</code>, <a class="ref" href="../../crates/sandcrab-agent/src/engine/context.rs">crates/sandcrab-agent/src/engine/context.rs:149</a>). The provider port is <a class="ref" href="../../crates/sandcrab-agent/src/ports/context.rs">crates/sandcrab-agent/src/ports/context.rs:346</a>; the policy is <a href="../sessions.md#context-budget">sessions.md · Context budget</a>. The example's scripted model never fills the window, so it never compacts.</p>
+
+  <h3 id="review-receipts">Evidence receipts</h3>
+  <p>Memory and knowledge tools are optional scoped reads, and their results are handled differently from ordinary tool output. When a session grants a memory or knowledge scope, <code>ExtensionTools</code> wraps both the executor and the model client (<a class="ref" href="../../crates/sandcrab-agent/src/ports/extensions.rs">crates/sandcrab-agent/src/ports/extensions.rs:76</a>). A <code>memory_recall</code>, <code>knowledge_search</code> or <code>knowledge_read</code> call returns bounded <code>untrusted_evidence</code>, but what enters the canonical history and the journal is a redacted <strong>receipt</strong>, <code>[private result omitted: &lt;uuid&gt;]</code> (<a class="ref" href="../../crates/sandcrab-agent/src/ports/extensions.rs">extensions.rs:342</a>). The evidence text waits in the wrapper and is substituted into the <em>next model request only</em> (<a class="ref" href="../../crates/sandcrab-agent/src/ports/extensions.rs">extensions.rs:267</a>), so it is delivered once and never handed to compaction.</p>
+  <ul class="tight">
+    <li>It expires after 60 s or when its cancel token fires, and is dropped at close; at most 32 waits are pending at once.</li>
+    <li>Its extra tokens are reserved in <code>pending_input_tokens</code>, so the context meter counts the one-request replacement before it is sent.</li>
+    <li>The example registers no memory or knowledge provider, so no receipt is ever produced there. The ownership rules are in <a href="../ownership.md#extension-query-lifecycle">ownership.md · Extension query lifecycle</a>.</li>
+  </ul>
+
+  <h3 id="review-guest">Optional: the guest execution branch</h3>
+  <p>Everything above ran without a sandbox. The other execution choice is <code>.sandbox(spawner)</code> instead of <code>.without_tools()</code> (<a class="ref" href="../../crates/sandcrab-agent/src/builder.rs">builder.rs:177</a>): it installs the Sandcrab tool catalog and a <code>SandboxExecutor</code> that is <strong>lazy</strong> per session (<a class="ref" href="../../crates/sandcrab-agent/src/engine/exec.rs">engine/exec.rs:346</a>). Nothing starts when the session opens; the first round with a call that needs the sandbox waits for it, starts it and emits <code>SandboxReady</code> inside that turn. A start failure ends the turn as <code>SandboxLost</code>. The application supplies an <code>Arc&lt;dyn SandboxSpawner&gt;</code>; <code>serve/runtime.rs</code>'s <code>Spawner</code> and the builder tests are in-repo implementations to read.</p>
+  <p>From there the path is the next chapter, <a href="#toolcall">Life of a tool call</a>: the executor dispatches through <code>CrabdClient</code>, the frame crosses the one wire, <code>crabd</code> runs the tool, and the result comes back the same way. Prerequisites are real: a backend that starts on this host, a <code>crabd</code> for the guest architecture, a template image. The example starts none of that, and these commands are the repository's real-backend tests, not something this page ran:</p>
+  <figure class="code"><figcaption><span>shell</span><span>not run for this walkthrough</span></figcaption>
+<pre tabindex="0" role="group" aria-label="Shell commands: real-backend end-to-end tests">cargo test -p sandcrab-agent --test docker_e2e -- --ignored    <span class="c"># needs Docker</span>
+cargo test -p sandcrab-agent --test libkrun_e2e -- --ignored   <span class="c"># needs libkrun</span></pre></figure>
+
+  <h3 id="review-execution">Execution only: start from the sandbox SDK</h3>
+  <p>If the application already has its own loop, skip the agent layer and start at <code>sandcrab-sdk</code> (<a class="ref" href="../../crates/sandcrab-sdk/src/lib.rs">crates/sandcrab-sdk/src/lib.rs</a>). The backend is always explicit: there is no default and no fallback.</p>
+  <figure class="code"><figcaption><a href="../../crates/sandcrab-sdk/src/lib.rs">crates/sandcrab-sdk/src/lib.rs:7</a><span>Rust · trimmed</span></figcaption>
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-sdk/src/lib.rs:7"><span class="k">let</span> sandcrab = <span class="t">Sandcrab</span>::builder()
+    .docker(<span class="t">DockerConfig</span>::default())   <span class="c">// explicit: no default, no fallback</span>
+    .templates_dir(<span class="s">"templates"</span>)
+    .build()?;
+<span class="k">let</span> sandbox = sandcrab
+    .spawn(<span class="t">SandboxConfig</span>::from_template(<span class="s">"ts-dev"</span>))
+    .<span class="k">await</span>?;
+<span class="k">let</span> out = sandbox.bash(<span class="s">"ls -la"</span>).<span class="k">await</span>?;
+sandbox.destroy().<span class="k">await</span>?;</pre></figure>
+  <p>Continue with <a href="../execution.md">docs/execution.md</a> for the interface matrix and <a href="../hosting.md">docs/hosting.md</a> for the host prerequisites of each backend.</p>
+  <p class="see-also">See also <a href="../embedding.md">Embedding the agent in Rust</a> · <a href="../sessions.md">Sessions</a> · <a href="../ownership.md">Ownership</a></p>
+</section>
+
+<!-- ============================================================ 4 -->
 <section class="chap" id="toolcall">
   <div class="chap-head"><span class="glyph lg"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="glyph-svg" aria-hidden="true" focusable="false">
 <rect x="3" y="20" width="11" height="22" rx="2"/><path d="M6.5 25.5h4M6.5 30h4"/><path d="M14 31H42"/><rect x="17" y="26.5" width="8" height="9" rx="1.5" fill="#F5ECD9"/><path d="M20 26.5v9" stroke="#FF6B4A" stroke-width="2"/><rect x="30" y="26.5" width="8" height="9" rx="1.5" fill="#F5ECD9"/><path d="M33 26.5v9" stroke="#FF6B4A" stroke-width="2"/><g transform="translate(51 34) scale(0.5)" stroke-width="4.0">
@@ -384,7 +671,7 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
 <path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="#FF6B4A"/>
 <circle cx="-5" cy="-12" r="1.9" fill="currentColor" stroke="none"/><circle cx="5" cy="-12" r="1.9" fill="currentColor" stroke="none"/>
 </g><path d="M28 46v8M14 54h28M14 54v4M28 54v4M42 54v4" opacity=".55" stroke-width="2"/>
-</svg></span><div><span class="num">03</span><h2>Life of a tool call</h2></div></div>
+</svg></span><div><span class="num">04</span><h2>Life of a tool call</h2></div></div>
   <div class="symbol"><span class="glyph sm"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="glyph-svg" aria-hidden="true" focusable="false">
 <rect x="3" y="20" width="11" height="22" rx="2"/><path d="M6.5 25.5h4M6.5 30h4"/><path d="M14 31H42"/><rect x="17" y="26.5" width="8" height="9" rx="1.5" fill="#F5ECD9"/><path d="M20 26.5v9" stroke="#FF6B4A" stroke-width="2"/><rect x="30" y="26.5" width="8" height="9" rx="1.5" fill="#F5ECD9"/><path d="M33 26.5v9" stroke="#FF6B4A" stroke-width="2"/><g transform="translate(51 34) scale(0.5)" stroke-width="4.0">
 <path d="M-9 4l-5 5M-5 6l-3 6M9 4l5 5M5 6l3 6"/>
@@ -394,14 +681,14 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
 <path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="#FF6B4A"/>
 <circle cx="-5" cy="-12" r="1.9" fill="currentColor" stroke="none"/><circle cx="5" cy="-12" r="1.9" fill="currentColor" stroke="none"/>
 </g><path d="M28 46v8M14 54h28M14 54v4M28 54v4M42 54v4" opacity=".55" stroke-width="2"/>
-</svg></span><span><b>One wire.</b> The same frames travel over a Unix socket (Docker), TCP (tests) and vsock (Firecracker). Follow <code>sandbox.bash("ls")</code> through six hops.</span></div>
+</svg></span><span><b>One wire.</b> The same frames travel over a Unix socket (Docker), TCP (tests), vsock (Firecracker, libkrun) and a WebSocket (Vercel). Follow <code>sandbox.bash("ls")</code> through six hops.</span></div>
 
   <ol class="steps">
     <li>
       <h3>SDK: a typed method, or an LLM's JSON</h3>
       <p><code>Sandbox::bash</code> builds a <code>BashParams</code> and calls the typed path. An agent loop uses <code>tool_dispatch</code> instead, which parses <code>(name, input)</code> into a <code>ToolCall</code> and turns recoverable failures into a JSON <code>{"error":{…}}</code> for the model, keeping <code>Err</code> for fatal ones (sandbox gone, transport lost).</p>
-      <figure class="code"><figcaption><a href="../../crates/sandcrab-sdk/src/sandbox.rs">crates/sandcrab-sdk/src/sandbox.rs:167</a><span>Rust</span></figcaption>
-<pre><span class="k">pub async fn</span> bash(&amp;<span class="k">self</span>, command: <span class="k">impl</span> <span class="t">Into</span>&lt;<span class="t">String</span>&gt;) -&gt; <span class="t">Result</span>&lt;<span class="t">BashResult</span>&gt; {
+      <figure class="code"><figcaption><a href="../../crates/sandcrab-sdk/src/sandbox.rs">crates/sandcrab-sdk/src/sandbox.rs:333</a><span>Rust</span></figcaption>
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-sdk/src/sandbox.rs:333"><span class="k">pub async fn</span> bash(&amp;<span class="k">self</span>, command: <span class="k">impl</span> <span class="t">Into</span>&lt;<span class="t">String</span>&gt;) -&gt; <span class="t">Result</span>&lt;<span class="t">BashResult</span>&gt; {
     <span class="k">self</span>.bash_with(<span class="t">BashParams</span> {
         command: command.into(),
         cwd: <span class="t">None</span>,
@@ -410,8 +697,8 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
     })
     .<span class="k">await</span>
 }</pre></figure>
-      <figure class="code"><figcaption><a href="../../crates/sandcrab-sdk/src/dispatch.rs">crates/sandcrab-sdk/src/dispatch.rs:127</a><span>Rust</span></figcaption>
-<pre><span class="k">pub async fn</span> tool_dispatch(&amp;<span class="k">self</span>, name: &amp;<span class="t">str</span>, input: <span class="t">Value</span>) -&gt; <span class="t">Result</span>&lt;<span class="t">Value</span>, <span class="t">ToolError</span>&gt; {
+      <figure class="code"><figcaption><a href="../../crates/sandcrab-sdk/src/dispatch.rs">crates/sandcrab-sdk/src/dispatch.rs:139</a><span>Rust</span></figcaption>
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-sdk/src/dispatch.rs:139"><span class="k">pub async fn</span> tool_dispatch(&amp;<span class="k">self</span>, name: &amp;<span class="t">str</span>, input: <span class="t">Value</span>) -&gt; <span class="t">Result</span>&lt;<span class="t">Value</span>, <span class="t">ToolError</span>&gt; {
     <span class="k">match</span> <span class="k">self</span>.tool_call(name, input).<span class="k">await</span> {
         <span class="t">Ok</span>(v) =&gt; <span class="t">Ok</span>(v),
         <span class="t">Err</span>(e) <span class="k">if</span> !e.fatal =&gt; <span class="t">Ok</span>(e.to_json()),
@@ -422,8 +709,8 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
     <li>
       <h3>Core: the live sandbox</h3>
       <p><code>sandcrab_core::Sandbox::call_tool</code> refuses calls on a destroyed sandbox, forwards to the per-sandbox <code>CrabdClient</code>, and records the <code>FirstCall</code> timing mark on the first response (success or tool error).</p>
-      <figure class="code"><figcaption><a href="../../crates/sandcrab-core/src/manager.rs">crates/sandcrab-core/src/manager.rs:670</a><span>Rust</span></figcaption>
-<pre><span class="k">pub async fn</span> call_tool(&amp;<span class="k">self</span>, call: <span class="t">ToolCall</span>) -&gt; <span class="t">Result</span>&lt;<span class="t">ToolResult</span>&gt; {
+      <figure class="code"><figcaption><a href="../../crates/sandcrab-core/src/manager.rs">crates/sandcrab-core/src/manager.rs:1794</a><span>Rust</span></figcaption>
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-core/src/manager.rs:1794"><span class="k">pub async fn</span> call_tool(&amp;<span class="k">self</span>, call: <span class="t">ToolCall</span>) -&gt; <span class="t">Result</span>&lt;<span class="t">ToolResult</span>&gt; {
     <span class="k">if</span> <span class="k">self</span>.is_destroyed() {
         <span class="k">return</span> <span class="t">Err</span>(<span class="t">SandboxError</span>::not_found(<span class="s">"sandbox"</span>, <span class="k">self</span>.id()));
     }
@@ -436,9 +723,9 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
     </li>
     <li>
       <h3>CrabdClient: id, frame, wait</h3>
-      <p>The client is multiplexed: each request gets a fresh <code>i64</code> id and a <code>oneshot</code> waiter; a writer task sends frames and a reader task routes responses by id, so concurrent calls on one sandbox may complete out of order. The timeout is the default call timeout (150 s), or a bash <code>timeout_ms</code> plus 10 s of grace when that is longer (<a class="ref" href="../../crates/sandcrab-core/src/client.rs">client.rs:339</a> <code>effective_timeout</code>). A timed-out call does not poison the connection.</p>
-      <figure class="code"><figcaption><a href="../../crates/sandcrab-core/src/client.rs">crates/sandcrab-core/src/client.rs:225</a><span>Rust · trimmed</span></figcaption>
-<pre><span class="k">pub async fn</span> request(&amp;<span class="k">self</span>, call: &amp;<span class="t">Call</span>, timeout: <span class="t">Duration</span>) -&gt; <span class="t">Result</span>&lt;<span class="t">Value</span>&gt; {
+      <p>The client is multiplexed: each request gets a fresh <code>i64</code> id and a <code>oneshot</code> waiter; a writer task sends frames and a reader task routes responses by id, so concurrent calls on one sandbox may complete out of order. The timeout is the default call timeout (150 s), or a bash <code>timeout_ms</code> plus 10 s of grace when that is longer (<a class="ref" href="../../crates/sandcrab-core/src/client.rs">client.rs:452</a> <code>effective_timeout</code>). A timed-out call does not poison the connection.</p>
+      <figure class="code"><figcaption><a href="../../crates/sandcrab-core/src/client.rs">crates/sandcrab-core/src/client.rs:227</a><span>Rust · trimmed</span></figcaption>
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-core/src/client.rs:227"><span class="k">pub async fn</span> request(&amp;<span class="k">self</span>, call: &amp;<span class="t">Call</span>, timeout: <span class="t">Duration</span>) -&gt; <span class="t">Result</span>&lt;<span class="t">Value</span>&gt; {
     <span class="k">let</span> id = <span class="k">self</span>.next_id.fetch_add(<span class="s">1</span>, <span class="t">Ordering</span>::Relaxed);
     <span class="k">let</span> frame = encode_frame(&amp;call.to_request(id)).map_err(<span class="t">ProtocolError</span>::from)?;
     <span class="e">// … grab the outbox sender …</span>
@@ -455,12 +742,12 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
     <li>
       <h3>The frame on the wire</h3>
       <p>ADR 0001 §2 fixed the format: a 4-byte big-endian <code>u32</code> payload length, then that many bytes of JSON-RPC 2.0, with <code>method</code> = tool name and <code>params</code> = the typed params. Zero-length frames and frames over 16 MiB (<code>MAX_FRAME_LEN</code>) are rejected before allocation.</p>
-      <div class="bytes" aria-label="Frame layout">
+      <div class="bytes" role="group" aria-label="Frame layout">
         <span class="byte h">00 00 00 42<small>u32 BE length</small></span>
         <span class="byte">{"jsonrpc":"2.0","id":7,"method":"bash","params":{"command":"ls"}}<small>JSON-RPC 2.0 payload (illustrative: 0x42 = 66 bytes)</small></span>
       </div>
       <figure class="code"><figcaption><a href="../../crates/sandcrab-protocol/src/framing.rs">crates/sandcrab-protocol/src/framing.rs:64</a><span>Rust</span></figcaption>
-<pre><span class="k">pub fn</span> parse_header(header: [<span class="t">u8</span>; HEADER_LEN]) -&gt; <span class="t">Result</span>&lt;<span class="t">usize</span>, <span class="t">FrameError</span>&gt; {
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-protocol/src/framing.rs:64"><span class="k">pub fn</span> parse_header(header: [<span class="t">u8</span>; HEADER_LEN]) -&gt; <span class="t">Result</span>&lt;<span class="t">usize</span>, <span class="t">FrameError</span>&gt; {
     <span class="k">let</span> len = <span class="t">u32</span>::from_be_bytes(header) <span class="k">as</span> <span class="t">usize</span>;
     <span class="k">if</span> len == <span class="s">0</span> {
         <span class="k">return</span> <span class="t">Err</span>(<span class="t">FrameError</span>::Empty);
@@ -470,13 +757,13 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
     }
     <span class="t">Ok</span>(len)
 }</pre></figure>
-      <p class="muted" style="font-size:14px">Transports: Docker returns <code>Endpoint::Unix(socket_dir.join(SOCKET_NAME))</code>, bind-mounted in the container at <code>/run/sandcrab/crabd.sock</code>. Firecracker connects to the VMM's vsock UDS, writes <code>CONNECT 1024\n</code> and expects <code>OK &lt;port&gt;\n</code> (<a class="ref" href="../../crates/sandcrab-backend-firecracker/src/vsock.rs">crates/sandcrab-backend-firecracker/src/vsock.rs:23</a>). After that the bytes are identical.</p>
+      <p class="muted" style="font-size:14px">Transports: Docker returns <code>Endpoint::Unix(socket_dir.join(SOCKET_NAME))</code>, bind-mounted in the container at <code>/run/sandcrab/crabd.sock</code>. Firecracker and libkrun speak vsock; Firecracker connects to the VMM's vsock UDS, writes <code>CONNECT 1024\n</code> and expects <code>OK &lt;port&gt;\n</code> (<a class="ref" href="../../crates/sandcrab-backend-firecracker/src/vsock.rs">crates/sandcrab-backend-firecracker/src/vsock.rs:23</a>). Vercel runs <code>crabd serve --ws</code> and connects over a WebSocket. After that the bytes are identical.</p>
     </li>
     <li>
       <h3>crabd: read, spawn, answer by id</h3>
       <p><code>serve_connection</code> reads frames under a semaphore of <code>max_inflight</code> slots and runs each request on its own task (inside an inner <code>tokio::spawn</code>, so a panicking tool still produces an <code>Internal</code> error response for its id). <code>handle_request</code> answers <code>hello</code> and <code>ping</code> itself and hands every tool to <code>tools::dispatch</code>, a single exhaustive <code>match</code>.</p>
-      <figure class="code"><figcaption><a href="../../crates/sandcrab-guest/src/server.rs">crates/sandcrab-guest/src/server.rs:116</a><span>Rust</span></figcaption>
-<pre><span class="k">pub async fn</span> handle_request(ctx: &amp;<span class="t">ToolContext</span>, req: <span class="t">RpcRequest</span>) -&gt; <span class="t">RpcResponse</span> {
+      <figure class="code"><figcaption><a href="../../crates/sandcrab-guest/src/server.rs">crates/sandcrab-guest/src/server.rs:211</a><span>Rust</span></figcaption>
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-guest/src/server.rs:211"><span class="k">pub async fn</span> handle_request(ctx: &amp;<span class="t">ToolContext</span>, req: <span class="t">RpcRequest</span>) -&gt; <span class="t">RpcResponse</span> {
     <span class="k">let</span> outcome = <span class="k">match</span> <span class="t">Call</span>::from_request(&amp;req) {
         <span class="t">Ok</span>(<span class="t">Call</span>::Hello(p)) =&gt; <span class="t">Ok</span>(<span class="t">Reply</span>::Hello(hello(ctx, &amp;p))),
         <span class="t">Ok</span>(<span class="t">Call</span>::Ping) =&gt; <span class="t">Ok</span>(<span class="t">Reply</span>::Ping(<span class="t">PingResult</span> {})),
@@ -491,7 +778,7 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
     <span class="t">RpcResponse</span>::from_outcome(req.id, outcome)
 }</pre></figure>
       <figure class="code"><figcaption><a href="../../crates/sandcrab-guest/src/tools/mod.rs">crates/sandcrab-guest/src/tools/mod.rs:29</a><span>Rust · trimmed</span></figcaption>
-<pre><span class="k">pub async fn</span> dispatch(ctx: &amp;<span class="t">ToolContext</span>, call: <span class="t">ToolCall</span>) -&gt; <span class="t">Result</span>&lt;<span class="t">ToolResult</span>, <span class="t">ProtocolError</span>&gt; {
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-guest/src/tools/mod.rs:29"><span class="k">pub async fn</span> dispatch(ctx: &amp;<span class="t">ToolContext</span>, call: <span class="t">ToolCall</span>) -&gt; <span class="t">Result</span>&lt;<span class="t">ToolResult</span>, <span class="t">ProtocolError</span>&gt; {
     <span class="k">use</span> <span class="t">ToolCall</span> <span class="k">as</span> C;
     <span class="t">Ok</span>(<span class="k">match</span> call {
         C::Bash(p) =&gt; exec::bash(ctx, p).<span class="k">await</span>?.into(),
@@ -510,19 +797,19 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
 </svg></span>Tide clock: timeout + killpg</h4><ul>
           <li><code>bash -c</code> runs with <code>.process_group(0)</code> and <code>.kill_on_drop(true)</code>; stdin is <code>/dev/null</code>.</li>
           <li>Timeout = <code>timeout_ms</code> or the default (120 s), capped at the max (1 h).</li>
-          <li>On timeout: SIGTERM the group, wait <code>KILL_GRACE</code> (500 ms), SIGKILL (<code>terminate_group</code>, <a class="ref" href="../../crates/sandcrab-guest/src/tools/exec.rs">exec.rs:130</a>). Not an RPC error: <code>timed_out = true</code>, <code>exit_code = None</code>.</li>
+          <li>On timeout: SIGTERM the group, wait <code>KILL_GRACE</code> (500 ms), SIGKILL (<code>terminate_group</code>, <a class="ref" href="../../crates/sandcrab-guest/src/tools/exec.rs">exec.rs:188</a>). Not an RPC error: <code>timed_out = true</code>, <code>exit_code = None</code>.</li>
           <li>A <code>GroupGuard</code> SIGKILLs the group if the request future is dropped, and leftovers such as <code>server &amp;</code> are killed after bash exits.</li>
         </ul></div>
         <div class="card"><h4><span class="glyph sm"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="glyph-svg" aria-hidden="true" focusable="false">
 <path d="M5 8h20M5 13h18M5 18h20M5 23h16M5 28h20M5 33h19M5 38h20M5 43h17M5 48h20M5 53h18" stroke-width="2" opacity=".55"/><path d="M29 31h8M34 27l4 4 -4 4" stroke="#FF6B4A"/><rect x="41" y="12" width="20" height="40" rx="3"/><path d="M45 18h12M45 23h10" /><circle cx="47" cy="30" r="1.2" fill="currentColor" stroke="none"/><circle cx="51" cy="30" r="1.2" fill="currentColor" stroke="none"/><circle cx="55" cy="30" r="1.2" fill="currentColor" stroke="none"/><path d="M45 37h12M45 42h9"/><rect x="41" y="12" width="20" height="4" rx="1.5" fill="#FF6B4A" stroke="none" opacity="0"/>
 </svg></span>Few grains: bounded output</h4><ul>
-          <li>stdout and stderr are pumped concurrently into a <code>HeadTail</code> buffer (<a class="ref" href="../../crates/sandcrab-guest/src/tools/exec.rs">exec.rs:245</a>), at most 32 KiB per stream by default.</li>
+          <li>stdout and stderr are pumped concurrently into a <code>HeadTail</code> buffer (<a class="ref" href="../../crates/sandcrab-guest/src/tools/exec.rs">exec.rs:304</a>), at most 32 KiB per stream by default.</li>
           <li>Memory stays bounded while reading; the middle is replaced by <code>[... N bytes truncated ...]</code>, and <code>truncated</code> is set.</li>
           <li>Output is decoded lossily as UTF-8, so one bad byte cannot break the JSON.</li>
         </ul></div>
       </div>
-      <figure class="code"><figcaption><a href="../../crates/sandcrab-guest/src/tools/exec.rs">crates/sandcrab-guest/src/tools/exec.rs:59</a><span>Rust · trimmed</span></figcaption>
-<pre><span class="k">let mut</span> cmd = <span class="t">Command</span>::new(<span class="s">"bash"</span>);
+      <figure class="code"><figcaption><a href="../../crates/sandcrab-guest/src/tools/exec.rs">crates/sandcrab-guest/src/tools/exec.rs:105</a><span>Rust · trimmed</span></figcaption>
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-guest/src/tools/exec.rs:105"><span class="k">let mut</span> cmd = <span class="t">Command</span>::new(<span class="s">"bash"</span>);
 cmd.arg(<span class="s">"-c"</span>)
     .arg(&amp;p.command)
     .current_dir(&amp;cwd)
@@ -552,7 +839,7 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
   </ol>
 </section>
 
-<!-- ============================================================ 4 -->
+<!-- ============================================================ 5 -->
 <section class="chap" id="sandbox">
   <div class="chap-head"><span class="glyph lg"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="glyph-svg" aria-hidden="true" focusable="false">
 <g transform="translate(17 36) scale(0.62)" stroke-width="3.23" stroke-dasharray="2.4 2.6" opacity=".55">
@@ -570,16 +857,16 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
 <path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="#FF6B4A"/>
 <circle cx="-5" cy="-12" r="1.9" fill="currentColor" stroke="none"/><circle cx="5" cy="-12" r="1.9" fill="currentColor" stroke="none"/>
 </g><rect x="52" y="42" width="7" height="7" rx="1.2" fill="#1F7A8C"/><path d="M4 56H60"/><circle cx="6" cy="30" r=".9" fill="currentColor" stroke="none"/><circle cx="4" cy="36" r=".9" fill="currentColor" stroke="none"/><circle cx="7" cy="42" r=".9" fill="currentColor" stroke="none"/>
-</svg></span><div><span class="num">04</span><h2>Life of a sandbox</h2></div></div>
+</svg></span><div><span class="num">05</span><h2>Life of a sandbox</h2></div></div>
   <figure class="art"><img src="assets/crab/molting.webp" alt="A crab stepping out of its old shell, which stays behind on the sand" loading="lazy"><figcaption>Molting: the shell (sandbox) is discarded every time; what the crab carries out (workspace changes) survives.</figcaption></figure>
 
   <h3>Spawn: everything is checked before the backend is touched</h3>
-  <p><code>SandboxManager::spawn</code> (<a class="ref" href="../../crates/sandcrab-core/src/manager.rs">crates/sandcrab-core/src/manager.rs:146</a>) runs this sequence:</p>
+  <p><code>SandboxManager::spawn</code> (<a class="ref" href="../../crates/sandcrab-core/src/manager.rs">crates/sandcrab-core/src/manager.rs:199</a>) runs this sequence:</p>
   <ol class="tight">
     <li><code>config.validate()</code>; then the <strong>capability gate</strong>: <code>require_hardware_isolation</code> on a backend without it → <code>HardwareIsolationRequired</code>. Non-empty <code>secrets</code> → <code>PolicyUnenforceable</code> (reserved for Phase 3).</li>
-    <li><strong>Template resolve</strong> from the <code>TemplateRegistry</code>; the network policy defaults to the manifest's. If <code>backend.enforces_network_policy(&amp;network)</code> is false → <code>PolicyUnenforceable</code> (no V1 backend enforces <code>egress_restricted</code>).</li>
+    <li><strong>Template resolve</strong> from the <code>TemplateRegistry</code>; the network policy defaults to the manifest's. If <code>backend.enforces_network_policy(&amp;network)</code> is false → <code>PolicyUnenforceable</code> (Docker, Firecracker and libkrun refuse <code>egress_restricted</code>; Vercel enforces it).</li>
     <li>Resources = template limits plus overrides; user = config or manifest.</li>
-    <li><strong>Mount resolution</strong> (<code>resolve_mounts</code>, <a class="ref" href="../../crates/sandcrab-core/src/mounts.rs">crates/sandcrab-core/src/mounts.rs:98</a>): guest paths normalised, no duplicates or nesting, none under <code>/proc /sys /dev /run/sandcrab /opt/sandcrab</code>. <code>default_cwd</code> = explicit → first rw mount → template workdir.</li>
+    <li><strong>Mount resolution</strong> (<code>resolve_mounts</code>, <a class="ref" href="../../crates/sandcrab-core/src/mounts.rs">crates/sandcrab-core/src/mounts.rs:105</a>): guest paths normalised, no duplicates or nesting, none under <code>/proc /sys /dev /run/sandcrab /opt/sandcrab</code>. <code>default_cwd</code> = explicit → first rw mount → template workdir.</li>
     <li><strong>Leases</strong> for each mount (rw exclusive, ro shared); the lease's verified root, <code>(dev, ino)</code> and generation are copied into the <code>ResolvedMount</code>.</li>
     <li><code>backend.spawn(&amp;spec)</code>, mark <code>BackendStarted</code>, then a <code>SpawnGuard</code> owns the handle so a cancelled spawn future cannot leak the sandbox.</li>
     <li><strong>Ready</strong>: <code>wait_ready</code> retries connect + <code>hello</code> (backoff 2 ms ×1.5, capped at 20 ms) until <code>ready_timeout</code> (30 s default). A protocol-version mismatch is fatal. Failure destroys the handle.</li>
@@ -601,7 +888,7 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
       <li>Per-sandbox socket dir on the host, mounted at <code>/run/sandcrab</code>.</li>
       <li>Hardened container (§6), entrypoint pinned to <code>/opt/sandcrab/crabd serve --unix /run/sandcrab/crabd.sock</code>; <code>crabd</code> is bind-mounted read-only from the host, never baked into the image.</li>
       <li>Workspace roots are re-verified with <code>verify_workspace_root</code> before the bind mount is built.</li>
-    </ul><p style="margin:10px 0 0"><a class="ref" href="../../crates/sandcrab-backend-docker/src/backend.rs">crates/sandcrab-backend-docker/src/backend.rs:339</a></p></div>
+    </ul><p style="margin:10px 0 0"><a class="ref" href="../../crates/sandcrab-backend-docker/src/backend.rs">crates/sandcrab-backend-docker/src/backend.rs:607</a></p></div>
     <div class="card"><h4><span class="glyph sm"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="glyph-svg" aria-hidden="true" focusable="false">
 <rect x="18" y="6" width="28" height="7" rx="2" fill="#1F7A8C"/><path d="M20 13v3c-4 2-6 5-6 9v27a5 5 0 0 0 5 5h26a5 5 0 0 0 5-5V25c0-4-2-7-6-9v-3"/><path d="M19.5 28v14" opacity=".45"/><g transform="translate(33 44) scale(0.62)" stroke-width="3.23">
 <path d="M-9 4l-5 5M-5 6l-3 6M9 4l5 5M5 6l3 6"/>
@@ -616,11 +903,11 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
       <li>Each mount becomes an ext4 drive <code>ws&lt;n&gt;</code>: ro images cached, rw images built per spawn.</li>
       <li>Optional tap from the pre-created pool (only for <code>unrestricted</code>), cgroup v2 leaf, then the VMM API: machine config, boot source, drives, <code>InstanceStart</code>.</li>
       <li><code>crabd</code> is PID 1; the host sends <code>InitConfig</code> over vsock control port 1 (<code>init.configure</code>), and init starts <code>crabd serve</code> on port 1024 as the sandbox user.</li>
-    </ul><p style="margin:10px 0 0"><a class="ref" href="../../crates/sandcrab-backend-firecracker/src/backend.rs">crates/sandcrab-backend-firecracker/src/backend.rs:203</a></p></div>
+    </ul><p style="margin:10px 0 0"><a class="ref" href="../../crates/sandcrab-backend-firecracker/src/backend.rs">crates/sandcrab-backend-firecracker/src/backend.rs:318</a></p></div>
   </div>
 
-  <figure class="code"><figcaption><span><a href="../../crates/sandcrab-backend-firecracker/src/backend.rs">crates/sandcrab-backend-firecracker/src/backend.rs:203</a> · spawn_vm</span><span>Rust · trimmed</span></figcaption>
-<pre><span class="k">let</span> init = <span class="t">InitConfig</span> {
+  <figure class="code"><figcaption><span><a href="../../crates/sandcrab-backend-firecracker/src/backend.rs">crates/sandcrab-backend-firecracker/src/backend.rs:318</a> · spawn_vm</span><span>Rust · trimmed</span></figcaption>
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-backend-firecracker/src/backend.rs:318"><span class="k">let</span> init = <span class="t">InitConfig</span> {
     sandbox_id: spec.id.to_string(),
     hostname: format!(<span class="s">"sc-{}"</span>, &amp;spec.id.to_string()[..<span class="s">8</span>]),
     user: <span class="t">InitUser</span> { uid: user.uid, gid: user.gid, home: <span class="t">None</span>, name: <span class="t">None</span> },
@@ -636,9 +923,8 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
 
   <h3>Destroy: single-flight</h3>
   <p>Explicit <code>destroy</code>, the SDK drop guard, the TTL reaper and <code>shutdown</code> can all race. <code>SandboxShared::start_teardown</code> takes the live handle out of a <code>Mutex&lt;Option&lt;Live&gt;&gt;</code>, so exactly one caller starts the teardown; it runs on a runtime task (a cancelled caller cannot abort it) and everyone awaits the same outcome on a <code>watch</code> channel. A <code>TeardownGuard</code> publishes an outcome even on panic or runtime shutdown, and removes the sandbox from the active list <em>before</em> waking waiters. If the backend teardown fails, rw leases are released as failed and the workspace is marked dirty.</p>
-  <figure class="code"><figcaption><a href="../../crates/sandcrab-core/src/manager.rs">crates/sandcrab-core/src/manager.rs:471</a><span>Rust</span></figcaption>
-<pre><span class="k">async fn</span> destroy(<span class="k">self</span>: &amp;<span class="t">Arc</span>&lt;<span class="t">Self</span>&gt;) -&gt; <span class="t">Result</span>&lt;<span class="t">TimingMarks</span>&gt; {
-    <span class="k">self</span>.start_teardown();
+  <figure class="code"><figcaption><a href="../../crates/sandcrab-core/src/manager.rs">crates/sandcrab-core/src/manager.rs:1179</a><span>Rust</span></figcaption>
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-core/src/manager.rs:1179"><span class="k">async fn</span> wait_teardown(<span class="k">self</span>: &amp;<span class="t">Arc</span>&lt;<span class="t">Self</span>&gt;) -&gt; <span class="t">Result</span>&lt;<span class="t">TimingMarks</span>&gt; {
     <span class="k">let mut</span> rx = <span class="k">self</span>.teardown.subscribe();
     <span class="k">match</span> rx.wait_for(<span class="t">Option</span>::is_some).<span class="k">await</span> {
         <span class="t">Ok</span>(outcome) =&gt; outcome.clone().expect(<span class="s">"checked by wait_for"</span>),
@@ -646,12 +932,12 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
         <span class="t">Err</span>(_) =&gt; <span class="t">Err</span>(<span class="k">self</span>.teardown_error(<span class="s">"teardown outcome channel closed"</span>)),
     }
 }</pre></figure>
-  <p>Backend teardown: Docker stops and removes the container and its socket dir with a stop grace. Firecracker first <strong>syncs back</strong> every rw drive (§5), then stops the VM (graceful <code>init.shutdown</code>, then fallbacks) and cleans the run dir, preserving images whose sync-back failed (<a class="ref" href="../../crates/sandcrab-backend-firecracker/src/vm.rs">crates/sandcrab-backend-firecracker/src/vm.rs:501</a>).</p>
+  <p>Backend teardown: Docker stops and removes the container and its socket dir with a stop grace. Firecracker first <strong>syncs back</strong> every rw drive (§5), then stops the VM (graceful <code>init.shutdown</code>, then fallbacks) and cleans the run dir, preserving images whose sync-back failed (<a class="ref" href="../../crates/sandcrab-backend-firecracker/src/vm.rs">crates/sandcrab-backend-firecracker/src/vm.rs:529</a>).</p>
 
   <h3>TTL reaper</h3>
   <div class="symbol"><span class="glyph sm"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="glyph-svg" aria-hidden="true" focusable="false">
 <path d="M23 28V12A16 16 0 0 1 36.9 20Z" fill="#FF6B4A" stroke="none"/><circle cx="23" cy="28" r="16"/><path d="M23 28 36 20.5"/><circle cx="23" cy="28" r="2" fill="currentColor"/><path d="M51 58V46M51 46l-6 -7M51 46l6 -7M45 39l-3 -5M45 39l2 -6M57 39l-2 -6M57 39l3 -5" stroke-width="2"/><path d="M44 50l14 0" stroke="#FF6B4A" stroke-width="3"/><path d="M4 56q4-3 8 0t8 0 8 0" opacity=".55" stroke-width="2"/>
-</svg></span><span><b>Tide clock.</b> Default TTL is 30 min (<code>DEFAULT_TTL_SECS</code>). <code>ensure_reaper</code> runs a tokio interval (1 s default) holding only a <code>Weak</code> to the manager, collects expired sandboxes and destroys them through the same single-flight path (<a class="ref" href="../../crates/sandcrab-core/src/manager.rs">manager.rs:349</a>).</span></div>
+</svg></span><span><b>Tide clock.</b> Default TTL is 30 min (<code>DEFAULT_TTL_SECS</code>). <code>ensure_reaper</code> runs a tokio interval (1 s default) holding only a <code>Weak</code> to the manager, collects expired sandboxes and destroys them through the same single-flight path (<a class="ref" href="../../crates/sandcrab-core/src/manager.rs">manager.rs:643</a>).</span></div>
 
   <h3>Timing marks</h3>
   <p>Every sandbox carries <code>LifecycleTimings</code>; the phases are the <code>LifecyclePhase</code> enum (<a class="ref" href="../../crates/sandcrab-core/src/timings.rs">crates/sandcrab-core/src/timings.rs:18</a>). The standard phases match the benchmark spec's metric boundaries; backends add custom marks.</p>
@@ -666,7 +952,7 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
   <p class="muted" style="font-size:14px">Custom marks: Docker <code>image_verified</code>; Firecracker <code>rootfs_ready</code>, <code>ws_attach_start</code>, <code>ws_attach_done</code>, <code>vmm_started</code>, <code>ws_sync_done</code>, <code>vmm_exited</code>, <code>cleanup_done</code>.</p>
 </section>
 
-<!-- ============================================================ 5 -->
+<!-- ============================================================ 6 -->
 <section class="chap" id="workspaces">
   <div class="chap-head"><span class="glyph lg"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="glyph-svg" aria-hidden="true" focusable="false">
 <path d="M4 28H26M38 28H60"/><path d="M26 28v8M38 28v8"/><path d="M10 58C10 42 20 36 32 36S54 42 54 58Z"/><rect x="20" y="48" width="9" height="8" rx="1"/><rect x="31" y="48" width="9" height="8" rx="1"/><rect x="25.5" y="40" width="9" height="8" rx="1" fill="#1F7A8C"/><g transform="translate(48 20) scale(0.5)" stroke-width="4.0">
@@ -677,11 +963,11 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
 <path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="#FF6B4A"/>
 <circle cx="-5" cy="-12" r="1.9" fill="currentColor" stroke="none"/><circle cx="5" cy="-12" r="1.9" fill="currentColor" stroke="none"/>
 </g>
-</svg></span><div><span class="num">05</span><h2>Workspaces</h2></div></div>
+</svg></span><div><span class="num">06</span><h2>Workspaces</h2></div></div>
   <figure class="art"><img src="assets/crab/burrow.webp" alt="A crab's burrow under the sand, with crates of files stored below while crabs come and go above" loading="lazy"><figcaption>Burrow: sandboxes come and go above; the files stay below.</figcaption></figure>
 
   <h3>The model</h3>
-  <p>A <code>Workspace</code> has an id, a name, a <code>generation</code> counter and a backing (<a class="ref" href="../../crates/sandcrab-core/src/workspace.rs">crates/sandcrab-core/src/workspace.rs:123</a>):</p>
+  <p>A <code>Workspace</code> has an id, a name, a <code>generation</code> counter and a backing (<a class="ref" href="../../crates/sandcrab-core/src/workspace.rs">crates/sandcrab-core/src/workspace.rs:206</a>):</p>
   <ul class="tight">
     <li><code>HostDir(PathBuf)</code>: an existing user directory, registered canonical; never deleted by Sandcrab.</li>
     <li><code>ManagedDir(PathBuf)</code>: lives at <code>&lt;state_root&gt;/workspaces/&lt;id&gt;/data</code> (state root <code>~/.sandcrab</code>, or <code>$SANDCRAB_HOME</code>).</li>
@@ -711,7 +997,7 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
     <li>Any symlink on the path, even one pointing inside the workspace, is refused with <code>PathEscape</code>.</li>
   </ul>
   <figure class="code"><figcaption><span><a href="../../crates/sandcrab-core/src/fsx.rs">crates/sandcrab-core/src/fsx.rs:170</a> · open_dir</span><span>Rust · trimmed</span></figcaption>
-<pre><span class="k">match</span> rustix::fs::openat2(
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-core/src/fsx.rs:170"><span class="k">match</span> rustix::fs::openat2(
     root,
     &amp;path,
     DIR_FLAGS,
@@ -727,28 +1013,28 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
 
   <h3>Roots: overlap refusal and dev/ino pinning</h3>
   <ul class="tight">
-    <li><strong>No overlap:</strong> workspace roots may not be equal to, an ancestor of, or a descendant of another workspace root or the state root (<code>ensure_no_overlap</code>, <a class="ref" href="../../crates/sandcrab-core/src/registry.rs">crates/sandcrab-core/src/registry.rs:426</a>). Otherwise a sandbox holding the outer one rw could swap the inner one's root. Overlapping entries in older registries are tolerated but cannot be leased.</li>
-    <li><strong>Pinned identity:</strong> each directory root is stored with its <code>(dev, ino)</code> (<code>RootIdentity</code>). Every host op and lease reopens it from <code>/</code> with <code>O_NOFOLLOW | O_DIRECTORY</code> per component and compares; a root replaced by a symlink or another directory fails with <code>WorkspaceRootChanged</code>. Backends call <code>verify_workspace_root</code> (<a class="ref" href="../../crates/sandcrab-core/src/registry.rs">registry.rs:400</a>) again right before use.</li>
+    <li><strong>No overlap:</strong> workspace roots may not be equal to, an ancestor of, or a descendant of another workspace root or the state root (<code>ensure_no_overlap</code>, <a class="ref" href="../../crates/sandcrab-core/src/registry.rs">crates/sandcrab-core/src/registry.rs:454</a>). Otherwise a sandbox holding the outer one rw could swap the inner one's root. Overlapping entries in older registries are tolerated but cannot be leased.</li>
+    <li><strong>Pinned identity:</strong> each directory root is stored with its <code>(dev, ino)</code> (<code>RootIdentity</code>). Every host op and lease reopens it from <code>/</code> with <code>O_NOFOLLOW | O_DIRECTORY</code> per component and compares; a root replaced by a symlink or another directory fails with <code>WorkspaceRootChanged</code>. Backends call <code>verify_workspace_root</code> (<a class="ref" href="../../crates/sandcrab-core/src/registry.rs">registry.rs:428</a>) again right before use.</li>
   </ul>
 
   <h3>Leases across processes</h3>
-  <p><code>WorkspaceRegistry::lease</code> (<a class="ref" href="../../crates/sandcrab-core/src/registry.rs">registry.rs:837</a>) takes non-blocking <code>flock</code>s on <code>&lt;state root&gt;/locks/&lt;id&gt;.mount.lock</code> (exclusive for rw, shared for ro) and <code>&lt;state root&gt;/locks/&lt;id&gt;.rw.lock</code> (held exclusive by the rw lease; host mutation probes it). The lock files live outside the workspace directory, so leasing a registered host directory creates no <code>workspaces/&lt;id&gt;/</code> entry; <code>remove</code> deletes them. <code>registry.json</code> is written atomically (tmp + fsync + rename) under <code>registry.lock</code>. Releasing a rw lease bumps the generation.</p>
+  <p><code>WorkspaceRegistry::lease</code> (<a class="ref" href="../../crates/sandcrab-core/src/registry.rs">registry.rs:861</a>) takes non-blocking <code>flock</code>s on <code>&lt;state root&gt;/locks/&lt;id&gt;.mount.lock</code> (exclusive for rw, shared for ro) and <code>&lt;state root&gt;/locks/&lt;id&gt;.rw.lock</code> (held exclusive by the rw lease; host mutation probes it). The lock files live outside the workspace directory, so leasing a registered host directory creates no <code>workspaces/&lt;id&gt;/</code> entry; <code>remove</code> deletes them. <code>registry.json</code> is written atomically (tmp + fsync + rename) under <code>registry.lock</code>. Releasing a rw lease bumps the generation.</p>
 
   <h3>Firecracker: block-volume pack and sync-back</h3>
   <p>Firecracker has no virtio-fs, so <code>supports_host_dir_mounts = false</code>: the host directory stays the source of truth, copied in at spawn and synced back at teardown (<a class="ref" href="../../docs/design/firecracker-backend.md">docs/design/firecracker-backend.md</a> §5).</p>
   <ol class="tight">
-    <li><strong>Pack</strong> (<code>pack_dir</code>, <a class="ref" href="../../crates/sandcrab-backend-firecracker/src/workspace.rs">crates/sandcrab-backend-firecracker/src/workspace.rs:54</a>): a <code>sandcrab-tar-v1</code>-style tar. Symlinks are stored, not followed; special files skipped; setuid/setgid dropped; ownership normalised to the guest user.</li>
-    <li><strong>Image</strong> (<code>build_image</code>, :224): <code>mke2fs -d</code> turns the tar into ext4. Read-only images are cached per (generation, tree fingerprint, owner) by <code>cached_ro_image</code> (:281) and shared by every sandbox mounting that generation.</li>
+    <li><strong>Pack</strong> (<code>pack_dir</code>, <a class="ref" href="../../crates/sandcrab-backend-firecracker/src/workspace.rs">crates/sandcrab-backend-firecracker/src/workspace.rs:71</a>): a <code>sandcrab-tar-v1</code>-style tar. Symlinks are stored, not followed; special files skipped; setuid/setgid dropped; ownership normalised to the guest user.</li>
+    <li><strong>Image</strong> (<code>build_image</code>, :139): <code>mke2fs -d</code> turns the tar into ext4. Read-only images are cached per (generation, tree fingerprint, owner) by <code>cached_ro_image</code> (:196) and shared by every sandbox mounting that generation.</li>
     <li><strong>Export:</strong> at teardown the guest's <code>init.export</code> acks with format <code>sandcrab-tar-v1</code> and streams the rw tree over vsock.</li>
-    <li><strong>Unpack</strong> (<code>receive_export</code>, :393 → <code>sandcrab_core::archive::unpack_safe</code>): hostile input. Absolute paths, <code>..</code>, hard links, devices and FIFOs are rejected; setuid/setgid are refused and modes masked (<code>&amp; 0o777 &amp; !umask</code>); duplicates and missing end-of-archive markers fail the whole archive; byte caps follow the <em>drive size</em>, not a constant; zero runs become holes.</li>
-    <li><strong>Commit</strong> (<code>commit</code>, :433): a <code>ManagedDir</code> is swapped atomically (<code>RENAME_EXCHANGE</code> where available); a <code>HostDir</code> is mirror-applied in place, which is not atomic (documented V1 trade-off). A failed sync-back preserves the guest image and returns an error.</li>
+    <li><strong>Unpack</strong> (<code>receive_export</code>, :311 → <code>sandcrab_core::archive::unpack_safe</code>): hostile input. Absolute paths, <code>..</code>, hard links, devices and FIFOs are rejected; setuid/setgid are refused and modes masked (<code>&amp; 0o777 &amp; !umask</code>); duplicates and missing end-of-archive markers fail the whole archive; byte caps follow the <em>drive size</em>, not a constant; zero runs become holes.</li>
+    <li><strong>Commit</strong> (<code>commit</code>, <a class="ref" href="../../crates/sandcrab-core/src/sync/commit.rs">crates/sandcrab-core/src/sync/commit.rs:160</a>): a <code>ManagedDir</code> is swapped atomically (<code>RENAME_EXCHANGE</code> where available); a <code>HostDir</code> is mirror-applied in place, which is not atomic (documented V1 trade-off). A failed sync-back preserves the guest image and returns an error.</li>
   </ol>
   <div class="symbol"><span class="glyph sm"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="glyph-svg" aria-hidden="true" focusable="false">
 <circle cx="16" cy="29" r="9"/><path d="M16 29a2 2 0 0 1 4 0a4 4 0 0 1 -8 0a6 6 0 0 1 12 0" stroke-width="2"/><path d="M39 32l8 -20 10 20z"/><path d="M42.5 24h9M40.5 28.5h14" stroke-width="2"/><path d="M26 14q6 -6 12 0" stroke="#FF6B4A"/><path d="M34.5 12.5l3.5 1.5 -1.5 3.5" stroke="#FF6B4A"/><path d="M4 38H60"/><path d="M16 38v6M48 38v6"/><rect x="10" y="44" width="44" height="13" rx="3"/><rect x="20" y="48" width="6" height="6" rx="1" fill="#1F7A8C"/><rect x="29" y="48" width="6" height="6" rx="1"/><rect x="38" y="48" width="6" height="6" rx="1" fill="#1F7A8C"/>
 </svg></span><span><b>Hermit handoff.</b> Because the workspace outlives the sandbox, a turn in <code>python-dev</code> can write a chart and the next turn in <code>render</code> can mount the same workspace (perhaps ro) and turn it into a PDF.</span></div>
 </section>
 
-<!-- ============================================================ 6 -->
+<!-- ============================================================ 7 -->
 <section class="chap" id="security">
   <div class="chap-head"><span class="glyph lg"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="glyph-svg" aria-hidden="true" focusable="false">
 <rect x="18" y="6" width="28" height="7" rx="2" fill="#1F7A8C"/><path d="M20 13v3c-4 2-6 5-6 9v27a5 5 0 0 0 5 5h26a5 5 0 0 0 5-5V25c0-4-2-7-6-9v-3"/><path d="M19.5 28v14" opacity=".45"/><g transform="translate(33 44) scale(0.62)" stroke-width="3.23">
@@ -759,41 +1045,42 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
 <path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="#FF6B4A"/>
 <circle cx="-5" cy="-12" r="1.9" fill="currentColor" stroke="none"/><circle cx="5" cy="-12" r="1.9" fill="currentColor" stroke="none"/>
 </g>
-</svg></span><div><span class="num">06</span><h2>Security model &amp; invariants</h2></div></div>
+</svg></span><div><span class="num">07</span><h2>Security model &amp; invariants</h2></div></div>
   <figure class="art"><img src="assets/crab/isolation.webp" alt="A crab sealed inside its own glass jar beside crabs sharing one tide pool" loading="lazy"><figcaption>Sealed jar (Firecracker microVM, own kernel) vs. shared tide pool (Docker, shared host kernel).</figcaption></figure>
 
   <h3>Declared capabilities</h3>
-  <div class="tbl"><table>
-    <thead><tr><th>Capability</th><th>Docker</th><th>Firecracker (V1)</th><th>Meaning</th></tr></thead>
+  <div class="tbl" tabindex="0" role="region" aria-label="Backend capabilities by backend"><table>
+    <thead><tr><th>Capability</th><th>Docker</th><th>Firecracker</th><th>libkrun</th><th>Vercel</th><th>Meaning</th></tr></thead>
     <tbody>
-      <tr><td><code>hardware_isolated</code></td><td class="no">false</td><td class="yes">true</td><td>Guest behind a virtualization boundary, not a shared kernel.</td></tr>
-      <tr><td><code>multi_tenant_safe</code></td><td class="no">false</td><td class="no">false</td><td>Firecracker stays false until <code>jailer</code> confinement lands (design §8).</td></tr>
-      <tr><td><code>supports_snapshots</code></td><td class="no">false</td><td class="no">false</td><td>Not in V1.</td></tr>
-      <tr><td><code>supports_host_dir_mounts</code></td><td class="yes">true</td><td class="no">false</td><td>Live sharing vs. copy-in + sync-back.</td></tr>
-      <tr><td>network policies enforced</td><td><code>disabled</code>, <code>unrestricted</code></td><td><code>disabled</code>, <code>unrestricted</code></td><td><code>egress_restricted</code> is refused at spawn by both.</td></tr>
+      <tr><td><code>hardware_isolated</code></td><td class="no">false</td><td class="yes">true</td><td class="yes">true</td><td class="yes">true</td><td>Guest behind a virtualization boundary, not a shared kernel.</td></tr>
+      <tr><td><code>multi_tenant_safe</code></td><td class="no">false</td><td class="no">false</td><td class="no">false</td><td class="yes">true</td><td>Docker shares the kernel and libkrun runs its device model as the user; Firecracker stays false until <code>jailer</code> confinement lands (design §8). Vercel rests on the provider boundary and one server uid per tenant.</td></tr>
+      <tr><td><code>supports_snapshots</code></td><td class="no">false</td><td class="no">false</td><td class="no">false</td><td class="no">false</td><td>Not implemented.</td></tr>
+      <tr><td><code>supports_host_dir_mounts</code></td><td class="yes">true</td><td class="no">false</td><td class="yes">true</td><td class="no">false</td><td>Live sharing vs. copy-in + sync-back.</td></tr>
+      <tr><td><code>supports_sync</code></td><td class="no">false</td><td class="no">false</td><td class="no">false</td><td class="yes">true</td><td>Mounts can be copied back while the sandbox runs. Vercel has no live sharing: a host mount is delivered synced, never silently as a copy.</td></tr>
+      <tr><td>network policies enforced</td><td><code>disabled</code>, <code>unrestricted</code></td><td><code>disabled</code>, <code>unrestricted</code></td><td><code>disabled</code>, <code>unrestricted</code> (with the pinned netstack)</td><td>all three, <code>egress_restricted</code> included</td><td><code>egress_restricted</code> is refused at spawn where it cannot be enforced, never downgraded.</td></tr>
     </tbody>
   </table></div>
-  <p class="muted" style="font-size:14px"><a class="ref" href="../../crates/sandcrab-backend-docker/src/backend.rs">crates/sandcrab-backend-docker/src/backend.rs:322</a> · <a class="ref" href="../../crates/sandcrab-backend-firecracker/src/backend.rs">crates/sandcrab-backend-firecracker/src/backend.rs:426</a></p>
+  <p class="muted" style="font-size:14px"><a class="ref" href="../../crates/sandcrab-backend-docker/src/backend.rs">crates/sandcrab-backend-docker/src/backend.rs:579</a> · <a class="ref" href="../../crates/sandcrab-backend-firecracker/src/backend.rs">crates/sandcrab-backend-firecracker/src/backend.rs:573</a> · <a class="ref" href="../../crates/sandcrab-backend-libkrun/src/backend.rs">crates/sandcrab-backend-libkrun/src/backend.rs:47</a> · <a class="ref" href="../../crates/sandcrab-backend-vercel/src/backend.rs">crates/sandcrab-backend-vercel/src/backend.rs:104</a></p>
 
   <h3>No silent downgrade: what you get instead</h3>
   <p>Each of these is an explicit error. None of them is ever turned into a warning plus a weaker setup.</p>
-  <div class="tbl"><table>
+  <div class="tbl" tabindex="0" role="region" aria-label="Explicit errors instead of silent downgrades"><table>
     <thead><tr><th>Situation</th><th>Where</th><th>Result</th></tr></thead>
     <tbody>
-      <tr><td>No backend chosen in the builder</td><td><a class="ref" href="../../crates/sandcrab-sdk/src/lib.rs">sandcrab-sdk/src/lib.rs:248</a></td><td><code>InvalidConfig</code>: "Sandcrab never picks or falls back to a backend"</td></tr>
+      <tr><td>No backend chosen in the builder</td><td><a class="ref" href="../../crates/sandcrab-sdk/src/lib.rs">sandcrab-sdk/src/lib.rs:399</a></td><td><code>InvalidConfig</code>: "Sandcrab never picks or falls back to a backend"</td></tr>
       <tr><td><code>require_hardware_isolation</code> on Docker</td><td>SDK builder and <code>spawn</code></td><td><code>HardwareIsolationRequired</code></td></tr>
-      <tr><td><code>egress_restricted</code> on Docker</td><td><a class="ref" href="../../crates/sandcrab-backend-docker/src/spec.rs">backend-docker/src/spec.rs:88</a></td><td><code>PolicyUnenforceable</code>: "docker cannot enforce network policy `egress_restricted`…"</td></tr>
+      <tr><td><code>egress_restricted</code> on Docker</td><td><a class="ref" href="../../crates/sandcrab-backend-docker/src/spec.rs">backend-docker/src/spec.rs:170</a></td><td><code>PolicyUnenforceable</code>: "docker cannot enforce network policy `egress_restricted`…"</td></tr>
       <tr><td>Any <code>secrets</code></td><td><code>spawn</code> + each backend's <code>reject_secrets</code></td><td><code>PolicyUnenforceable</code> (Phase 3)</td></tr>
       <tr><td>Template image ID ≠ this host's pin</td><td>Docker <code>verify_image</code></td><td>refused unless <code>allow_unpinned_images</code> / <code>--allow-unpinned</code></td></tr>
       <tr><td>No <code>/dev/kvm</code></td><td><code>check_kvm</code> in <code>FirecrackerBackend::new</code></td><td>error; never a switch to Docker</td></tr>
     </tbody>
   </table></div>
-  <p>The CLI mirrors this: the backend is always named explicitly (<code>--backend docker</code> or <code>--backend firecracker</code>); nothing falls back to Docker.</p>
+  <p>The CLI follows the same rule. <code>sandcrab</code> selects a backend explicitly (<code>--backend docker|firecracker|libkrun|vercel</code> or <code>SANDCRAB_BACKEND</code>); the SDK, <code>sandcrab server</code> and <code>crab acp</code> require one too. Only the interactive <code>crab</code> and <code>crab serve</code> add a platform default (libkrun on Apple Silicon macOS, Docker elsewhere), print it with its capabilities at start, and exit if it is unavailable. Nothing falls back to Docker.</p>
 
   <h3>Docker hardening</h3>
   <p>Built as pure data in <code>build_container_spec</code>, so the whole matrix is unit-tested without a daemon:</p>
-  <figure class="code"><figcaption><a href="../../crates/sandcrab-backend-docker/src/spec.rs">crates/sandcrab-backend-docker/src/spec.rs:265</a><span>Rust · trimmed</span></figcaption>
-<pre>host_config: <span class="t">Some</span>(<span class="t">HostConfig</span> {
+  <figure class="code"><figcaption><a href="../../crates/sandcrab-backend-docker/src/spec.rs">crates/sandcrab-backend-docker/src/spec.rs:441</a><span>Rust · trimmed</span></figcaption>
+<pre tabindex="0" role="group" aria-label="Code: crates/sandcrab-backend-docker/src/spec.rs:441">host_config: <span class="t">Some</span>(<span class="t">HostConfig</span> {
     network_mode: <span class="t">Some</span>(mode.to_owned()),          <span class="c">// "none" unless unrestricted</span>
     cap_drop: <span class="t">Some</span>(vec![<span class="s">"ALL"</span>.into()]),
     security_opt: <span class="t">Some</span>(vec![<span class="s">"no-new-privileges:true"</span>.into()]),
@@ -818,7 +1105,7 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
 
   <h3>Review rounds</h3>
   <p>The Nebula QA + security review (flow step <code>review</code>) took three rounds:</p>
-  <div class="tbl"><table>
+  <div class="tbl" tabindex="0" role="region" aria-label="V1 review rounds and findings"><table>
     <thead><tr><th>Round</th><th>Findings</th><th>Fix commits (branch <code>feat/phase-1</code>)</th></tr></thead>
     <tbody>
       <tr><td>1</td><td>1 HIGH (symlink / rename TOCTOU in host workspace ops) + 5 MEDIUM + 5 LOW</td><td><code>6abe868</code> fd-relative workspace ops · <code>e021c6d</code> cross-process leases · <code>a5fcf38</code>, <code>9ae2f01</code> bounded sync-back, masked modes · <code>dce638b</code> export deadline · <code>44525fa</code>, <code>ffd05d4</code> tap anti-spoofing, root-owned setup · <code>063d351</code> unpinned images refused · <code>64a3eed</code> owner-scoped reaping · <code>96a77e7</code> CLI destroys on SIGTERM/SIGHUP · <code>e999f92</code> redacted <code>.env</code></td></tr>
@@ -842,13 +1129,13 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
   </ul></div></div>
 </section>
 
-<!-- ============================================================ 7 -->
+<!-- ============================================================ 8 -->
 <section class="chap" id="templates">
   <div class="chap-head"><span class="glyph lg"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="glyph-svg" aria-hidden="true" focusable="false">
 <circle cx="16" cy="29" r="9"/><path d="M16 29a2 2 0 0 1 4 0a4 4 0 0 1 -8 0a6 6 0 0 1 12 0" stroke-width="2"/><path d="M39 32l8 -20 10 20z"/><path d="M42.5 24h9M40.5 28.5h14" stroke-width="2"/><path d="M26 14q6 -6 12 0" stroke="#FF6B4A"/><path d="M34.5 12.5l3.5 1.5 -1.5 3.5" stroke="#FF6B4A"/><path d="M4 38H60"/><path d="M16 38v6M48 38v6"/><rect x="10" y="44" width="44" height="13" rx="3"/><rect x="20" y="48" width="6" height="6" rx="1" fill="#1F7A8C"/><rect x="29" y="48" width="6" height="6" rx="1"/><rect x="38" y="48" width="6" height="6" rx="1" fill="#1F7A8C"/>
-</svg></span><div><span class="num">07</span><h2>Templates &amp; pinning</h2></div></div>
-  <p>A template is a standard <code>Dockerfile</code> plus a <code>sandcrab.toml</code> manifest in <a class="ref" href="../../templates/">templates/&lt;name&gt;/</a>. <code>TemplateRegistry::load</code> reads every directory and validates the manifest (<a class="ref" href="../../crates/sandcrab-core/src/template.rs">crates/sandcrab-core/src/template.rs:18</a>).</p>
-  <div class="tbl"><table>
+</svg></span><div><span class="num">08</span><h2>Templates &amp; pinning</h2></div></div>
+  <p>A template is a standard <code>Dockerfile</code> plus a <code>sandcrab.toml</code> manifest in <a class="ref" href="../../templates/">templates/&lt;name&gt;/</a>. <code>TemplateRegistry::load</code> reads every directory and validates the manifest (<a class="ref" href="../../crates/sandcrab-core/src/template.rs">crates/sandcrab-core/src/template.rs:409</a>).</p>
+  <div class="tbl" tabindex="0" role="region" aria-label="Sandbox templates"><table>
     <thead><tr><th>Template</th><th>Built from</th><th>Contents</th></tr></thead>
     <tbody>
       <tr><td><code>base</code></td><td><code>debian:trixie-20261104-slim@sha256:…</code></td><td>Debian 13 + core utilities</td></tr>
@@ -858,7 +1145,7 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
     </tbody>
   </table></div>
   <figure class="code"><figcaption><a href="../../templates/python-dev/sandcrab.toml">templates/python-dev/sandcrab.toml</a><span>TOML</span></figcaption>
-<pre>[template]
+<pre tabindex="0" role="group" aria-label="Code: templates/python-dev/sandcrab.toml">[template]
 name = <span class="s">"python-dev"</span>
 version = <span class="s">"0.1.0"</span>
 image = <span class="s">"sandcrab/python-dev:0.1.0"</span>
@@ -883,17 +1170,17 @@ tiers = [<span class="s">"core"</span>, <span class="s">"process"</span>]</pre><
 
   <h3>Rootfs pipeline (Firecracker)</h3>
   <figure class="code"><figcaption><span><a href="../../docs/design/firecracker-backend.md">docs/design/firecracker-backend.md</a> §2</span><span>pipeline</span></figcaption>
-<pre>sandcrab/&lt;tpl&gt;:0.1.0 ─docker create+export─▶ rootfs.tar ─augment─▶ rootfs+crabd.tar ─mke2fs -d─▶ rootfs.ext4 (ro, shared)</pre></figure>
+<pre tabindex="0" role="group" aria-label="Code: docs/design/firecracker-backend.md">sandcrab/&lt;tpl&gt;:0.1.0 ─docker create+export─▶ rootfs.tar ─augment─▶ rootfs+crabd.tar ─mke2fs -d─▶ rootfs.ext4 (ro, shared)</pre></figure>
   <ul class="tight">
     <li><code>rootfs::augment</code> appends <code>/sbin/crabd</code> (static musl, sha-pinned) and the needed empty dirs; ownership stays root.</li>
     <li><code>rootfs::mkfs</code> runs <code>mke2fs -t ext4 -d &lt;tar&gt;</code> (rootless; strategies <code>native | container | fakeroot</code>).</li>
-    <li>Cached at <code>~/.sandcrab/cache/rootfs/&lt;key&gt;/{rootfs.ext4, manifest.json}</code> with <code>key = sha256(image_id ‖ crabd_sha256 ‖ PIPELINE_VERSION)</code> (<a class="ref" href="../../crates/sandcrab-backend-firecracker/src/rootfs/mod.rs">crates/sandcrab-backend-firecracker/src/rootfs/mod.rs:48</a>); the recorded <code>rootfs_sha256</code> is checked on load.</li>
+    <li>Cached at <code>~/.sandcrab/cache/rootfs/&lt;key&gt;/{rootfs.ext4, manifest.json}</code> with <code>key = sha256(image_id ‖ arch ‖ crabd_sha256 ‖ PIPELINE_VERSION)</code> (<a class="ref" href="../../crates/sandcrab-rootfs/src/cache.rs">crates/sandcrab-rootfs/src/cache.rs:40</a>); the recorded <code>rootfs_sha256</code> is checked on load.</li>
     <li>Guest kernel and Firecracker binaries are pinned by SHA-256 in <a class="ref" href="../../crates/sandcrab-backend-firecracker/src/artifacts.rs">crates/sandcrab-backend-firecracker/src/artifacts.rs</a> and fetched by <code>scripts/fetch-artifacts.sh</code> (or <code>sandcrab doctor --fix</code>).</li>
     <li>Entry points: <code>scripts/build-rootfs.sh</code> (a thin wrapper), the <code>sandcrab-rootfs</code> binary and <code>sandcrab rootfs</code>.</li>
   </ul>
 </section>
 
-<!-- ============================================================ 8 -->
+<!-- ============================================================ 9 -->
 <section class="chap" id="harnesses">
   <div class="chap-head"><span class="glyph lg"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="glyph-svg" aria-hidden="true" focusable="false">
 <g transform="translate(32 30) scale(1.45)" stroke-width="1.72">
@@ -904,7 +1191,8 @@ tiers = [<span class="s">"core"</span>, <span class="s">"process"</span>]</pre><
 <path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="#FF6B4A"/>
 <circle cx="-5" cy="-12" r="1.9" fill="currentColor" stroke="none"/><circle cx="5" cy="-12" r="1.9" fill="currentColor" stroke="none"/>
 </g><rect x="13" y="37" width="38" height="9" rx="2.5" fill="#1F7A8C"/><path d="M18 39.5l2.5 2 -2.5 2M23 43.5h3.5" stroke="#F5ECD9" stroke-width="1.6"/><circle cx="33" cy="41" r="2" stroke="#F5ECD9" stroke-width="1.5"/><path d="M34.5 42.5l1.8 1.8" stroke="#F5ECD9" stroke-width="1.5"/><path d="M41 39.5h6M41 42h6M41 44.5h4" stroke="#F5ECD9" stroke-width="1.3"/>
-</svg></span><div><span class="num">08</span><h2>crabagent &amp; the bench harness</h2></div></div>
+</svg></span><div><span class="num">09</span><h2>crab &amp; the bench harness</h2></div></div>
+  <h3>Two harnesses around the same engine</h3>
   <div class="pair">
     <div class="card"><h4><span class="glyph sm"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="glyph-svg" aria-hidden="true" focusable="false">
 <g transform="translate(32 30) scale(1.45)" stroke-width="1.72">
@@ -915,14 +1203,14 @@ tiers = [<span class="s">"core"</span>, <span class="s">"process"</span>]</pre><
 <path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="#FF6B4A"/>
 <circle cx="-5" cy="-12" r="1.9" fill="currentColor" stroke="none"/><circle cx="5" cy="-12" r="1.9" fill="currentColor" stroke="none"/>
 </g><rect x="13" y="37" width="38" height="9" rx="2.5" fill="#1F7A8C"/><path d="M18 39.5l2.5 2 -2.5 2M23 43.5h3.5" stroke="#F5ECD9" stroke-width="1.6"/><circle cx="33" cy="41" r="2" stroke="#F5ECD9" stroke-width="1.5"/><path d="M34.5 42.5l1.8 1.8" stroke="#F5ECD9" stroke-width="1.5"/><path d="M41 39.5h6M41 42h6M41 44.5h4" stroke="#F5ECD9" stroke-width="1.3"/>
-</svg></span><code>crabagent</code></h4>
-      <p style="font-size:14.5px;color:var(--ink-2)">A minimal, pi-style coding agent (<a class="ref" href="../../crates/sandcrab-agent/src/lib.rs">crates/sandcrab-agent/src/lib.rs</a>) whose tools are exactly Sandcrab's tools. It exists to exercise the SDK the way a real agent does.</p>
+</svg></span><code>crab</code></h4>
+      <p style="font-size:14.5px;color:var(--ink-2)">The coding agent and the agent library (<a class="ref" href="../../crates/sandcrab-agent/src/lib.rs">crates/sandcrab-agent/src/lib.rs</a>). <code>crab</code> is the CLI, <code>crab acp</code> the editor front end and <code>crab serve</code> the Responses API; the same engine is what an application embeds through <code>AgentBuilder</code> (<a href="../embedding.md">docs/embedding.md</a>). <code>sandcrab-agent</code> is still an alias binary through 0.5.x; the <code>crabagent</code> binary and the <code>CRABAGENT_*</code> variables are gone.</p>
       <ul>
-        <li><code>llm::anthropic</code>: Messages API client with SSE streaming, prompt caching and retries; default model <code>claude-sonnet-5-5</code> (<code>--model</code> / <code>CRABAGENT_MODEL</code>).</li>
-        <li><code>agent</code>: the tool-use loop, running parallel tool calls through <code>Sandbox::tool_dispatch</code>.</li>
-        <li><code>session</code>: workspace resolution (<code>-w</code>, <code>--mount</code>, <code>--mount-host</code>), sandbox lifecycle, REPL or one-shot <code>-p</code> (with <code>--keep-alive SECS</code> to hold published ports after the task); template default <code>ts-dev</code>. With a managed workspace at the cwd, npm / pip / Playwright caches go to <code>&lt;cwd&gt;/.cache</code> so installs survive sessions.</li>
-        <li><code>media</code>: images returned by <code>download</code> (or a binary <code>file_read</code>) reach the model as <code>image</code> blocks, never as base64 text; other binaries are summarised.</li>
-        <li><code>llm::fake</code>: a scripted LLM, so the loop is tested on the fake backend and real Docker without an API key.</li>
+        <li><code>builder</code> / <code>builder::session</code>: <code>AgentBuilder</code> composes the agent once; <code>start</code> / <code>resume</code> open a scoped session with its own executor, context and journal writer.</li>
+        <li><code>engine</code>: one task per session; operations in, ordered events out, one journal writer. Caller tools wait for the application; executor tools go to the sandbox.</li>
+        <li><code>llm</code>: owned clients for the Anthropic Messages API, OpenAI Chat Completions and OpenAI Responses, with provider presets (<code>anthropic</code>, <code>openai</code>, <code>opencode-go</code>, <code>chatgpt</code>) and a <code>fake</code> scripted client for tests.</li>
+        <li><code>acp</code> / <code>serve</code>: the ACP server (<code>--host-sandbox</code> is the explicit no-sandbox exception) and the Responses API over a Unix socket or loopback TCP.</li>
+        <li>Zero-config start mounts the cwd read-write and uses the platform default backend (libkrun on Apple Silicon macOS, Docker elsewhere), printing the choice; never a fallback. The SDK, <code>sandcrab server</code> and <code>crab acp</code> still require an explicit backend (<a href="../crab.md#zero-config-start">crab.md</a>).</li>
       </ul></div>
     <div class="card"><h4><span class="glyph sm"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="glyph-svg" aria-hidden="true" focusable="false">
 <path d="M23 28V12A16 16 0 0 1 36.9 20Z" fill="#FF6B4A" stroke="none"/><circle cx="23" cy="28" r="16"/><path d="M23 28 36 20.5"/><circle cx="23" cy="28" r="2" fill="currentColor"/><path d="M51 58V46M51 46l-6 -7M51 46l6 -7M45 39l-3 -5M45 39l2 -6M57 39l-2 -6M57 39l3 -5" stroke-width="2"/><path d="M44 50l14 0" stroke="#FF6B4A" stroke-width="3"/><path d="M4 56q4-3 8 0t8 0 8 0" opacity=".55" stroke-width="2"/>
@@ -932,19 +1220,19 @@ tiers = [<span class="s">"core"</span>, <span class="s">"process"</span>]</pre><
         <li>Scenarios: <code>lifecycle</code>, <code>calls</code>, <code>agent-turn</code>, <code>resources</code>, <code>density</code>, <code>drift</code>.</li>
         <li>Seeded RNG and fixtures, ABAB scheduling, percentile and bootstrap stats, cgroup / <code>/proc</code> sampling, host declaration.</li>
         <li>Schema-versioned JSON results; the JSON Schema is committed at <code>docs/bench/results/schema.json</code>.</li>
-        <li>V1 measures Docker only. Firecracker is wired in but is recorded as <code>unavailable</code> on hosts without <code>/dev/kvm</code>, never substituted.</li>
+        <li>Tiers: smoke (<code>--quick</code>), standard and full, with a preflight. A backend that cannot run on the host is recorded as <code>unavailable</code>, never substituted. <code>sandcrab-bench agent</code> measures <code>crab</code>'s context and resource baselines against a fake model and a fake MCP server on loopback (<a class="ref" href="../../docs/bench/agent-baseline.md">docs/bench/agent-baseline.md</a>).</li>
       </ul></div>
   </div>
 </section>
 
-<!-- ============================================================ 9 -->
+<!-- ============================================================ 10 -->
 <section class="chap" id="start">
   <div class="chap-head"><span class="glyph lg"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="glyph-svg" aria-hidden="true" focusable="false">
 <path d="M4 28h56M4 50h56"/><path d="M5 28a7 7 0 0 1 14 0z"/><path d="M8.5 28l1-4M12 28v-5.5M15.5 28l-1-4" stroke-width="1.6"/><path d="M25 28a7 7 0 0 1 14 0z"/><path d="M28.5 28l1-4M32 28v-5.5M35.5 28l-1-4" stroke-width="1.6"/><path d="M45 28a7 7 0 0 1 14 0z"/><path d="M48.5 28l1-4M52 28v-5.5M55.5 28l-1-4" stroke-width="1.6"/><path d="M5 50a7 7 0 0 1 14 0z"/><path d="M8.5 50l1-4M12 50v-5.5M15.5 50l-1-4" stroke-width="1.6"/><path d="M25 50a7 7 0 0 1 14 0z" fill="#FF6B4A"/><path d="M28.5 50l1-4M32 50v-5.5M35.5 50l-1-4" stroke-width="1.6"/><path d="M45 50a7 7 0 0 1 14 0z"/><path d="M48.5 50l1-4M52 50v-5.5M55.5 50l-1-4" stroke-width="1.6"/><path d="M8 12h48" stroke-width="2" opacity=".55"/><path d="M12 12v4M32 12v4M52 12v4" stroke-width="2" opacity=".55"/>
-</svg></span><div><span class="num">09</span><h2>Where to start</h2></div></div>
+</svg></span><div><span class="num">10</span><h2>Where to start</h2></div></div>
   <h3>Build, test, lint</h3>
   <figure class="code"><figcaption><span>shell</span><span>from the repo root</span></figcaption>
-<pre><span class="c"># unit tests: protocol, core (fake backend), guest tools</span>
+<pre tabindex="0" role="group" aria-label="Shell commands: build, test and lint"><span class="c"># unit tests: protocol, core (fake backend), guest tools</span>
 cargo test --workspace
 <span class="c"># Docker end-to-end suites (need a Docker daemon, built templates and a static crabd)</span>
 cargo test --workspace -- --ignored
@@ -963,10 +1251,13 @@ sandcrab --backend docker run -t python-dev -- 'python3 --version'</pre></figure
 
   <h3>Reading order</h3>
   <ol class="tight">
-    <li><a class="ref" href="../../crates/sandcrab-protocol/src/framing.rs">sandcrab-protocol/src/framing.rs</a> and <a class="ref" href="../../crates/sandcrab-protocol/src/rpc.rs">rpc.rs</a>: the wire, in about 600 lines.</li>
-    <li><a class="ref" href="../../crates/sandcrab-guest/src/tools/exec.rs">sandcrab-guest/src/tools/exec.rs</a>: the module doc is the <code>bash</code> contract.</li>
-    <li><a class="ref" href="../../crates/sandcrab-core/src/backend.rs">sandcrab-core/src/backend.rs</a> then <a class="ref" href="../../crates/sandcrab-core/src/manager.rs">manager.rs</a>: the trait and the lifecycle.</li>
+    <li><a class="ref" href="../../crates/sandcrab-agent/src/lib.rs">sandcrab-agent/src/lib.rs</a> then <a class="ref" href="../../crates/sandcrab-agent/src/builder.rs">builder.rs</a>: <code>AgentBuilder</code>, the public entry.</li>
+    <li><a class="ref" href="../../crates/sandcrab-agent/examples/review_session.rs">examples/review_session.rs</a> with <a href="../embedding.md">docs/embedding.md</a>: one session from application code to resume.</li>
+    <li><a class="ref" href="../../crates/sandcrab-agent/src/engine/mod.rs">sandcrab-agent/src/engine/mod.rs</a> then <a class="ref" href="../../crates/sandcrab-agent/src/engine/turn.rs">engine/turn.rs</a>: one task per session, the turn loop, the journal handoff.</li>
+    <li><a class="ref" href="../../crates/sandcrab-agent/src/ports/mod.rs">sandcrab-agent/src/ports/</a>: the six ports and what each owns.</li>
+    <li><a class="ref" href="../../crates/sandcrab-sdk/src/lib.rs">sandcrab-sdk/src/lib.rs</a>, <a class="ref" href="../../crates/sandcrab-core/src/backend.rs">sandcrab-core/src/backend.rs</a> then <a class="ref" href="../../crates/sandcrab-core/src/manager.rs">manager.rs</a>: the execution layer, the trait and the lifecycle.</li>
     <li><a class="ref" href="../../crates/sandcrab-core/src/registry.rs">registry.rs</a> (module doc) and <a class="ref" href="../../crates/sandcrab-core/src/fsx.rs">fsx.rs</a>: the security-critical host side.</li>
+    <li><a class="ref" href="../../crates/sandcrab-protocol/src/framing.rs">sandcrab-protocol/src/framing.rs</a> and <a class="ref" href="../../crates/sandcrab-protocol/src/rpc.rs">rpc.rs</a>, then <a class="ref" href="../../crates/sandcrab-guest/src/tools/exec.rs">sandcrab-guest/src/tools/exec.rs</a>: the wire and the <code>bash</code> contract.</li>
     <li><a class="ref" href="../../crates/sandcrab-core/src/testing.rs">sandcrab-core/src/testing.rs</a>: <code>FakeBackend</code> and the mock crabd (feature <code>test-util</code>), the fastest way to test lifecycle changes.</li>
     <li>The e2e suites in <a class="ref" href="../../crates/sandcrab-sdk/tests/">crates/sandcrab-sdk/tests/</a>: harness, lifecycle, security, tools, workspace.</li>
   </ol>
@@ -987,6 +1278,8 @@ sandcrab --backend docker run -t python-dev -- 'python3 --version'</pre></figure
   <ul class="tight">
     <li>Every new backend reports honest <code>BackendCapabilities</code> and refuses what it cannot enforce.</li>
     <li>New tools go in <code>crabd</code>, native Rust (no shelling out to <code>sed</code>/<code>grep</code>/<code>find</code>), with params/results in <code>sandcrab-protocol</code> so the schema reaches LLMs and MCP.</li>
+    <li>Caller tools belong to the caller: the engine announces them and the application answers by call id. Executor tools go through <code>crabd</code>.</li>
+    <li>A session has one journal writer. Turns hand completed steps to the session task and wait for the acknowledgement; front ends never write the journal.</li>
     <li>Host-side code that touches a workspace goes through <code>fsx</code>; never <code>canonicalize</code> and re-walk.</li>
     <li>Conventional Commits with crate scope, atomic commits, no <code>.sandcrab/</code> state committed.</li>
   </ul>
@@ -996,12 +1289,12 @@ sandcrab --backend docker run -t python-dev -- 'python3 --version'</pre></figure
 </div>
 </main>
 
-<!-- SITE-FOOTER:BEGIN note="Sandcrab V1 walkthrough, generated from branch feat/phase-1 · Apache-2.0" -->
+<!-- SITE-FOOTER:BEGIN -->
 <footer class="site-foot">
   <div class="site-foot-in">
     <svg class="site-logo" viewBox="-21 -17 42 31" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M-9 4l-5 5M-5 6l-3 6M9 4l5 5M5 6l3 6"/><path d="M-9 -1l-5 -5M9 -1l5 -5"/><circle cx="-16" cy="-8" r="4.2" fill="currentColor"/><circle cx="16" cy="-8" r="4.2" fill="currentColor"/><path d="M-4 -7l-1 -4M4 -7l1 -4"/><path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="currentColor"/><g stroke="none"><circle cx="-5" cy="-12" r="2.8" fill="currentColor"/><circle cx="5" cy="-12" r="2.8" fill="currentColor"/><circle class="eye" cx="-5" cy="-12" r="1.15"/><circle class="eye" cx="5" cy="-12" r="1.15"/></g></svg>
-    <nav aria-label="Footer"><a href="landing/index.html">Home</a><a href="walkthrough.html">Walkthrough</a><a href="benchmarks.html">Benchmarks</a><a href="https://github.com/polvera-org/sandcrab/tree/main/docs" target="_blank" rel="noopener">Docs<span class="sr-only"> (opens in a new tab)</span></a><a href="https://github.com/polvera-org/sandcrab" target="_blank" rel="noopener">GitHub<span class="sr-only"> (opens in a new tab)</span></a></nav>
-    <p>Sandcrab V1 walkthrough, generated from branch feat/phase-1 · Apache-2.0</p>
+    <nav aria-label="Footer"><a href="./">Home</a><a href="walkthrough.html">Walkthrough</a><a href="benchmarks.html">Benchmarks</a><a href="docs.html">Docs</a><a href="https://github.com/polvera-org/sandcrab" target="_blank" rel="noopener">GitHub<span class="sr-only"> (opens in a new tab)</span></a></nav>
+    <p>Sandcrab is an open-source Rust SDK for building agents and running their tools. Licensed Apache-2.0.</p>
   </div>
 </footer>
 <!-- SITE-FOOTER:END -->
