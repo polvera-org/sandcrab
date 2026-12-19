@@ -1,10 +1,20 @@
 # crab (crate `sandcrab-agent`)
 
+`sandcrab-agent` is the Rust agent library behind `crab`: `AgentBuilder`, the session
+engine, its ports and adapters.
+
 ## Embed the agent in Rust
 
-Start with [AgentBuilder](../../docs/design/agent-ports.md#embedding-a-session).
-Run `cargo run -p sandcrab-agent --example memory_provider` for an offline example
-with an application-defined provider and scripted model. The
+Start with the [Rust embedding tutorial](../../docs/embedding.md): dependency source,
+the offline `review_session` example
+(`cargo run -p sandcrab-agent --example review_session`), caller tools, resume, and
+replacing one provider (file store, context factory, memory). For the complete
+provider matrix read [ownership](../../docs/ownership.md); for journal and context
+semantics, [sessions](../../docs/sessions.md).
+
+The [AgentBuilder module](src/builder.rs) is the API map and
+[agent-ports.md](../../docs/design/agent-ports.md#embedding-a-session) is the as-built
+design. Another offline example is `memory_provider`. The
 [mixed-provider test](tests/builder_engine.rs) replaces all six ports together.
 
 ## Run the CLI
