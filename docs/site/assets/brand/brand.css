@@ -65,7 +65,8 @@ a { color:var(--rust-text); text-decoration-thickness:1.5px; text-underline-offs
 code, kbd, pre { font-family:var(--mono); }
 :focus-visible { outline:2px solid var(--rust); outline-offset:3px; border-radius:4px; }
 .sr-only { position:absolute; width:1px; height:1px; margin:-1px; padding:0; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; border:0; }
-.kicker, .eyebrow { font:400 11.5px/1.4 var(--mono); text-transform:uppercase; letter-spacing:.16em; color:var(--ink-3); }
+/* --ink-3 is 4.32:1 on --bg in light (below AA for small text): use --ink-2 (6.98:1). */
+.kicker, .eyebrow { font:400 11.5px/1.4 var(--mono); text-transform:uppercase; letter-spacing:.16em; color:var(--ink-2); }
 
 /* ── Header (same as the landing page) ── */
 .site-bar { position:sticky; top:0; z-index:50; background:var(--bg); box-shadow:0 1px 0 transparent; transition:box-shadow .2s; }
