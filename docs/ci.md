@@ -1,6 +1,6 @@
 # CI and releases
 
-Four GitHub Actions workflows live in [`.github/workflows/`](../.github/workflows/). All of
+The GitHub Actions workflows live in [`.github/workflows/`](../.github/workflows/). All of
 them run on GitHub-hosted runners only.
 
 | Workflow | File | Runs on | What it does |
@@ -9,6 +9,7 @@ them run on GitHub-hosted runners only.
 | release | `release.yml` | `v*` tag push, manual | per-target tarballs and a **draft** GitHub release |
 | E2E | `e2e.yml` | nightly 03:17 UTC, manual | Docker and Firecracker end-to-end suites |
 | E2E Vercel (live) | `e2e-vercel.yml` | manual only, after an approval | The Vercel backend against real provider sandboxes |
+| Pages | `pages.yml` | push to `main` touching the site, manual | stages `docs/site` and deploys it to GitHub Pages |
 
 ## CI (`ci.yml`)
 
@@ -312,6 +313,46 @@ export SANDCRAB_VERCEL_CRABD_DELIVERY=image SANDCRAB_VERCEL_IMAGE='sandcrab-base
 So the relay costs about 0.7 s of each spawn here: without it the same spawns would take about
 1.9 s (3.1 s with the slow create). That run was not made, so the 2 s target is **still not
 shown**, and a create of 2 s, seen twice in six, would miss it on its own.
+
+## Pages (`pages.yml`)
+
+Publishes the static site in `docs/site` to GitHub Pages. It runs on a push to `main` that
+touches `docs/site/**`, `scripts/build-pages.sh` or the workflow itself, and on manual runs.
+That is the only deployment trigger: a feature branch never publishes the site, so a change
+is visible only after it is merged to `main`.
+
+`scripts/build-pages.sh <dir>` stages the artifact:
+
+- It reads `git ls-files docs/site`, so only tracked files ship; untracked and ignored files
+  never do. It also deletes the output directory first (`rm -rf "$out"`), so a stale file from
+  an earlier run cannot survive.
+- `docs/site/landing/index.html` is promoted to the root `index.html`; the original stays as
+  the nested `/landing/` copy. The docs hub `docs/site/index.html` becomes `docs.html`.
+- Links into the repository become `https://github.com/polvera-org/sandcrab/blob/main/...`
+  URLs. They target **main**, so they only resolve after the linked file is merged there;
+  they are not checked against a feature branch.
+
+Check the staged artifact with:
+
+```sh
+python3 scripts/check-pages.py --base-path /sandcrab/
+```
+
+It stages the site, then checks the expected routes, every local link, fragment and asset,
+that no internal reference is root-absolute, and that GitHub links resolve in the local tree
+(Markdown fragments included). `--base-path /sandcrab/` mirrors the project-Pages subpath
+(`http://127.0.0.1:8000/sandcrab/`); the default is `/`. `--site <dir>` checks an existing
+staging instead of creating one, and `--fixtures` runs only the staging fixtures in
+`scripts/fixtures/pages/`, independent of the site pages. The exit status is 0 when
+everything resolves and 1 otherwise, naming the source path of each problem.
+
+For F01, against the preview it serves:
+
+```sh
+python3 scripts/check-pages.py --site "$preview/sandcrab" --base-path /sandcrab/
+```
+
+Expected exit status: **0**.
 
 ## Runners and cost
 
