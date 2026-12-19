@@ -154,6 +154,12 @@ pub trait AgentEngine: Send + Sync {
     /// What this engine supports.
     fn capabilities(&self) -> EngineCapabilities;
 
+    /// Opt into the session's supervised model and tool steps. Engines that
+    /// produce their own events without using these services leave this disabled.
+    fn uses_session_services(&self) -> bool {
+        false
+    }
+
     /// Run one turn. `cx` is the engine's only way into the session: read its input,
     /// model and history; emit turn events; wait for caller tool answers; watch the stop
     /// token.
@@ -180,23 +186,19 @@ pub struct EngineServices {
 /// It holds the turn input, the stop token, the emitter (which appends to the session's
 /// one ordered event stream), the shared pending caller calls, the model name and a
 /// read-only view of the history. It holds no store and no executor: a substituted engine
-/// cannot reach the session's journal or its sandbox. The native engine alone also gets
-/// the session's turn state, through a crate-private accessor (`TurnCx::native`,
-/// `NativeTurn`).
+/// cannot reach the session's journal or its sandbox. Engines opt into supervised model and tool
+/// execution through [`AgentEngine::uses_session_services`] and [`Self::step`].
 pub struct TurnCx<'a> {
     input: TurnInput,
     out: Arc<Emitter>,
     pending: Arc<PendingCallerCalls>,
+    caller_tools: std::collections::HashSet<String>,
     model: String,
     /// The history as the turn found it. Empty for the native engine, which holds the
     /// session itself (see [`NativeTurn`]).
     history: &'a [Value],
-    /// The native engine's turn state, taken out once by [`TurnCx::native`].
-    ///
-    /// It is behind a `Mutex` so that a `TurnCx` stays `Sync`: it holds a `&mut Session`
-    /// (the session task is `Send`, not `Sync`), and every engine future that keeps a
-    /// `&TurnCx` across an await (any `&self` method) must be `Send`. The lock is never
-    /// held across an await: the native engine takes the state out and owns it.
+    // Keep TurnCx Sync even though the session is only Send. Access through
+    // &mut self needs no lock across an await.
     native: std::sync::Mutex<Option<NativeTurn<'a>>>,
     cancel: CancelToken,
     force: CancelToken,
@@ -205,11 +207,12 @@ pub struct TurnCx<'a> {
 
 /// What the native engine sees through its [`TurnCx`]: the session's turn state, the
 /// turn's clock, and the completed-step channel the session services while the turn runs.
-/// Crate-private: only the native engine is ever handed one, and the public port never
+/// Crate-private: only the supervised step uses it. The public port never
 /// names it.
 pub(crate) struct NativeTurn<'a> {
     pub(crate) session: &'a mut Session,
     pub(crate) clock: Clock,
+    pub(crate) timings: TurnTimings,
     /// The completed-step channel the session services while this turn runs.
     pub(crate) steps: CompletedSteps,
 }
@@ -220,6 +223,7 @@ impl<'a> TurnCx<'a> {
         input: TurnInput,
         out: Arc<Emitter>,
         pending: Arc<PendingCallerCalls>,
+        caller_tools: std::collections::HashSet<String>,
         model: String,
         history: &'a [Value],
         native: Option<NativeTurn<'a>>,
@@ -231,6 +235,7 @@ impl<'a> TurnCx<'a> {
             input,
             out,
             pending,
+            caller_tools,
             model,
             history,
             native: std::sync::Mutex::new(native),
@@ -259,16 +264,45 @@ impl<'a> TurnCx<'a> {
         self.history
     }
 
-    /// The native engine's way into the session: its turn state, taken out (once).
-    /// `None` for a substituted engine, which only ever sees the validated path.
-    pub(crate) fn native(&mut self) -> Option<NativeTurn<'a>> {
-        self.native.get_mut().expect("turn state").take()
+    /// Inspect canonical messages between supervised steps, including the
+    /// model response and any tool results. The borrow ends before another
+    /// step can start. Outside an active supervised turn, use [`Self::history`].
+    pub fn step_history(&mut self) -> Option<&[Value]> {
+        self.native
+            .get_mut()
+            .expect("turn state")
+            .as_ref()
+            .map(|turn| turn.session.messages())
     }
 
-    /// The token that ends the wait for tool calls (a second cancel, or the session
-    /// closing). Crate-private: a substituted engine only learns of the cancel.
-    pub(crate) fn force_token(&self) -> CancelToken {
-        self.force.clone()
+    /// Run one supervised model request and its tool round. This includes
+    /// context preparation, budget and approval checks, cancellation, usage
+    /// accounting and acknowledgement of any intermediate journal step.
+    /// Return the terminal result unchanged when present. Otherwise decide
+    /// whether to request another step. The session enforces its step limit.
+    /// An engine must opt in via [`AgentEngine::uses_session_services`].
+    pub async fn step(&mut self) -> Option<TurnResult> {
+        let slot = self.native.get_mut().expect("turn state");
+        let Some(state) = slot.as_mut() else {
+            return Some(TurnResult::new(TurnOutcome::Failed(
+                "session steps unavailable or already finished".into(),
+            )));
+        };
+        let result = state
+            .session
+            .run_supervised_step(
+                &self.input,
+                self.cancel.clone(),
+                self.force.clone(),
+                &state.clock,
+                &state.steps,
+                &mut state.timings,
+            )
+            .await;
+        if result.is_some() {
+            *slot = None;
+        }
+        result
     }
 
     /// The turn's stop token: it resolves, once, when the turn is cancelled.
@@ -305,6 +339,15 @@ impl<'a> TurnCx<'a> {
     /// [`EventKind::ToolCallFinished`]. The outcome is the answer, or the reason there is
     /// none.
     pub async fn wait_caller(&self, id: &str, name: &str, input: Value) -> Arc<ToolOutcome> {
+        if !self.caller_tools.contains(name) {
+            return Arc::new(ToolOutcome::harness_error(
+                id,
+                name,
+                input,
+                "unknown_tool",
+                "the caller did not register this tool",
+            ));
+        }
         let Some(waiting) = self.pending.wait(id) else {
             // Two calls with one id: an answer could not tell them apart.
             let outcome = Arc::new(ToolOutcome::harness_error(
@@ -320,7 +363,7 @@ impl<'a> TurnCx<'a> {
             });
             return outcome;
         };
-        self.emit(EventKind::ToolCallWaiting {
+        self.out.emit(EventKind::ToolCallWaiting {
             id: id.to_owned(),
             name: name.to_owned(),
             input: input.clone(),
@@ -355,7 +398,6 @@ fn is_turn_event(kind: &EventKind) -> bool {
             | EventKind::Usage { .. }
             | EventKind::Compacted { .. }
             | EventKind::ToolCallStarted { .. }
-            | EventKind::ToolCallWaiting { .. }
             | EventKind::ToolCallFinished { .. }
             | EventKind::Notice(_)
             | EventKind::Error { .. }

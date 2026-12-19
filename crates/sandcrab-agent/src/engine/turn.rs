@@ -527,37 +527,36 @@ impl Session {
         }
     }
 
-    /// The body of a turn on the native loop: the turn's state, the prompt, the loop
-    /// (model requests, tool rounds, compaction) and its timing marks. Called only by
-    /// [`NativeAgentEngine`], through the session's crate-private accessor.
-    pub(crate) async fn run_native_turn(
+    /// One indivisible session operation for both native and custom engines.
+    pub(crate) async fn run_supervised_step(
         &mut self,
-        input: TurnInput,
+        input: &TurnInput,
         cancel: CancelToken,
         force: CancelToken,
         clock: &Clock,
-        steps: CompletedSteps,
-    ) -> TurnResult {
+        steps: &CompletedSteps,
+        timings: &mut TurnTimings,
+    ) -> Option<TurnResult> {
         let stop = TurnStop { cancel, force };
-        let mut timings = TurnTimings::default();
-        self.failure = None;
-        self.guard = TurnGuard::new();
-        self.context.begin_turn();
-        self.compact_us = 0;
-        self.turn_start = self.history.len();
-        if let TurnInput::Prompt(prompt) = input {
-            self.push_prompt(prompt);
+        if timings.steps.is_empty() {
+            self.failure = None;
+            self.guard = TurnGuard::new();
+            self.context.begin_turn();
+            self.compact_us = 0;
+            self.turn_start = self.history.len();
+            if let TurnInput::Prompt(prompt) = input {
+                self.push_prompt(prompt.clone());
+            }
         }
-        let (outcome, in_flight) = self.turn_loop(&stop, clock, &mut timings, &steps).await;
+        let (outcome, in_flight) = self.next_step(&stop, clock, timings, steps).await?;
         timings.total_us = clock.now();
-        TurnResult {
+        Some(TurnResult {
             outcome,
-            // The loop accounted it into the session as it went.
             usage: Usage::default(),
             in_flight,
             failure: self.failure.take(),
-            timings: Some(timings),
-        }
+            timings: Some(std::mem::take(timings)),
+        })
     }
 
     /// Run one turn through an engine ([`AgentEngine`]): the session keeps admission, the
@@ -601,13 +600,25 @@ impl Session {
         let journal = self.journal.clone();
         let end = {
             let (out, pending) = (self.out.clone(), self.pending.clone());
-            let (history, native_turn, queue) = if native {
+            let caller_tools = if native {
+                HashSet::new()
+            } else {
+                self.caller_tools.clone()
+            };
+            let supervised = engine.uses_session_services();
+            let snapshot = if supervised && !native {
+                self.history.as_slice().to_vec()
+            } else {
+                Vec::new()
+            };
+            let (history, native_turn, mut queue) = if supervised {
                 let (steps, queue) = completed_steps();
                 (
-                    &[][..],
+                    snapshot.as_slice(),
                     Some(NativeTurn {
                         session: &mut *self,
                         clock,
+                        timings: TurnTimings::default(),
                         steps,
                     }),
                     Some(queue),
@@ -620,6 +631,7 @@ impl Session {
                 // The queue servicing keeps one: the emitter is shared, not moved.
                 out.clone(),
                 pending,
+                caller_tools,
                 model.clone(),
                 history,
                 native_turn,
@@ -627,7 +639,9 @@ impl Session {
                 stop.force.clone(),
                 caller_tool_timeout,
             );
-            let fut = std::panic::AssertUnwindSafe(engine.run_turn(&mut cx)).catch_unwind();
+            // Include synchronous setup in the panic boundary too.
+            let fut = std::panic::AssertUnwindSafe(async { engine.run_turn(&mut cx).await })
+                .catch_unwind();
             tokio::pin!(fut);
             if native {
                 drive_native(&mut fut, queue, &journal, &out, &stop.force).await
@@ -644,6 +658,15 @@ impl Session {
                             Err(payload) => EngineEnd::Panicked(payload),
                         },
                         () = force.cancelled() => break EngineEnd::Forced,
+                        step = async {
+                            match &mut queue {
+                                Some(q) => q.next().await,
+                                None => std::future::pending().await,
+                            }
+                        } => match step {
+                            Some(step) => journal.record_completed(&out, step),
+                            None => queue = None,
+                        },
                         () = cancel.cancelled(), if !cancel_seen => {
                             cancel_seen = true;
                             deadline = Some(tokio::time::Instant::now() + cancel_wait);
@@ -722,14 +745,15 @@ impl Session {
         self.appended(at);
     }
 
-    async fn turn_loop(
+    async fn next_step(
         &mut self,
         stop: &TurnStop,
         clock: &Clock,
         timings: &mut TurnTimings,
         steps: &CompletedSteps,
-    ) -> (TurnOutcome, Option<InFlight>) {
-        for step in 1..=self.max_turns {
+    ) -> Option<(TurnOutcome, Option<InFlight>)> {
+        if timings.steps.len() < self.max_turns as usize {
+            let step = timings.steps.len() as u32 + 1;
             timings.steps.push(StepTimings {
                 step,
                 start_us: clock.now(),
@@ -749,14 +773,12 @@ impl Session {
                 t.end_us = clock.now();
                 t.compaction_us = std::mem::take(&mut self.compact_us);
             }
-            if let Some(outcome) = end {
-                return (outcome, in_flight);
-            }
+            return end.map(|outcome| (outcome, in_flight));
         }
         self.notice(Notice::MaxTurns {
             max: self.max_turns,
         });
-        (TurnOutcome::MaxTurns, None)
+        Some((TurnOutcome::MaxTurns, None))
     }
 
     /// How full the context window is with the conversation as it is.
@@ -1887,9 +1909,7 @@ impl Session {
 
 /// The default engine: the native turn loop of a [`Session`].
 ///
-/// It runs the session's own turn state ([`NativeTurn`], through
-/// [`TurnCx::native`](crate::ports::engine::TurnCx::native)); no other engine is handed
-/// one, and its public view stays the validated path.
+/// Uses the same supervised step as any external engine.
 pub(crate) struct NativeAgentEngine;
 
 impl AgentEngine for NativeAgentEngine {
@@ -1901,21 +1921,17 @@ impl AgentEngine for NativeAgentEngine {
         }
     }
 
+    fn uses_session_services(&self) -> bool {
+        true
+    }
+
     fn run_turn<'a>(&'a self, cx: &'a mut TurnCx<'_>) -> BoxFuture<'a, TurnResult> {
         Box::pin(async move {
-            let input = cx.input().clone();
-            let cancel = cx.cancel_token();
-            let force = cx.force_token();
-            let Some(native) = cx.native() else {
-                return TurnResult::new(TurnOutcome::Failed(
-                    "the native engine was given no turn state".to_owned(),
-                ));
-            };
-            let clock = native.clock;
-            native
-                .session
-                .run_native_turn(input, cancel, force, &clock, native.steps)
-                .await
+            loop {
+                if let Some(result) = cx.step().await {
+                    return result;
+                }
+            }
         })
     }
 }
