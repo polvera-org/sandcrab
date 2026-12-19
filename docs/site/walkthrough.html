@@ -369,7 +369,7 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
 </g><rect x="13" y="37" width="38" height="9" rx="2.5" fill="#1F7A8C"/><path d="M18 39.5l2.5 2 -2.5 2M23 43.5h3.5" stroke="#F5ECD9" stroke-width="1.6"/><circle cx="33" cy="41" r="2" stroke="#F5ECD9" stroke-width="1.5"/><path d="M34.5 42.5l1.8 1.8" stroke="#F5ECD9" stroke-width="1.5"/><path d="M41 39.5h6M41 42h6M41 44.5h4" stroke="#F5ECD9" stroke-width="1.3"/>
 </svg></span><div><span class="num">02</span><h2>Crate map</h2></div></div>
   <p>Fourteen crates in one Cargo workspace. Dependencies point one way: protocol and archive at the bottom, core above them, backends above core, SDK above backends, and the server, CLI, agent and bench binaries on top. The rules in <a class="ref" href="../../AGENTS.md">AGENTS.md</a> §2 are enforced by the <code>[dependencies]</code> sections, which are summarised below as written (workspace-level crates such as <code>serde</code> are omitted). The TypeScript client in <code>sdk/typescript</code> is outside the workspace.</p>
-  <div class="tbl">
+  <div class="tbl" tabindex="0" role="region" aria-label="Sandcrab crate map">
   <table class="crate-table">
     <thead><tr><th>Crate (binary)</th><th>Role</th><th>Key types / entry points</th><th>Sandcrab deps · notable external deps</th></tr></thead>
     <tbody>
@@ -419,7 +419,7 @@ ol.steps > li > h3 { margin:4px 0 10px; font-size:20px; }
   <div class="callout"><span class="glyph"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="glyph-svg" aria-hidden="true" focusable="false">
 <path d="M12 6h28l12 12v40H12z"/><path d="M40 6v12h12"/><path d="M20 28h24M20 36h24M20 44h14"/>
 </svg></span><div><p><strong>What the example simulates, and what is real.</strong> The simulated calls are the model requests and the issue lookup. Everything else on this page's first path is the real library code.</p>
-  <div class="tbl"><table>
+  <div class="tbl" tabindex="0" role="region" aria-label="Paths the review session example simulates"><table>
     <thead><tr><th>Path</th><th>In <code>review_session.rs</code></th></tr></thead>
     <tbody>
       <tr><td>Model</td><td><strong>Simulated</strong>: <code>ScriptedLlm</code> replays three canned replies (a lookup, a recommendation, a resumed answer). No provider account, no network.</td></tr>
@@ -1049,7 +1049,7 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
   <figure class="art"><img src="assets/crab/isolation.webp" alt="A crab sealed inside its own glass jar beside crabs sharing one tide pool" loading="lazy"><figcaption>Sealed jar (Firecracker microVM, own kernel) vs. shared tide pool (Docker, shared host kernel).</figcaption></figure>
 
   <h3>Declared capabilities</h3>
-  <div class="tbl"><table>
+  <div class="tbl" tabindex="0" role="region" aria-label="Backend capabilities by backend"><table>
     <thead><tr><th>Capability</th><th>Docker</th><th>Firecracker</th><th>libkrun</th><th>Vercel</th><th>Meaning</th></tr></thead>
     <tbody>
       <tr><td><code>hardware_isolated</code></td><td class="no">false</td><td class="yes">true</td><td class="yes">true</td><td class="yes">true</td><td>Guest behind a virtualization boundary, not a shared kernel.</td></tr>
@@ -1064,7 +1064,7 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
 
   <h3>No silent downgrade: what you get instead</h3>
   <p>Each of these is an explicit error. None of them is ever turned into a warning plus a weaker setup.</p>
-  <div class="tbl"><table>
+  <div class="tbl" tabindex="0" role="region" aria-label="Explicit errors instead of silent downgrades"><table>
     <thead><tr><th>Situation</th><th>Where</th><th>Result</th></tr></thead>
     <tbody>
       <tr><td>No backend chosen in the builder</td><td><a class="ref" href="../../crates/sandcrab-sdk/src/lib.rs">sandcrab-sdk/src/lib.rs:399</a></td><td><code>InvalidConfig</code>: "Sandcrab never picks or falls back to a backend"</td></tr>
@@ -1105,7 +1105,7 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
 
   <h3>Review rounds</h3>
   <p>The Nebula QA + security review (flow step <code>review</code>) took three rounds:</p>
-  <div class="tbl"><table>
+  <div class="tbl" tabindex="0" role="region" aria-label="V1 review rounds and findings"><table>
     <thead><tr><th>Round</th><th>Findings</th><th>Fix commits (branch <code>feat/phase-1</code>)</th></tr></thead>
     <tbody>
       <tr><td>1</td><td>1 HIGH (symlink / rename TOCTOU in host workspace ops) + 5 MEDIUM + 5 LOW</td><td><code>6abe868</code> fd-relative workspace ops · <code>e021c6d</code> cross-process leases · <code>a5fcf38</code>, <code>9ae2f01</code> bounded sync-back, masked modes · <code>dce638b</code> export deadline · <code>44525fa</code>, <code>ffd05d4</code> tap anti-spoofing, root-owned setup · <code>063d351</code> unpinned images refused · <code>64a3eed</code> owner-scoped reaping · <code>96a77e7</code> CLI destroys on SIGTERM/SIGHUP · <code>e999f92</code> redacted <code>.env</code></td></tr>
@@ -1135,7 +1135,7 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
 <circle cx="16" cy="29" r="9"/><path d="M16 29a2 2 0 0 1 4 0a4 4 0 0 1 -8 0a6 6 0 0 1 12 0" stroke-width="2"/><path d="M39 32l8 -20 10 20z"/><path d="M42.5 24h9M40.5 28.5h14" stroke-width="2"/><path d="M26 14q6 -6 12 0" stroke="#FF6B4A"/><path d="M34.5 12.5l3.5 1.5 -1.5 3.5" stroke="#FF6B4A"/><path d="M4 38H60"/><path d="M16 38v6M48 38v6"/><rect x="10" y="44" width="44" height="13" rx="3"/><rect x="20" y="48" width="6" height="6" rx="1" fill="#1F7A8C"/><rect x="29" y="48" width="6" height="6" rx="1"/><rect x="38" y="48" width="6" height="6" rx="1" fill="#1F7A8C"/>
 </svg></span><div><span class="num">08</span><h2>Templates &amp; pinning</h2></div></div>
   <p>A template is a standard <code>Dockerfile</code> plus a <code>sandcrab.toml</code> manifest in <a class="ref" href="../../templates/">templates/&lt;name&gt;/</a>. <code>TemplateRegistry::load</code> reads every directory and validates the manifest (<a class="ref" href="../../crates/sandcrab-core/src/template.rs">crates/sandcrab-core/src/template.rs:409</a>).</p>
-  <div class="tbl"><table>
+  <div class="tbl" tabindex="0" role="region" aria-label="Sandbox templates"><table>
     <thead><tr><th>Template</th><th>Built from</th><th>Contents</th></tr></thead>
     <tbody>
       <tr><td><code>base</code></td><td><code>debian:trixie-20261104-slim@sha256:…</code></td><td>Debian 13 + core utilities</td></tr>
