@@ -130,7 +130,6 @@ img.fb { display:none; }
 </style>
 </head>
 <body>
-<div id="stage" aria-label="3D scene. Click the right side for the next slide, the left side for the previous one."></div>
 <div id="labels" aria-hidden="true"></div>
 
 <!-- SITE-HEADER:BEGIN -->
@@ -145,6 +144,8 @@ img.fb { display:none; }
 <!-- SITE-HEADER:END -->
 
 <main id="main">
+  <div id="stage"></div>
+
   <section class="slide" data-scene="shore" data-title="Sandcrab" aria-roledescription="slide">
     <img class="fb" data-src="assets/crab/reef.webp" alt="The Sandcrab crab waving on the shoreline">
     <div class="cap">
@@ -170,7 +171,7 @@ img.fb { display:none; }
       <p class="eyebrow">03 · First session</p>
       <h2>One build, one scoped session</h2>
       <p><code>AgentBuilder</code> validates once; <code>start</code> opens a session with its own history, tools and journal. Prompt in, ordered events out: caller tools wait for your answer, sandbox tools go to <code>crabd</code>, and <code>TurnFinished</code> ends the turn. The sandbox is lazy: it starts on the first call that needs it.</p>
-      <p class="src">Warm Docker sandbox: spawn → ready p50 <span data-v="spawnRange">227–258 ms</span> · destroy p50 <span data-v="tearRange">96–104 ms</span></p>
+      <p class="src">Warm Docker sandbox on dev-vps: spawn → ready p50 <span data-v="spawnRange">227–258 ms</span> · destroy p50 <span data-v="tearRange">96–104 ms</span> (range over <span data-v="cells">5</span> lifecycle cells)</p>
     </div>
   </section>
 
@@ -207,7 +208,7 @@ img.fb { display:none; }
     <div class="cap">
       <p class="eyebrow">07 · Trust boundaries</p>
       <h2>Unsafe requests fail loudly</h2>
-      <p>No silent backend fallback, no rewritten network policy, no live mount turned into a copy. Symlink and rename swaps are refused fd-relatively, overlapping workspace roots are rejected, and an option a backend does not declare is refused by name.</p>
+      <p>No silent backend fallback, no rewritten network policy, no live mount turned into a copy; an option a backend does not declare is refused by name. Workspace guards walk fd-relatively and check the root’s identity, but two registries with different <code>SANDCRAB_HOME</code> can still nest roots, and the Docker bind / Firecracker pack paths resolve the workspace path by name after verification: documented limits, not solved guarantees.</p>
     </div>
   </section>
 
