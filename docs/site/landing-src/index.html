@@ -180,12 +180,12 @@ handle.<span class="f">prompt</span>(<span class="s">"Review PR 42 against the p
   <div class="wrap">
     <div class="narr">
       <div class="col">
-        <h2 id="ws-h">Tear down the sandbox. Keep the work.</h2>
+        <h2 id="ws-h">Tear down the sandbox. Keep what you stored.</h2>
         <p class="kicker">Ephemeral environments, persistent work</p>
-        <p class="lede"><b>Compute is disposable. Files and records are not.</b> A workspace is host-side storage whose lifetime outlives a sandbox. A session journal is the record of the conversation. Destroying the sandbox ends processes and scratch files; it touches neither.</p>
+        <p class="lede"><b>Compute is disposable. What you store can outlive it.</b> A workspace is host-side storage whose lifetime can outlast a sandbox. A session journal records the conversation only if you give the session a store. Destroying the sandbox ends processes and scratch files; it does not touch the workspace or a stored journal.</p>
         <p class="sr-only">Scene: the crab stands on a cutaway burrow. The sandbox shell disappears while crates and a session-record card stay in the chamber below.</p>
         <ul class="rows">
-          <li><b>Workspace files stay.</b> Mounted read-write or read-only, changed from the host between turns, and mounted again on resume as they were left.</li>
+          <li><b>Workspace files stay, with one caveat.</b> Live mounts keep their changes on the host. On a syncing backend (Vercel Sandbox), mounts are copied in at spawn and copied back on demand or at destroy: read-write changes since the last sync can be lost.</li>
           <li><b>Session records stay if you store them.</b> A file-backed journal lives under <code>&lt;state root&gt;/agent/sessions/</code>. A builder session is unsaved by default, and the in-memory store ends with the process.</li>
           <li><b>Processes do not.</b> A resume starts a new sandbox and tells the model that earlier processes and everything outside the mounts are gone.</li>
           <li><b>Resume is authorized.</b> The application checks access to the saved id, then calls <code>authorize_resume(id)</code> with the same scope.</li>
@@ -223,8 +223,9 @@ handle.<span class="f">prompt</span>(<span class="s">"Review PR 42 against the p
           <li><span>Running your own agents</span><b>Docker</b></li>
           <li><span>A microVM on your Mac</span><b>libkrun</b></li>
           <li><span>A Linux KVM host</span><b>Firecracker</b></li>
-          <li><span>No Docker or KVM host</span><b>Vercel Sandbox</b></li>
+          <li><span>No Docker or KVM host</span><b>Vercel Sandbox*</b></li>
         </ul>
+        <p>* Vercel Sandbox is not a <code>crab</code> backend: <code>crab</code> has no <code>--backend vercel</code>. Use the <code>sandcrab</code> CLI, the Rust SDK or a server config.</p>
 
         <figure class="card card-wide">
           <img src="assets/crab/isolation.webp" width="1536" height="1030" loading="lazy" alt="Left: a crab in its own sealed glass jar. Right, behind a caution barrier: several crabs crowded in one shared tide pool.">
@@ -243,9 +244,9 @@ handle.<span class="f">prompt</span>(<span class="s">"Review PR 42 against the p
               <li>Network off by default; PID, memory and CPU limits; no swap</li>
               <li>Runs as your uid, so workspace files stay editable on the host</li>
               <li>Template image must match its pinned SHA-256</li>
-              <li><b>Measured:</b> spawn to ready p50 256&nbsp;ms, teardown p50 115&nbsp;ms, first tool call p50 3.6&nbsp;ms</li>
+              <li><b>Measured:</b> spawn to ready p50 227&ndash;258&nbsp;ms, teardown p50 96&ndash;104&nbsp;ms, first tool call p50 3.5&ndash;3.8&nbsp;ms</li>
             </ul>
-            <p>Base template, n=30, 2-vCPU AMD EPYC VPS with SSD, 2026-11-23. Not a Full-tier valid run (spawn p50 drifted 61.5%); the host was shared.</p>
+            <p>Base and ts-dev templates, five lifecycle cells, n=30 each, 2-vCPU AMD EPYC VPS with SSD, 2026-11-23. Not a Full-tier valid run: the host was busy at start (1-min load 0.89). The recorded spawn drift is &minus;8.7%, within the 10% limit.</p>
           </article>
           <article class="be">
             <p class="be-status">KVM e2e passes</p>
@@ -270,9 +271,9 @@ handle.<span class="f">prompt</span>(<span class="s">"Review PR 42 against the p
               <li>Live workspaces: no copy in, no sync back</li>
               <li>Network off or unrestricted; <code>unrestricted</code> goes through a pinned netstack behind a default-deny egress filter</li>
               <li>libkrun, its kernel and the helper are SHA-256 pinned</li>
-              <li><b>Measured:</b> spawn to ready p50 156&nbsp;ms, teardown p50 29&nbsp;ms</li>
+              <li><b>Measured:</b> spawn to ready p50 159&nbsp;ms, teardown p50 29&nbsp;ms</li>
             </ul>
-            <p>Base template, n=30, Apple M2 laptop, 2026-11-24. Indicative only: the host was busy (1-min load 4.37) and the run is not Full-tier valid.</p>
+            <p>Base template, W0 cell, n=30, Apple M2 laptop, 2026-11-24. Indicative only: the host was busy (1-min load 4.37) and the run is not Full-tier valid.</p>
           </article>
           <article class="be be-wide">
             <p class="be-status">Live e2e: image mode with <code>base</code></p>
@@ -280,7 +281,9 @@ handle.<span class="f">prompt</span>(<span class="s">"Review PR 42 against the p
             <p class="be-tag">Cloud microVM, synced mounts</p>
             <p>One provider microVM per sandbox: hardware-isolated and multi-tenant safe for one server uid per tenant. Mounts are synced, not live. No forwards, no published ports, and the self-test cannot run.</p>
             <ul class="ticks">
-              <li>Needs no Docker or KVM host, only a token (<code>0600</code> file or <code>SANDCRAB_VERCEL_TOKEN</code>)</li>
+              <li>Needs no Docker or KVM host: a token (<code>0600</code> file or <code>SANDCRAB_VERCEL_TOKEN</code>) and a Vercel plan</li>
+              <li><b>Billed while a sandbox runs</b>, idle or busy: vCPUs, memory and data transfer; use short TTLs</li>
+              <li>No <code>--backend vercel</code> in <code>crab</code>: select it with <code>sandcrab</code>, the Rust SDK or a server config</li>
               <li>Egress denied at create, or the allowlist policy through the Rust SDK only</li>
               <li>Image mode is the default (<code>base</code> verified); upload mode is the development alternative</li>
               <li><b>Measured:</b> spawn 2.6&ndash;3.8&nbsp;s in image mode through a relay (about 1.5&nbsp;s of it provider calls), 5.8&ndash;8.2&nbsp;s in upload mode</li>
