@@ -177,8 +177,13 @@ Frozen rules:
   `<page>.html` that exists as a staged top-level page: `benchmarks.html`, `docs.html`,
   `walkthrough.html`. (This is the “known local destinations” set; do not rewrite other
   `../` targets.)
-- In **both** copies, `"../../X"` → `"B/X"`. The nested copy lives at `/landing/`, so
-  `../../` escapes the site root there too; it must become a GitHub URL, not a local path.
+- In **both** copies, `"../../X"` → `"B/docs/X"`, because the landing source and the built
+  landing both sit one level below `docs/site/`: `../../X` resolves to `docs/X` in the
+  repository (verified: `docs/site/landing-src/index.html + ../../embedding.md` =
+  `docs/embedding.md`). This keeps the staged URLs frozen in §3. R2 maps `"../../X"` to
+  `"B/X"` only because it runs on pages at `docs/site/`, where `../../` is the repository
+  root. The nested copy lives at `/landing/`, so `../../` escapes the site root there too; it
+  must become a GitHub URL, not a local path.
 - The nested copy keeps its `../<page>.html` links unchanged: they resolve inside the staged
   site (`/landing/../benchmarks.html` = `/benchmarks.html`).
 
@@ -304,6 +309,7 @@ All commands ran in the B05 worktree at `347169c`.
 | --- | --- | --- |
 | Stage the site | `scripts/build-pages.sh $(mktemp -d)/sandcrab` | `staged 113 files`; root `index.html`, `docs.html`, `landing/index.html`, `walkthrough`, `presentation`, `benchmarks`, `bench-report`, `3d/*` all present |
 | Markdown rewrite | grep the staged HTML | Hub: `../../README.md` → `…/blob/main/README.md`, `../protocol.md` → `…/blob/main/docs/protocol.md`; walkthrough: `../../crates/…` → `…/blob/main/crates/…` |
+| Landing link depth | path normalisation of `docs/site/{landing-src,landing}/index.html` + `../../X` | both resolve to `docs/X`, so R4 targets `B/docs/X` (matching §3); `docs/site/index.html + ../X` also resolves to `docs/X` |
 | Promotion rewrite | grep `"../"` in `index.html` vs `landing/index.html` | Promoted root: none (benchmarks became `benchmarks.html`); nested: `../benchmarks.html` kept |
 | Root-absolute internal refs | grep `(href\|src)="/"` in staged HTML | none |
 | Every local ref resolves | one-off Python resolver over staged HTML and CSS `url()` | all resolve |
