@@ -6,12 +6,14 @@ This document captures the detailed technical blueprint for executing Sandcrab a
 
 ## Status
 
-State at release 0.2.0: Phase 1 (V1) is done, Phase 2 is partly done (the
+State at 2026-12-18: the latest release is **0.5.1** (2026-12-17); this tree is the unreleased
+**0.5.2** line. Phase 1 (V1) is done, Phase 2 is partly done (the
 libkrun backend, plus the Firecracker backend validated on real KVM), the server and
 TypeScript SDK milestone, pulled ahead from Phase 3, is done, the first cloud backend
 (Vercel Sandbox, issue #3) is built and verified live in upload and image mode, and
 `crab` (the coding agent; `sandcrab-agent` in 0.4.x and `crabagent` before) has several model providers,
-an ACP mode and MCP tools.
+an ACP mode and MCP tools. On the 0.5.2 line `sandcrab-agent` also exposes the public
+`AgentBuilder` and six session ports ([below](#agent-sdk-builder-and-six-ports-branch-only-052-line)).
 Execution flows:
 [`plans/phase-1-mvp.flow.yaml`](plans/phase-1-mvp.flow.yaml),
 [`plans/libkrun-backend.flow.yaml`](plans/libkrun-backend.flow.yaml),
@@ -163,6 +165,31 @@ Guide: [crab.md](crab.md). Provider design and terms research:
   (run on the host, not through `crabd`: a documented exception to invariant 2).
 - **Cancellation reaches the sandbox** (`bash` through `crabd`'s process API), context window
   management with automatic compaction, per-prompt limits.
+
+### Agent SDK: builder and six ports (branch-only, 0.5.2 line)
+
+Not in v0.5.1 and not in a published crate: this is the unreleased 0.5.2 line
+(`epic/sandcrab-molting`), recorded by `changes/151-agent-runtime-ports.md`. The as-built
+design is [design/agent-ports.md](design/agent-ports.md); the original intent is
+[agent-ports.md](agent-ports.md). Guides: [embedding](embedding.md), [ownership](ownership.md),
+[sessions](sessions.md), [execution](execution.md).
+
+- **`AgentBuilder`** is the public Rust entry: `AgentBuilder::new(Arc<dyn LlmClient>)`, then
+  `.build()` (which opens nothing), then `agent.start(SessionOptions::new())` or
+  `agent.resume(id, options.authorize_resume(id))`. A session gets its own engine state,
+  executor, journal writer and context; shared clients are `Arc`s and factories run once
+  per session.
+- **Six ports** replace the native pieces: `context` (`ContextProvider`), `store`
+  (`SessionStore`), `skills` (`SkillSource`), `engine` (`AgentEngine`), `memory`
+  (`MemoryProvider`) and `knowledge` (`KnowledgeProvider`). Memory and knowledge are
+  disabled by default and bound by a host or plugin; both are scoped reads, not automatic
+  cross-session recall. Sessions are unsaved until a store is supplied.
+- **Three execution choices**: `sandbox(spawner)` (a lazy SDK executor with the built-in
+  tool catalog), `executor_factory(...)` (trusted application code once per session) and
+  `without_tools()` (caller tools and extension reads stay available). `engine::start_with`
+  stays internal; a custom engine uses `TurnCx::step`.
+- Tests: `crates/sandcrab-agent/tests/builder.rs`, `builder_engine.rs`,
+  `builder_extensions.rs` and `host_mode.rs`.
 
 ### Next
 

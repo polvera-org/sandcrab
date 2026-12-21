@@ -1,13 +1,62 @@
 # crab
 
-`crab` is a minimal coding agent: a model (Claude through the Anthropic Messages API, any model behind an
-OpenAI-compatible Chat Completions server, the OpenCode Go plan, or your ChatGPT plan; see
-[Model providers](#model-providers)) whose only tools are Sandcrab's 16 tools, running inside one ephemeral
-sandbox per session, on persistent workspaces that survive across sessions. It is the V1 test harness. It
-drives the SDK the way a real agent product would. Crate: [`crates/sandcrab-agent`](../crates/sandcrab-agent/README.md)
-(the Cargo package and its directory keep the name `sandcrab-agent`).
+`crab` is Sandcrab's coding agent: a model (Claude through the Anthropic Messages API, any model behind an
+OpenAI-compatible Chat Completions or Responses server, the OpenCode Go plan, or your ChatGPT plan; see
+[Model providers](#model-providers)) whose tools are Sandcrab's own, running inside one ephemeral sandbox per
+session, on persistent workspaces that survive across sessions. It is the agent built on the execution SDK, with
+three front ends: the terminal (REPL or one-shot), `crab acp` for a host program such as an editor, and `crab
+serve` for an HTTP client. Crate: [`crates/sandcrab-agent`](../crates/sandcrab-agent/README.md) (the Cargo
+package and its directory keep the name `sandcrab-agent`).
 
-### Names
+## Quick start
+
+**Install.** On Linux (x86_64 or arm64, glibc 2.39+) or macOS (Apple Silicon), the release installer links
+`sandcrab`, `crab`, `sandcrab-agent` and `sandcrab-krun` into `~/.local/bin`. From a checkout, build it instead:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/polvera-org/sandcrab/main/scripts/install.sh | sh
+cargo build --release -p sandcrab-agent      # target/release/crab
+```
+
+**Credentials.** Put the provider's key in the environment or a `.env` file, or save it once with
+`crab login` (or `/login` in a session): [Saved settings and `/login`](#saved-settings-and-login). The `crab`
+process on the host uses it; the key never enters the sandbox.
+
+**Backend.** `--backend` (or `SANDCRAB_BACKEND`) wins, then the saved default, then the platform's: **libkrun on
+Apple Silicon macOS, Docker elsewhere**. The choice and its capabilities are printed at start; a backend that is
+not ready ends the run, and there is never a fallback ([Zero-config start](#zero-config-start),
+[Backends](#backends)).
+
+Before the first `crab` command, what it may touch:
+
+- **Filesystem.** With no mount, workspace or resume, the current directory is mounted read-write at
+  `/work/<directory name>` and nothing else is. What the agent writes there is written to your files;
+  everything outside the mounts, live processes included, is discarded with the sandbox. `AGENTS.md` and
+  `CLAUDE.md` at the root of a mounted directory are read into the conversation, so a mounted repository can
+  steer the agent ([Project instruction files](#project-instruction-files)).
+- **Network.** The sandbox has the template's policy: `disabled` for all four templates unless
+  `--network unrestricted` is given. `--port` publishes a guest port on host loopback. An ACP host's MCP
+  servers are reached from the agent process, not from the sandbox.
+
+**First task.** Interactive, or one task and exit:
+
+```sh
+cd ~/code/app
+crab                                        # REPL in the current directory
+crab -p "add a footer with a GitHub link"    # one task: exit 0 done, 1 not done, 130 Ctrl-C
+```
+
+**Resume.** Every session is journaled under `<state root>/agent/sessions` (`~/.sandcrab` by default):
+
+```sh
+crab --continue        # the most recent session started from this directory
+crab --resume <id>     # or a named one (`crab sessions` lists them)
+```
+
+A resume starts a new sandbox with the stored mounts. What survives a close, a restart and a resume is in
+[sessions.md](sessions.md); the commands are in [Sessions and resume](#sessions-and-resume).
+
+## Names
 
 The program is `crab` since 0.5.0. It had two other names:
 
@@ -29,7 +78,9 @@ did not move (`<state root>/agent/`: saved keys, settings and sessions keep work
 (`crab/<version>`), the MCP `clientInfo.name`, the `originator` header of the `chatgpt` provider, the system
 prompt's "You are crab", and the prefix of what the agent prints to stderr.
 
-Backends, compiled in exactly as in the `sandcrab` CLI ([cli.md](cli.md)). The command line uses `--backend`
+## Backends
+
+Compiled in exactly as in the `sandcrab` CLI ([cli.md](cli.md)). The command line uses `--backend`
 (or `SANDCRAB_BACKEND`), else the saved default (`crab config set backend <name>`), else the platform's:
 **libkrun on Apple Silicon macOS, Docker elsewhere**. The choice is printed at start, and a backend that is not
 ready ends the run: there is never a fallback to another one ([Zero-config start](#zero-config-start)).
@@ -160,7 +211,8 @@ The same three exist as commands, before any session: `crab login [provider] [--
 `crab config unset backend|provider|host-owned` change them (`host-owned` takes
 comma-separated names: [Host-owned features](#host-owned-features)). Models are saved by
 `/model`, keys by `/login`. A saved `host_owned` that is not valid (`isolation`, an unknown
-name) stops every start and `crab config` with an error naming the file;
+name) stops the CLI at start and `crab config`, with an error naming the file (`crab acp` and
+`crab serve` never read it);
 `config unset host-owned` and `config set host-owned` still work, and repair it.
 
 Keys are pasted, except for `chatgpt`, which is a sign-in: its tokens live in their own file,
@@ -651,7 +703,7 @@ crab -w landing --port 5173 --network unrestricted --backend docker \
 | `--loop-limit <n>` | `8` | Stop a turn when the same tool calls returned the same results this many rounds in a row; `0`: never. Also `SANDCRAB_AGENT_LOOP_LIMIT` |
 | `--context-window <tokens>` | Go's model list on `opencode-go`, else per model family, else `128000` | The model's context window. Also `SANDCRAB_AGENT_CONTEXT_WINDOW` |
 | `--compact-at <percent>` | `40` | Compact when the conversation takes this share of the window after the reserve; `0`: never automatically. Also `SANDCRAB_AGENT_COMPACT_AT`. A value above `0` given here conflicts with host-owned `compaction` |
-| `--host-owned <names>` | the saved default, else none | Features the embedding host provides, comma-separated (`browser,sessions`; `none` alone: none). `isolation` is refused. Also `SANDCRAB_AGENT_HOST_OWNED`. See [Host-owned features](#host-owned-features) |
+| `--host-owned <names>` | the saved default, else none | Features the embedding host provides, comma-separated (`browser,sessions`; `none` alone: none). `isolation` is refused by the CLI and ACP. Also `SANDCRAB_AGENT_HOST_OWNED`. `crab serve` parses it and ignores it. See [Host-owned features](#host-owned-features) |
 | `--context-reserve <tokens>` | `20000` | Part of the window kept free for the answer. Also `SANDCRAB_AGENT_CONTEXT_RESERVE` |
 | `--max-result-bytes <n>` | `98304` | The most bytes one tool result may put into the conversation. Also `SANDCRAB_AGENT_MAX_RESULT_BYTES` |
 | `--no-fallback` | off | Do not send the server-side refusal fallback (`anthropic` only) |
@@ -775,7 +827,9 @@ on the first run.
 ## Sessions and resume
 
 Every session is saved to a journal, `<state root>/agent/sessions/<session id>.jsonl`
-(directory `0700`, files `0600`). The banner and the last line of a run print the id.
+(directory `0700`, files `0600`). The banner and the last line of a run print the id. This
+section is the command reference; what survives a close, a restart and a resume, and the
+context budget, are in [sessions.md](sessions.md).
 
 When the host owns sessions (`--host-owned sessions`: [Host-owned
 features](#host-owned-features)), no journal is written, and `--resume` and `--continue`
@@ -911,7 +965,10 @@ messages, usage and timing marks are).
 
 ## Context window and compaction
 
-A session never runs into the end of the model's context window by surprise.
+A session never runs into the end of the model's context window by surprise. The budget model
+(window, output reserve, trigger, summary costs and what a summary request spends) is described
+in [sessions.md](sessions.md#context-budget); this section is what the flags and the front ends
+do with it.
 
 **The window.** `--context-window` (or `SANDCRAB_AGENT_CONTEXT_WINDOW`) says how large it is.
 Without it, on `opencode-go`, the window is the one Go's model list gives the model (`limit.context`: about
@@ -935,8 +992,8 @@ conversation has left in the window minus the reserve for the answer, counted at
 per token because logs and numbers are dense, shared evenly by the round's calls. One
 result never takes more than 96 KiB (`--max-result-bytes`) and is never cut below 2 KiB.
 On a 200k window that is about 29 KiB at the start of a session, 13 KiB when it is half
-full, 8.8 KiB at the compaction threshold and 2 KiB once the window is full, so a late call
-cannot fill the window. The room is measured to the window, not to the threshold: caps
+full, about 18 KiB at the default (40%) compaction threshold and 2 KiB once the window is
+full, so a late call cannot fill the window. The room is measured to the window, not to the threshold: caps
 that shrink to the floor as the conversation nears the threshold slow it down so much that
 it is never compacted, and every later request resends the long history (the agent bench's
 50-prompt session sent 9.28M tokens that way, 7.99M with the earlier fixed caps and 7.64M
@@ -1164,6 +1221,13 @@ then variables, then saved settings). `--provider chatgpt` is refused, signed in
 not: the Sign in with ChatGPT terms do not allow giving other programs an API on a person's plan
 ([Provider `chatgpt`](#provider-chatgpt-your-chatgpt-plan)).
 
+**Session flags.** A served session's sandbox comes from the request (`sandcrab.template`,
+`sandcrab.cwd`, `sandcrab.mounts`) and `--allowed-roots`, not from the flags that shape a
+command-line session: `--network`, `--port`, `--env`, `--cwd`, `--workspace`, `--rw`, `--ro`,
+`--mount` and `--mount-host` are parsed but not applied (the template's network policy is
+used), and `--host-owned` is ignored too ([Host-owned features](#host-owned-features)).
+`--template` is the default the request may override.
+
 **Listeners.**
 
 - By default, a Unix socket at `<state root>/agent/serve.sock` (`--socket`,
@@ -1244,6 +1308,50 @@ Outputs alone, with no history, then get `409`.
 Requests for one session are handled one at a time. Different sessions never wait for each
 other, even while one is closing its sandbox or compacting.
 
+### One request lifecycle (Responses)
+
+One request is one turn, or the continuation of one. There is no approval step in `serve`: a
+tool call runs as soon as the model asks for it, and the bearer token or the socket's
+permissions are the access control.
+
+1. **Request.** `POST /v1/responses` with `input`, and optionally `instructions`, `tools`,
+   `stream: true`, `background: true`, `sandcrab.template`, `sandcrab.cwd`,
+   `sandcrab.mounts`, and `previous_response_id` or `sandcrab.session_id` to continue a
+   session. The function tools in `tools` become caller tools; the Sandcrab tools are
+   always there.
+2. **Session.** Without a session reference (and without trailing `function_call_output`
+   items) a new session starts in the store, with a lazy sandbox: no sandbox until a tool
+   call needs one. With one, the live session is used or the stored one is resumed from its
+   journal, and a request whose `template`, `cwd` or `mounts` differ from the session's is
+   `409`.
+3. **Answer.** The response is streamed as server-sent events (`response.created`, text and
+   function-call deltas, `response.completed`) when `stream: true`, else returned as one JSON
+   response when the turn ends. With `background: true` the answer is `queued` immediately
+   and `GET /v1/responses/{id}` (or `?stream=true`) follows it.
+   `POST /v1/responses/{id}/cancel` cancels it.
+4. **Tools.** Sandbox tools go through `crabd`. A caller tool is announced as a
+   `function_call` output item: the response ends there, and the turn stays active while it
+   waits for the caller.
+5. **Caller round trip.** The client sends the `function_call_output` items back, with
+   `previous_response_id` or `sandcrab.session_id`. The same session continues with its
+   sandbox, mounts and model. `--caller-tool-timeout` (300 s) bounds the wait: after it the
+   model is told the call timed out and the turn goes on. Outputs with no waiting call and no
+   history are `409`.
+6. **End.** The response ends `completed` with usage, `incomplete` at a limit, `failed` on an
+   error, or `cancelled`. Every answer carries `X-Sandcrab-Session-Id`. The session stays in
+   the store; after `--session-idle-timeout` it is closed and the next request resumes it from
+   its journal ([sessions.md](sessions.md)).
+
+**Transport security.** The default Unix socket is `0600` in a `0700` directory and serves
+only the daemon's own uid; the loopback TCP listener always requires a bearer token
+(see Listeners above). The server is single-user: a client that passes those checks can
+list, read, resume, cancel and delete every stored session of that user, the CLI's included.
+
+**Provider restrictions.** `chatgpt` is refused, signed in or not ([Provider
+`chatgpt`](#provider-chatgpt-your-chatgpt-plan)). `serve` chooses one backend at start and a
+request cannot change it; `--host-owned` and `settings.json`'s `host_owned` are ignored
+([Host-owned features](#host-owned-features)).
+
 ## ACP mode
 
 `crab acp` is the same agent behind the [Agent Client Protocol](https://agentclientprotocol.com)
@@ -1284,7 +1392,8 @@ secret on the command line needs only `crab acp`:
 | `SANDCRAB_AGENT_ECHO_REASONING` | OpenAI-compatible providers: `1` sends the model's reasoning back with its earlier messages, `0` does not. Default: on for `openrouter` |
 | `SANDCRAB_AGENT_CACHE_CONTROL` | OpenAI-compatible providers: `1` sends `cache_control` breakpoints, `0` does not. Default: on for `openrouter` with an `anthropic/` model |
 | `SANDCRAB_AGENT_EFFORT` | Effort, as for the CLI |
-| `SANDCRAB_BACKEND` | `docker` or `libkrun` |
+| `SANDCRAB_BACKEND` | `docker`, `libkrun` or `firecracker`. Docker and libkrun mount a session's directories; Firecracker has no host mounts (block volumes only), so `session/new` refuses directories on it |
+| `SANDCRAB_AGENT_HOST_OWNED` | Features the host provides, comma-separated. `isolation` is refused unless the process was started with `--host-sandbox` ([Host-owned features](#host-owned-features)) |
 | `SANDCRAB_HOME` | State root (template pins, artifacts, journals). Default `~/.sandcrab` |
 | `SANDCRAB_AGENT_SESSIONS_DIR` | Where session journals go, when they should not live under the state root (a per-run directory, say). Default `<state root>/agent/sessions` |
 | `SANDCRAB_AGENT_ALLOWED_ROOTS` | Directories a session may work in, separated by `:` (absolute, existing). Set: a `cwd` or additional directory that is not one of them or inside one is refused. Unset: the client decides. See [Sessions and their directories](#sessions-and-their-directories) |
@@ -1561,6 +1670,54 @@ The `session/prompt` answer carries `stopReason` and the turn's token `usage`:
 
 A prompt is text, embedded text resources and resource links. One prompt runs per session
 at a time; a second one is refused with `-32600`.
+
+### One prompt lifecycle
+
+One request is one `session/prompt`. The host reads the assistant's work as `session/update`
+notifications and the turn ends with the answer to its JSON-RPC request. Nothing listens on
+the network: ACP is the process's stdin and stdout.
+
+1. **Start.** `crab acp` (or `crab --backend ... acp`) starts. Saved settings are not read:
+   backend, provider, key, model and limits come from the flags before `acp` and the process
+   environment, and without a backend (and without `--host-sandbox`) the process exits
+   before it reads a message ([Launching it](#launching-it)).
+2. **Initialize.** The client sends `initialize` with its capabilities. It may add host-owned
+   features in `clientCapabilities._meta.sandcrab.hostOwned`; the answer echoes the effective
+   set in `agentCapabilities._meta.sandcrab.hostOwned` and reports `loadSession` and
+   `sessionCapabilities.resume` from it ([Host-owned features](#host-owned-features)).
+3. **Open a session.** `session/new` with `cwd`, `additionalDirectories`, `mcpServers` and an
+   optional system prompt. The directories are mounted at their own paths (or used in place
+   with `--host-sandbox`), the MCP servers are connected, and the sandbox starts in the
+   background: the answer does not wait for it.
+4. **Prompt.** `session/prompt` carries the user's text. The agent streams
+   `agent_message_chunk` and `agent_thought_chunk`, and announces each tool call as
+   `tool_call` (`pending`).
+5. **Permission.** In `ask` mode (the default), a call that can change something waits for
+   `session/request_permission`. The client answers `allow_once`, `allow_always` or
+   `reject_once`; a rejection, an error answer or no answer within `--permission-timeout-secs`
+   (600) means the call does not run, the model gets a `permission_denied` result and the turn
+   goes on. `auto` mode asks nothing. `session/cancel` ends the wait ([Modes and
+   permissions](#modes-and-permissions)).
+6. **Run and round trip.** The call runs: a sandbox tool through `crabd`, an MCP tool against
+   the host's own server. `tool_call_update` reports `in_progress`, then `completed` or
+   `failed` with the output. The host's MCP tools are the round trip through the host: it
+   recognises them by `_meta.sandcrab.mcpServer` / `mcpTool` and answers their permission
+   requests itself ([What a host sees of its own tools](#what-a-host-sees-of-its-own-tools)).
+   ACP has no caller-tool pause: tools the host runs itself are MCP tools, and the
+   `function_call` / `function_call_output` round trip belongs to `crab serve` and the Rust API.
+7. **Answer.** The `session/prompt` answer carries `stopReason` (`end_turn`,
+   `max_turn_requests`, `refusal`, `cancelled`, ...) and the turn's usage; failures are
+   JSON-RPC errors with `data.kind` ([What a prompt produces](#what-a-prompt-produces)). The
+   session stays open for the next prompt, and `session/close` ends it.
+
+**Transport security.** The transport is the host's own stdin and stdout: there is no socket,
+port or token to protect, and the host decides who runs the process. Stdout carries protocol
+messages only; logs go to stderr. The API key comes from the environment, never from a
+command-line argument, and is not echoed in an update, an error or a journal.
+
+**Provider restrictions.** `chatgpt` uses a sign-in saved by the same user on the same state
+root, and ACP never opens a browser; with `--host-sandbox` it is refused, because the tools
+could read the sign-in file. ACP reads no `.env` file and no saved settings.
 
 ### MCP servers
 
@@ -1874,18 +2031,33 @@ Limits of the sweep:
 
 An embedding host that already provides some features tells the agent which ones, and the
 agent leaves them to it ([design](design/host-mode.md)). The names are `isolation`,
-`browser`, `skills`, `delegation`, `memory`, `compaction`, `sessions`, `approvals` and
-`mcp`.
+`browser`, `skills`, `delegation`, `memory`, `knowledge`, `compaction`, `sessions`,
+`approvals` and `mcp`. A name means different amounts in different front ends: the complete
+matrix, with the four labels (unsupported, declared, suppressed, executed) for the CLI, ACP,
+`serve` and the Rust API, is [ownership.md](ownership.md).
 
 | Feature | What changes |
 | --- | --- |
-| `isolation` | The sandbox tools run in the agent process: only `acp --host-sandbox` sets it ([Host-sandbox mode](#host-sandbox-mode---host-sandbox)) |
+| `isolation` | The sandbox tools run in the agent process: only `acp --host-sandbox` sets it ([Host-sandbox mode](#host-sandbox-mode---host-sandbox)). The CLI refuses it at start, and `crab serve` ignores it |
 | `browser` | The system prompt leaves out the template's headless-browser lines (image vision through `file_read` and `download` stays) |
-| `compaction` | No automatic compaction, no compaction after a "context too long" answer, and `/compact` is refused ([Context window and compaction](#context-window-and-compaction)) |
-| `sessions` | No journal is written; `--resume` and `--continue` are refused, and over ACP `loadSession` is `false`, `sessionCapabilities.resume` is absent and `session/load` / `session/resume` fail ([Sessions and resume](#sessions-and-resume)) |
+| `compaction` | No automatic compaction, no compaction after a "context too long" answer, and `/compact` is refused ([Context window and compaction](#context-window-and-compaction)). `crab serve` ignores the name and runs native compaction |
+| `sessions` | No journal is written; `--resume` and `--continue` are refused, and over ACP `loadSession` is `false`, `sessionCapabilities.resume` is absent and `session/load` / `session/resume` fail ([Sessions and resume](#sessions-and-resume)). `crab serve` ignores the name and always journals and resumes |
 | `approvals` | ACP `ask` mode still sends permission requests, and the system prompt keeps its `# Approvals` section, so it does not change with `session/set_mode` |
 | `skills` | No `SKILL.md` is looked for, nothing is mounted for skills and no skill block is added ([Skills](#skills)) |
-| `delegation`, `memory`, `mcp` | Accepted and echoed; this version has no feature of its own for them, so they change nothing yet |
+| `memory`, `knowledge` | Suppressed when host-owned. A plugin adapter still runs when one is bound with a matching scope: in Rust always, in ACP only when the embedding host injects it and does not claim the name. The CLI and `serve` have no adapter, so there the name is only stored (CLI) or ignored (`serve`) |
+| `delegation` | Stored and echoed (ACP); this version has no delegation feature to suppress |
+| `mcp` | Stored and echoed (ACP); the host's `mcpServers` over ACP run whether or not it is claimed, and the CLI and `serve` have no MCP client |
+
+Each optional extension (`memory`, `knowledge`) is selected independently when a session
+is assembled: **disabled** (the default), a **plugin** adapter the agent was assembled
+with, or **host-owned**. Host ownership suppresses any local hooks or tools for that
+extension; a host that does not send the flag keeps its own caller tools and is not
+granted ownership of the extension. Never infer consent: a missing flag is not ownership.
+A disabled extension adds nothing: no prompt bytes, no tool schemas, no network calls. One
+extension is provided once: a host-owned extension never also runs a plugin, and that
+conflict is refused before a session starts. Host ownership of `memory` or `knowledge`
+leaves the other extension independently configurable, and leaves host-owned `sessions`
+and `compaction` independent.
 
 No host-owned feature adds anything to the fixed prefix (system prompt and tool
 definitions); a test of the context budget checks every one.
@@ -1897,11 +2069,17 @@ the command line and on `crab acp`. The command line also takes a saved default:
 variable replaces the saved list; `none`, alone, clears it for one run. `crab acp`
 never reads `settings.json`.
 
+`crab serve` accepts the same flag and variable (the argument is global), but it never reads
+`host_owned` from either one or from `settings.json`: the serve path returns before the
+host-owned merge ([session.rs](../crates/sandcrab-agent/src/session.rs)) and never calls the
+start-up check. Nothing is suppressed there, `isolation` included, and its sessions always
+journal and resume with native compaction.
+
 A start is refused (exit 1, with the reason) when:
 
 - `isolation` is named in `--host-owned`, `SANDCRAB_AGENT_HOST_OWNED` or `settings.json`
-  (``isolation is set only by `acp --host-sandbox` ``). A saved one is refused at every start
-  and by `crab config`; `config unset host-owned` (or `config set host-owned` with
+  (``isolation is set only by `acp --host-sandbox` ``). A saved one is refused at every CLI
+  start and by `crab config`; `config unset host-owned` (or `config set host-owned` with
   valid names) repairs the file;
 - `--host-sandbox` is given with `--host-owned none` (`--host-sandbox conflicts with
   --host-owned none`);
@@ -1909,6 +2087,9 @@ A start is refused (exit 1, with the reason) when:
 - `compaction` is host-owned and `--compact-at` (or `SANDCRAB_AGENT_COMPACT_AT`) is set to a
   value above `0`. The default and an explicit `0` do not conflict;
 - a name is unknown, or `none` is combined with another name.
+
+These refusals are the CLI's and `crab acp`'s. `crab serve` runs none of these checks (see
+above), so `crab --host-owned isolation serve` starts.
 
 **Over ACP.** A client adds features once, at `initialize`, with an array of names in
 `clientCapabilities._meta.sandcrab.hostOwned`. Absent or `null` adds none, like `[]`. The

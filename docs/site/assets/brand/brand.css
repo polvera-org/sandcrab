@@ -18,7 +18,7 @@
       dark only via the toggle (theme.js sets data-theme="dark"). ── */
 :root {
   --bg:#FAFAF7; --bg-2:#F0EFEA; --surface:#FFFFFF; --surface-2:#F0EFEA;
-  --ink:#1D2529; --ink-2:#4E585D; --ink-3:#6F787C; --line:#DCDBD4; --line-2:#C9C8C0;
+  --ink:#1D2529; --ink-2:#4E585D; --ink-3:#5F686C; --line:#DCDBD4; --line-2:#C9C8C0;
   --rust:#CF4B26; --rust-text:#B33E1C; --rust-soft:#F7E3DB;
   --teal:#1F7A8C; --teal-text:#17616F; --teal-deep:#0F4C5C; --teal-soft:#DCEBEE;
   --sand:#E8D5B0; --sand-soft:#F3EDE0; --sky:#A9C4DB;

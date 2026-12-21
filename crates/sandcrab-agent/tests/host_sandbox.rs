@@ -990,10 +990,10 @@ fn initialize_combines_startup_isolation_with_client_features() {
         &[("ANTHROPIC_API_KEY", "test-key")],
         &["acp", "--host-sandbox"],
     );
-    let r=agent.ok("initialize",json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"sandcrab":{"hostOwned":["browser","memory","delegation"]}}}}));
+    let r=agent.ok("initialize",json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"sandcrab":{"hostOwned":["browser","memory","delegation","knowledge"]}}}}));
     assert_eq!(
         r["agentCapabilities"]["_meta"]["sandcrab"]["hostOwned"],
-        json!(["isolation", "browser", "delegation", "memory"])
+        json!(["isolation", "browser", "delegation", "memory", "knowledge"])
     );
     assert_eq!(agent.finish().0, 0);
 }

@@ -7,6 +7,7 @@ pub enum HostFeature {
     Skills,
     Delegation,
     Memory,
+    Knowledge,
     Compaction,
     Sessions,
     Approvals,
@@ -18,6 +19,7 @@ const FEATURES: &[(HostFeature, &str)] = &[
     (HostFeature::Skills, "skills"),
     (HostFeature::Delegation, "delegation"),
     (HostFeature::Memory, "memory"),
+    (HostFeature::Knowledge, "knowledge"),
     (HostFeature::Compaction, "compaction"),
     (HostFeature::Sessions, "sessions"),
     (HostFeature::Approvals, "approvals"),
@@ -30,6 +32,7 @@ pub struct HostOwned {
     pub skills: bool,
     pub delegation: bool,
     pub memory: bool,
+    pub knowledge: bool,
     pub compaction: bool,
     pub sessions: bool,
     pub approvals: bool,
@@ -68,6 +71,7 @@ impl HostOwned {
         skills: false,
         delegation: false,
         memory: false,
+        knowledge: false,
         compaction: false,
         sessions: false,
         approvals: false,
@@ -84,6 +88,7 @@ impl HostOwned {
             HostFeature::Skills => self.skills,
             HostFeature::Delegation => self.delegation,
             HostFeature::Memory => self.memory,
+            HostFeature::Knowledge => self.knowledge,
             HostFeature::Compaction => self.compaction,
             HostFeature::Sessions => self.sessions,
             HostFeature::Approvals => self.approvals,
@@ -97,6 +102,7 @@ impl HostOwned {
             HostFeature::Skills => self.skills = true,
             HostFeature::Delegation => self.delegation = true,
             HostFeature::Memory => self.memory = true,
+            HostFeature::Knowledge => self.knowledge = true,
             HostFeature::Compaction => self.compaction = true,
             HostFeature::Sessions => self.sessions = true,
             HostFeature::Approvals => self.approvals = true,
@@ -177,6 +183,9 @@ mod tests {
         assert_eq!(HostOwned::parse_names(["none"]).unwrap(), HostOwned::NONE);
         assert!(HostOwned::parse_names(["none", "skills"]).is_err());
         assert!(HostOwned::parse_names(["missing"]).is_err());
+        // One claim is not another: a host that owns memory is not given knowledge.
+        let memory_only = HostOwned::parse_names(["memory"]).unwrap();
+        assert!(memory_only.memory && !memory_only.knowledge);
         assert_eq!(
             HostOwned::all().names(),
             [
@@ -185,6 +194,7 @@ mod tests {
                 "skills",
                 "delegation",
                 "memory",
+                "knowledge",
                 "compaction",
                 "sessions",
                 "approvals",

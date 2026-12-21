@@ -17,6 +17,10 @@ import { TOOLS, drawGlyph } from './kit3d/src/toolbelt.js';
 
 const TAU = Math.PI * 2;
 const CS = 0.7; // crab scale, constant for the whole film
+// The nine station keys are frozen by the B05 handoff
+// (docs/design/site-labels-and-routes.md §5). The scroll timeline follows DOM order;
+// this list only validates the mapping and never reorders the page.
+const FROZEN_STATIONS = ['hero', 'turn', 'sdk', 'workspaces', 'backends', 'tools', 'protocol', 'crabagent', 'start'];
 const win = (x, a, b) => ease(clamp01((x - a) / (b - a)));
 const bump = (x, a, b) => Math.sin(Math.PI * clamp01((x - a) / (b - a)));
 const backOut = (x) => { const c = 1.5; const y = x - 1; return 1 + (c + 1) * y * y * y + c * y * y; };
@@ -37,6 +41,13 @@ const REST = { hero: 0, turn: 0.72, sdk: 1, workspaces: 0.25, backends: 0.5, too
 export function startFilm(host, { onFail, lenis = null } = {}) {
   const stationEls = [...document.querySelectorAll('[data-station]')];
   if (!stationEls.length) return null;
+  const stationIds = stationEls.map((el) => el.dataset.station);
+  const unknown = stationIds.filter((id) => !FROZEN_STATIONS.includes(id));
+  const missing = FROZEN_STATIONS.filter((id) => !stationIds.includes(id));
+  const known = stationIds.filter((id) => FROZEN_STATIONS.includes(id));
+  if (unknown.length || missing.length || known.join() !== FROZEN_STATIONS.join()) {
+    console.warn('landing film: stations differ from the frozen table', { stationIds, unknown, missing });
+  }
 
   // ── renderer ──
   let renderer;
@@ -50,7 +61,9 @@ export function startFilm(host, { onFail, lenis = null } = {}) {
   const canvas = renderer.domElement;
   canvas.setAttribute('aria-hidden', 'true');
   host.appendChild(canvas);
-  canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); onFail?.(new Error('context lost')); });
+  // A lost context is a fallback, not an error page: show the posters and stop drawing.
+  let dead = false;
+  canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); dead = true; onFail?.(new Error('context lost')); });
 
   const scene = new THREE.Scene();
   const YAW = 0.42, PITCH = 0.5;
@@ -90,6 +103,25 @@ export function startFilm(host, { onFail, lenis = null } = {}) {
   const glassMats = [];
   const rimLines = [];
   const glass = (o) => { const m = k.glass(o); glassMats.push({ m, op: m.uniforms.uOpacity.value, rim: m.uniforms.uRimOpacity.value }); return m; };
+
+  /** A small labelled card face: paper-coloured text plate used by the props below. */
+  function labelTex(text, bg, fg, w = 256, h = 140) {
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    const x = c.getContext('2d');
+    x.fillStyle = bg; x.fillRect(0, 0, w, h);
+    x.fillStyle = fg;
+    x.textAlign = 'center'; x.textBaseline = 'middle';
+    const font = (px) => `600 ${px}px "JetBrains Mono", ui-monospace, Menlo, monospace`;
+    let size = Math.round(h * 0.3);
+    x.font = font(size);
+    while (size > 8 && x.measureText(text).width > w - 16) { size -= 1; x.font = font(size); }
+    x.fillText(text, w / 2, h / 2 + 2);
+    const t = k.tex(new THREE.CanvasTexture(c));
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.anisotropy = 4;
+    return t;
+  }
 
   // ── the one crab ──
   const crab = createCrab({ scale: CS, pose: 'idle' });
@@ -189,22 +221,17 @@ export function startFilm(host, { onFail, lenis = null } = {}) {
     },
   });
 
+  // ── Turn: the ordered events of one session step, model → tool → result, as cards ──
+  // The shell (the sandbox) changes at the end of the turn; the crab (the session) does not.
+  const EVENTS = [['model', C.teal700, '#FFFCF6'], ['tool', C.coral, C.ink], ['result', C.teal500, '#FFFCF6']];
+  const eventGeo = new THREE.BoxGeometry(0.5, 0.25, 0.04).translate(0, 0.125, 0);
+  EVENTS.forEach(([name, col, fg]) => {
+    const face = k.toon('#FFFFFF', { map: labelTex(name, col, fg, 192, 96) });
+    prop(`event_${name}`, k.mesh(eventGeo, [mPaper, mPaper, mPaper, mPaper, face, mPaper]), { rise: 0.25 });
+  });
+
   // ── SDK: labelled blocks that stack as the code reads, plus the file that stays ──
-  function labelTex(text, bg, fg, w = 256, h = 140) {
-    const c = document.createElement('canvas');
-    c.width = w; c.height = h;
-    const x = c.getContext('2d');
-    x.fillStyle = bg; x.fillRect(0, 0, w, h);
-    x.fillStyle = fg;
-    x.font = `600 ${Math.round(h * 0.3)}px "JetBrains Mono", ui-monospace, Menlo, monospace`;
-    x.textAlign = 'center'; x.textBaseline = 'middle';
-    x.fillText(text, w / 2, h / 2 + 2);
-    const t = k.tex(new THREE.CanvasTexture(c));
-    t.colorSpace = THREE.SRGBColorSpace;
-    t.anisotropy = 4;
-    return t;
-  }
-  const BLOCKS = [['builder', C.teal700], ['workspace', C.teal500], ['spawn', C.teal700], ['bash', C.teal500]];
+  const BLOCKS = [['AgentBuilder', C.teal700], ['start', C.teal500], ['ToolCallWaiting', C.teal700], ['issue_lookup', C.teal500]];
   const BH = 0.34;
   const blockGeo = new THREE.BoxGeometry(0.78, BH, 0.5).translate(0, BH / 2, 0);
   const blockTexs = [];
@@ -294,6 +321,12 @@ export function startFilm(host, { onFail, lenis = null } = {}) {
     g.update(0.6 + i, 0);
     prop(`ghost${i}`, g.object3d, { mode: 'fade', rise: 0, after(st) { if (st) g.setOpacity(clamp01(st.p) * 0.8); } });
   });
+  // The session record stays on the burrow while the sandbox shells come and go.
+  const sessionCard = k.mesh(
+    new THREE.BoxGeometry(0.42, 0.26, 0.03).translate(0, 0.13, 0),
+    [mPaper, mPaper, mPaper, mPaper, k.toon('#FFFFFF', { map: labelTex('session', C.paper, C.ink, 160, 96) }), mPaper],
+  );
+  prop('session', sessionCard, { rise: 0.2 });
 
   // ── Backends: grey crabs sharing the open jar; the sealed glass sphere ──
   const greys = [0, 1].map((i) => createCrab({ scale: 0.13, shell: 'grey', detail: 'low', phase: i * 0.7 }));
@@ -341,6 +374,21 @@ export function startFilm(host, { onFail, lenis = null } = {}) {
     t.colorSpace = THREE.SRGBColorSpace;
     return t;
   });
+  // A caller tool belongs to the application, not to the guest: it gets its own card
+  // (paper with an ink frame) instead of a toolbelt glyph.
+  const hostToolTex = (() => {
+    const c = document.createElement('canvas');
+    c.width = c.height = 128;
+    const x = c.getContext('2d');
+    x.fillStyle = C.paper; x.fillRect(0, 0, 128, 128);
+    x.strokeStyle = C.ink; x.lineWidth = 6; x.strokeRect(3, 3, 122, 122);
+    x.fillStyle = C.ink; x.font = '700 16px "JetBrains Mono", ui-monospace, monospace'; x.textAlign = 'center';
+    x.fillText('issue_', 64, 56); x.fillText('lookup', 64, 78);
+    x.fillStyle = C.teal500; x.fillRect(24, 96, 80, 6);
+    const t = k.tex(new THREE.CanvasTexture(c));
+    t.colorSpace = THREE.SRGBColorSpace;
+    return t;
+  })();
   const belt = new THREE.Group();
   {
     const torus = k.mesh(new THREE.TorusGeometry(1, 0.075, 6, 48).rotateX(Math.PI / 2), mTealD);
@@ -380,8 +428,11 @@ export function startFilm(host, { onFail, lenis = null } = {}) {
         if (qq < 0.5) { rot = ease(qq / 0.5) * Math.PI / 2; show = i - 1; } else rot = (1 - ease((qq - 0.5) / 0.5)) * Math.PI / 2;
       }
       held.rotation.y = rot;
-      heldFace.map = toolTexs[show];
-      belt.userData.mini.forEach((m, j) => { m.visible = j !== show; });
+      // Alternate guest execution (a crabd tool on the belt) with application work
+      // (the caller tool, paper with an ink frame).
+      const hostPhase = i % 2 === 1;
+      heldFace.map = hostPhase ? hostToolTex : toolTexs[show];
+      belt.userData.mini.forEach((m, j) => { m.visible = hostPhase || j !== show; });
       // the card sits just above the raised claw's tip, upright and facing the viewer
       world.updateMatrixWorld(true);
       jaw.getWorldPosition(tip);
@@ -410,6 +461,23 @@ export function startFilm(host, { onFail, lenis = null } = {}) {
     tower3d.userData.led = ledMat;
   }
   prop('host', tower3d, { rise: 0.9, after(st) { if (st) tower3d.userData.led.emissiveIntensity = 0.2 + 1.2 * (st.flash ?? 0); } });
+
+  // Hero: the host application is outside the jar; one request card travels in to the
+  // crab, who turns to read it. The jar stays sealed: the crab is the guest side.
+  const request = k.mesh(
+    new THREE.BoxGeometry(0.42, 0.26, 0.03).translate(0, 0.13, 0),
+    [mPaper, mPaper, mPaper, mPaper, k.toon('#FFFFFF', { map: labelTex('request', C.paper, C.ink, 160, 96) }), mPaper],
+  );
+  prop('request', request, { rise: 0.25 });
+
+  // Protocol: the three callers of the application, stacked above its tower.
+  ['ACP', 'Responses HTTP', 'sandbox server'].forEach((name, i) => {
+    const card = k.mesh(
+      new THREE.BoxGeometry(0.64, 0.15, 0.02).translate(0, 0.075, 0),
+      [mPaper, mPaper, mPaper, mPaper, k.toon('#FFFFFF', { map: labelTex(name, C.teal700, '#FFFCF6', 256, 64) }), mPaper],
+    );
+    prop(`caller${i}`, card, { rise: 0.2 });
+  });
   const HOST_X = -1.55, CRAB_PX = 1.3;
   const curve = new THREE.CatmullRomCurve3([
     new THREE.Vector3(HOST_X + 0.33, 0.3, 0.1),
@@ -542,10 +610,24 @@ export function startFilm(host, { onFail, lenis = null } = {}) {
   const STATIONS = {
     hero: {
       ground: -0.25,
-      crab: (h, c) => ({ pos: at(0.08 * Math.sin(c * TAU / 6), 0.14 * JS, 0), walk: 0.5 * Math.abs(Math.cos(c * TAU / 6)) }),
+      crab: (h, c) => {
+        // the session turns toward the incoming request, then settles back
+        const read = win(h, 0.42, 0.56) * (1 - win(h, 0.68, 0.82));
+        return { pos: at(0.08 * Math.sin(c * TAU / 6), 0.14 * JS, 0), ry: -0.9 * read, walk: 0.5 * Math.abs(Math.cos(c * TAU / 6)) };
+      },
       props: {
         disc: () => ({ s: [2.15, 1, 2.15] }),
         jar: () => ({ s: JS, lid: 0 }),
+        // the application sits outside the sealed jar, on the host side
+        host: (h, c) => ({ pos: at(-2.05, 0, 0.55), s: 0.72, flash: Math.exp(-((((c * 0.28) % 1) + 1) % 1) * 12) }),
+        request: (h) => {
+          const travel = win(h, 0.1, 0.48);
+          return {
+            pos: lerp3([-1.7, 1.05, 0.6], [-0.32, 0.78, 1.55], travel),
+            ry: lerp(0.5, -0.25, travel),
+            p: win(h, 0.04, 0.12) * (1 - win(h, 0.58, 0.72)),
+          };
+        },
       },
     },
     turn: {
@@ -553,20 +635,24 @@ export function startFilm(host, { onFail, lenis = null } = {}) {
       crab: (h) => {
         const sink = win(h, 0.12, 0.28);
         const out = win(h, 0.5, 0.68);
-        const tint = h < 0.5 ? [C.husk, win(h, 0.34, 0.48) * 0.55] : ['#FFB49C', 0.5 * (1 - win(h, 0.62, 0.95))];
-        const pose2 = h < 0.7 ? 'work' : 'wave';
-        const pw = h < 0.7 ? win(h, 0.24, 0.3) * (1 - win(h, 0.44, 0.5)) : win(h, 0.84, 0.94);
-        return { pos: at(lerp(-0.55, 1.05, out), 0.14 * JS * (1 - sink), 0), walk: bump(h, 0.5, 0.68), tint, pose2, pw };
+        // the crab keeps its coral shell: the session continues, only the sandbox shell
+        // (the husk) is replaced at the molt
+        const pose2 = h < 0.5 ? 'work' : 'wave';
+        const pw = h < 0.5 ? win(h, 0.2, 0.26) * (1 - win(h, 0.44, 0.5)) : win(h, 0.84, 0.94);
+        return { pos: at(lerp(-0.55, 1.05, out), 0.14 * JS * (1 - sink), 0), walk: bump(h, 0.5, 0.68), pose2, pw };
       },
       props: {
         disc: () => ({ pos: at(0.25, 0, 0), s: [2.35, 1, 1.8] }),
         jar: (h) => ({ pos: at(-0.55, 0, 0), s: JS, lid: win(h, 0.02, 0.14), p: 1 - win(h, 0.12, 0.28) }),
-        cube: (h) => ({ pos: at(0.6, 0, 1.0), s: 1.3, ry: 0.3, p: win(h, 0.28, 0.42), glow: bump(h, 0.28, 0.5) }),
+        cube: (h) => ({ pos: at(0.6, 0, 1.0), s: 1.3, ry: 0.3, p: win(h, 0.3, 0.4), glow: bump(h, 0.3, 0.48) }),
+        event_model: (h) => ({ pos: at(0.55, 1.5, 0.3), s: 1, p: win(h, 0.06, 0.14) }),
+        event_tool: (h) => ({ pos: at(0.8, 1.2, 0.4), s: 1, p: win(h, 0.18, 0.26) }),
+        event_result: (h) => ({ pos: at(1.05, 0.9, 0.5), s: 1, p: win(h, 0.3, 0.38) }),
         husk: (h) => {
-          const a = win(h, 0.36, 0.42) * (1 - 0.6 * win(h, 0.62, 0.74)) * (1 - win(h, 0.8, 0.94));
-          return { pos: at(-0.55, -0.2 * win(h, 0.8, 0.96), 0), s: CS * 1.04, p: h > 0.97 ? 0 : a, crack: win(h, 0.44, 0.6) * 0.55 };
+          const a = win(h, 0.56, 0.62) * (1 - 0.6 * win(h, 0.72, 0.82)) * (1 - win(h, 0.88, 0.98));
+          return { pos: at(-0.55, -0.2 * win(h, 0.86, 0.98), 0), s: CS * 1.04, p: h > 0.99 ? 0 : a, crack: win(h, 0.62, 0.78) * 0.55 };
         },
-        grains: (h) => ({ pos: at(-0.55, 0, 0), s: 1.4, p: h > 0.79 && h < 0.995 ? 1 : 0, gp: clamp01((h - 0.79) / 0.2) }),
+        grains: (h) => ({ pos: at(-0.55, 0, 0), s: 1.4, p: h > 0.84 && h < 0.995 ? 1 : 0, gp: clamp01((h - 0.84) / 0.16) }),
       },
     },
     sdk: {
@@ -592,6 +678,7 @@ export function startFilm(host, { onFail, lenis = null } = {}) {
         },
         ghost0: (h) => ({ pos: at(-1.35 * BS, 0, 0.55 * BS), s: CS, ry: 0.3, p: bump(h, 0.04, 0.46) }),
         ghost1: (h) => ({ pos: at(-0.55 * BS, 0, -0.75 * BS), s: CS, ry: -0.2, p: bump(h, 0.44, 0.88) }),
+        session: () => ({ pos: at(0.35, 0.02, 1.25), s: 1 }),
       },
     },
     backends: {
@@ -619,6 +706,9 @@ export function startFilm(host, { onFail, lenis = null } = {}) {
       props: {
         disc: () => ({ pos: at(-0.1, 0, 0.15), s: [2.7, 1, 1.6] }),
         host: (h, c) => ({ pos: at(HOST_X, 0, -0.15), s: 0.85, p: win(h, 0, 0.12), flash: Math.exp(-((((c * 0.28 + h * 0.8) % 1) + 1) % 1) * 12) }),
+        caller0: (h) => ({ pos: at(HOST_X, 1.45, 0.45), s: 1, p: win(h, 0.02, 0.1) }),
+        caller1: (h) => ({ pos: at(HOST_X, 1.62, 0.45), s: 1, p: win(h, 0.06, 0.14) }),
+        caller2: (h) => ({ pos: at(HOST_X, 1.79, 0.45), s: 1, p: win(h, 0.1, 0.18) }),
         cable: (h) => ({ p: win(h, 0.08, 0.4) }),       // the cable draws itself in, scrubbed
         packets: (h, c) => ({ h, clock: c, p: win(h, 0.38, 0.48) }),
       },
@@ -983,6 +1073,7 @@ export function startFilm(host, { onFail, lenis = null } = {}) {
   }
 
   function render() {
+    if (dead) return;
     const y = scrollY();
     const still = reduce.matches;
     const v = view(y, still);
@@ -1005,6 +1096,7 @@ export function startFilm(host, { onFail, lenis = null } = {}) {
   // ── loop: on-demand while scrolling, ~30 fps idle, paused when hidden ──
   let raf = 0, lastScroll = -1e9, lastFrame = 0, prev = performance.now();
   function tick(now) {
+    if (dead) { raf = 0; return; }
     raf = requestAnimationFrame(tick);
     const dt = Math.min(0.05, Math.max(0, (now - prev) / 1000));
     prev = now;
@@ -1016,10 +1108,10 @@ export function startFilm(host, { onFail, lenis = null } = {}) {
     render();
   }
   function sync() {
-    const run = !document.hidden && !reduce.matches;
+    const run = !dead && !document.hidden && !reduce.matches;
     if (run && !raf) { prev = performance.now(); raf = requestAnimationFrame(tick); }
     if (!run && raf) { cancelAnimationFrame(raf); raf = 0; }
-    if (!run) render();
+    if (!run && !dead) render();
   }
   window.addEventListener('scroll', () => { lastScroll = performance.now(); if (!raf) render(); }, { passive: true });
   let relayout = 0;

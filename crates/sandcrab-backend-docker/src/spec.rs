@@ -11,7 +11,8 @@
 //!   Docker's tmpfs default): scripts and shared objects under `/tmp` cannot be executed or
 //!   mapped. Tools that unpack and run binaries from a temp dir should get
 //!   `TMPDIR=$HOME/.tmp` (or a dir under the workspace) instead. A spec with `tmp_exec`
-//!   drops `noexec` and nothing else; `tmp_size_mb` sets the size;
+//!   drops `noexec` and nothing else; `tmp_size_mb` sets the size. A mount at `/tmp` replaces
+//!   the tmpfs, and these limits with it;
 //! - `pids_limit` and the `nofile` ulimit follow the spec's `pids_max` / `nofile` when given;
 //! - core dumps disabled (`RLIMIT_CORE` soft = hard = 0): a crashing process must not
 //!   drop `core.*` files into the cwd, which is usually a persistent workspace;
@@ -389,6 +390,14 @@ pub fn build_container_spec(
     let tmp_size_mb = spec.tmp_size_mb.unwrap_or(ctx.limits.tmp_size_mb);
     // Docker's tmpfs default is `noexec`; `exec` after it wins.
     let tmp_exec = if spec.tmp_exec { "exec" } else { "noexec" };
+    // Docker would put the tmpfs over a mount at the same path.
+    let tmp_mounted = mounts.iter().any(|m| m.target.as_deref() == Some("/tmp"));
+    let tmpfs = (!tmp_mounted).then(|| {
+        HashMap::from([(
+            "/tmp".to_owned(),
+            format!("rw,nosuid,nodev,{tmp_exec},size={tmp_size_mb}m,mode=1777"),
+        )])
+    });
     let mut ulimits = vec![ResourcesUlimits {
         name: Some("core".into()),
         soft: Some(0),
@@ -452,10 +461,7 @@ pub fn build_container_spec(
             memory: Some(memory),
             memory_swap: Some(memory),
             nano_cpus: Some(nano_cpus),
-            tmpfs: Some(HashMap::from([(
-                "/tmp".to_owned(),
-                format!("rw,nosuid,nodev,{tmp_exec},size={tmp_size_mb}m,mode=1777"),
-            )])),
+            tmpfs,
             ulimits: Some(ulimits),
             auto_remove: Some(false),
             publish_all_ports: Some(false),
@@ -947,6 +953,22 @@ image = "sandcrab/base:0.1.0"
             MountMode::ReadOnly,
         )];
         assert!(build(&s).is_err());
+    }
+
+    #[test]
+    fn a_mount_at_tmp_replaces_the_tmpfs() {
+        let mut s = spec();
+        assert!(build(&s).unwrap().host_config.unwrap().tmpfs.is_some());
+        s.host_mounts = vec![mount("tmp", "/h/tmp", "/tmp", MountMode::ReadWrite)];
+        let hc = build(&s).unwrap().host_config.unwrap();
+        assert!(hc.tmpfs.is_none());
+        let targets: Vec<_> = hc
+            .mounts
+            .iter()
+            .flatten()
+            .map(|m| m.target.as_deref())
+            .collect();
+        assert!(targets.contains(&Some("/tmp")));
     }
 
     #[test]

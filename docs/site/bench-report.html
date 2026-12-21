@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sandcrab Benchmark Report</title>
-<meta name="description" content="Sandcrab backend benchmarks on three hosts: Docker on a 2-vCPU VPS, Docker vs Firecracker vs libkrun on a bare-metal KVM host, libkrun on an Apple M2. Every number is rendered from the committed results JSON, with its caveats beside it.">
+<meta name="description" content="Sandcrab backend benchmarks on four hosts: libkrun and Docker on a bare-metal AMD workstation, Docker on a 2-vCPU VPS, Docker vs Firecracker vs libkrun on a bare-metal KVM host, libkrun on an Apple M2. Every number is rendered from the committed results JSON, with its caveats beside it.">
 <meta name="color-scheme" content="light">
 <meta name="theme-color" content="#FAFAF7">
 <link rel="icon" href="assets/brand/favicon.svg" type="image/svg+xml">
@@ -184,19 +184,20 @@ details.more[open] summary { margin-bottom:8px; }
 <a class="sr-only" href="#main" onfocus="this.classList.remove('sr-only')" onblur="this.classList.add('sr-only')">Skip to content</a>
 <header class="site-bar">
   <div class="site-bar-in">
-    <a class="site-brand" href="landing/index.html" aria-label="Sandcrab home"><svg class="site-logo" viewBox="-21 -17 42 31" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M-9 4l-5 5M-5 6l-3 6M9 4l5 5M5 6l3 6"/><path d="M-9 -1l-5 -5M9 -1l5 -5"/><circle cx="-16" cy="-8" r="4.2" fill="currentColor"/><circle cx="16" cy="-8" r="4.2" fill="currentColor"/><path d="M-4 -7l-1 -4M4 -7l1 -4"/><path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="currentColor"/><g stroke="none"><circle cx="-5" cy="-12" r="2.8" fill="currentColor"/><circle cx="5" cy="-12" r="2.8" fill="currentColor"/><circle class="eye" cx="-5" cy="-12" r="1.15"/><circle class="eye" cx="5" cy="-12" r="1.15"/></g></svg><span>Sandcrab</span></a>
-    <nav class="site-nav" aria-label="Site"><a href="landing/index.html">Home</a><a href="walkthrough.html">Walkthrough</a><a href="benchmarks.html" aria-current="page">Benchmarks</a><a href="https://github.com/polvera-org/sandcrab/tree/main/docs" target="_blank" rel="noopener">Docs<span class="sr-only"> (opens in a new tab)</span></a></nav>
-    <div class="site-actions"><a class="icon-btn" href="https://github.com/polvera-org/sandcrab" target="_blank" rel="noopener" aria-label="Sandcrab on GitHub (opens in a new tab)"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.52-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.76 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.58.23 2.75.11 3.04.74.81 1.18 1.83 1.18 3.09 0 4.42-2.7 5.4-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg></a><button class="icon-btn" type="button" data-theme-toggle aria-pressed="false" aria-label="Light theme on. Switch to dark theme"><svg class="ico ico-light" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8"/></svg><svg class="ico ico-dark" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg></button><a class="pill pill-sm" href="landing/index.html#start">Quickstart</a></div>
+    <a class="site-brand" href="./" aria-label="Sandcrab home"><svg class="site-logo" viewBox="-21 -17 42 31" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M-9 4l-5 5M-5 6l-3 6M9 4l5 5M5 6l3 6"/><path d="M-9 -1l-5 -5M9 -1l5 -5"/><circle cx="-16" cy="-8" r="4.2" fill="currentColor"/><circle cx="16" cy="-8" r="4.2" fill="currentColor"/><path d="M-4 -7l-1 -4M4 -7l1 -4"/><path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="currentColor"/><g stroke="none"><circle cx="-5" cy="-12" r="2.8" fill="currentColor"/><circle cx="5" cy="-12" r="2.8" fill="currentColor"/><circle class="eye" cx="-5" cy="-12" r="1.15"/><circle class="eye" cx="5" cy="-12" r="1.15"/></g></svg><span>Sandcrab</span></a>
+    <nav class="site-nav" aria-label="Site"><a href="./">Home</a><a href="walkthrough.html">Walkthrough</a><a href="benchmarks.html" aria-current="page">Benchmarks</a><a href="docs.html">Docs</a></nav>
+    <div class="site-actions"><a class="icon-btn" href="https://github.com/polvera-org/sandcrab" target="_blank" rel="noopener" aria-label="Sandcrab on GitHub (opens in a new tab)"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.52-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.76 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.58.23 2.75.11 3.04.74.81 1.18 1.83 1.18 3.09 0 4.42-2.7 5.4-5.27 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg></a><button class="icon-btn" type="button" data-theme-toggle aria-pressed="false" aria-label="Light theme on. Switch to dark theme"><svg class="ico ico-light" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8"/></svg><svg class="ico ico-dark" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg></button><a class="pill pill-sm" href="./#start">Quickstart</a></div>
   </div>
 </header>
 <!-- SITE-HEADER:END -->
 <main id="main">
 
 <div class="wrap hero">
-  <p class="kicker">Backend benchmark · three hosts · Docker, Firecracker, libkrun</p>
-  <h1>Three hosts. Three backends. Caveats inline.</h1>
+  <p class="kicker">Backend benchmark · four hosts · Docker, Firecracker, libkrun</p>
+  <h1>Four hosts. Three backends. Caveats inline.</h1>
   <p class="lede" id="lede"></p>
   <div class="cite" id="cite"></div>
+  <p class="small muted" id="scope">Every number below is measured from the committed results JSON, on the host, date and commit each run records: backend workloads (spawn → ready, tool calls, one agent turn, teardown, resources, density) in ms or s, MiB and ms of CPU. This page does not measure the agent's own context cost (see <a href="../sessions.md">Sessions</a>), and three of the four shipped backends appear here (see <a href="../execution.md">Execution</a>; Vercel Sandbox is not benchmarked).</p>
 </div>
 
 <div class="toc"><div class="wrap" id="toc"></div></div>
@@ -262,7 +263,7 @@ details.more[open] summary { margin-bottom:8px; }
 <footer class="site-foot">
   <div class="site-foot-in">
     <svg class="site-logo" viewBox="-21 -17 42 31" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M-9 4l-5 5M-5 6l-3 6M9 4l5 5M5 6l3 6"/><path d="M-9 -1l-5 -5M9 -1l5 -5"/><circle cx="-16" cy="-8" r="4.2" fill="currentColor"/><circle cx="16" cy="-8" r="4.2" fill="currentColor"/><path d="M-4 -7l-1 -4M4 -7l1 -4"/><path d="M-12 3a12 10 0 0 1 24 0q0 4 -12 4t-12 -4z" fill="currentColor"/><g stroke="none"><circle cx="-5" cy="-12" r="2.8" fill="currentColor"/><circle cx="5" cy="-12" r="2.8" fill="currentColor"/><circle class="eye" cx="-5" cy="-12" r="1.15"/><circle class="eye" cx="5" cy="-12" r="1.15"/></g></svg>
-    <nav aria-label="Footer"><a href="landing/index.html">Home</a><a href="walkthrough.html">Walkthrough</a><a href="benchmarks.html">Benchmarks</a><a href="https://github.com/polvera-org/sandcrab/tree/main/docs" target="_blank" rel="noopener">Docs<span class="sr-only"> (opens in a new tab)</span></a><a href="https://github.com/polvera-org/sandcrab" target="_blank" rel="noopener">GitHub<span class="sr-only"> (opens in a new tab)</span></a></nav>
+    <nav aria-label="Footer"><a href="./">Home</a><a href="walkthrough.html">Walkthrough</a><a href="benchmarks.html">Benchmarks</a><a href="docs.html">Docs</a><a href="https://github.com/polvera-org/sandcrab" target="_blank" rel="noopener">GitHub<span class="sr-only"> (opens in a new tab)</span></a></nav>
     <p>Sandcrab benchmark report · every number is rendered from the committed results JSON.</p>
   </div>
 </footer>
@@ -532,7 +533,7 @@ function el(tag, attrs, parent, text) {
   if (parent) parent.appendChild(e);
   return e;
 }
-function svgRoot(host, w, h) { const s = el('svg', { viewBox: `0 0 ${w} ${h}`, width: w, height: h, role: 'img' }); host.appendChild(s); return s; }
+function svgRoot(host, w, h, title) { const s = el('svg', { viewBox: `0 0 ${w} ${h}`, width: w, height: h, role: 'img', 'aria-label': String(title || 'Chart').replace(/<[^>]*>/g, '') }); host.appendChild(s); return s; }
 function chartShell(host, title, cap) { host.innerHTML = `<h4>${title}</h4>${cap ? `<p class="cap">${cap}</p>` : ''}`; }
 const tipT = (e, t) => el('title', {}, e, t);
 const RENDER = [];
@@ -545,7 +546,7 @@ function boxStrip(host, title, cap, rows, unit, backends) {
   const W = hostWidth(host), labW = W < 420 ? 82 : 104, rowH = 26, top = 6, axH = 30;
   const gaps = rows.filter((r) => r.gap).length * 8;
   const Hh = top + rows.length * rowH + gaps + axH;
-  const svg = svgRoot(host, W, Hh);
+  const svg = svgRoot(host, W, Hh, title);
   const all = rows.flatMap((r) => r.samples);
   let lo = Math.min(...all), hi = Math.max(...all); const pad = (hi - lo) * 0.06; lo = Math.max(0, lo - pad); hi += pad;
   const ticks = niceTicks(lo, hi, W < 420 ? 4 : 6); lo = Math.min(lo, ticks[0]);
@@ -577,7 +578,7 @@ function boxStrip(host, title, cap, rows, unit, backends) {
 function phaseBars(host, title, cap, rows, segNames) {
   chartShell(host, title, cap);
   const W = hostWidth(host), labW = W < 420 ? 74 : 96, rowH = 30, top = 4, axH = 28, Hh = top + rows.length * rowH + axH;
-  const svg = svgRoot(host, W, Hh);
+  const svg = svgRoot(host, W, Hh, title);
   const hi = Math.max(...rows.map((r) => r.marks[r.marks.length - 1])) * 1.04;
   const ticks = niceTicks(0, hi, W < 420 ? 4 : 6);
   const x = (v) => labW + (v / hi) * (W - labW - 10);
@@ -604,7 +605,7 @@ function phaseBars(host, title, cap, rows, segNames) {
 function lineChart(host, title, cap, series, xLabel, yUnit, legendHtml) {
   chartShell(host, title, cap);
   const W = hostWidth(host), Hh = W < 420 ? 220 : 260, L = 58, Rm = 10, T = 8, B = 34;
-  const svg = svgRoot(host, W, Hh);
+  const svg = svgRoot(host, W, Hh, title);
   const xs = series.flatMap((s) => s.pts.map((p) => p[0])), ys = series.flatMap((s) => s.pts.map((p) => p[1]));
   const x0 = Math.min(...xs), x1 = Math.max(...xs); const yt = niceTicks(Math.min(0, ...ys), Math.max(...ys) * 1.05, 5); const y0 = yt[0], y1 = yt[yt.length - 1];
   const x = (v) => L + ((v - x0) / (x1 - x0 || 1)) * (W - L - Rm), y = (v) => T + (1 - (v - y0) / (y1 - y0 || 1)) * (Hh - T - B);
@@ -623,7 +624,7 @@ function lineChart(host, title, cap, series, xLabel, yUnit, legendHtml) {
 function divBars(host, title, cap, rows) {
   chartShell(host, title, cap);
   const W = hostWidth(host), labW = W < 420 ? 128 : 190, rowH = 22, top = 4, axH = 26, Hh = top + rows.length * rowH + axH;
-  const svg = svgRoot(host, W, Hh);
+  const svg = svgRoot(host, W, Hh, title);
   const m = Math.max(...rows.map((r) => Math.abs(r.v))) * 1.1;
   const ticks = niceTicks(-m, m, W < 420 ? 4 : 6);
   const lo = Math.min(-m, ticks[0]), hi = Math.max(m, ticks[ticks.length - 1]);
@@ -762,17 +763,22 @@ function hostSection(h, idx) {
   const res = live.flatMap((col) => col.run.cells.filter((c) => c.backend === col.backend && c.scenario === 'resources' && c.status === 'ok').sort((a, b) => tOrder(col.run, a.template) - tOrder(col.run, b.template)).map((c) => ({ col, c })));
   const ORDER = ['mem.host_pss_idle', 'mem.host_pss_post', 'mem.cgroup_current_idle', 'mem.cgroup_current_post', 'mem.cgroup_anon_post', 'mem.cgroup_file_post', 'mem.cgroup_kernel_post', 'mem.cgroup_peak', 'mem.helper_rss_idle', 'mem.helper_rss_post', 'mem.vmm_rss_idle', 'mem.vmm_rss_post', 'mem.vmm_guest_pss_idle', 'mem.vmm_guest_pss_post', 'mem.vmm_overhead', 'mem.vmm_overhead_post', 'mem.shim_pss', 'cpu.idle_60s', 'disk.per_sandbox', 'disk.shared'];
   const KIND = { 'mem.host_pss_idle': 'PSS, idle', 'mem.host_pss_post': 'PSS, post', 'mem.cgroup_current_idle': 'cgroup memory.current, idle', 'mem.cgroup_current_post': 'cgroup memory.current, post', 'mem.cgroup_anon_post': '  anon, post', 'mem.cgroup_file_post': '  file (page cache), post', 'mem.cgroup_kernel_post': '  kernel, post', 'mem.cgroup_peak': 'cgroup memory.peak', 'mem.helper_rss_idle': 'helper RSS, idle', 'mem.helper_rss_post': 'helper RSS, post', 'cpu.idle_60s': 'idle CPU over the window', 'disk.per_sandbox': 'disk per sandbox', 'disk.shared': 'disk shared (template)' };
-  const measured = (id) => res.some(({ c }) => c.metrics[id] && c.metrics[id].stats);
-  const ids = ORDER.filter(measured);
-  const blank = ORDER.filter((id) => !measured(id) && res.some(({ c }) => c.metrics[id]));
-  const rrows = ids.map((id) => {
-    const name = KIND[id] || id;
-    return [(name.startsWith('  ') ? `<span style="padding-left:14px">${esc(name.trim())}</span>` : esc(name)) + `<div class="ci"><code>${id}</code></div>`].concat(res.map(({ c }) => { const m = c.metrics[id]; return !m ? '<span class="todo-cell">—</span>' : m.stats ? `${fmt(m.unit, m.stats.p50)} <span class="ci">(${fmt(m.unit, m.stats.p95)})</span>` : nm(m.not_measured); }));
-  });
-  table($(p + 'res'), ['Metric (p50, p95)'].concat(res.map(({ col, c }) => `${bdot(col.backend)}${esc(BLABEL[col.backend])} · ${esc(c.template)} <span class="ci">n=${c.n}</span> ${marks(cvKeys(col, ['cgroup', 'pss', 'rss', 'fc-probe']))}`)), rrows);
-  const so = live.map((c) => c.run).filter((r, i, a) => a.indexOf(r) === i && r.shared_overhead && r.shared_overhead.dockerd_rss);
-  $(p + 'res-intro').innerHTML = `Hover “not measured” for the reason recorded in the file. ${so.length ? `Shared Docker daemons, not in any per-sandbox figure: ${so.map((r) => `dockerd ${fmtBytes(r.shared_overhead.dockerd_rss)}, containerd ${fmtBytes(r.shared_overhead.containerd_rss)} (<code>${esc(fileName(r))}</code>)`).join('; ')}.` : ''} <code>mem.guest_available</code> is recorded but left out: on Docker it reads the host's <code>/proc/meminfo</code>.`;
-  if (blank.length) $(p + 'res').parentElement.insertAdjacentHTML('afterend', `<p class="muted small">Not measured for any backend on ${esc(h.id)}: ${blank.map((id) => { const why = [...new Set(res.map(({ c }) => c.metrics[id] && c.metrics[id].not_measured).filter(Boolean))]; return `<code>${id}</code> <span title="${esc(why.join(' | '))}" class="ci">(${esc(why[0] || '')}${why.length > 1 ? ' …' : ''})</span>`; }).join('; ')}.</p>`);
+  if (res.length) {
+    const measured = (id) => res.some(({ c }) => c.metrics[id] && c.metrics[id].stats);
+    const ids = ORDER.filter(measured);
+    const blank = ORDER.filter((id) => !measured(id) && res.some(({ c }) => c.metrics[id]));
+    const rrows = ids.map((id) => {
+      const name = KIND[id] || id;
+      return [(name.startsWith('  ') ? `<span style="padding-left:14px">${esc(name.trim())}</span>` : esc(name)) + `<div class="ci"><code>${id}</code></div>`].concat(res.map(({ c }) => { const m = c.metrics[id]; return !m ? '<span class="todo-cell">—</span>' : m.stats ? `${fmt(m.unit, m.stats.p50)} <span class="ci">(${fmt(m.unit, m.stats.p95)})</span>` : nm(m.not_measured); }));
+    });
+    table($(p + 'res'), ['Metric (p50, p95)'].concat(res.map(({ col, c }) => `${bdot(col.backend)}${esc(BLABEL[col.backend])} · ${esc(c.template)} <span class="ci">n=${c.n}</span> ${marks(cvKeys(col, ['cgroup', 'pss', 'rss', 'fc-probe']))}`)), rrows);
+    const so = live.map((c) => c.run).filter((r, i, a) => a.indexOf(r) === i && r.shared_overhead && r.shared_overhead.dockerd_rss);
+    $(p + 'res-intro').innerHTML = `Hover “not measured” for the reason recorded in the file. ${so.length ? `Shared Docker daemons, not in any per-sandbox figure: ${so.map((r) => `dockerd ${fmtBytes(r.shared_overhead.dockerd_rss)}, containerd ${fmtBytes(r.shared_overhead.containerd_rss)} (<code>${esc(fileName(r))}</code>)`).join('; ')}.` : ''} <code>mem.guest_available</code> is recorded but left out: on Docker it reads the host's <code>/proc/meminfo</code>.`;
+    if (blank.length) $(p + 'res').parentElement.insertAdjacentHTML('afterend', `<p class="muted small">Not measured for any backend on ${esc(h.id)}: ${blank.map((id) => { const why = [...new Set(res.map(({ c }) => c.metrics[id] && c.metrics[id].not_measured).filter(Boolean))]; return `<code>${id}</code> <span title="${esc(why.join(' | '))}" class="ci">(${esc(why[0] || '')}${why.length > 1 ? ' …' : ''})</span>`; }).join('; ')}.</p>`);
+  } else {
+    $(p + 'res').remove();
+    $(p + 'res-intro').textContent = 'No resources cell in these runs: the resources scenario was not run on this host.';
+  }
 
   // density
   const dl = live.filter((c) => dens(c).length && !densVoid(dens(c)));
@@ -854,14 +860,14 @@ HOSTS.forEach(hostSection);
 
 /* ---------- methodology ---------- */
 {
-  $('method-run').innerHTML = `<h4 style="margin:0 0 6px;font-size:18px">Common to every run</h4><ul class="clean">
+  $('method-run').innerHTML = `<h3 style="margin:0 0 6px;font-size:18px">Common to every run</h3><ul class="clean">
   <li><strong>One harness, one API:</strong> <code>sandcrab-bench</code> talks to each backend only through the public SDK; the same code times Docker, Firecracker and libkrun.</li>
   <li><strong>Interleave:</strong> ABAB at iteration level within a cell, starting backend alternated per cell, cell order shuffled from the recorded seed. Only backends in the <em>same file</em> were interleaved.</li>
   <li><strong>Timing:</strong> <code>CLOCK_MONOTONIC</code> around public SDK calls; harness no-op overhead ${[...new Set(allRuns.map((r) => r.harness.noop_overhead_ns))].join(' / ')} ns.</li>
   <li><strong>Network:</strong> <code>${[...new Set(allRuns.map((r) => r.config.network))].join(', ')}</code> on every backend in every run.</li>
   <li><strong>Teardown</strong> ends only when resources are verified gone (Docker: inspect 404 and cgroup removed; microVMs: VMM exited and run dir removed).</li>
   <li><strong>No root</strong> on any host: cold-cache cells and Docker PSS are not measured; cold-uncached is never automated.</li></ul>`;
-  $('method-dev').innerHTML = `<h4 style="margin:0 0 6px;font-size:18px">Fairness notes across backends</h4><ul class="clean">
+  $('method-dev').innerHTML = `<h3 style="margin:0 0 6px;font-size:18px">Fairness notes across backends</h3><ul class="clean">
   <li><strong>Workspaces differ by design.</strong> Docker bind-mounts inside <code>spawn_ready</code>; Firecracker builds an ext4 image (<code>ws_attach</code>) and syncs it back at teardown (<code>ws_sync_back</code>); libkrun shares the directory live over virtio-fs, so its <code>ws_attach</code> is the post-ready <code>list_dir</code> walking the tree over virtio-fs.</li>
   <li><strong>Memory kinds differ.</strong> Docker: container cgroup. Linux libkrun: cgroup leaf + helper PSS. macOS libkrun: helper RSS. Firecracker: not measured in its run. Each cell names its kind.</li>
   <li><strong>Templates</strong> are the same Dockerfiles on every host (<code>base</code> 1 vCPU / 512 MiB, <code>ts-dev</code> 1536 MiB), but images are pinned per host and per arch, so digests differ between hosts.</li>
@@ -894,6 +900,23 @@ $('todo-list').innerHTML = [
 ].map(([t, d]) => `<li><strong>${t}</strong><span class="small muted">${d}</span></li>`).join('');
 
 $('footer').innerHTML = `Generated by <code>${esc(D.generator)}</code> from ${allRuns.map((r) => `<code>${esc(r.file)}</code> (sha256 <code>${r.sha256.slice(0, 12)}…</code>)`).join(', ')}. Methodology: <code>docs/plans/phase-1-mvp.bench-spec.md</code>, <code>docs/bench/README.md</code>; per-file caveats: <code>docs/bench/results/README.md</code>.`;
+
+/* ---------- keyboard access to scrollable table wrappers ---------- */
+/* WCAG 2.1.1: an overflow-x box must be focusable and named, or its content cannot be scrolled by keyboard. */
+document.querySelectorAll('.tw').forEach((el) => {
+  el.tabIndex = 0;
+  el.setAttribute('role', 'region');
+  const sec = el.closest('section');
+  const host = sec && /^host-/.test(sec.id) ? sec.id.slice(5) + ': ' : '';
+  let name = '';
+  for (let n = el.previousElementSibling; n && !name; n = n.previousElementSibling) {
+    if (/^H[1-4]$/.test(n.tagName)) name = n.textContent;
+  }
+  if (!name) { const d = el.closest('details'); const s = d && d.querySelector('summary'); if (s) name = s.textContent; }
+  if (!name) { const h = sec && sec.querySelector('h2'); if (h) name = h.textContent; }
+  if (!name) { const t = el.querySelector('table'); name = (t && t.id) || 'Table'; }
+  el.setAttribute('aria-label', host + `${name.trim().replace(/\s+/g, ' ')} (scrollable)`);
+});
 
 /* ---------- render charts ---------- */
 const renderAll = () => RENDER.forEach((f) => f());

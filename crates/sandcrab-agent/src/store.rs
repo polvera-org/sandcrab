@@ -66,6 +66,7 @@ use serde_json::Value;
 use crate::cost::UsageTotals;
 use crate::engine::{Event, EventKind, InFlight, TurnOutcome, TurnTimings};
 use crate::llm::Usage;
+use crate::ports::store::SyncTarget;
 
 /// Journal format version, in the header. Version 2 added the `step` record; a journal of
 /// version 1 is read as it is and continued with `step` records.
@@ -499,7 +500,7 @@ pub const SYNC_INTERVAL: Duration = Duration::from_millis(250);
 /// running, so the file's lock is then held by its writer alone.
 #[derive(Debug)]
 pub struct BackgroundSync {
-    tx: Option<tokio::sync::mpsc::UnboundedSender<Arc<File>>>,
+    tx: Option<tokio::sync::mpsc::UnboundedSender<Arc<dyn SyncTarget>>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -507,7 +508,7 @@ impl BackgroundSync {
     /// Start the worker. Must be called inside a Tokio runtime.
     #[must_use]
     pub fn start() -> Self {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Arc<File>>();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Arc<dyn SyncTarget>>();
         let task = tokio::spawn(async move {
             let mut last: Option<tokio::time::Instant> = None;
             while let Some(mut file) = rx.recv().await {
@@ -539,10 +540,10 @@ impl BackgroundSync {
         }
     }
 
-    /// Ask for what was written to `file` so far to be flushed.
-    pub fn request(&self, file: Arc<File>) {
+    /// Ask for what was written to `target` so far to be flushed.
+    pub fn request(&self, target: Arc<dyn SyncTarget>) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(file);
+            let _ = tx.send(target);
         }
     }
 
@@ -934,8 +935,8 @@ impl EventWriter {
 
 /// What finding an event by its `seq` reads of a line.
 #[derive(Deserialize)]
-struct SeqOnly {
-    seq: u64,
+pub(crate) struct SeqOnly {
+    pub(crate) seq: u64,
 }
 
 /// The stored events of a session with a `seq` above `after_seq`, in order. An incomplete
@@ -967,8 +968,8 @@ pub fn read_events_id(dir: &Path, id: &str, after_seq: u64) -> Result<Vec<Event>
 /// read, so following a file batch by batch reads each line once.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct EventsPos {
-    offset: u64,
-    line: usize,
+    pub(crate) offset: u64,
+    pub(crate) line: usize,
 }
 
 #[cfg(test)]
@@ -1101,7 +1102,13 @@ fn complete_lines(bytes: &[u8]) -> (Vec<Line<'_>>, bool) {
 /// does not parse is an error.
 pub fn load(path: &Path) -> Result<LoadedSession, StoreError> {
     let bytes = read_journal(path)?;
-    let (lines, mut truncated) = complete_lines(&bytes);
+    replay_journal(path, &bytes)
+}
+
+/// [`load`] of journal `bytes` already read from `path`: the replay rules one adapter
+/// shares with another (the file's base + suffix records, resets, the last spec and title).
+pub(crate) fn replay_journal(path: &Path, bytes: &[u8]) -> Result<LoadedSession, StoreError> {
+    let (lines, mut truncated) = complete_lines(bytes);
     let corrupt = |line: usize, message: String| StoreError::Corrupt {
         path: path.to_owned(),
         line,
@@ -1380,7 +1387,12 @@ struct Slim {
 /// Summarise one journal without replaying its messages.
 pub fn summarize(path: &Path) -> Result<SessionSummary, StoreError> {
     let bytes = read_journal(path)?;
-    let (lines, _) = complete_lines(&bytes);
+    summarize_journal(path, &bytes)
+}
+
+/// [`summarize`] of journal `bytes` already read from `path`.
+pub(crate) fn summarize_journal(path: &Path, bytes: &[u8]) -> Result<SessionSummary, StoreError> {
+    let (lines, _) = complete_lines(bytes);
     let corrupt = |line: usize, message: String| StoreError::Corrupt {
         path: path.to_owned(),
         line,

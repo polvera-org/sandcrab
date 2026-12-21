@@ -16,8 +16,18 @@
   var mode = 'boot'; // boot | 3d | fallback
 
   function clamp(i) { return Math.max(0, Math.min(N - 1, i)); }
-  var fromHash = parseInt((location.hash || '').replace('#', ''), 10);
-  if (fromHash >= 1 && fromHash <= N) idx = fromHash - 1;
+  function hashIndex() {
+    var n = parseInt((location.hash || '').replace('#', ''), 10);
+    return n >= 1 && n <= N ? n - 1 : -1;
+  }
+  var fromHash = hashIndex();
+  if (fromHash >= 0) idx = fromHash;
+  // A deep link edited after load (or a back/forward entry) selects its slide.
+  // go() updates the hash with replaceState, which does not fire this event.
+  addEventListener('hashchange', function () {
+    var i = hashIndex();
+    if (i >= 0) go(i);
+  });
 
   // ── numbers from presentation/data.js (generated, never hand-typed) ──
   var D = window.SANDCRAB_DATA;
@@ -81,7 +91,7 @@
   }
 
   // ── keyboard ──
-  var digits = '', digitTimer = 0;
+  var digits = '', digitTimer = 0, twoDigit = N > 9;
   addEventListener('keydown', function (e) {
     var t = e.target;
     if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -96,6 +106,8 @@
       clearTimeout(digitTimer);
       digits += k;
       var n = parseInt(digits, 10);
+      // Up to nine slides every digit is a complete number, so do not wait for a second one.
+      if (!twoDigit) { if (k !== '0') go(n - 1); digits = ''; return; }
       if (digits.length === 1 && k !== '0' && k !== '1') { go(n - 1); digits = ''; return; }
       if (digits.length >= 2) { go((n >= 1 && n <= N ? n : parseInt(k, 10) || 10) - 1); digits = ''; return; }
       digitTimer = setTimeout(function () { go((k === '0' ? 10 : n) - 1); digits = ''; }, 600);

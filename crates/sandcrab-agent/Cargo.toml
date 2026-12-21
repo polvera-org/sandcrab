@@ -1,6 +1,6 @@
 [package]
 name = "sandcrab-agent"
-description = "crab (formerly sandcrab-agent): a minimal coding-agent CLI that drives Claude over Sandcrab sandbox tools"
+description = "Embeddable Rust agent library (AgentBuilder, sessions, engine, ports) with the crab CLI, ACP and Responses front ends"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -109,7 +109,7 @@ Either (1) repurposing standard `clientCapabilities` flags (`fs`/`terminal` for 
 
 ## 4. Feature Catalog & Agent Behaviour
 
-All 9 feature identifiers are frozen as lowercase ASCII strings. When a feature is **not** declared in `HostOwned`, the agent keeps its default standalone behaviour (safe default for standard ACP clients, `serve`, and REPL).
+All 10 feature identifiers are frozen as lowercase ASCII strings. When a feature is **not** declared in `HostOwned`, the agent keeps its default standalone behaviour (safe default for standard ACP clients, `serve`, and REPL).
 
 ### Summary Matrix
 
@@ -120,6 +120,7 @@ All 9 feature identifiers are frozen as lowercase ASCII strings. When a feature 
 | `skills` | Future `#38` `SKILL.md` scan, on-demand index & loader (ACP never scans `$HOME`) | Zero `SKILL.md` scanning, no skill index, no skill tool or skill prompt guidance | Drops skill index, prompt section, and skill tool (`0` tokens) |
 | `delegation` | Not yet implemented; future subagent / task-spawning tools & prompt (honouring standard `clientCapabilities.subagents` in v1) | All agent subagent/delegation tools hidden; delegation prompt dropped; no child sessions spawned (emits no `subagent_update`) | Drops delegation tools and prompt section (`0` tokens) |
 | `memory` | Future `#42` journal-search tool and any future auto-memory store/tools | Journal-search and auto-memory tools hidden; memory prompt dropped; no background memory writes | Drops memory/history-search tools and prompt section (`0` tokens) |
+| `knowledge` | Future external-knowledge search/read tools and their prompt section | Knowledge search/read tools hidden; knowledge prompt dropped; no background indexing or network calls | Drops knowledge tools and prompt section (`0` tokens) |
 | `compaction` | Auto-compaction at `--compact-at` + 1× overflow compaction (`engine/turn.rs:774`) + `/compact` (honouring standard `clientCapabilities.session.compaction` for v1 updates) | Disables auto-compaction, **silent overflow compaction**, and `Op::Compact` / `/compact`; returns `context_limit` immediately; emits no `compaction_update`; keeps `result_cap` & `usage_update` | `0` fixed-prefix change (no compaction tool/section) |
 | `sessions` | Writes JSONL journals + `.events` under `sessions_dir`; advertises standard `loadSession`/`resume`/`list`/`fork` | No disk journals or `.events`; skips `check_sessions_dir` at startup; standard `loadSession: false`, omits `resume`/`list`/`fork`; also hides journal-search tool | Drops journal-search tool if present (`0` tokens) |
 | `approvals` | Agent-local approval prompts/policies (REPL/`serve`); standard ACP `ask` delegates via `session/request_permission` | No agent-local approval store/UI/allowlists; in ACP changes nothing on the wire or in the prompt (standard `ask` → `session/request_permission` stays, `# Approvals` stays) | Drops `# Approvals` section (~44 tokens) in `serve`/REPL only; `0` change in ACP |
@@ -147,8 +148,8 @@ All 9 feature identifiers are frozen as lowercase ASCII strings. When a feature 
    - **Behaviour:** Forward-compatible in v0.5.0 (accepted and echoed, no-op until subagents exist). Once subagent/delegation features are added, host-owned `delegation` removes all agent delegation/subagent tool definitions from `Prefix.tools`, drops delegation guidance from the system prompt, and refuses any internal subagent spawn — even if the client advertised standard `clientCapabilities.subagents: {}`. Hosts continue to expose their own delegation tools over MCP or `caller_tools`.
    - **When agent-owned (future):** Honour standard `clientCapabilities.subagents: {}` in ACP v1 to decide whether to emit `subagent_update` / `session_message` notifications for child sessions.
 
-5. **`memory`** *(covers both session-history search from `#42` and future auto-memory)*
-   - **Behaviour:** Forward-compatible in v0.5.0. When `#42` or auto-memory lands, host-owned `memory` omits the journal-search tool and any auto-memory read/write tools from `Prefix.tools`, drops memory/search prompt sections and preambles, and disables any background memory extraction or disk storage under `<state root>/agent/`.
+5. **`memory`, `knowledge`** *(the optional extensions; `memory` covers both session-history search from `#42` and future auto-memory)*
+   - **Behaviour:** Forward-compatible in v0.5.0. When `#42`, auto-memory or external knowledge lands, host-owned `memory` / `knowledge` omits its search/read tools and prompt sections, and disables any background extraction, indexing or network calls. Each is selected independently: disabled (the default), a plugin adapter, or host-owned; a host-owned one never also runs a plugin (refused before the session starts). A missing flag is never consent: the host keeps its caller tools without being granted ownership.
    - **Relationship to `sessions`:** `memory` governs **model-facing** search/memory tools and prompts; `sessions` governs on-disk journal persistence and standard ACP session lifecycle (`loadSession`, `resume`, `fork`, `list`). A host that owns thread search and workspace memory while still letting the agent keep per-session journals for `session/resume` declares `memory` without declaring `sessions`. Conversely, declaring `sessions` host-owned means no journals exist to search, so any journal-search tool is automatically hidden even if `memory` was not also listed.
 
 6. **`compaction`**
@@ -204,6 +205,7 @@ pub enum HostFeature {
     Skills,
     Delegation,
     Memory,
+    Knowledge,
     Compaction,
     Sessions,
     Approvals,
@@ -220,6 +222,7 @@ pub struct HostOwned {
     pub skills: bool,
     pub delegation: bool,
     pub memory: bool,
+    pub knowledge: bool,
     pub compaction: bool,
     pub sessions: bool,
     pub approvals: bool,

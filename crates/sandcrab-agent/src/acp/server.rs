@@ -25,15 +25,17 @@ use super::permission::{Gate, ModeCell, PermissionExecutor};
 use super::prefix::{Prefix, prompt_context, session_setup};
 use super::rpc::{self, Incoming, RpcError};
 use crate::cost::UsageTotals;
-use crate::engine::{self, EngineConfig, EngineHandle, EventKind, Events, ToolExecutor};
+use crate::engine::{
+    self, EngineConfig, EngineHandle, EventKind, Events, SessionStorage, ToolExecutor,
+};
 use crate::instructions;
 use crate::llm::LlmClient;
 use crate::mcp::{self, HttpServer, McpTools, RoutedExecutor};
+use crate::ports::skills::{FileSkillSource, SkillCatalog, SkillScope, SkillSource as _};
+use crate::ports::store::{FileSessionStore, SessionStore};
 use crate::session::{RESUME_NOTE, check_resumed_provider};
-use crate::skills::{self, Layout, SkillRoot, Skills};
-use crate::store::{
-    self, MountSource, MountSpec, Record, SessionHeader, SessionSpec, SessionWriter, StoreError,
-};
+use crate::skills::{self, Layout, SkillRoot};
+use crate::store::{self, MountSource, MountSpec, Record, SessionHeader, SessionSpec, StoreError};
 
 /// The ACP protocol version this agent speaks.
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -185,6 +187,13 @@ pub trait Host: Send + Sync + 'static {
 
     /// The session is over and its engine has closed its executor.
     async fn release(&self, session: &str);
+
+    /// The Rust adapters this host injects for the optional extensions (memory,
+    /// knowledge). None by default: an extension is then disabled, or host-owned when
+    /// the host claims it in `hostOwned`.
+    fn extensions(&self) -> crate::ports::ExtensionPlugins {
+        crate::ports::ExtensionPlugins::default()
+    }
 }
 
 /// Settings of the agent that do not depend on the host.
@@ -573,15 +582,9 @@ impl Shared {
                     let Some(dir) = &dir else {
                         return Err(RpcError::not_found("sessions are not saved on this host"));
                     };
-                    if !store::valid_session_id(&id) {
-                        return Err(store_error(&StoreError::BadId(id)));
-                    }
-                    let path = store::journal_path(dir, &id);
-                    if !path.is_file() {
-                        return Err(store_error(&StoreError::NotFound(id)));
-                    }
+                    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.clone()));
                     // Locked, then read: nothing another process wrote is cut off.
-                    Some(SessionWriter::resume_locked(&path).map_err(|e| store_error(&e))?)
+                    Some(SessionStorage::resume_locked(store, &id).map_err(|e| store_error(&e))?)
                 }
             };
             let roots: Vec<(PathBuf, String)> = dirs
@@ -592,26 +595,28 @@ impl Shared {
             let found = instructions::load(&roots);
             // Only the directories this session names, never `$HOME` or the state root: a
             // host that stages a skill root gets that root and the project, nothing else.
-            let skills = if owned.skills {
-                Skills::default()
+            let catalog = if owned.skills {
+                // Host-owned: no discovery, and nothing is staged.
+                SkillCatalog::default()
             } else {
-                skills::load(
-                    &dirs
-                        .all
+                let scope = SkillScope::new(
+                    dirs.all
                         .iter()
                         .map(|d| SkillRoot {
                             host: d.path.clone(),
                             guest: d.path.display().to_string(),
                             layout: Layout::DotAgents,
                         })
-                        .collect::<Vec<_>>(),
-                )
+                        .collect(),
+                );
+                FileSkillSource.discover(&scope)
             };
-            Ok((dirs, loaded, found, skills))
+            Ok((dirs, loaded, found, catalog))
         })
         .await
         .map_err(|e| blocking_failed(&e))?;
-        let (dirs, loaded, found, skills) = files?;
+        let (dirs, loaded, found, skill_catalog) = files?;
+        let skills = skill_catalog.index();
 
         let id = match &loaded {
             Some((l, _)) => l.header.id.clone(),
@@ -684,7 +689,7 @@ impl Shared {
         for s in &found.skipped {
             tracing::warn!(session = %id, "project instructions not loaded: {s}");
         }
-        for s in &skills.skipped {
+        for s in &skill_catalog.diagnostics {
             tracing::warn!(session = %id, "skill not loaded: {s}");
         }
 
@@ -710,16 +715,16 @@ impl Shared {
         cfg.deferred = Some(Arc::new(catalog));
         cfg.session_id.clone_from(&id);
         cfg.max_turns = self.opts.max_turns.max(1);
-        cfg.context = self.opts.limits.context.clone();
-        cfg.context.compaction_disabled = owned.compaction;
-        cfg.budget = self.opts.limits.budget.clone();
+        cfg.apply_policy(&self.opts.limits, owned);
         cfg.preamble = found.render().into_iter().chain(skills.render()).collect();
         cfg.process_start = self.opts.process_start;
         let mut prior = UsageTotals::default();
         let mut history: Vec<Value> = Vec::new();
         match loaded {
-            Some((mut l, mut writer)) => {
-                if let Err(e) = crate::session::move_codex_session(&mut l, &mut writer, &provider) {
+            Some((mut l, mut storage)) => {
+                if let Err(e) =
+                    crate::session::move_codex_session(&mut l, storage.journal_mut(), &provider)
+                {
                     tracing::warn!(session = %id, "{e}");
                 }
                 if l.spec != spec {
@@ -727,7 +732,7 @@ impl Shared {
                         ts: store::now_ts(),
                         spec,
                     };
-                    if let Err(e) = writer.append(&record) {
+                    if let Err(e) = storage.journal_mut().append(&record) {
                         tracing::warn!(session = %id, "{e}");
                     }
                 }
@@ -735,29 +740,18 @@ impl Shared {
                 if how == Open::Load {
                     history.clone_from(&l.messages);
                 }
-                cfg.history = l.messages;
-                cfg.usage = l.totals;
-                cfg.turns = l.turns;
-                // The skills may have changed since the session was saved. The index it
-                // holds stays as it is (the cached history does not move); a change comes
-                // as a note with the next prompt.
-                cfg.prompt_notes = std::iter::once(RESUME_NOTE.to_owned())
-                    .chain(
-                        (!owned.skills)
-                            .then(|| skills.update_since(&cfg.history))
-                            .flatten(),
-                    )
-                    .collect();
-                cfg.store = Some(writer);
+                cfg.restore(l);
+                cfg.prompt_notes.push(RESUME_NOTE.to_owned());
+                cfg.resume_skills(&skills, owned);
+                cfg.store = Some(storage);
             }
             None => {
                 if let Some(dir) = &sessions_dir {
                     let header = SessionHeader::new(&id, &model, &system, spec)
                         .with_provider(&provider.name, &provider.base_url);
-                    cfg.store = Some(SessionWriter::create(
-                        &store::journal_path(dir, &id),
-                        header,
-                    ));
+                    let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::new(dir.clone()));
+                    cfg.store =
+                        Some(SessionStorage::create(store, header).map_err(|e| store_error(&e))?);
                 }
             }
         }
@@ -1020,7 +1014,15 @@ impl Server {
             err.data = Some(json!({"kind":kind}));
             return Err(err);
         }
+        // An extension that would run twice (host-owned here, a local adapter too) is
+        // refused before any session starts. Nothing is inferred: an extension the
+        // client does not claim stays disabled or keeps the injected adapter.
         let effective = startup.union(wire);
+        crate::ports::ExtensionBindings::resolve(effective, self.shared.host.extensions())
+            .map_err(|e| {
+                RpcError::invalid_params(e.to_string())
+                    .with_data(json!({"kind": "host_mode_conflict"}))
+            })?;
         self.shared
             .effective
             .set(effective)
@@ -1581,5 +1583,94 @@ mod tests {
             })
             .collect();
         assert_eq!(seen, ["think:ab", "text:cd", "think:e", "text:f"]);
+    }
+
+    /// A host with injected extension adapters: the only thing these tests need of one.
+    struct AdapterHost(crate::ports::ExtensionPlugins);
+
+    #[async_trait]
+    impl Host for AdapterHost {
+        fn default_model(&self) -> String {
+            "test-model".into()
+        }
+
+        fn models(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn llm(&self, _session: &str, _model: &str) -> Result<Arc<dyn LlmClient>, RpcError> {
+            Err(RpcError::internal("no model in this test"))
+        }
+
+        fn sessions_dir(&self) -> Option<PathBuf> {
+            None
+        }
+
+        async fn open(&self, _session: &str, _dirs: &SessionDirs) -> Result<Opened, RpcError> {
+            Err(RpcError::internal("no sandbox in this test"))
+        }
+
+        async fn release(&self, _session: &str) {}
+
+        fn extensions(&self) -> crate::ports::ExtensionPlugins {
+            self.0.clone()
+        }
+    }
+
+    fn server_with(host: AdapterHost) -> Server {
+        let (conn, _out) = Conn::new();
+        let (opened_tx, _opened_rx) = mpsc::unbounded_channel();
+        Server {
+            shared: Arc::new(Shared {
+                effective: std::sync::OnceLock::new(),
+                conn,
+                host: Arc::new(host),
+                opts: ServerOptions::default(),
+                sessions: Mutex::default(),
+                compaction_updates: Default::default(),
+            }),
+            initialized: false,
+            opening: HashMap::new(),
+            opens: JoinSet::new(),
+            closes: JoinSet::new(),
+            opened_tx,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_owned_extension_with_an_injected_adapter_is_refused_at_initialize() {
+        use crate::ports::ExtensionPlugins;
+        use crate::ports::knowledge::fake::FakeKnowledge;
+
+        let params = |names: Value| {
+            json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"sandcrab":{
+                "hostOwned":names
+            }}}})
+        };
+        let knowledge = || {
+            Some(Arc::new(FakeKnowledge::new("alice"))
+                as Arc<dyn crate::ports::knowledge::KnowledgeProvider>)
+        };
+        let mut server = server_with(AdapterHost(ExtensionPlugins {
+            memory: None,
+            knowledge: knowledge(),
+        }));
+        // The host claims an extension it also injects: it would run twice.
+        let err = server
+            .initialize(&params(json!(["knowledge"])))
+            .unwrap_err();
+        assert_eq!(err.code, rpc::INVALID_PARAMS);
+        assert_eq!(err.data.unwrap()["kind"], "host_mode_conflict");
+
+        // Without the claim the injected adapter is not a conflict.
+        let mut server = server_with(AdapterHost(ExtensionPlugins {
+            memory: None,
+            knowledge: knowledge(),
+        }));
+        let r = server.initialize(&params(json!([]))).unwrap();
+        assert_eq!(
+            r["agentCapabilities"]["_meta"]["sandcrab"]["hostOwned"],
+            json!([])
+        );
     }
 }

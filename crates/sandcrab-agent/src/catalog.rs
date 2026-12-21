@@ -22,6 +22,7 @@ pub struct DeferredTool {
     definition: Value,
     category: String,
     remote: String,
+    sdk_tool: bool,
 }
 #[derive(Debug, Default)]
 pub struct ToolCatalog {
@@ -34,11 +35,22 @@ impl ToolCatalog {
         definitions: Vec<Value>,
         origins: &HashMap<String, (String, String)>,
     ) -> (Self, Vec<Value>) {
+        Self::assemble(definitions, origins, true)
+    }
+
+    /// Application executors own their schemas and tool names. Only the SDK
+    /// executor uses built-in grouping and the guest protocol's typed parser.
+    pub(crate) fn assemble(
+        definitions: Vec<Value>,
+        origins: &HashMap<String, (String, String)>,
+        sdk: bool,
+    ) -> (Self, Vec<Value>) {
         let mut catalog = Self::default();
         let mut direct = Vec::new();
         for d in definitions {
             let name = d["name"].as_str().unwrap_or_default().to_owned();
             let group = match name.as_str() {
+                _ if !sdk => None,
                 "process_start" | "process_poll" | "process_list" | "process_kill"
                 | "process_stdin" => Some("processes"),
                 "upload" | "download" => Some("transfer"),
@@ -50,8 +62,9 @@ impl ToolCatalog {
                 .or_else(|| group.map(|g| (g.to_owned(), name.clone())));
             if let Some((category, remote)) = origin {
                 catalog.entries.insert(
-                    name,
+                    name.clone(),
                     DeferredTool {
+                        sdk_tool: sdk && !name.starts_with("mcp__"),
                         definition: d,
                         category,
                         remote,
@@ -151,7 +164,7 @@ impl ToolCatalog {
             return Err(invalid("$: expected object".into()));
         }
         schema::validate(schema, &args).map_err(invalid)?;
-        if !name.starts_with("mcp__") {
+        if t.sdk_tool {
             sandcrab_sdk::ToolCall::from_method_params(name, args.clone())
                 .map_err(|e| invalid(format!("$: {e}")))?;
         }

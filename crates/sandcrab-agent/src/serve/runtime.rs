@@ -121,10 +121,11 @@ use super::{
 use crate::{
     cli::{Cli, ServeArgs},
     engine::{
-        self, EngineConfig, EngineHandle,
+        self, EngineConfig, EngineHandle, SessionStorage,
         exec::{SandboxExecutor, SandboxSpawner, ToolExecutor, fake::FakeExecutor},
     },
     llm::provider,
+    ports::store::{FileSessionStore, SessionStore},
     session,
     settings::SettingsStore,
     store,
@@ -368,6 +369,11 @@ pub struct ServeCore {
 }
 
 impl ServeCore {
+    /// The session store under this server's sessions directory.
+    fn session_store(&self) -> Arc<dyn SessionStore> {
+        Arc::new(FileSessionStore::new(self.dir.clone()))
+    }
+
     pub async fn new(cli: &Cli, args: &ServeArgs) -> anyhow::Result<Self> {
         let state = std::path::absolute(session::state_root(cli)?)?;
         let dir = std::path::absolute(
@@ -711,10 +717,10 @@ impl ServeCore {
                         Err(engine::SetTitleError::Store(e)) => return Err(stored(e)),
                         // Closed meanwhile (deleted or idle): its journal is free again.
                         Err(engine::SetTitleError::Stopped(_)) => {
-                            store::set_title(&self.dir, id, title).map_err(stored)?
+                            self.session_store().set_title(id, title).map_err(stored)?
                         }
                     },
-                    None => store::set_title(&self.dir, id, title).map_err(stored)?,
+                    None => self.session_store().set_title(id, title).map_err(stored)?,
                 };
                 Ok(json(200, summary(&*self.index.lock().await, s)))
             }
@@ -734,7 +740,8 @@ impl ServeCore {
                 if let Some((live, reply)) = closing {
                     close(live.engine, live.seq, reply).await;
                 }
-                let deleted = store::delete(&self.dir, id).map_err(stored).and_then(|()| {
+                let sessions = self.session_store();
+                let deleted = sessions.delete(id).map_err(stored).and_then(|()| {
                     let receipts = self.dir.join(format!("{id}.responses"));
                     if receipts.is_dir() {
                         std::fs::remove_dir_all(receipts).map_err(internal)?;
@@ -877,11 +884,10 @@ impl ServeCore {
         let base = match &current {
             Some(current) => Some(current.spec.clone()),
             None if resume => {
-                let path = store::journal_path(&self.dir, sid);
-                let (loaded, writer) =
-                    store::SessionWriter::resume_locked(&path).map_err(stored)?;
+                let (loaded, storage) =
+                    SessionStorage::resume_locked(self.session_store(), sid).map_err(stored)?;
                 let spec = loaded.spec.clone();
-                resumed = Some((loaded, writer));
+                resumed = Some((loaded, storage));
                 Some(spec)
             }
             None => None,
@@ -914,17 +920,16 @@ impl ServeCore {
             Some(current) => (current.engine, current.seq, None),
             None => {
                 cfg.session_id = sid.to_owned();
-                let path = store::journal_path(&self.dir, sid);
-                let (writer, seq) = match resumed {
-                    Some((loaded, writer)) => {
-                        let seq = store::read_events_id(&self.dir, sid, 0)
+                let (storage, seq) = match resumed {
+                    Some((loaded, storage)) => {
+                        let seq = self
+                            .session_store()
+                            .read_events(sid, 0)
                             .map_err(stored)?
                             .last()
                             .map_or(0, |e| e.seq);
-                        cfg.history = loaded.messages;
-                        cfg.turns = loaded.turns;
-                        cfg.usage = loaded.totals;
-                        (writer, seq)
+                        cfg.restore(loaded);
+                        (storage, seq)
                     }
                     None => {
                         if let Some(t) = &translated {
@@ -934,11 +939,13 @@ impl ServeCore {
                                 cfg.system.push_str(i);
                             }
                         }
-                        let mut writer = store::SessionWriter::create(
-                            &path,
+                        let mut storage = SessionStorage::create(
+                            self.session_store(),
                             store::SessionHeader::new(sid, &model, &cfg.system, spec.clone()),
-                        );
-                        writer
+                        )
+                        .map_err(stored)?;
+                        storage
+                            .journal_mut()
                             .append(&store::Record::Step(store::StepRecord {
                                 ts: store::now_ts(),
                                 turn: 0,
@@ -951,10 +958,10 @@ impl ServeCore {
                                 provider: None,
                             }))
                             .map_err(stored)?;
-                        (writer, 0)
+                        (storage, 0)
                     }
                 };
-                cfg.store = Some(writer);
+                cfg.store = Some(storage);
                 let (engine, _) = engine::start(cfg);
                 (engine, seq, Some(spec))
             }

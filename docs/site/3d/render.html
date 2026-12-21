@@ -4,8 +4,15 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sandcrab still render</title>
+<meta name="description" content="Render one frame of a Sandcrab 3D kit scene to a transparent PNG; the data URL is written to #out for headless capture.">
 <style>
   html, body { margin: 0; background: transparent; }
+  body { font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color: #0B2F38; }
+  header { padding: 16px 16px 0; max-width: 760px; }
+  h1 { margin: 0; font-size: 20px; }
+  header p { margin: 4px 0 0; color: #3C5A62; }
+  .hint { margin: 12px 16px 8px; font-size: 13px; color: #3C5A62; }
+  #stage-scroll { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
   #stage { width: var(--w, 1200px); height: var(--h, 1200px); }
   #out { display: none; }
 </style>
@@ -18,8 +25,15 @@
   The PNG data URL is written to <pre id="out"> so a headless browser can read it with
   --dump-dom; see README.md ("Still renders").
 -->
-<div id="stage"></div>
-<pre id="out"></pre>
+<header>
+  <h1>Sandcrab still render</h1>
+  <p>One frame of a Sandcrab 3D kit scene, rendered to a transparent PNG.</p>
+</header>
+<main>
+  <p class="hint">The preview scrolls horizontally on small screens; the PNG keeps the requested size (<code>w</code> × <code>h</code>).</p>
+  <div id="stage-scroll" tabindex="0" role="region" aria-label="Rendered frame preview (scrollable)"><div id="stage"></div></div>
+  <pre id="out"></pre>
+</main>
 <script type="module">
 import { createStage, createCrab, createJarBody, crabMeta, jarMeta, createKit, PALETTE as C, THREE } from './src/index.js';
 
@@ -96,7 +110,7 @@ requestAnimationFrame(() => requestAnimationFrame(() => {
   stage.seek(num('t', shot.t));           // render, then read the buffer in the same task
   const url = stage.renderer.domElement.toDataURL('image/png');
   document.querySelector('#out').textContent = url;
-  document.title = 'done';
+  document.title = 'Sandcrab render · ' + (q.get('shot') || 'mascot') + ' · done';
   if (q.has('download')) {
     const a = document.createElement('a');
     a.href = url; a.download = `sandcrab-${q.get('shot') || 'mascot'}.png`; a.click();
