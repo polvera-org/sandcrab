@@ -105,9 +105,7 @@ fn validate_guest_destination(target: &Path) -> Result<PathBuf> {
     if trees
         .iter()
         .any(|tree| guest.starts_with(tree) || Path::new(tree).starts_with(&guest))
-        || ["/tmp", "/root", "/var"]
-            .iter()
-            .any(|p| guest == Path::new(p))
+        || ["/root", "/var"].iter().any(|p| guest == Path::new(p))
     {
         return Err(refused(
             target,
@@ -487,6 +485,15 @@ mod tests {
             m.guest_path = Some(guest.into());
             assert!(policy.resolve(&[m], &[]).is_err(), "{guest}");
         }
+    }
+
+    #[test]
+    fn a_folder_can_be_the_tmp_of_the_guest() {
+        let env = env();
+        let mut m = HostMount::new(env.base.join("rw/a"), RW);
+        m.guest_path = Some("/tmp".into());
+        let r = policy(&env, &[]).resolve(&[m], &[]).unwrap();
+        assert_eq!(r[0].guest_path, Path::new("/tmp"));
     }
 
     #[test]
