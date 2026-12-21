@@ -1,7 +1,7 @@
 [template]
 name = "general"
 version = "0.1.0"
-description = "One image for most agent work: ts-dev + C toolchain, pip, uv, Chromium, Playwright, ffmpeg and everyday tools"
+description = "One image for most agent work: ts-dev + C toolchain, pip, uv, Chromium, Playwright, agent-browser, ffmpeg and everyday tools"
 image = "sandcrab/general:0.1.0"
 # The built image ID is pinned per host, not here (local image IDs do not reproduce
 # across hosts): `templates/build.sh general` records it under ~/.sandcrab/template-pins.

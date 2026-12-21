@@ -770,7 +770,7 @@ on the first run.
 | `python-dev` | Python 3.15 + uv + ruff + pytest + mypy | no |
 | `ts-dev` (default) | Node.js 26 + pnpm + bun + TypeScript + vitest + biome, plus Debian `python3` (no pip/venv) | no |
 | `render` | Node + Playwright with bundled Chromium, ffmpeg, ImageMagick, Typst | **yes** |
-| `general` | `ts-dev` + C toolchain, pip, uv, Playwright with bundled Chromium, ffmpeg, sqlite3, ssh, editors (amd64: 989 MB compressed, 2.5 GB unpacked; `ts-dev` is 291 MB and 0.8 GB) | **yes** |
+| `general` | `ts-dev` + C toolchain, pip, uv, Playwright with bundled Chromium, agent-browser, ffmpeg, sqlite3, ssh, editors (amd64: 1 GB compressed, 2.5 GB unpacked; `ts-dev` is 291 MB and 0.8 GB) | **yes** |
 
 ## Sessions and resume
 

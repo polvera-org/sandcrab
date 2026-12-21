@@ -306,7 +306,7 @@ flowchart TB
 Templates: `base` (Debian 13 trixie-slim), `python-dev` (Python 3.15 + uv), `ts-dev`
 (Node.js 26 + pnpm + bun + TypeScript, plus `python3`), `render` (Chromium + Playwright +
 ffmpeg + ImageMagick + Typst), `general` (`ts-dev` + C toolchain, pip, uv, Chromium +
-Playwright, ffmpeg and everyday tools).
+Playwright, agent-browser, ffmpeg and everyday tools).
 
 ## Security model
 
