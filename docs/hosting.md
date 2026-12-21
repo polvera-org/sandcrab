@@ -121,7 +121,7 @@ opening them; crab prints that command for you ([crab.md](crab.md#ports-and-ssh-
 
 ```sh
 scripts/build-crabd.sh            # static musl crabd + its sha256
-templates/build.sh                # build base, python-dev, ts-dev, render and pin them on this host
+templates/build.sh                # build base, python-dev, ts-dev, render, general and pin them on this host
 cargo build --release -p sandcrab-cli
 target/release/sandcrab doctor
 ```

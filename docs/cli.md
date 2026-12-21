@@ -172,11 +172,11 @@ argv (`-- bash -c 'exit 3'`). Exits with the command's exit code.
 
 | Option | Default | |
 | --- | --- | --- |
-| `-t, --template <NAME>` | `base` | `base`, `python-dev`, `ts-dev`, `render`, ... |
+| `-t, --template <NAME>` | `base` | `base`, `python-dev`, `ts-dev`, `render`, `general`, ... |
 | `-m, --mount <ws>:<guest_path>[:rw\|ro]` | `rw` | Mount a workspace. Repeatable |
 | `--cwd <PATH>` | first rw mount, else the template workdir | Default working directory |
 | `-e, --env KEY=VALUE` | | Repeatable |
-| `--network disabled\|unrestricted` | template's (all four: `disabled`) | Network policy. On libkrun, `unrestricted` needs the netstack from `sandcrab libkrun install` (refused without it) |
+| `--network disabled\|unrestricted` | template's (all five: `disabled`) | Network policy. On libkrun, `unrestricted` needs the netstack from `sandcrab libkrun install` (refused without it) |
 | `-p, --port <PORT>` | | Publish a guest port on host `127.0.0.1:<random>`. Repeatable |
 | `--ttl <SECS>` | 1800, none with `--keep` | Sandbox TTL (`0` = none) |
 | `--keep` | off | After the command, keep the sandbox and its ports alive until Ctrl-C, then destroy it |

@@ -855,6 +855,7 @@ guard.kill(<span class="t">Signal</span>::KILL);</pre></figure>
       <tr><td><code>python-dev</code></td><td><code>sandcrab/base:0.1.0</code> (+ <code>uv</code> stage pinned by digest)</td><td>Python 3.15, uv, ruff, pytest, mypy</td></tr>
       <tr><td><code>ts-dev</code></td><td><code>sandcrab/base:0.1.0</code> (+ Node 26 and bun stages pinned by digest)</td><td>Node.js 26, pnpm, bun, TypeScript, vitest, biome, Debian <code>python3</code>; no browser (use <code>render</code>)</td></tr>
       <tr><td><code>render</code></td><td><code>sandcrab/base:0.1.0</code> (+ Node and typst stages)</td><td>Chromium, Playwright, ffmpeg, ImageMagick, Typst</td></tr>
+      <tr><td><code>general</code></td><td><code>sandcrab/ts-dev:0.1.0</code> (+ <code>uv</code> stage)</td><td><code>ts-dev</code> + C toolchain, pip, uv, Chromium, Playwright, agent-browser, ffmpeg and everyday tools</td></tr>
     </tbody>
   </table></div>
   <figure class="code"><figcaption><a href="../../templates/python-dev/sandcrab.toml">templates/python-dev/sandcrab.toml</a><span>TOML</span></figcaption>
@@ -954,7 +955,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 <span class="c"># static musl crabd for injection (prints path + SHA-256)</span>
 scripts/build-crabd.sh            <span class="c"># or: scripts/build-crabd.sh aarch64</span>
-<span class="c"># build all four templates and pin their image IDs on this host</span>
+<span class="c"># build all five templates and pin their image IDs on this host</span>
 templates/build.sh
 <span class="c"># check the host: crabd, Docker, template pins, Firecracker prerequisites</span>
 sandcrab doctor
