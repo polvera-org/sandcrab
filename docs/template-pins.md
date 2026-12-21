@@ -64,7 +64,7 @@ treated as "unpinned".
 ## Creating pins
 
 ```sh
-templates/build.sh                     # build all four templates and pin them on this host
+templates/build.sh                     # build all five templates and pin them on this host
 templates/build.sh base ts-dev         # a subset
 sandcrab template build base           # same, through the CLI
 sandcrab template pin base             # adopt the image already present, without rebuilding

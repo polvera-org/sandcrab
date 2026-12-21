@@ -2,8 +2,8 @@
 # Build the curated Sandcrab templates in dependency order (base first) for one
 # platform, print each resulting local image ID and pin it on this host.
 #
-#   templates/build.sh                          # all four, for the Docker daemon's platform
-#   templates/build.sh --platform linux/arm64   # all four, for linux/arm64 (linux/amd64 also valid)
+#   templates/build.sh                          # all five, for the Docker daemon's platform
+#   templates/build.sh --platform linux/arm64   # all five, for linux/arm64 (linux/amd64 also valid)
 #   templates/build.sh base ts-dev              # build a subset (base is still built first if listed)
 #   templates/build.sh --no-pin base            # build without recording host-local pins
 #
@@ -13,7 +13,7 @@
 # The plain `sandcrab/<name>:<version>` tag, which manifests and backends use, is
 # applied only when the target platform is the daemon's own, so a cross-arch
 # build never clobbers the native image. Child templates are built FROM the
-# arch-suffixed base tag (build arg BASE_IMAGE).
+# arch-suffixed base tag, `general` from the ts-dev one (build arg BASE_IMAGE).
 #
 # Pins: each built image ID is recorded HOST-LOCALLY (never in the committed
 # sandcrab.toml), one JSON file per template, version and arch:
@@ -28,7 +28,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 version="0.1.0"
-order=(base python-dev ts-dev render)
+order=(base python-dev ts-dev render general)
 
 daemon_arch="$(docker version --format '{{.Server.Arch}}')"
 pin=1
@@ -110,12 +110,14 @@ for name in "${targets[@]}"; do
   arch_tag="sandcrab/${name}:${version}-${arch}"
   tags=(-t "$arch_tag")
   [[ "$arch" == "$daemon_arch" ]] && tags+=(-t "sandcrab/${name}:${version}")
+  parent=base
+  [[ "$name" == general ]] && parent=ts-dev
   echo ">>> building ${arch_tag} (${platform})"
   # --provenance=false: the default provenance attestation embeds build
   # timestamps, so with the containerd image store every rebuild, even a fully
   # cached one, would get a new image ID and invalidate the pins.
   docker build --pull=false --provenance=false --platform "$platform" \
-    --build-arg "BASE_IMAGE=sandcrab/base:${version}-${arch}" \
+    --build-arg "BASE_IMAGE=sandcrab/${parent}:${version}-${arch}" \
     "${tags[@]}" "$here/$name"
 done
 

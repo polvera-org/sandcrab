@@ -37,7 +37,7 @@ Execution flows:
   workspaces with sync-back, tap pool + nftables networking.
 - `sandcrab-sdk`, `sandcrab` CLI ([cli.md](cli.md)), `crab` coding agent
   ([crab.md](crab.md); crate `sandcrab-agent`), `sandcrab-bench`.
-- Templates `base`, `python-dev`, `ts-dev` (with `python3`), `render`.
+- Templates `base`, `python-dev`, `ts-dev` (with `python3`), `render`, `general`.
 - Verification: QA + security review (3 rounds, PASS), live crab run (then `crabagent`)
   ([bench/live-check.md](bench/live-check.md)) and its fixes, Docker benchmark
   ([site/bench-report.html](site/bench-report.html)).

@@ -626,7 +626,7 @@ crab -w landing --port 5173 --network unrestricted --backend docker \
 | `--rw <dir>[:<path>]` | guest path `/work/<dir name>` | Mount a host directory read-write. Repeatable |
 | `--ro <dir>[:<path>]` | guest path `/work/<dir name>` | Mount a host directory read-only. Repeatable |
 | `--cwd <path>` | `/workspace` with `-w`, else the first rw mount, else the first mount, else the template workdir | Working directory in the sandbox |
-| `--network disabled\|unrestricted` | template's (`disabled` for all four) | Network policy |
+| `--network disabled\|unrestricted` | template's (`disabled` for all five) | Network policy |
 | `--port <n>` | none | Publish a guest port on host `127.0.0.1:<random>`. Repeatable |
 | `-e, --env KEY=VALUE` | none | Sandbox environment variable. Repeatable |
 | `--backend docker\|libkrun\|firecracker` | the saved default, else libkrun on Apple Silicon macOS, Docker elsewhere | Only backends compiled into the build parse. Also `SANDCRAB_BACKEND`. Printed at start; one that is not ready ends the run, never a fallback |
@@ -731,7 +731,7 @@ caches into the workspace when the cwd is a read-write workspace mount:
 The redirect applies to **Sandcrab-managed workspaces** (`-w`), not to registered host
 directories (your own repos mounted with `--mount-host ... :rw`), so crab does not
 write cache folders into them. `--env` overrides both variables. Templates that set an
-explicit path in the image keep it (`render` sets `PLAYWRIGHT_BROWSERS_PATH`). The model is
+explicit path in the image keep it (`render` and `general` set `PLAYWRIGHT_BROWSERS_PATH`). The model is
 told to keep `.cache` out of git and out of build output.
 
 Other sandbox facts the system prompt states:
@@ -757,8 +757,8 @@ The model never receives base64 as text:
 - If the API rejects an image (HTTP 400), crab removes it and retries the request
   once.
 
-Browsers: only the **`render`** template ships headless Chromium + Playwright
-(`require('playwright')`, `chromium` on PATH). `ts-dev` has no browser. Use `-t render`
+Browsers: only the **`render`** and **`general`** templates ship headless Chromium + Playwright
+(`require('playwright')`, `chromium` on PATH). `ts-dev` has no browser. Use one of them
 for tasks that need screenshots, or expect a Playwright download into the workspace cache
 on the first run.
 
@@ -770,6 +770,7 @@ on the first run.
 | `python-dev` | Python 3.15 + uv + ruff + pytest + mypy | no |
 | `ts-dev` (default) | Node.js 26 + pnpm + bun + TypeScript + vitest + biome, plus Debian `python3` (no pip/venv) | no |
 | `render` | Node + Playwright with bundled Chromium, ffmpeg, ImageMagick, Typst | **yes** |
+| `general` | `ts-dev` + C toolchain, pip, uv, Playwright with bundled Chromium, ffmpeg, sqlite3, ssh, editors (amd64: 989 MB compressed, 2.5 GB unpacked; `ts-dev` is 291 MB and 0.8 GB) | **yes** |
 
 ## Sessions and resume
 

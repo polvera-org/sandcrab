@@ -484,6 +484,6 @@ against 5 to 10 ms for a warm exec, so keep sandboxes warm and reuse them.
 | `MOUNT_NOT_ALLOWED` | The path is not under a `[[mount_roots]]` entry, has a symlink in it (send the resolved path; the SDK does), nests with another mount, is over the cap, or touches the server's own directories. `data.reason` says which |
 | A forward connection closes at once in the sandbox | No control connection serves the sandbox's forwards (the client disconnected; it calls `forward.serve` again after reconnecting), the client's target refused, or a cap. `sandbox.get` shows the per-forward `refused` counters |
 | `sandcrab doctor` fails its `crabd` check | `SANDCRAB_CRABD` is not set to the static `crabd` the unit uses |
-| `doctor --backend libkrun` exits 1 although libkrun is ready | Templates the doctor checks are not built (`python-dev`, `render`). Build them or ignore the line |
+| `doctor --backend libkrun` exits 1 although libkrun is ready | Templates the doctor checks are not built (`python-dev`, `render`, `general`). Build them or ignore the line |
 | Nothing in the journal about refused connections or created sandboxes | They are logged at `info`; the default level is `warn`. Set `Environment=RUST_LOG=info` in a drop-in. Env values, argv beyond `argv[0]` and stdin are never logged at any level |
 | Warm execs slow under concurrency | The sandbox's vCPUs ([Many concurrent execs](#many-concurrent-execs)) |

@@ -180,7 +180,7 @@ pub fn default_templates_dirs(state_root: &Path) -> Vec<PathBuf> {
 /// Sandbox flags shared by `run` and `tool`.
 #[derive(Debug, Clone, clap::Args)]
 pub struct SpawnArgs {
-    /// Template name (base, python-dev, ts-dev, render, ...).
+    /// Template name (base, python-dev, ts-dev, render, general, ...).
     #[arg(long, short = 't', default_value = "base")]
     pub template: String,
 
