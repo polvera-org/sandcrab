@@ -11,8 +11,8 @@ in execution order, then replaces one dependency at a time. The example is a cod
 application: the agent inspects a change, consults a review policy and returns a
 recommendation, and the application answers an `issue_lookup` caller tool.
 
-This page describes the code on the 0.5.2 line, where `AgentBuilder` lives in
-`sandcrab-agent` (it is not in v0.5.1 and not in a published crate). The complete
+This page describes 0.5.2 and later, where `AgentBuilder` lives in
+`sandcrab-agent` (it is not on crates.io). The complete
 provider matrix is [ownership.md](ownership.md); journal, survival and context semantics
 are [sessions.md](sessions.md).
 
@@ -26,18 +26,15 @@ are [sessions.md](sessions.md).
 
 ### Dependency source
 
-`AgentBuilder` is not in a published crate today. The only source that resolves it is this
-checkout: v0.5.1 predates it, and no `sandcrab-*` crate is on crates.io. v0.5.2 is the
-release line; the crates.io line below is marked unverifiable until 0.5.2 is published.
+`AgentBuilder` is in 0.5.2 and later. No `sandcrab-*` crate is on crates.io.
 
 | Source | `Cargo.toml` line | Status |
 | --- | --- | --- |
 | Path | `sandcrab-agent = { path = "crates/sandcrab-agent" }` | Verified in this checkout |
-| Git | `sandcrab-agent = { git = "https://github.com/polvera-org/sandcrab", branch = "epic/sandcrab-molting" }` | Usable once the branch carrying the builder is pushed |
-| crates.io | `sandcrab-agent = "0.5.2"` | **Unverifiable until 0.5.2 is published** |
+| Git | `sandcrab-agent = { git = "https://github.com/polvera-org/sandcrab", tag = "v0.5.2" }` | The release |
 
-To add the library to your own application today, use the path form against a checkout, or
-the git form once the branch is available. Inside the checkout, the example below needs no
+To add the library to your own application, use the Git form, or the path form against a
+checkout. Inside the checkout, the example below needs no
 dependency line: workspace members resolve each other.
 
 ### Run the example

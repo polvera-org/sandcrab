@@ -161,10 +161,10 @@ the combined verification run and the not-verified list
 [`docs/reviews/vercel-backend-results.md`](docs/reviews/vercel-backend-results.md). Host setup for every backend:
 [`docs/hosting.md`](docs/hosting.md).
 
-The agent SDK is branch-only on the 0.5.2 line: `sandcrab-agent` exposes `AgentBuilder`
+Release 0.5.2 adds the agent SDK: `sandcrab-agent` exposes `AgentBuilder`
 over six ports (`context`, `store`, `skills`, `engine`, `memory`, `knowledge`) and three
 execution choices (`sandbox(spawner)`, `executor_factory(...)`, `without_tools()`), with
-memory and knowledge off by default. It is not in v0.5.1 and not in a published crate. The
+memory and knowledge off by default. It is not on crates.io. The
 as-built design is [`docs/design/agent-ports.md`](docs/design/agent-ports.md); application
 guides are [`docs/embedding.md`](docs/embedding.md), [`docs/ownership.md`](docs/ownership.md),
 [`docs/sessions.md`](docs/sessions.md) and [`docs/execution.md`](docs/execution.md).

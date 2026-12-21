@@ -2,6 +2,33 @@
 
 All notable changes to Sandcrab. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.2] - 2026-12-21
+
+### crab (formerly sandcrab-agent)
+- The agent is an embeddable SDK now: `AgentBuilder` opens a session over six replaceable ports
+  (`context`, `store`, `skills`, `engine`, `memory`, `knowledge`), picks execution with `sandbox(spawner)`,
+  `executor_factory(...)` or `without_tools()`, and takes the model and executor of your choice. The file
+  journal stays the default and an in-memory store can resume through the same assembly, an external engine
+  drives a turn through the same validated tool and event path, and a host can own memory or the `knowledge`
+  extension independently (both stay disabled unless a host or plugin binds them). A host can also take
+  ownership of features it already has (sessions, skills, compaction, approvals, MCP): an ownership flag is a
+  suppression decision, never an automatic callback. The optional memory and knowledge tools give scoped reads
+  on demand. The docs now present Sandcrab as an open-source Rust SDK for building agents and running their
+  tools: new embedding, ownership, session and execution guides, a rewritten README, docs hub, walkthrough,
+  presentation and landing, and corrected benchmark evidence with accessibility fixes (#151).
+
+### SDK
+- A host folder can be mounted at `/tmp` with an explicit `guest_path`, so that `/tmp` can outlive a sandbox. On the
+  Docker backend the mount replaces the `/tmp` tmpfs, and `tmp_exec` and `tmp_size_mb` with it. libkrun still
+  refuses it (#154).
+
+### Other
+- New template `general`: one image that covers most agent work without root. It is `ts-dev` plus a C toolchain,
+  `pip`, `uv`, Chromium with Playwright and `agent-browser`, `ffmpeg`, `sqlite3`, `ssh`, `wget`, `zip`, `tree`, `vim`
+  and `nano`. A plain `pip install` works and installs into `$HOME/.local`, which is on `PATH`. It is 1 GB compressed
+  on amd64 (`ts-dev`: 291 MB). Build it with `templates/build.sh base ts-dev general`; `templates/build.sh` without
+  names now builds it too (#152).
+
 ## [0.5.1] - 2026-12-17
 
 ### crab (formerly sandcrab-agent)
