@@ -6,14 +6,13 @@ This document captures the detailed technical blueprint for executing Sandcrab a
 
 ## Status
 
-State at 2026-12-18: the latest release is **0.5.1** (2026-12-17); this tree is the unreleased
-**0.5.2** line. Phase 1 (V1) is done, Phase 2 is partly done (the
+State at 2026-12-21: the latest release is **0.5.2**. Phase 1 (V1) is done, Phase 2 is partly done (the
 libkrun backend, plus the Firecracker backend validated on real KVM), the server and
 TypeScript SDK milestone, pulled ahead from Phase 3, is done, the first cloud backend
 (Vercel Sandbox, issue #3) is built and verified live in upload and image mode, and
 `crab` (the coding agent; `sandcrab-agent` in 0.4.x and `crabagent` before) has several model providers,
-an ACP mode and MCP tools. On the 0.5.2 line `sandcrab-agent` also exposes the public
-`AgentBuilder` and six session ports ([below](#agent-sdk-builder-and-six-ports-branch-only-052-line)).
+an ACP mode and MCP tools. Since 0.5.2 `sandcrab-agent` also exposes the public
+`AgentBuilder` and six session ports ([below](#agent-sdk-builder-and-six-ports-052)).
 Execution flows:
 [`plans/phase-1-mvp.flow.yaml`](plans/phase-1-mvp.flow.yaml),
 [`plans/libkrun-backend.flow.yaml`](plans/libkrun-backend.flow.yaml),
@@ -166,10 +165,9 @@ Guide: [crab.md](crab.md). Provider design and terms research:
 - **Cancellation reaches the sandbox** (`bash` through `crabd`'s process API), context window
   management with automatic compaction, per-prompt limits.
 
-### Agent SDK: builder and six ports (branch-only, 0.5.2 line)
+### Agent SDK: builder and six ports (0.5.2)
 
-Not in v0.5.1 and not in a published crate: this is the unreleased 0.5.2 line
-(`epic/sandcrab-molting`), recorded by `changes/151-agent-runtime-ports.md`. The as-built
+Released in 0.5.2 (#151), not on crates.io. The as-built
 design is [design/agent-ports.md](design/agent-ports.md); the original intent is
 [agent-ports.md](agent-ports.md). Guides: [embedding](embedding.md), [ownership](ownership.md),
 [sessions](sessions.md), [execution](execution.md).

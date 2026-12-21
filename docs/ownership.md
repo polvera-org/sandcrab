@@ -4,8 +4,8 @@ Who does what when an application embeds the Sandcrab agent: which pieces the
 `AgentBuilder` lets an application replace, which features a host can claim as
 its own, and what actually happens in each front end when it does.
 
-This page describes the code on the 0.5.2 line, where `AgentBuilder` lives in
-`sandcrab-agent` (it is not in v0.5.1 and not in a published crate). The
+This page describes 0.5.2 and later, where `AgentBuilder` lives in
+`sandcrab-agent` (it is not on crates.io). The
 as-built design is [agent-ports.md](design/agent-ports.md); the host-ownership
 contract is [host-mode.md](design/host-mode.md). Where a design describes a
 feature the code does not have yet, this page follows the code.

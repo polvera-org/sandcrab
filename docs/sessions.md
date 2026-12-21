@@ -6,8 +6,7 @@ events, and the task owns the history, the tool executor (the sandbox) and the o
 writer. The same engine runs behind the `crab` command (REPL and one-shot), `crab acp`,
 `crab serve` and an application using `AgentBuilder`.
 
-This guide covers the implementation on the 0.5.2 line, which is branch-only (not in v0.5.1 and
-not in a published crate). Background compaction and observational session memory are
+This guide covers the implementation in 0.5.2 and later. Background compaction and observational session memory are
 [proposals](#background-flush-shipped-and-background-compaction-proposed), labelled as such
 where they appear. The as-built port design is [agent ports](design/agent-ports.md); the
 command reference is [crab.md](crab.md).

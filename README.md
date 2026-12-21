@@ -68,18 +68,10 @@ lookup. The full walkthrough is [docs/embedding.md](docs/embedding.md), and the 
 
 ### Dependency source
 
-`AgentBuilder` is on the 0.5.2 release line and is not in a published crate yet: v0.5.1 predates
-it, and no `sandcrab-*` crate is on crates.io.
+`AgentBuilder` is in 0.5.2 and later. No `sandcrab-*` crate is on crates.io, so use the Git tag.
 
 ```toml
-# Verified in this checkout:
-sandcrab-agent = { path = "crates/sandcrab-agent" }
-
-# Usable once the branch carrying the builder is pushed:
-# sandcrab-agent = { git = "https://github.com/polvera-org/sandcrab", branch = "epic/sandcrab-molting" }
-
-# Unverifiable until 0.5.2 is published (its first publication):
-# sandcrab-agent = "0.5.2"
+sandcrab-agent = { git = "https://github.com/polvera-org/sandcrab", tag = "v0.5.2" }
 ```
 
 ### Who owns state, and where code runs
@@ -130,7 +122,7 @@ method, default and conflict matrix is
 
 AI coding and computer-use agents need to run untrusted commands, edit files, install packages, and render outputs safely and cheaply:
 
-- **Embeddable Agent**: `AgentBuilder` composes the model client, the execution and six replaceable ports (`context`, `store`, `skills`, `engine`, `memory`, `knowledge`), so the application keeps the parts it already owns. On the 0.5.2 line.
+- **Embeddable Agent**: `AgentBuilder` composes the model client, the execution and six replaceable ports (`context`, `store`, `skills`, `engine`, `memory`, `knowledge`), so the application keeps the parts it already owns. Since 0.5.2.
 - **Ephemeral Compute, Durable Workspaces**: Spin up fresh sandboxes per turn, mount one or more persistent workspaces (`rw` or `ro`) with a chosen `default_cwd`, tear down immediately, and mutate workspace files from the host between turns (e.g., adding user attachments or handing output from `python-dev` to `render`).
 - **Built-In Computer-Use Tools**: Native Rust guest daemon (`crabd`) providing `bash`, `file_read`, `file_write`, `file_edit`, `file_delete`, `file_move`, `list_dir`, `glob`, `grep`, and managed background `process_*` — all with auto-generated JSON Schemas for LLM tool-calling.
 - **Curated OCI Templates**: Standard `Dockerfile` + `sandcrab.toml` templates (`base`, `python-dev`, `ts-dev`, `render`, `general`) with SHA-256 artifact pinning, ready for a future template marketplace.
@@ -148,7 +140,7 @@ length-prefixed JSON-RPC protocol, so a tool call behaves identically on a lapto
 ## Status
 
 V1 (Phase 1), the libkrun backend flow, the server and SDK milestone, the first cloud backend,
-and the agent SDK on the 0.5.2 release line. What the server and SDK milestone verified, per
+and the agent SDK (since 0.5.2). What the server and SDK milestone verified, per
 host, and what it did not: [docs/reviews/sdk-milestone-results.md](docs/reviews/sdk-milestone-results.md);
 the same for the cloud backend: [docs/reviews/vercel-backend-results.md](docs/reviews/vercel-backend-results.md).
 Backlog in [docs/ROADMAP.md](docs/ROADMAP.md#next).
@@ -167,7 +159,7 @@ snapshots and the egress proxy are on the roadmap.
 
 | Feature | State |
 | --- | --- |
-| Agent SDK: `AgentBuilder`, six replaceable ports, caller tools, resume; `crab acp` and `crab serve` front ends | Done on the 0.5.2 line (branch-only; not in v0.5.1 and not in a published crate) |
+| Agent SDK: `AgentBuilder`, six replaceable ports, caller tools, resume; `crab acp` and `crab serve` front ends | Done, since 0.5.2 (not on crates.io) |
 | 16 native tools in `crabd` (`bash`, `file_*`, `list_dir`, `glob`, `grep`, `process_*`, `upload`, `download`) | Done |
 | Persistent workspaces: managed or registered host dir, multi-mount `rw`/`ro`, host mutation between turns | Done |
 | Templates `base`, `python-dev`, `ts-dev`, `render`, `general` (amd64 and arm64) with host-local image pins | Done; reproducible content digests are a follow-up |
