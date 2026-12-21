@@ -2,8 +2,9 @@
 
 Seven small three.js scenes of the Sandcrab crab, one product idea each. They are
 plain ES modules with no build step and no CDN: three.js r186 is vendored under
-`vendor/`, and every model is built in code. Open `index.html` to see the gallery
-(`?tune` adds a tuning panel).
+`vendor/`, and every model is built in code. Serve this folder (`python3 -m http.server`)
+and open `index.html` to see the gallery: ES modules do not load over `file://`.
+Add `?tune` to the URL for a tuning panel.
 
 ## Quick start
 

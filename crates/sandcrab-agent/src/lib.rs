@@ -1,12 +1,15 @@
-//! `crab`: a coding agent that drives Claude (Anthropic Messages API) whose tools are
-//! exactly Sandcrab's sandbox tools.
+//! Embed a modular coding agent with [AgentBuilder], or use the `crab` front ends.
+//! [SessionOptions] carries the application's scope and grants; [builder] explains
+//! session ownership. For an offline example (scripted model, one caller tool, resume,
+//! no sandbox or network), run `cargo run -p sandcrab-agent --example review_session`
+//! (source: `examples/review_session.rs`).
 //!
 //! The engine (a library, no terminal code):
 //!
 //! - [`engine`]: one task per session owns the history and the sandbox; operations in,
 //!   ordered events out; the tool-use loop (parallel tool calls) and its timing marks.
 //! - [`llm`]: the model boundary ([`llm::LlmClient`], a stream of events per request), the
-//!   streaming Anthropic client and a scripted fake.
+//!   provider implementations and a scripted fake.
 //! - [`store`]: the session store, an append-only journal of the exact API messages per
 //!   session, written by the engine and replayed to resume.
 //! - [`media`], [`tools`], [`prompt`], [`cost`], [`instructions`]: what the engine is made
@@ -36,6 +39,7 @@ pub mod login;
 pub mod mcp;
 pub mod media;
 pub mod names;
+pub mod ports;
 pub mod prompt;
 pub mod serve;
 pub mod session;
@@ -44,3 +48,6 @@ pub mod skills;
 pub mod store;
 pub mod tools;
 pub mod ui;
+
+pub mod builder;
+pub use builder::{Agent, AgentBuilder, BuildError, OpenError, SessionOptions};

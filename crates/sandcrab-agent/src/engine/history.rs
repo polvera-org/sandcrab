@@ -13,6 +13,9 @@ pub(crate) struct History {
     messages: Vec<Value>,
     /// `messages[..stored]` are in the store exactly as they are here.
     stored: usize,
+    /// Counts the changes of `messages` (never of `stored`): a context provider can tell
+    /// whether the history it saw is still current.
+    revision: u64,
 }
 
 impl History {
@@ -21,6 +24,7 @@ impl History {
         Self {
             stored: messages.len(),
             messages,
+            revision: 0,
         }
     }
 
@@ -36,11 +40,20 @@ impl History {
         self.messages.is_empty()
     }
 
+    /// A number that changes with every change of the messages (not of what is stored).
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub(crate) fn push(&mut self, message: Value) {
         self.messages.push(message);
+        self.revision += 1;
     }
 
     pub(crate) fn truncate(&mut self, len: usize) {
+        if len != self.messages.len() {
+            self.revision += 1;
+        }
         self.messages.truncate(len);
         self.stored = self.stored.min(len);
     }
@@ -54,6 +67,7 @@ impl History {
         let first = f(&mut self.messages);
         if let Some(i) = first {
             self.stored = self.stored.min(i);
+            self.revision += 1;
         }
         first
     }
@@ -68,6 +82,9 @@ impl History {
             .take_while(|(a, b)| a == b)
             .count();
         self.stored = self.stored.min(same);
+        if self.messages != messages {
+            self.revision += 1;
+        }
         self.messages = messages;
     }
 

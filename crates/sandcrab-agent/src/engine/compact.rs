@@ -1,6 +1,6 @@
 //! Build compacted histories by stubbing tool results, replacing a prefix with a
-//! summary, or dropping a prefix as a last resort. The turn loop chooses which
-//! candidate to commit and makes any model call.
+//! summary, or dropping a prefix as a last resort. The context provider chooses which
+//! candidate to commit ([`crate::ports::context`]); the session makes any model call.
 
 //! The shape of a compacted history:
 //!
@@ -108,7 +108,7 @@ and reasoning that led nowhere. If the conversation starts with an earlier summa
 over everything from it that still matters.";
 
 /// Is this a user message that answers tool calls?
-pub(super) fn is_tool_results(m: &Value) -> bool {
+pub(crate) fn is_tool_results(m: &Value) -> bool {
     m["role"] == "user"
         && m["content"]
             .as_array()
@@ -391,11 +391,11 @@ fn replace_prefix(messages: &[Value], k: usize, block: &str, note: Option<&str>)
 }
 
 /// A history with old tool outputs replaced by stubs.
-pub(super) struct StubResult {
+pub(crate) struct StubResult {
     pub messages: Vec<Value>,
 }
 
-pub(super) fn stub_old_results(raw: &[Value], end: usize) -> Option<StubResult> {
+pub(crate) fn stub_old_results(raw: &[Value], end: usize) -> Option<StubResult> {
     let mut candidate = raw.to_vec();
     let mut first_edited = None;
     for (i, message) in candidate[..end].iter_mut().enumerate().skip(1) {
@@ -508,7 +508,7 @@ fn dropped_message(prefix: &[Value], user_bytes: usize) -> String {
 
 /// Discard only as much history as needed for headroom, preserving the active tail
 /// and keeping tool calls together with their results.
-pub(super) fn drop_oldest_rounds(
+pub(crate) fn drop_oldest_rounds(
     base: &[Value],
     target: u64,
     hard_limit: u64,

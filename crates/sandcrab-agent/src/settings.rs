@@ -339,6 +339,21 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_extension_ownership_set_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path());
+        store
+            .update(|s| {
+                s.host_owned = Some(vec!["memory".into(), "knowledge".into()]);
+            })
+            .unwrap();
+        assert_eq!(
+            store.load().unwrap().host_owned,
+            Some(vec!["memory".to_owned(), "knowledge".to_owned()])
+        );
+    }
+
+    #[test]
     fn keys_are_saved_privately_and_removed() {
         let dir = tempfile::tempdir().unwrap();
         let store = SettingsStore::new(dir.path());

@@ -8,11 +8,13 @@ use std::time::Duration;
 use sandcrab_agent::engine::compact::{COMPACT_PROMPT, CONTINUE_NOTE, SUMMARY_OPEN};
 use sandcrab_agent::engine::exec::fake::FakeExecutor;
 use sandcrab_agent::engine::{
-    self, CompactReason, EngineConfig, EngineHandle, Event, EventKind, Events, Notice, TurnOutcome,
+    self, CompactReason, EngineConfig, EngineHandle, Event, EventKind, Events, Notice,
+    SessionStorage, TurnOutcome,
 };
 use sandcrab_agent::llm::fake::{ScriptedLlm, bad_request, reply, text, tool_use};
 use sandcrab_agent::llm::{EventSink, LlmClient, LlmError, LlmEvent, LlmStream, Request, Response};
-use sandcrab_agent::store::{self, SessionHeader, SessionSpec, SessionWriter};
+use sandcrab_agent::ports::store::FileSessionStore;
+use sandcrab_agent::store::{self, SessionHeader, SessionSpec};
 use serde_json::{Value, json};
 
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -163,10 +165,13 @@ async fn a_conversation_near_the_window_is_compacted_and_resumes_compacted() {
     let mut cfg = EngineConfig::new(llm.clone(), exec, "sys", Vec::new());
     cfg.session_id = "s1".into();
     cfg.preamble = vec![INSTRUCTIONS.into()];
-    cfg.store = Some(SessionWriter::create(
-        &path,
-        SessionHeader::new("s1", "fake-model", "sys", SessionSpec::default()),
-    ));
+    cfg.store = Some(
+        SessionStorage::create(
+            Arc::new(FileSessionStore::new(dir.path().to_path_buf())),
+            SessionHeader::new("s1", "fake-model", "sys", SessionSpec::default()),
+        )
+        .unwrap(),
+    );
     // A window of 10k tokens, 2k of it for the answer: compaction at 80% of 8k = 6.4k.
     cfg.context.window = Some(10_000);
     cfg.context.reserve_output = 2_000;
@@ -978,15 +983,18 @@ async fn a_long_session_survives_when_every_summary_fails() {
     let model = CompactionModel::new(None);
     let mut cfg = compaction_config(model.clone());
     cfg.session_id = "stubbed".into();
-    cfg.store = Some(SessionWriter::create(
-        &path,
-        SessionHeader::new(
-            "stubbed",
-            "fake-model",
-            "system prompt",
-            SessionSpec::default(),
-        ),
-    ));
+    cfg.store = Some(
+        SessionStorage::create(
+            Arc::new(FileSessionStore::new(dir.path().to_path_buf())),
+            SessionHeader::new(
+                "stubbed",
+                "fake-model",
+                "system prompt",
+                SessionSpec::default(),
+            ),
+        )
+        .unwrap(),
+    );
     let mut r = Rig::start(cfg);
     for i in 0..12 {
         assert_eq!(r.turn(&format!("read {i}")).await, TurnOutcome::Done);

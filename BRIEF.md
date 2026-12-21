@@ -1,15 +1,27 @@
 # Sandcrab — Project Brief
 
-> **Sandcrab** (*sandbox + Rust's crab mascot*) is an open-source, self-hostable, Rust-based ephemeral sandbox manager and SDK for AI agents.
+> **Sandcrab** (*sandbox + Rust's crab mascot*) is an open-source Rust SDK for building agents and running their tools.
+
+Build agents into your Rust application. Sandcrab pairs a modular agent with a portable execution environment: start with the `crab` agent's native loop, sessions, skills and context management, or use the execution layer on its own. *Ephemeral environments, persistent work* is the workspace story.
 
 ## 1. Mission & Business Model
 
 Modern AI agents generate and execute untrusted code, shell commands, builds, and browser automations. Standard containers share the host kernel and are not a sufficient multi-tenant security boundary.
 
-**Sandcrab** provides on-demand, hardware-isolated ephemeral sandboxes with built-in agent computer-use tools, curated templates, and persistent mountable workspaces:
+**Sandcrab** is an open-source Rust SDK for building agents and running their tools. An application can adopt either layer, or both:
 
-- **Open-Source & Self-Hostable Core**: Embeddable Rust SDK, CLI, guest daemon (`crabd`), single-node control plane, and curated starter templates.
-- **Commercial Path (B2B Cloud Tier)**: Managed multi-tenant cloud runtime (sub-50ms warm microVM restores, global snapshot caching, tenant quotas, SSO/RBAC, egress firewalling & secret-injection proxies) and a future **Template Marketplace**.
+- **Modular agent (`sandcrab-agent`)**: a Rust library with a native turn loop, sessions and their journal, skills, context management and compaction, ACP and the Responses API (`crab serve`), and model providers behind one `LlmClient` boundary. The public `AgentBuilder` lets an application keep the agent and replace what it already handles: the session store, skills, context, turn engine, memory or knowledge provider, and the tool executor.
+- **Portable execution (`sandcrab-sdk`, `sandcrab server`, the backends and `crabd`)**: on-demand, hardware-isolated ephemeral sandboxes with built-in agent computer-use tools, curated templates, and persistent mountable workspaces. One guest protocol serves every backend, and no backend silently falls back to weaker isolation.
+- **Self-hosting**: the open-source core (SDK, CLI, guest daemon `crabd`, single-node control plane and curated starter templates) can be run and extended in-house.
+- **Commercial path (B2B cloud tier, future)**: Managed multi-tenant cloud runtime (sub-50ms warm microVM restores, global snapshot caching, tenant quotas, SSO/RBAC, egress firewalling & secret-injection proxies) and a future **Template Marketplace**.
+
+### Current status (2026-12-18)
+
+- **Released (through 0.5.1, 2026-12-17)**: the `crab` coding agent (native loop, ACP, `crab serve`, MCP tools, several model providers), the Rust execution SDK, `sandcrab server` (server API 1.1), the TypeScript SDK, and the Docker, Firecracker, libkrun and Vercel Sandbox backends.
+- **Branch-only (0.5.2 development line, `epic/sandcrab-molting`)**: the public `AgentBuilder` and six session ports in `sandcrab-agent` (`context`, `store`, `skills`, `engine`, `memory`, `knowledge`), with memory and knowledge off unless a host or plugin binds them. Not in v0.5.1 and not in a published crate.
+- **Proposed or planned**: background compaction and observational session memory ([background compaction](docs/background-compaction.md)), the egress allowlist and secret-injection proxy, the Python SDK, and the Cloud Hypervisor backend (see [the roadmap](docs/ROADMAP.md#status)).
+
+The as-built agent design is [design/agent-ports.md](docs/design/agent-ports.md), with guides for [embedding](docs/embedding.md), [ownership](docs/ownership.md), [sessions](docs/sessions.md) and [execution](docs/execution.md).
 
 ---
 
