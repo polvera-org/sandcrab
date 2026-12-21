@@ -150,7 +150,7 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
     }
     if ctx.host_owned.isolation || ctx.host_owned.browser {
         // No template, so nothing to say about one.
-    } else if ctx.template == "render" {
+    } else if matches!(ctx.template.as_str(), "render" | "general") {
         s.push_str(
             "- Headless Chromium + Playwright are preinstalled (`require('playwright')`, \
              `chromium` on PATH). Take screenshots and look at them with file_read.\n",
@@ -158,10 +158,10 @@ pub fn system_prompt(ctx: &PromptContext) -> String {
     } else {
         s.push_str(
             "- No headless browser is installed here. Chromium + Playwright come preinstalled \
-             only in the `render` template; installing one in this template is slow and needs \
-             system libraries it lacks. Unless the user asks for it, verify visual work another \
-             way (build output, served HTML) and suggest a `--template render` session for \
-             screenshots.\n",
+             only in the `render` template and the `general` template; installing one in this \
+             template is slow and needs system libraries it lacks. Unless the user asks for it, \
+             verify visual work another way (build output, served HTML) and suggest a \
+             `--template render` session for screenshots.\n",
         );
     }
     let _ = writeln!(
@@ -272,6 +272,13 @@ mod tests {
             ..PromptContext::default()
         });
         assert!(p.contains("stays up for 60s"), "{p}");
+        assert!(p.contains("preinstalled (`require('playwright')`"), "{p}");
+        assert!(!p.contains("No headless browser"));
+
+        let p = system_prompt(&PromptContext {
+            template: "general".into(),
+            ..PromptContext::default()
+        });
         assert!(p.contains("preinstalled (`require('playwright')`"), "{p}");
         assert!(!p.contains("No headless browser"));
     }
