@@ -31,7 +31,7 @@ use crate::backend::{SandboxObjects, backend_err, status_code, teardown};
 use crate::spec::{
     BACKEND_LABEL_VALUE, LABEL_BACKEND, LABEL_MANAGED, LABEL_OWNER_BOOT_ID, LABEL_OWNER_PID,
     LABEL_OWNER_START, LABEL_OWNER_UID, LABEL_SANDBOX_ID, LABEL_STATE_DIR,
-    LEGACY_BACKEND_LABEL_VALUE,
+    LEGACY_BACKEND_LABEL_VALUE, netguard_name,
 };
 
 /// Socket dirs younger than this are left alone by [`ReapScope::Owned`]: another process
@@ -248,6 +248,21 @@ fn is_managed(labels: &HashMap<String, String>) -> bool {
         )
 }
 
+/// Everything to remove for sandbox `id`, of which Docker listed the container
+/// `container_id` with these `names`: the sandbox container, its relay or its netguard.
+fn listed_objects(id: SandboxId, container_id: &str, names: Option<&[String]>) -> SandboxObjects {
+    let mut o = SandboxObjects::all(id);
+    let guard = netguard_name(&o.container);
+    if names.into_iter().flatten().all(|n| {
+        let n = n.trim_start_matches('/');
+        n != o.container && n != guard && Some(n) != o.relay.as_deref()
+    }) {
+        // Renamed out of band: remove it by id (the named ones may not exist).
+        container_id.clone_into(&mut o.container);
+    }
+    o
+}
+
 impl DockerBackend {
     /// The owner recorded on containers this backend spawns.
     #[must_use]
@@ -321,17 +336,7 @@ impl DockerBackend {
             }
             let dir = sandbox_id.map(|id| self.socket_dir(id));
             let objects = match sandbox_id {
-                Some(id) => {
-                    let mut o = SandboxObjects::all(id);
-                    if c.names.iter().flatten().all(|n| {
-                        let n = n.trim_start_matches('/');
-                        n != o.container && Some(n) != o.relay.as_deref()
-                    }) {
-                        // Renamed out of band: remove it by id (the named ones may not exist).
-                        o.container.clone_from(&container_id);
-                    }
-                    o
-                }
+                Some(id) => listed_objects(id, &container_id, c.names.as_deref()),
                 None => SandboxObjects {
                     container: container_id.clone(),
                     relay: None,
@@ -445,6 +450,20 @@ impl DockerBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Docker lists the newest container first: the netguard, when its spawn was killed.
+    #[test]
+    fn any_container_of_a_sandbox_names_the_whole_sandbox() {
+        let id = SandboxId::new();
+        let all = SandboxObjects::all(id);
+        let guard = netguard_name(&all.container);
+        for name in [&all.container, all.relay.as_ref().unwrap(), &guard] {
+            let names = [format!("/{name}")];
+            assert_eq!(listed_objects(id, "0123abc", Some(&names)), all, "{name}");
+        }
+        let renamed = listed_objects(id, "0123abc", Some(&["/renamed".to_owned()]));
+        assert_eq!(renamed.container, "0123abc");
+    }
 
     #[test]
     fn managed_label_check() {
