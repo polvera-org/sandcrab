@@ -31,7 +31,7 @@ are [sessions.md](sessions.md).
 | Source | `Cargo.toml` line | Status |
 | --- | --- | --- |
 | Path | `sandcrab-agent = { path = "crates/sandcrab-agent" }` | Verified in this checkout |
-| Git | `sandcrab-agent = { git = "https://github.com/polvera-org/sandcrab", tag = "v0.5.2" }` | The release |
+| Git | `sandcrab-agent = { git = "https://github.com/polvera-org/sandcrab", tag = "v0.5.3" }` | The release |
 
 To add the library to your own application, use the Git form, or the path form against a
 checkout. Inside the checkout, the example below needs no

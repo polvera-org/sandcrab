@@ -7,7 +7,7 @@ daemon. This is the execution layer's operator and developer CLI, not the agent 
 
 The operator and developer CLI (crate [`sandcrab-cli`](../crates/sandcrab-cli/)). Build it
 with `cargo build --release -p sandcrab-cli`; the binary is `target/release/sandcrab`.
-Everything below matches `sandcrab --help` for version 0.5.2.
+Everything below matches `sandcrab --help` for version 0.5.3.
 
 ```text
 sandcrab [GLOBAL OPTIONS] <COMMAND>

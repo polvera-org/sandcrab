@@ -6,7 +6,7 @@ This document captures the detailed technical blueprint for executing Sandcrab a
 
 ## Status
 
-State at 2026-12-21: the latest release is **0.5.2**. Phase 1 (V1) is done, Phase 2 is partly done (the
+State at 2026-12-23: the latest release is **0.5.3**. Phase 1 (V1) is done, Phase 2 is partly done (the
 libkrun backend, plus the Firecracker backend validated on real KVM), the server and
 TypeScript SDK milestone, pulled ahead from Phase 3, is done, the first cloud backend
 (Vercel Sandbox, issue #3) is built and verified live in upload and image mode, and

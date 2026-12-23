@@ -72,7 +72,7 @@ lookup. The full walkthrough is [docs/embedding.md](docs/embedding.md), and the 
 `AgentBuilder` is in 0.5.2 and later. No `sandcrab-*` crate is on crates.io, so use the Git tag.
 
 ```toml
-sandcrab-agent = { git = "https://github.com/polvera-org/sandcrab", tag = "v0.5.2" }
+sandcrab-agent = { git = "https://github.com/polvera-org/sandcrab", tag = "v0.5.3" }
 ```
 
 ### Who owns state, and where code runs

@@ -17,7 +17,7 @@ Modern AI agents generate and execute untrusted code, shell commands, builds, an
 
 ### Current status (2026-12-18)
 
-- **Released (through 0.5.2, 2026-12-21)**: the `crab` coding agent (native loop, ACP, `crab serve`, MCP tools, several model providers), the Rust execution SDK, `sandcrab server` (server API 1.1), the TypeScript SDK, and the Docker, Firecracker, libkrun and Vercel Sandbox backends.
+- **Released (through 0.5.3, 2026-12-23)**: the `crab` coding agent (native loop, ACP, `crab serve`, MCP tools, several model providers), the Rust execution SDK, `sandcrab server` (server API 1.1), the TypeScript SDK, and the Docker, Firecracker, libkrun and Vercel Sandbox backends.
 - **Since 0.5.2**: the public `AgentBuilder` and six session ports in `sandcrab-agent` (`context`, `store`, `skills`, `engine`, `memory`, `knowledge`), with memory and knowledge off unless a host or plugin binds them. Not on crates.io.
 - **Proposed or planned**: background compaction and observational session memory ([background compaction](docs/background-compaction.md)), the egress allowlist and secret-injection proxy, the Python SDK, and the Cloud Hypervisor backend (see [the roadmap](docs/ROADMAP.md#status)).
 
