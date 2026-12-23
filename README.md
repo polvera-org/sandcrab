@@ -20,6 +20,7 @@
 | **CLI** | Run the coding agent in a terminal | `crab` | [docs/crab.md#zero-config-start](docs/crab.md#zero-config-start) |
 | **ACP/HTTP** | Drive the agent from an editor or an HTTP client | `crab acp`, `crab serve` | [ACP](docs/crab.md#acp-mode) · [Responses HTTP](docs/crab.md#serve-mode) |
 | **Standalone execution** | Run code in a sandbox without the agent | `sandcrab-sdk`, `sandcrab`, `sandcrab server` | [docs/execution.md](docs/execution.md) |
+| **Workflows** | Run several steps as one unit of work, with retry, cancel and recovery after a restart | `sandcrab-workflow` | [docs/workflows.md](docs/workflows.md) |
 
 ## Embed the agent in Rust
 

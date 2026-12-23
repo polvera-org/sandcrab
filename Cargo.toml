@@ -15,6 +15,7 @@ members = [
     "crates/sandcrab-cli",
     "crates/sandcrab-agent",
     "crates/sandcrab-bench",
+    "crates/sandcrab-workflow",
 ]
 
 [workspace.package]
