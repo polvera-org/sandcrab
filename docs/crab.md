@@ -1253,7 +1253,8 @@ directories that requests may mount from. Each must be an existing absolute dire
 none, no request may mount anything, and a request that asks gets `400`. A mount (`sandcrab.mounts`:
 `host`, `guest`, `read_only`) must lie below an allowed root, outside the state root and the
 sessions directory. Its guest path must be normalized and must not cover a system directory
-of the guest (`/usr`, `/etc`, `/run`, `/var/run`, `/var/lock`, ...).
+of the guest (`/usr`, `/etc`, `/run`, `/var/run`, `/var/lock`, ...). Below `/run`, only a folder on a
+removable drive is allowed (`/run/media/<user>/<drive>/<folder>`).
 
 **Timeouts.**
 

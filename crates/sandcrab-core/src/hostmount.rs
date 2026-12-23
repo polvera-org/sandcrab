@@ -102,11 +102,16 @@ fn validate_guest_destination(target: &Path) -> Result<PathBuf> {
         "/mnt/scratch",
         "/opt/sandcrab",
     ];
-    if trees
+    // A folder on a removable drive: `/run/media/<user>/<drive>/<folder>`. The guest keeps
+    // nothing there; the rest of `/run` holds the guest daemon and system sockets.
+    let on_drive = guest
+        .strip_prefix("/run/media")
+        .is_ok_and(|p| p.components().count() > 2);
+    let shadows = trees
         .iter()
         .any(|tree| guest.starts_with(tree) || Path::new(tree).starts_with(&guest))
-        || ["/root", "/var"].iter().any(|p| guest == Path::new(p))
-    {
+        || ["/root", "/var"].iter().any(|p| guest == Path::new(p));
+    if shadows && !on_drive {
         return Err(refused(
             target,
             "guest destination shadows a system directory",
@@ -485,6 +490,54 @@ mod tests {
             m.guest_path = Some(guest.into());
             assert!(policy.resolve(&[m], &[]).is_err(), "{guest}");
         }
+    }
+
+    #[test]
+    fn only_folders_on_a_removable_drive_are_allowed_below_run() {
+        let env = env();
+        let policy = policy(&env, &["rw/state"]);
+        let at = |src: &str, guest: &str| {
+            let mut m = HostMount::new(env.base.join(src), RW);
+            m.guest_path = Some(guest.into());
+            policy.resolve(&[m], &[])
+        };
+        for guest in ["/run/media/me/disk/app", "/run/media/me/My Disk/code/app"] {
+            let r = at("rw/a", guest).unwrap();
+            assert_eq!(r[0].guest_path, Path::new(guest));
+        }
+        for guest in [
+            "/run",
+            "/run/media",
+            "/run/media/me",
+            "/run/media/me/disk",
+            "/run/media/me/disk/",
+            "/run/media/me/disk/.",
+            "/run/media/me//disk",
+            "/run/media/me/disk/..",
+            "/run/media/me/disk/../../../user/1000",
+            "/run/media/../user/1000/bus",
+            "/run/mediaevil/me/disk/app",
+            "/run/user/1000",
+            "/run/user/1000/docker.sock",
+            "/run/docker.sock",
+            "/run/docker/a/b/c",
+            "/run/containerd/a/b/c",
+            "/run/dbus/system_bus_socket",
+            "/run/sandcrab",
+            "/run/sandcrab/a/b/c",
+            "/var/run/media/me/disk/app",
+            "/var/run/docker.sock",
+        ] {
+            assert!(at("rw/a", guest).is_err(), "{guest}");
+        }
+
+        // The source is checked as for any other destination.
+        let guest = "/run/media/me/disk/app";
+        symlink(env.base.join("outside"), env.base.join("rw/link")).unwrap();
+        assert!(reason(at("rw/link", guest)).contains("symlink"));
+        assert!(reason(at("rw/state", guest)).contains("protected"));
+        assert!(reason(at("outside", guest)).contains("root"));
+        assert!(at("rw/a/../../outside", guest).is_err());
     }
 
     #[test]
