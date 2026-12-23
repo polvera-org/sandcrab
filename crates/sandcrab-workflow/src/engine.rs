@@ -2,8 +2,11 @@
 //! running step.
 
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
+use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
 use crate::record::{RunFilter, RunId, RunRecord, RunState, StepRecord, StepState, now};
@@ -11,9 +14,30 @@ use crate::step::{Condition, StepContext, StepError, StepOutcome, StepType};
 use crate::store::WorkflowStore;
 use crate::workflow::{StepId, Workflow, WorkflowError};
 
-/// The task of each running step. Its lock is the engine's one lock: every change of a run is
-/// read, applied and saved while it is held.
-type Tasks = HashMap<(RunId, StepId), AbortHandle>;
+/// How often the end of a step is saved before it is left to [`Engine::recover`].
+const SAVE_TRIES: u32 = 5;
+/// The wait between two tries. A locked SQLite file has already waited in the store.
+const SAVE_PAUSE: Duration = Duration::from_millis(100);
+
+/// One try of a step: the attempt is part of the key, as in [`StepContext::key`].
+type TaskKey = (RunId, StepId, u32);
+
+/// The task that calls a step's `run`.
+struct Task {
+    abort: AbortHandle,
+    /// Closed when `run` has returned or was dropped, and its result is dealt with.
+    ended: watch::Receiver<()>,
+}
+
+/// What the engine's one lock guards: every change of a run is read, applied and saved while
+/// it is held.
+#[derive(Default)]
+struct State {
+    /// A step's task is here from its start until `run` has really ended.
+    tasks: HashMap<TaskKey, Task>,
+    /// The queue to the task that calls `on_change`. It starts with the first change.
+    changes: Option<mpsc::UnboundedSender<RunRecord>>,
+}
 
 /// What a host gives [`Engine::on_change`].
 pub type OnChange = Arc<dyn Fn(&RunRecord) + Send + Sync>;
@@ -24,7 +48,7 @@ pub struct Engine {
     store: Arc<dyn WorkflowStore>,
     types: HashMap<String, Arc<dyn StepType>>,
     on_change: Option<OnChange>,
-    tasks: Arc<Mutex<Tasks>>,
+    state: Arc<Mutex<State>>,
 }
 
 impl Engine {
@@ -34,7 +58,7 @@ impl Engine {
             store,
             types: HashMap::new(),
             on_change: None,
-            tasks: Arc::default(),
+            state: Arc::default(),
         };
         engine.step_type("condition", Arc::new(Condition))
     }
@@ -46,13 +70,17 @@ impl Engine {
     }
 
     /// Called after every saved change of a run's state or steps (so not after
-    /// [`Engine::acknowledge`]), in order. The host updates its screen and reacts to the end. The engine holds its lock during the call: keep it short, and do not
-    /// call the engine from it, except to read ([`Engine::run`], [`Engine::runs`]).
+    /// [`Engine::acknowledge`]), in order, one call at a time. The host updates its screen and
+    /// reacts to the end.
+    ///
+    /// The calls come from a queue, on a task of the engine's and outside its lock, so the
+    /// host may call the engine from it. A change can therefore be reported just after the
+    /// call that made it has returned, and the store may already hold a newer one. A panic in
+    /// it is logged, and the next change is reported as usual.
     pub fn on_change(mut self, f: OnChange) -> Self {
         self.on_change = Some(f);
         self
     }
-
     /// Manual start. Checks the graph and every step's type and settings, saves the run, and
     /// starts what can start. A workflow that is refused leaves nothing behind.
     pub async fn start(
@@ -103,14 +131,20 @@ impl Engine {
         Ok(run.id)
     }
 
-    /// Cancels every step of a running run that is running or waiting. Does nothing to a run
-    /// that has ended.
+    /// Stops every running step of the run, which is then `Cancelled`. Its waiting steps stay
+    /// waiting: a retry by hand of a stopped step takes the run up again.
+    ///
+    /// Returns when [`StepType::cancel`] has returned for each stopped step. The stopping goes
+    /// on to its end if the caller drops this future. Called again, for a run that has ended
+    /// too, it calls `StepType::cancel` again for every cancelled step, so a stop that did not
+    /// reach the outside work (the host died first) can be repeated.
     pub async fn cancel(&self, run: &RunId) -> Result<(), WorkflowError> {
         self.cancel_steps(run, None).await
     }
 
     /// Cancels one step, if it is running or waiting. The steps that depend on it stay
-    /// waiting, and the rest of the run goes on.
+    /// waiting, and the rest of the run goes on. Like [`Engine::cancel`], it waits for the
+    /// step to stop, and stops a cancelled step again.
     pub async fn cancel_step(&self, run: &RunId, step: &StepId) -> Result<(), WorkflowError> {
         self.cancel_steps(run, Some(step)).await
     }
@@ -118,7 +152,7 @@ impl Engine {
     /// Retry by hand of a step that failed or was cancelled. A run that had ended is running
     /// again, and is no longer acknowledged.
     pub async fn retry(&self, run: &RunId, step: &StepId) -> Result<(), WorkflowError> {
-        let mut tasks = self.lock();
+        let mut state = self.lock();
         let mut run = self.loaded(run)?;
         let record = run
             .step_mut(step)
@@ -127,34 +161,39 @@ impl Engine {
             return Err(WorkflowError::NotRetryable(step.clone()));
         }
         become_state(record, StepState::Waiting);
-        self.advance(&mut tasks, &mut run)
+        self.advance(&mut state, &mut run)
     }
 
-    /// Call once when the host starts: runs every step again that was running when the host
+    /// Call when the host starts: runs every step again that was running when the host
     /// stopped, with the same attempt and so the same key, then goes on.
+    ///
+    /// It starts only a step that has no task, so it can be called again later. It then picks
+    /// up a step whose end the engine could not save.
     pub async fn recover(&self) -> Result<(), WorkflowError> {
-        let mut tasks = self.lock();
+        let mut state = self.lock();
         let unfinished = RunFilter {
             unfinished: true,
             ..RunFilter::default()
         };
         for run in self.store.list(&unfinished)? {
-            self.run_steps(&mut tasks, &run);
+            self.run_steps(&mut state, &run);
         }
         Ok(())
     }
 
+    /// Reads from the store, without the engine's lock.
     pub fn run(&self, id: &RunId) -> Result<Option<RunRecord>, WorkflowError> {
         Ok(self.store.load(id)?)
     }
 
+    /// Reads from the store, without the engine's lock.
     pub fn runs(&self, filter: &RunFilter) -> Result<Vec<RunRecord>, WorkflowError> {
         Ok(self.store.list(filter)?)
     }
 
     /// The host has reacted to the end of the run: it leaves the `unacknowledged` list.
     pub fn acknowledge(&self, id: &RunId) -> Result<(), WorkflowError> {
-        let _tasks = self.lock();
+        let _state = self.lock();
         let mut run = self.loaded(id)?;
         if run.state == RunState::Running {
             return Err(WorkflowError::StillRunning(id.clone()));
@@ -163,8 +202,8 @@ impl Engine {
         Ok(self.store.save(&run)?)
     }
 
-    fn lock(&self) -> MutexGuard<'_, Tasks> {
-        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn loaded(&self, id: &RunId) -> Result<RunRecord, WorkflowError> {
@@ -174,33 +213,51 @@ impl Engine {
     }
 
     /// The one way a run changes: applies the state table to a run that the caller has
-    /// changed, saves it, tells the host, and gives every running step its task.
-    fn advance(&self, tasks: &mut Tasks, run: &mut RunRecord) -> Result<(), WorkflowError> {
+    /// changed, saves it, queues it for the host, and gives every running step its task.
+    fn advance(&self, state: &mut State, run: &mut RunRecord) -> Result<(), WorkflowError> {
         settle(run);
         self.store.save(run)?;
-        if let Some(on_change) = &self.on_change {
-            on_change(run);
-        }
-        self.run_steps(tasks, run);
+        self.report(state, run);
+        self.run_steps(state, run);
         Ok(())
     }
 
+    /// Queues a saved change for `on_change`. Queued under the lock, so in the order of the
+    /// saves; called by one task, outside the lock.
+    fn report(&self, state: &mut State, run: &RunRecord) {
+        let Some(on_change) = &self.on_change else {
+            return;
+        };
+        let changes = state.changes.get_or_insert_with(|| {
+            let (sender, mut changes) = mpsc::unbounded_channel::<RunRecord>();
+            let on_change = on_change.clone();
+            tokio::spawn(async move {
+                while let Some(run) = changes.recv().await {
+                    if catch_unwind(AssertUnwindSafe(|| on_change(&run))).is_err() {
+                        tracing::error!(run = %run.id, "the host's on_change panicked");
+                    }
+                }
+            });
+            sender
+        });
+        let _ = changes.send(run.clone());
+    }
+
     /// Starts a task for every running step that has none.
-    fn run_steps(&self, tasks: &mut Tasks, run: &RunRecord) {
+    fn run_steps(&self, state: &mut State, run: &RunRecord) {
         for step in run
             .steps
             .iter()
             .filter(|step| step.state == StepState::Running)
         {
-            let key = (run.id.clone(), step.id.clone());
-            if tasks.contains_key(&key) {
+            let key = (run.id.clone(), step.id.clone(), step.attempt);
+            if state.tasks.contains_key(&key) {
                 continue;
             }
             let Some(ctx) = context(run, step) else {
                 continue;
             };
             let step_type = self.types.get(&ctx.step.kind).cloned();
-            let attempt = step.attempt;
             let work = tokio::spawn(async move {
                 match step_type {
                     Some(step_type) => step_type.run(ctx).await,
@@ -211,46 +268,75 @@ impl Engine {
                     ))),
                 }
             });
-            tasks.insert(key.clone(), work.abort_handle());
+            let (alive, ended) = watch::channel(());
+            let abort = work.abort_handle();
+            state.tasks.insert(key.clone(), Task { abort, ended });
             let engine = self.clone();
             tokio::spawn(async move {
+                // Dropped when this task ends: `run` is over and its result is dealt with.
+                let _alive = alive;
                 let result = match work.await {
                     Ok(result) => result,
                     Err(error) if error.is_panic() => Err(StepError::new("the step type panicked")),
                     // Cancelled: `cancel_steps` has saved that.
-                    Err(_) => return,
+                    Err(_) => {
+                        engine.lock().tasks.remove(&key);
+                        return;
+                    }
                 };
-                let (run, step) = key;
-                if let Err(error) = engine.finish(&run, &step, attempt, result) {
-                    // The step is still Running in the store, so the next `recover` runs it again.
-                    tracing::error!(%run, %step, %error, "the end of a workflow step was not saved");
+                // One busy database must not lose the result.
+                for tries_left in (0..SAVE_TRIES).rev() {
+                    let Err(error) = engine.finish(&key, result.clone(), tries_left == 0) else {
+                        return;
+                    };
+                    let (run, step, _) = &key;
+                    if tries_left == 0 {
+                        // The step is still Running in the store and has no task now, so the
+                        // next `recover` runs it again.
+                        tracing::error!(%run, %step, %error, "the end of a workflow step was not saved");
+                        return;
+                    }
+                    let trying = "the end of a workflow step was not saved; trying again";
+                    tracing::warn!(%run, %step, %error, "{trying}");
+                    tokio::time::sleep(SAVE_PAUSE).await;
                 }
             });
         }
     }
 
-    /// A step's `run` has returned.
+    /// A step's `run` has returned. The step gives up its task when the result is saved, or
+    /// when this was the last try.
     fn finish(
         &self,
-        run: &RunId,
-        step: &StepId,
-        attempt: u32,
+        key: &TaskKey,
+        result: Result<StepOutcome, StepError>,
+        last_try: bool,
+    ) -> Result<(), WorkflowError> {
+        let mut state = self.lock();
+        let saved = self.save_result(&mut state, key, result);
+        if saved.is_ok() || last_try {
+            state.tasks.remove(key);
+        }
+        saved
+    }
+
+    fn save_result(
+        &self,
+        state: &mut State,
+        (run, step, attempt): &TaskKey,
         result: Result<StepOutcome, StepError>,
     ) -> Result<(), WorkflowError> {
-        let mut tasks = self.lock();
         let Some(mut run) = self.store.load(run)? else {
             return Ok(());
         };
         let retry = run.workflow.step(step).map_or(0, |def| def.retry);
-        let key = (run.id.clone(), step.clone());
         let Some(record) = run.step_mut(step) else {
             return Ok(());
         };
         // Cancelled, or cancelled and retried, while `run` was returning.
-        if record.state != StepState::Running || record.attempt != attempt {
+        if record.state != StepState::Running || record.attempt != *attempt {
             return Ok(());
         }
-        tasks.remove(&key);
         match result {
             Ok(StepOutcome::Done(output)) => {
                 become_state(record, StepState::Done);
@@ -261,7 +347,7 @@ impl Engine {
                 record.output = Some(reason);
             }
             Err(error) => {
-                let next = if attempt <= retry {
+                let next = if *attempt <= retry {
                     StepState::Running
                 } else {
                     StepState::Failed
@@ -270,49 +356,70 @@ impl Engine {
                 record.error = Some(error.message);
             }
         }
-        self.advance(&mut tasks, &mut run)
+        self.advance(state, &mut run)
     }
 
     async fn cancel_steps(&self, run: &RunId, only: Option<&StepId>) -> Result<(), WorkflowError> {
-        // The lock is not held while a step type cancels: that can take long.
-        let stopped = {
-            let mut tasks = self.lock();
+        // Each step is stopped by a task of its own, so the stopping does not end with this
+        // future, and the lock is not held while a step type cancels.
+        let stops: Vec<_> = {
+            let mut state = self.lock();
             let mut run = self.loaded(run)?;
-            match only {
-                Some(step) if run.step(step).is_none() => {
-                    return Err(WorkflowError::StepNotFound(step.clone()));
-                }
-                None if run.state != RunState::Running => return Ok(()),
-                _ => {}
+            if let Some(step) = only
+                && run.step(step).is_none()
+            {
+                return Err(WorkflowError::StepNotFound(step.clone()));
             }
-            let mut stopped = Vec::new();
-            for i in 0..run.steps.len() {
-                let step = &run.steps[i];
-                let chosen = only.is_none_or(|only| *only == step.id);
-                if !chosen || !matches!(step.state, StepState::Running | StepState::Waiting) {
-                    continue;
+            let chosen = |step: &StepRecord| only.is_none_or(|only| *only == step.id);
+            let mut changed = false;
+            for step in run.steps.iter_mut().filter(|step| chosen(step)) {
+                // A cancel of the whole run leaves the waiting steps to a later retry.
+                let waits = step.state == StepState::Waiting && only.is_some();
+                if step.state == StepState::Running || waits {
+                    become_state(step, StepState::Cancelled);
+                    changed = true;
                 }
-                if step.state == StepState::Running {
-                    if let Some(task) = tasks.remove(&(run.id.clone(), step.id.clone())) {
-                        task.abort();
-                    }
-                    let ctx = context(&run, step);
-                    if let Some(ctx) = ctx
-                        && let Some(step_type) = self.types.get(&ctx.step.kind)
-                    {
-                        stopped.push((step_type.clone(), ctx));
-                    }
+            }
+            // An ended run is not saved or reported again.
+            if changed {
+                if only.is_none() {
+                    run.state = RunState::Cancelled;
                 }
-                become_state(&mut run.steps[i], StepState::Cancelled);
+                // Saved first: a step that is stopped but still Running in the store would
+                // be left with no task.
+                self.advance(&mut state, &mut run)?;
             }
-            if only.is_none() {
-                run.state = RunState::Cancelled;
-            }
-            self.advance(&mut tasks, &mut run)?;
-            stopped
+            // Also the steps that an earlier call cancelled: their stop may not have reached
+            // the outside work.
+            let cancelled = |step: &&StepRecord| {
+                chosen(step) && step.state == StepState::Cancelled && step.attempt > 0
+            };
+            run.steps
+                .iter()
+                .filter(cancelled)
+                .filter_map(|step| {
+                    let task = (run.id.clone(), step.id.clone(), step.attempt);
+                    let ended = state.tasks.get(&task).map(|task| {
+                        task.abort.abort();
+                        task.ended.clone()
+                    });
+                    let ctx = context(&run, step)?;
+                    let step_type = self.types.get(&ctx.step.kind)?.clone();
+                    Some(tokio::spawn(async move {
+                        // `abort` only asks. The step type is told to stop when `run` has
+                        // really ended, so `run` can start nothing after it.
+                        if let Some(mut ended) = ended {
+                            while ended.changed().await.is_ok() {}
+                        }
+                        step_type.cancel(ctx).await;
+                    }))
+                })
+                .collect()
         };
-        for (step_type, ctx) in stopped {
-            step_type.cancel(ctx).await;
+        for stop in stops {
+            if let Err(error) = stop.await {
+                tracing::error!(%run, %error, "a step type's cancel did not end");
+            }
         }
         Ok(())
     }

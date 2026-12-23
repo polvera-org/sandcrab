@@ -9,7 +9,9 @@ use crate::record::RunId;
 use crate::store::StoreError;
 
 /// The most steps a workflow can have.
-pub const MAX_STEPS: usize = 100;
+const MAX_STEPS: usize = 100;
+/// The most automatic tries after the first. They follow each other with no pause.
+const MAX_RETRY: u32 = 10;
 
 /// The name of a step in its workflow: lowercase letters, digits, `-` and `_`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -66,7 +68,7 @@ pub struct StepDef {
     /// The step type's own settings.
     #[serde(default)]
     pub with: serde_json::Value,
-    /// Automatic tries after the first.
+    /// Automatic tries after the first, at most 10.
     #[serde(default)]
     pub retry: u32,
 }
@@ -74,15 +76,28 @@ pub struct StepDef {
 impl Workflow {
     /// Parses and checks a workflow. Unknown keys are refused.
     pub fn from_yaml(text: &str) -> Result<Self, WorkflowError> {
-        let workflow: Self =
-            serde_yaml::from_str(text).map_err(|e| WorkflowError::Invalid(e.to_string()))?;
+        let invalid = |error: serde_yaml::Error| {
+            let mut message = error.to_string();
+            // The parser's words for a plain value that holds ": ".
+            if message.contains("mapping values are not allowed") {
+                message.push_str(
+                    ". A plain value cannot hold \": \": put the text in quotes, or in a block \
+                     that starts with `>-`",
+                );
+            }
+            WorkflowError::Invalid(message)
+        };
+        let workflow: Self = serde_yaml::from_str(text).map_err(invalid)?;
+        // `with` is read as JSON, where the last of two equal keys wins without a word. Read
+        // as YAML, a key given twice is refused.
+        serde_yaml::from_str::<serde_yaml::Value>(text).map_err(invalid)?;
         workflow.check()?;
         Ok(workflow)
     }
 
-    /// Checks the graph: 1 to 100 steps, ids that are well formed and unique, dependencies that
-    /// exist, no cycle. [`Engine::start`](crate::Engine::start) calls it, so a workflow that
-    /// was built in code or read from JSON is checked too.
+    /// Checks the graph: 1 to 100 steps, ids that are well formed and unique, at most 10
+    /// retries, dependencies that exist, no cycle. [`Engine::start`](crate::Engine::start)
+    /// calls it, so a workflow that was built in code or read from JSON is checked too.
     pub fn check(&self) -> Result<(), WorkflowError> {
         let invalid = |message: String| Err(WorkflowError::Invalid(message));
         if self.steps.is_empty() || self.steps.len() > MAX_STEPS {
@@ -105,6 +120,12 @@ impl Workflow {
             }
             if !ids.insert(&step.id) {
                 return invalid(format!("two steps are named {id}"));
+            }
+            if step.retry > MAX_RETRY {
+                return invalid(format!(
+                    "step {id}: `retry` is at most {MAX_RETRY}, not {}",
+                    step.retry
+                ));
             }
         }
         for step in &self.steps {
@@ -129,10 +150,19 @@ impl Workflow {
             }
         }
         if let Some(step) = self.steps.iter().find(|step| !placed.contains(&step.id)) {
-            return invalid(format!(
-                "step {} depends on itself through a cycle",
-                step.id
-            ));
+            // That step may only come after a cycle. Each step that is not placed depends on
+            // another one, so that many moves along them end inside the cycle.
+            let mut on_cycle = &step.id;
+            for _ in 0..self.steps.len() {
+                let unplaced = |dep: &&StepId| !placed.contains(*dep);
+                if let Some(dep) = self
+                    .step(on_cycle)
+                    .and_then(|s| s.depends_on.iter().find(unplaced))
+                {
+                    on_cycle = dep;
+                }
+            }
+            return invalid(format!("step {on_cycle} depends on itself through a cycle"));
         }
         Ok(())
     }
@@ -242,6 +272,22 @@ steps:
     }
 
     #[test]
+    fn a_plain_value_with_a_colon_says_how_to_fix_it() {
+        let message = refused(
+            "steps:\n  - id: a\n    type: t\n    with:\n      task: End with \"VERDICT: APPROVE\".\n",
+        );
+        assert!(message.contains("line 5"), "{message}");
+        assert!(message.contains("in quotes"), "{message}");
+    }
+
+    #[test]
+    fn a_key_given_twice_is_refused() {
+        refused("steps: [{ id: a, type: t, type: u }]");
+        let message = refused("steps: [{ id: a, type: t, with: { task: one, task: two } }]");
+        assert!(message.contains("duplicate"), "{message}");
+    }
+
+    #[test]
     fn the_graph_is_checked() {
         assert!(refused("steps: []").contains("1 to 100"));
         assert!(Workflow::from_yaml(&steps(100)).is_ok());
@@ -257,6 +303,14 @@ steps:
             )
             .contains("cycle")
         );
+        // The step that is named is in the cycle, not only behind it.
+        let behind = refused(
+            "steps: [{ id: c, type: t, depends_on: [a] }, { id: a, type: t, depends_on: [b] }, \
+             { id: b, type: t, depends_on: [a] }]",
+        );
+        assert!(!behind.contains("step c"), "{behind}");
+        assert!(Workflow::from_yaml("steps: [{ id: a, type: t, retry: 10 }]").is_ok());
+        assert!(refused("steps: [{ id: a, type: t, retry: 11 }]").contains("at most 10"));
         // A step may come before what it depends on.
         assert!(
             Workflow::from_yaml("steps: [{ id: a, type: t, depends_on: [b] }, { id: b, type: t }]")

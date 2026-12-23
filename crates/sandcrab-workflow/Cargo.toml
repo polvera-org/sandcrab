@@ -22,7 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_yaml = "0.9"
 thiserror.workspace = true
-tokio = { version = "1", features = ["rt", "sync"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 # A step that ends after the call that started it has no caller to return a storage error to.
 tracing.workspace = true
 uuid.workspace = true

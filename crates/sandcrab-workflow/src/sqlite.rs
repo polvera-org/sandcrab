@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -14,10 +14,14 @@ use crate::workflow::{StepId, Workflow};
 /// Keeps runs in two tables of a SQLite file, `workflow_runs` and `workflow_steps`.
 ///
 /// The tables belong to the store: it creates them when they are missing, and a host that
-/// passes the path of its own database does not name them in its migrations. The store has
-/// its own connection to the file.
+/// passes the path of its own database does not name them in its migrations.
+///
+/// The store has two connections of its own to the file, one that writes and one that reads:
+/// a `save` that waits for another writer does not hold up `load` and `list`. A write waits
+/// up to 5 seconds for the file and then fails with "database is locked".
 pub struct SqliteStore {
-    conn: Mutex<Connection>,
+    write: Mutex<Connection>,
+    read: Mutex<Connection>,
 }
 
 const TABLES: &str = "
@@ -49,24 +53,31 @@ const RUN_COLUMNS: &str =
     "id, definition_json, input_json, origin, state, created_at, finished_at, acknowledged";
 
 impl SqliteStore {
+    /// `path` is a file: the two connections of the store must reach the same database.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let conn = Connection::open(path)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.execute_batch(TABLES)?;
+        let connect = || -> Result<Connection, StoreError> {
+            let conn = Connection::open(&path)?;
+            conn.busy_timeout(Duration::from_secs(5))?;
+            // With WAL a reader does not wait for a writer.
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            Ok(conn)
+        };
+        let write = connect()?;
+        write.execute_batch(TABLES)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            write: Mutex::new(write),
+            read: Mutex::new(connect()?),
         })
     }
+}
 
-    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+fn locked(conn: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
+    conn.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl WorkflowStore for SqliteStore {
     fn save(&self, run: &RunRecord) -> Result<(), StoreError> {
-        let mut conn = self.conn();
+        let mut conn = locked(&self.write);
         let tx = conn.transaction()?;
         // An update in place: the row keeps its place in the order of `list`.
         tx.execute(
@@ -109,7 +120,9 @@ impl WorkflowStore for SqliteStore {
     }
 
     fn load(&self, id: &RunId) -> Result<Option<RunRecord>, StoreError> {
-        let conn = self.conn();
+        let mut conn = locked(&self.read);
+        // One transaction: the run and its steps are of the same save.
+        let conn = conn.transaction()?;
         let run = conn
             .query_row(
                 &format!("SELECT {RUN_COLUMNS} FROM workflow_runs WHERE id = ?1"),
@@ -117,11 +130,17 @@ impl WorkflowStore for SqliteStore {
                 read_run,
             )
             .optional()?;
-        run.map(|run| with_steps(&conn, run?)).transpose()
+        match run {
+            Some(run) => Ok(Some(with_steps(&conn, run?)??)),
+            None => Ok(None),
+        }
     }
 
+    /// A run that cannot be read (a row that a later version wrote) is logged and left out,
+    /// so the other runs are still listed and recovered.
     fn list(&self, filter: &RunFilter) -> Result<Vec<RunRecord>, StoreError> {
-        let conn = self.conn();
+        let mut conn = locked(&self.read);
+        let conn = conn.transaction()?;
         let limit = filter
             .limit
             .map_or(-1, |limit| i64::try_from(limit).unwrap_or(i64::MAX));
@@ -140,12 +159,21 @@ impl WorkflowStore for SqliteStore {
                     filter.unacknowledged,
                     limit
                 ],
-                read_run,
+                |row| Ok((row.get::<_, String>(0)?, read_run(row)?)),
             )?
             .collect::<Result<Vec<_>, _>>()?;
-        runs.into_iter()
-            .map(|run| with_steps(&conn, run?))
-            .collect()
+        let mut readable = Vec::new();
+        for (id, run) in runs {
+            let run = match run {
+                Ok(run) => with_steps(&conn, run)?,
+                unreadable => unreadable,
+            };
+            match run {
+                Ok(run) => readable.push(run),
+                Err(error) => tracing::warn!(run = %id, %error, "a workflow run is left out"),
+            }
+        }
+        Ok(readable)
     }
 }
 
@@ -174,8 +202,11 @@ fn read_run(row: &Row<'_>) -> rusqlite::Result<Result<RunRecord, StoreError>> {
     })())
 }
 
-/// Adds the steps, in the order of the workflow.
-fn with_steps(conn: &Connection, mut run: RunRecord) -> Result<RunRecord, StoreError> {
+/// Adds the steps, in the order of the workflow. The inner error is as in [`read_run`].
+fn with_steps(
+    conn: &Connection,
+    mut run: RunRecord,
+) -> rusqlite::Result<Result<RunRecord, StoreError>> {
     let mut query = conn.prepare_cached(
         "SELECT step_id, state, attempt, output, error, started_at, finished_at
          FROM workflow_steps WHERE run_id = ?1",
@@ -185,9 +216,12 @@ fn with_steps(conn: &Connection, mut run: RunRecord) -> Result<RunRecord, StoreE
     while let Some(row) = rows.next()? {
         let id = StepId::new(row.get::<_, String>(0)?);
         let state: String = row.get(1)?;
+        let Some(state) = StepState::parse(&state) else {
+            return Ok(Err(unreadable(format!("state {state}"))));
+        };
         let step = StepRecord {
             id: id.clone(),
-            state: StepState::parse(&state).ok_or_else(|| unreadable(format!("state {state}")))?,
+            state,
             attempt: row.get(2)?,
             output: row.get(3)?,
             error: row.get(4)?,
@@ -197,12 +231,12 @@ fn with_steps(conn: &Connection, mut run: RunRecord) -> Result<RunRecord, StoreE
         steps.insert(id, step);
     }
     for def in &run.workflow.steps {
-        let step = steps
-            .remove(&def.id)
-            .ok_or_else(|| unreadable(format!("run {} has no row for step {}", run.id, def.id)))?;
+        let Some(step) = steps.remove(&def.id) else {
+            return Ok(Err(unreadable(format!("no row for step {}", def.id))));
+        };
         run.steps.push(step);
     }
-    Ok(run)
+    Ok(Ok(run))
 }
 
 fn json(value: &impl serde::Serialize) -> Result<String, StoreError> {
@@ -216,5 +250,118 @@ fn unreadable(what: impl std::fmt::Display) -> StoreError {
 impl From<rusqlite::Error> for StoreError {
     fn from(error: rusqlite::Error) -> Self {
         Self(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::{Engine, StepContext, StepError, StepOutcome, StepType};
+
+    fn running(id: &str) -> RunRecord {
+        let workflow = Workflow::from_yaml("steps: [{ id: a, type: done }]").unwrap();
+        RunRecord {
+            id: RunId::new(id),
+            steps: vec![StepRecord {
+                id: StepId::new("a"),
+                state: StepState::Running,
+                attempt: 1,
+                output: None,
+                error: None,
+                started_at: None,
+                finished_at: None,
+            }],
+            workflow,
+            input: serde_json::Value::Null,
+            origin: None,
+            state: RunState::Running,
+            created_at: "2026-01-01T00:00:00.000Z".into(),
+            finished_at: None,
+            acknowledged: false,
+        }
+    }
+
+    struct Done;
+
+    #[async_trait]
+    impl StepType for Done {
+        async fn run(&self, _: StepContext) -> Result<StepOutcome, StepError> {
+            Ok(StepOutcome::Done("done".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_that_cannot_be_read_does_not_hide_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SqliteStore::open(dir.path().join("host.sqlite3")).unwrap());
+        for id in ["good", "newer", "odd-step", "last"] {
+            store.save(&running(id)).unwrap();
+        }
+        // What a later version that knows `timeout` would have written, read after a rollback.
+        let changed = {
+            let conn = locked(&store.write);
+            conn.execute_batch(
+                r#"UPDATE workflow_runs
+                   SET definition_json = replace(definition_json, '"retry":0', '"retry":0,"timeout":5')
+                   WHERE id = 'newer';
+                   UPDATE workflow_steps SET state = 'paused' WHERE run_id = 'odd-step';"#,
+            )
+            .unwrap();
+            conn.total_changes()
+        };
+        assert_eq!(changed, 8 + 2, "four saves, then both rows changed");
+
+        let ids = |runs: Vec<RunRecord>| -> Vec<String> {
+            runs.into_iter().map(|run| run.id.to_string()).collect()
+        };
+        assert_eq!(
+            ids(store.list(&RunFilter::default()).unwrap()),
+            ["last", "good"]
+        );
+        let asked_for = store.load(&RunId::new("newer")).unwrap_err();
+        assert!(asked_for.to_string().contains("timeout"), "{asked_for}");
+
+        let (ended, mut end) = mpsc::unbounded_channel();
+        let engine = Engine::new(store.clone())
+            .step_type("done", Arc::new(Done))
+            .on_change(Arc::new(move |run| {
+                let _ = ended.send(run.id.to_string());
+            }));
+        engine.recover().await.unwrap();
+        let mut recovered = [end.recv().await.unwrap(), end.recv().await.unwrap()];
+        recovered.sort();
+        assert_eq!(recovered, ["good", "last"]);
+        assert_eq!(
+            ids(engine.runs(&RunFilter::default()).unwrap()),
+            ["last", "good"]
+        );
+    }
+
+    #[test]
+    fn a_read_does_not_wait_for_a_save_that_waits_for_another_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.sqlite3");
+        let store = SqliteStore::open(&path).unwrap();
+        store.save(&running("first")).unwrap();
+        let host = Connection::open(&path).unwrap();
+        host.execute_batch("CREATE TABLE host (x); BEGIN IMMEDIATE; INSERT INTO host VALUES (1)")
+            .unwrap();
+
+        std::thread::scope(|scope| {
+            // Waits for the host's transaction, for up to 5 seconds.
+            let save = scope.spawn(|| store.save(&running("second")));
+            // With one connection this read waited behind that save, the host's transaction
+            // outlived the save's 5 seconds, and the save failed.
+            assert_eq!(store.list(&RunFilter::default()).unwrap().len(), 1);
+            assert!(store.load(&RunId::new("first")).unwrap().is_some());
+            host.execute_batch("COMMIT").unwrap();
+            save.join().unwrap().unwrap();
+        });
+        assert_eq!(store.list(&RunFilter::default()).unwrap().len(), 2);
     }
 }

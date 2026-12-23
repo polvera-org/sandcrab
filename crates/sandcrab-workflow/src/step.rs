@@ -25,8 +25,13 @@ pub trait StepType: Send + Sync {
     /// what it started, not start it twice.
     async fn run(&self, ctx: StepContext) -> Result<StepOutcome, StepError>;
 
-    /// Stops what `run` started. The engine has already dropped its `run` future, which may
-    /// not have started anything yet.
+    /// Stops what `run` started under the same [`StepContext::key`].
+    ///
+    /// The engine calls it only when the `run` future with that key has returned or was
+    /// dropped: `run` starts nothing after it. A dropped `run` stops at an `await`, so a `run`
+    /// that never reaches one holds the cancel back. `run` may not have started anything, and
+    /// a second cancel of the same step calls this again: **it must be safe to call when
+    /// there is nothing to stop.**
     async fn cancel(&self, _ctx: StepContext) {}
 }
 

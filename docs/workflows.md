@@ -60,9 +60,11 @@ A step:
 | `type` | Required: the name of a registered step type |
 | `depends_on` | Optional list of ids. The step starts when all of them are done. No cycles |
 | `with` | Optional: the step type's own settings |
-| `retry` | Optional number, default 0: how many times the step is tried again after it fails |
+| `retry` | Optional number, default 0, at most 10: how many times the step is tried again after it fails, with no pause between the tries |
 
-An unknown key is refused, at the top level and in a step. `Workflow::from_yaml` checks the file;
+An unknown key is refused, at the top level and in a step, and so is a key given twice. A plain YAML
+value ends at `: `, so a text that holds one goes in quotes or in a block (`>-`), as the task of `review`
+above; the error for it says so. `Workflow::from_yaml` checks the file;
 `Engine::start` checks the graph again, and that every `type` is registered and accepts its step. A
 workflow that is refused leaves nothing in the store. The same object can be built in code or read from
 JSON (`serde_json::from_value::<Workflow>`); `start` checks it the same way.
@@ -82,7 +84,8 @@ A step is `waiting`, `running`, `done`, `failed`, `skipped` or `cancelled`. It c
 | running | skipped | the step type returns `Skip(reason)` |
 | running | running | the step type returns an error and `attempt <= retry`; `attempt` goes up by one |
 | running | failed | the step type returns an error and no try is left |
-| running, waiting | cancelled | `Engine::cancel` of the run, or `Engine::cancel_step` |
+| running | cancelled | `Engine::cancel` of the run, or `Engine::cancel_step` |
+| waiting | cancelled | `Engine::cancel_step` |
 | failed, cancelled | waiting | `Engine::retry`, the retry by hand |
 
 A run is `running` while a step is running. When none is, it is `done` if every step is done or
@@ -91,9 +94,25 @@ skipped, and `failed` if not. `cancelled` comes only from `Engine::cancel`.
 - The steps behind a failed step stay waiting. A retry by hand of the failed step reopens the run, and
   they start when it is done.
 - A retry by hand does not reset `attempt`, so a step that used up its `retry` is tried once.
-- `cancel` of a run cancels its waiting steps too. To take the run up again, retry each cancelled step.
+- `cancel` of a run stops its running steps and leaves its waiting steps waiting, as behind a failed
+  step. A retry by hand of each stopped step takes the run up again, and it goes on to the end.
 - `cancel_step` leaves the rest of the run going. The run then ends `failed`: a step that others wait
   for did not do its work.
+
+## Cancel
+
+`cancel` and `cancel_step` save the new state first, then stop the work, and return when
+`StepType::cancel` has returned for every step they stopped.
+
+- The step type is told to stop only when the step's `run` has returned or was dropped, so `run` starts
+  nothing after its `cancel`. A dropped `run` stops at an `await`: a `run` that never reaches one holds
+  the cancel back.
+- The stopping goes on to its end when the caller goes away, for example an HTTP handler whose client
+  disconnects.
+- A second `cancel` or `cancel_step`, of a run that has ended too, changes nothing in the run and calls
+  `StepType::cancel` again for every cancelled step that was started. A host that died between the save
+  and the stop leaves the outside work running with the step `cancelled`: cancel again after the
+  restart to stop it.
 
 ## The `condition` step
 
@@ -138,8 +157,9 @@ called again it finds what it started and waits for that. A step type that ignor
 twice after a restart. If the earlier work was lost with the host, return an error: the ordinary `retry`
 rule then applies, with a new attempt and a new key.
 
-`cancel` is called after the engine has dropped the `run` future, with the same context. `run` may not
-have started anything yet.
+`cancel` gets the same context, and is called only when the `run` future with that key has returned or
+was dropped (see [Cancel](#cancel)). **It must be safe to call when there is nothing to stop**: `run` may
+not have started anything, the work may have ended, and a second cancel calls it again.
 
 A step type that panics fails its step.
 
@@ -156,11 +176,17 @@ let id = engine.start(workflow, input, Some("chat-42".into())).await?;
 engine.cancel(&id).await?;                     // or cancel_step, retry
 ```
 
-- `start` returns as soon as the run is saved. `origin` is the host's own note of who started it.
-- `on_change` is called after every saved change of a run's state or steps, in order. The engine holds its lock during
-  the call: keep it short, and do not call the engine from it, except `run` and `runs`.
-- `run` and `runs` read. `RunFilter` narrows by `origin`, to `unfinished` runs, or to `unacknowledged`
-  ones (ended, and not yet acknowledged), newest first.
+- `start` returns as soon as the run is saved. `origin` is the host's own note of who started it: one
+  opaque text, which `RunFilter` matches whole. A host that lists by chat stores the chat id alone in it.
+- `on_change` is called after every saved change of a run's state or steps, in order and one call at a
+  time, from a queue: on a task of the engine's, outside its lock. The host may call the engine from it
+  (`acknowledge` at the end of a run, for example). A change can be reported just after the call that
+  made it has returned, and the store may then already hold a newer one. A panic in it is logged and the
+  next change is reported as usual.
+- `run` and `runs` read, without the engine's lock. `RunFilter` narrows by `origin`, to `unfinished`
+  runs, or to `unacknowledged` ones (ended, and not yet acknowledged), newest first.
+- `recover` starts only a step that has no task, so it can be called again later (see
+  [When the store fails](#when-the-store-fails)).
 - `acknowledge` says that the host has reacted to the end of a run. A host that must react once, even
   across a restart, lists the unacknowledged runs when it starts and acknowledges each after it has
   reacted. A retry that reopens a run clears the mark.
@@ -176,9 +202,26 @@ engine.cancel(&id).await?;                     // or cancel_step, retry
   the store: a host can pass the path of its own database and does not name them in its migrations. It
   uses `rusqlite` 0.37 with bundled SQLite; a host that links `rusqlite` too must use the same version,
   because one build holds one SQLite.
+  It has two connections, one that writes and one that reads, so `path` must be a file.
 - `InMemoryStore`, for tests and for a host that does not need a run after a restart.
 
 A run keeps the workflow as it was at the start. A later edit of the file changes nothing in it.
+
+A stored run that cannot be read, such as one written by a later version with a key this one does not
+know, is logged and left out of `runs` and `recover`; the other runs are not held up. `run` with its id
+returns the error.
+
+### When the store fails
+
+- `start`, `cancel`, `cancel_step`, `retry` and `acknowledge` return the store's error, and nothing has
+  changed.
+- The end of a step has no caller to return to. The engine keeps the result and tries to save it 5
+  times. If none works, the result is lost and the step is not: it is still `running` in the store, and
+  the next `recover`, in the same process or after a restart, runs it again with the same key.
+- `SqliteStore` waits up to 5 seconds for a file that another connection has locked for writing, and
+  then fails with "database is locked". While it waits, the engine's other changes wait behind it;
+  `run` and `runs` do not. Keep the host's own write transactions on that file short, or give the
+  store a file of its own.
 
 ## A worked example
 
