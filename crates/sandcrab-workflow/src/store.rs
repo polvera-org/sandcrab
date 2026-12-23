@@ -4,7 +4,8 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::record::{RunFilter, RunId, RunRecord};
 
-/// Keeps runs. Each call is one small transaction; the engine calls them one at a time.
+/// Keeps runs. Each call is one small transaction. The engine saves one run at a time, but
+/// `load` and `list` can be called while a `save` runs: a store must allow that.
 pub trait WorkflowStore: Send + Sync {
     /// Writes the run and all its steps in one transaction, new or not.
     fn save(&self, run: &RunRecord) -> Result<(), StoreError>;

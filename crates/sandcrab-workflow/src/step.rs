@@ -28,10 +28,12 @@ pub trait StepType: Send + Sync {
     /// Stops what `run` started under the same [`StepContext::key`].
     ///
     /// The engine calls it only when the `run` future with that key has returned or was
-    /// dropped: `run` starts nothing after it. A dropped `run` stops at an `await`, so a `run`
-    /// that never reaches one holds the cancel back. `run` may not have started anything, and
-    /// a second cancel of the same step calls this again: **it must be safe to call when
-    /// there is nothing to stop.**
+    /// dropped. That stops what `run` does itself, not what it handed to `spawn_blocking` or
+    /// to a task it spawned: such work can still start after this call, so a `run` that hands
+    /// work on must make that work stop too, or find and stop it here. A dropped `run` stops
+    /// at an `await`, so a `run` that never reaches one holds the cancel back, with no limit.
+    /// `run` may not have started anything, and a second cancel of the same step calls this
+    /// again: **it must be safe to call when there is nothing to stop.**
     async fn cancel(&self, _ctx: StepContext) {}
 }
 

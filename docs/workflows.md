@@ -104,9 +104,12 @@ skipped, and `failed` if not. `cancelled` comes only from `Engine::cancel`.
 `cancel` and `cancel_step` save the new state first, then stop the work, and return when
 `StepType::cancel` has returned for every step they stopped.
 
-- The step type is told to stop only when the step's `run` has returned or was dropped, so `run` starts
-  nothing after its `cancel`. A dropped `run` stops at an `await`: a `run` that never reaches one holds
-  the cancel back.
+- The step type is told to stop only when the step's `run` has returned or was dropped. That covers what
+  `run` does itself. Work that `run` handed to `spawn_blocking` or to a task it spawned can still start
+  after `cancel`: a step type that hands work on must stop that work too.
+- A dropped `run` stops at an `await`: a `run` that never reaches one holds the cancel back, and the
+  engine sets no limit on that wait. A host that cancels from a request gives the request its own limit.
+- `retry` does not wait for a cancel that is still stopping the step: retry after `cancel` has returned.
 - The stopping goes on to its end when the caller goes away, for example an HTTP handler whose client
   disconnects.
 - A second `cancel` or `cancel_step`, of a run that has ended too, changes nothing in the run and calls
@@ -180,7 +183,8 @@ engine.cancel(&id).await?;                     // or cancel_step, retry
   opaque text, which `RunFilter` matches whole. A host that lists by chat stores the chat id alone in it.
 - `on_change` is called after every saved change of a run's state or steps, in order and one call at a
   time, from a queue: on a task of the engine's, outside its lock. The host may call the engine from it
-  (`acknowledge` at the end of a run, for example). A change can be reported just after the call that
+  (`acknowledge` at the end of a run, for example), but must not block on it: the callback is not
+  async, so spawn a task for `cancel` or `retry`. A change can be reported just after the call that
   made it has returned, and the store may then already hold a newer one. A panic in it is logged and the
   next change is reported as usual.
 - `run` and `runs` read, without the engine's lock. `RunFilter` narrows by `origin`, to `unfinished`
@@ -197,7 +201,7 @@ engine.cancel(&id).await?;                     // or cancel_step, retry
 `WorkflowStore` has three methods: `save` (the run and all its steps in one transaction), `load` and
 `list`. Two stores come with the crate:
 
-- `SqliteStore::open(path)` (feature `sqlite`, on by default) opens its own connection to the file and
+- `SqliteStore::open(path)` (feature `sqlite`, on by default) opens its own two connections to the file, one to write and one to read, and
   creates its two tables, `workflow_runs` and `workflow_steps`, if they are missing. The tables belong to
   the store: a host can pass the path of its own database and does not name them in its migrations. It
   uses `rusqlite` 0.37 with bundled SQLite; a host that links `rusqlite` too must use the same version,

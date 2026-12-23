@@ -81,6 +81,7 @@ impl Engine {
         self.on_change = Some(f);
         self
     }
+
     /// Manual start. Checks the graph and every step's type and settings, saves the run, and
     /// starts what can start. A workflow that is refused leaves nothing behind.
     pub async fn start(
