@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use bollard::Docker;
 use bollard::query_parameters::ListContainersOptionsBuilder;
-use sandcrab_backend_docker::spec::{container_name, relay_name, sock_volume_name};
+use sandcrab_backend_docker::spec::{container_name, netguard_name, relay_name, sock_volume_name};
 use sandcrab_backend_docker::{CRABD_ENV, DockerBackend, DockerConfig, DockerTransport, ReapScope};
 use sandcrab_core::client::BoxedStream;
 use sandcrab_core::{
@@ -812,6 +812,49 @@ async fn reap_orphans_removes_only_untracked_managed_containers() {
         .unwrap();
     kept.destroy().await.unwrap();
     assert_gone(&env, kept.id()).await;
+}
+
+/// The process was killed while the netguard ran: the first reap removes the whole sandbox.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker, sandcrab/base:0.1.0 and a static crabd"]
+async fn reap_orphans_removes_a_sandbox_left_with_its_netguard() {
+    let _serial = SERIAL.lock().await;
+    let env = env();
+    let tracked = managed_ids().await;
+    let spec = resolved_spec(&env, "base");
+    drop(env.backend.spawn(&spec).await.unwrap());
+
+    // Newer than the sandbox container, so Docker lists it first.
+    let container = container_name(spec.id);
+    let guard = netguard_name(&container);
+    let mut create = Command::new("docker");
+    create.args(["create", "--name", &guard]);
+    for (k, v) in container_labels(&container).await {
+        create.arg("--label").arg(format!("{k}={v}"));
+    }
+    let out = create
+        .args(["--label", "sandcrab.role=netguard"])
+        .args(["sandcrab/base:0.1.0", "true"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let first = env.backend.reap_orphans(&tracked, ReapScope::Owned).await;
+    let left = [
+        container_exists(&container).await,
+        container_exists(&guard).await,
+    ];
+    // Remove what a failing first reap left, before the checks.
+    let second = env.backend.reap_orphans(&tracked, ReapScope::Owned).await;
+    let report = first.unwrap();
+    assert_eq!(report.containers.len(), 1, "{report:?}");
+    assert_eq!(left, [false, false], "container, netguard left behind");
+    assert!(second.unwrap().containers.is_empty());
+    assert_gone(&env, spec.id).await;
 }
 
 fn p50(mut v: Vec<Duration>) -> Duration {
