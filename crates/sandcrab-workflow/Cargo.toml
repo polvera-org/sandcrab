@@ -1,0 +1,35 @@
+[package]
+name = "sandcrab-workflow"
+description = "A workflow engine: a graph of steps with a state machine, step types and storage a host can replace, retry, cancel and recovery after a restart"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = ["sqlite"]
+# `SqliteStore`: runs kept in a SQLite file.
+sqlite = ["dep:rusqlite"]
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+# The version Polvo uses: a host that links both gets one SQLite.
+rusqlite = { version = "0.37", features = ["bundled"], optional = true }
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml = "0.9"
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt", "sync"] }
+# A step that ends after the call that started it has no caller to return a storage error to.
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true
