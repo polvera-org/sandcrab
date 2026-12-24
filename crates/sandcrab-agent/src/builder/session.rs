@@ -268,6 +268,9 @@ impl Agent {
             .map(|t| t["name"].as_str().unwrap().to_owned())
             .collect();
         cfg.apply_policy(&s.limits.clone().unwrap_or_default(), owned);
+        if let Some(max) = s.max_turns {
+            cfg.max_turns = max.max(1);
+        }
         cfg.preamble.extend(skills.render());
         if let Some(seed) = loaded {
             cfg.restore(seed);

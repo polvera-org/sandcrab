@@ -91,6 +91,7 @@ struct Settings {
     skills: Option<Arc<dyn SkillSource>>,
     stager: Option<Arc<dyn SkillStager + Send + Sync>>,
     limits: Option<Limits>,
+    max_turns: Option<u32>,
     owned: HostOwned,
     tools: Vec<Value>,
     callers: Vec<Value>,
@@ -156,6 +157,15 @@ impl AgentBuilder {
     pub fn limits(mut self, limits: Limits) -> Self {
         self.register("limits");
         self.settings.limits = Some(limits);
+        self
+    }
+
+    /// Model requests one prompt may make before it ends as `TurnOutcome::MaxTurns`. Without
+    /// it, the engine's default (100). A host with long tasks raises it; the budget in
+    /// [`Limits`] still stops a provider that keeps failing and the same round repeated. `0` counts as 1.
+    pub fn max_turns(mut self, max: u32) -> Self {
+        self.register("max_turns");
+        self.settings.max_turns = Some(max);
         self
     }
 
