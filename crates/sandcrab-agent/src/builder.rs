@@ -162,7 +162,7 @@ impl AgentBuilder {
 
     /// Model requests one prompt may make before it ends as `TurnOutcome::MaxTurns`. Without
     /// it, the engine's default (100). A host with long tasks raises it; the budget in
-    /// [`Limits`] still stops a loop and a provider that keeps failing.
+    /// [`Limits`] still stops a provider that keeps failing and the same round repeated. `0` counts as 1.
     pub fn max_turns(mut self, max: u32) -> Self {
         self.register("max_turns");
         self.settings.max_turns = Some(max);
