@@ -298,3 +298,26 @@ async fn sandbox_choice_is_lazy_and_registers_the_native_catalog() {
         assert!(calls[0].iter().any(|tool| tool["name"] == expected));
     }
 }
+
+#[tokio::test]
+async fn the_host_sets_how_many_model_requests_a_prompt_may_make() {
+    let model = Arc::new(ScriptedLlm::new(vec![
+        reply(vec![tool_use("a", "unknown", json!({}))], "tool_use"),
+        reply(vec![tool_use("b", "unknown", json!({}))], "tool_use"),
+        reply(vec![text("never asked for")], "end_turn"),
+    ]));
+    let agent = AgentBuilder::new(model)
+        .executor_factory(|_| Arc::new(FakeExecutor::new()))
+        .max_turns(2)
+        .build()
+        .unwrap();
+    let (handle, mut events) = agent.start(SessionOptions::new()).await.unwrap();
+    handle.prompt("go").unwrap();
+    loop {
+        if let EventKind::TurnFinished { outcome, .. } = next(&mut events).await {
+            assert!(matches!(outcome, TurnOutcome::MaxTurns), "{outcome:?}");
+            break;
+        }
+    }
+    close(handle, &mut events).await;
+}
