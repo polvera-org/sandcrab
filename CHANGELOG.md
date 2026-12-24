@@ -2,6 +2,12 @@
 
 All notable changes to Sandcrab. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.4] - 2026-12-24
+
+### crab (formerly sandcrab-agent)
+- A host that embeds the agent sets how many model requests one prompt may make, with `AgentBuilder::max_turns`.
+  Before, only the command line could (`--max-turns`), and an embedded agent always stopped after 100.
+
 ## [0.5.3] - 2026-12-23
 
 ### Backends
