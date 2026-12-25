@@ -82,9 +82,17 @@ pub enum Op {
     /// End the session: cancel the running turn, destroy the sandbox, emit
     /// [`EventKind::Closed`]. Dropping every [`EngineHandle`] does the same.
     Close,
-    /// Reserved: input for the running turn, delivered with the next tool results.
-    /// Not implemented: answered with an [`EventKind::Error`].
-    Steer { content: String },
+    /// A user message for the running turn. It joins the conversation at the turn's next
+    /// step boundary: after the results of the running tool calls, or after an answer that
+    /// would have ended the turn, which then runs one more step. Messages that wait for the
+    /// same boundary are taken together, in order.
+    ///
+    /// `reply` says which of the two happened, once. Dropping its receiver before that
+    /// takes the message back.
+    Steer {
+        content: String,
+        reply: oneshot::Sender<Steered>,
+    },
     /// Compact the conversation now ([`compact`]). Answered with
     /// [`EventKind::Compacted`] or [`EventKind::Error`]. Rejected while a turn is running;
     /// [`Op::Cancel`] stops it.
@@ -122,6 +130,19 @@ impl Op {
             Self::ToolResult { .. } => "tool_result",
         }
     }
+}
+
+/// What became of an [`Op::Steer`] message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Steered {
+    /// It is in the conversation, as a user message, and goes to the model with the next
+    /// request. From here on it is like the turn's prompt: it stays when the turn is
+    /// cancelled or fails, and is removed with the whole turn by [`Notice::RolledBack`].
+    Taken,
+    /// It is not in the conversation and never will be: no turn was running, or the turn
+    /// ended first (its last answer, a cancel, a limit, a failure). The caller still has it
+    /// to send.
+    NotTaken,
 }
 
 /// How a user turn ended. Serialised as `{"type": "done"}`, `{"type": "failed", "message": ..}`.
@@ -704,6 +725,17 @@ impl EngineHandle {
         })
     }
 
+    /// Send a user message into the running turn ([`Op::Steer`]) and wait until it is taken
+    /// or cannot be. [`EngineStopped`]: the session is over and did not take it.
+    pub async fn steer(&self, content: impl Into<String>) -> Result<Steered, EngineStopped> {
+        let (reply, result) = oneshot::channel();
+        self.send(Op::Steer {
+            content: content.into(),
+            reply,
+        })?;
+        result.await.map_err(|_| EngineStopped)
+    }
+
     pub fn continue_turn(&self) -> Result<(), EngineStopped> {
         self.send(Op::Continue)
     }
@@ -841,6 +873,7 @@ async fn run(
         (context, engine) => Session::assemble(cfg, out.clone(), compaction, context, engine),
     };
     let pending = s.caller_calls();
+    let steers = s.steers();
     out.emit(EventKind::Ready { startup });
     if let Some(e) = unsaved {
         out.emit(EventKind::Error {
@@ -903,6 +936,7 @@ async fn run(
                     cancel: cancel.token(),
                     force: force.token(),
                 };
+                let steerable = !matches!(op, Op::Compact) && s.can_steer();
                 // The turn's journal service: a write failure inside it drops the
                 // writer, so holding the service does not keep the journal alive.
                 let journal = s.journal().clone();
@@ -944,7 +978,12 @@ async fn run(
                             Some(Op::ToolResult { id, output, is_error }) => {
                                 tool_result(&out, &pending, id, output, is_error);
                             }
-                            Some(op @ Op::Steer { .. }) => unsupported(&out, &op),
+                            Some(Op::Steer { content, reply }) if steerable => {
+                                steers.lock().expect("lock").push((content, reply));
+                            }
+                            Some(Op::Steer { reply, .. }) => {
+                                let _ = reply.send(Steered::NotTaken);
+                            }
                             Some(op @ (Op::Prompt { .. } | Op::Continue | Op::Reset | Op::Compact)) => {
                                 out.emit(EventKind::Error {
                                     message: format!(
@@ -955,6 +994,10 @@ async fn run(
                             }
                         },
                     }
+                }
+                // However the turn ended, what it did not take it never will.
+                for (_, reply) in steers.lock().expect("lock").drain(..) {
+                    let _ = reply.send(Steered::NotTaken);
                 }
                 idle_since = tokio::time::Instant::now();
             }
@@ -969,7 +1012,9 @@ async fn run(
             Op::SetTitle { title, reply } => {
                 let _ = reply.send(s.journal().set_title(&out, title.as_deref()));
             }
-            op @ Op::Steer { .. } => unsupported(&out, &op),
+            Op::Steer { reply, .. } => {
+                let _ = reply.send(Steered::NotTaken);
+            }
             Op::ToolResults { answers, reply } => {
                 let _ = reply.send(batch_result(&pending, answers));
             }
@@ -1030,12 +1075,6 @@ fn tool_result(
             ),
         });
     }
-}
-
-fn unsupported(out: &Emitter, op: &Op) {
-    out.emit(EventKind::Error {
-        message: format!("`{}` is not implemented yet", op.name()),
-    });
 }
 
 #[cfg(test)]

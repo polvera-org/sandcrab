@@ -9,7 +9,7 @@ use sandcrab_agent::engine::exec::fake::FakeExecutor;
 use sandcrab_agent::engine::history::count_images;
 use sandcrab_agent::engine::{
     self, EngineConfig, EngineHandle, Event, EventKind, Events, InFlight, Notice, Op,
-    SessionStorage, ToolTiming, TurnOutcome, TurnTimings,
+    SessionStorage, Steered, ToolTiming, TurnOutcome, TurnTimings,
 };
 use sandcrab_agent::llm::fake::{ScriptedLlm, bad_request, reply, text, tool_use};
 use sandcrab_agent::llm::{EventSink, LlmClient, LlmEvent, LlmStream, Request, Response};
@@ -615,14 +615,6 @@ async fn operations_that_cannot_run_are_answered_with_an_error() {
         other => panic!("{other:?}"),
     };
 
-    // A reserved operation exists in the type but is not implemented.
-    r.engine
-        .send(Op::Steer {
-            content: "x".into(),
-        })
-        .unwrap();
-    let e = error(r.until(|k| matches!(k, EventKind::Error { .. })).await);
-    assert_eq!(e, "`steer` is not implemented yet");
     // Compacting an empty conversation changes nothing and says so.
     r.engine.send(Op::Compact).unwrap();
     let e = error(r.until(|k| matches!(k, EventKind::Error { .. })).await);
@@ -2444,4 +2436,262 @@ async fn the_window_a_provider_states_is_the_one_the_session_reports() {
         r.finish().await;
         r.close().await;
     }
+}
+
+/// Send a steer now, in order with the other operations; its answer comes later.
+fn steer(r: &Rig, content: &str) -> tokio::sync::oneshot::Receiver<Steered> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    r.engine
+        .send(Op::Steer {
+            content: content.into(),
+            reply,
+        })
+        .unwrap();
+    result
+}
+
+async fn answer(result: tokio::sync::oneshot::Receiver<Steered>) -> Steered {
+    tokio::time::timeout(DEADLINE, result)
+        .await
+        .expect("an answer before the deadline")
+        .expect("every steer is answered")
+}
+
+/// A session whose tool `ask` waits until the test answers it, so that a test decides what
+/// arrives while the tool calls run.
+fn asking(llm: &Arc<ScriptedLlm>, change: impl FnOnce(&mut EngineConfig)) -> Rig {
+    let exec = Arc::new(FakeExecutor::new());
+    let mut cfg = EngineConfig::new(llm.clone(), exec, "sys", Vec::new());
+    cfg.caller_tools.insert("ask".into());
+    change(&mut cfg);
+    rig_with(cfg)
+}
+
+fn ask() -> Response {
+    reply(vec![tool_use("c1", "ask", json!({}))], "tool_use")
+}
+
+fn done() -> Response {
+    reply(vec![text("done")], "end_turn")
+}
+
+fn user(content: &str) -> Value {
+    json!({"role": "user", "content": content})
+}
+
+async fn waiting(r: &mut Rig) {
+    r.until(|k| matches!(k, EventKind::ToolCallWaiting { .. }))
+        .await;
+}
+
+#[tokio::test]
+async fn steers_during_tool_calls_reach_the_model_after_their_results_in_order() {
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(
+            vec![
+                tool_use("t1", "bash", json!({"command": "ls"})),
+                tool_use("c1", "ask", json!({})),
+            ],
+            "tool_use",
+        ),
+        done(),
+    ]));
+    let mut r = asking(&llm, |_| {});
+    r.engine.prompt("go").unwrap();
+    waiting(&mut r).await;
+    let first = steer(&r, "first");
+    // Taken back before the boundary: it goes nowhere.
+    drop(steer(&r, "never mind"));
+    let second = steer(&r, "second");
+    r.engine
+        .submit_tool_result("c1", json!("yes"), false)
+        .unwrap();
+    assert_eq!(r.finish().await.outcome, TurnOutcome::Done);
+    assert_eq!(answer(first).await, Steered::Taken);
+    assert_eq!(answer(second).await, Steered::Taken);
+
+    let requests = llm.requests();
+    assert_eq!(requests.len(), 2);
+    let sent = &requests[1];
+    assert_eq!(sent.len(), 5, "{sent:?}");
+    assert_eq!(sent[2]["content"][0]["tool_use_id"], "t1");
+    assert_eq!(sent[2]["content"][1]["tool_use_id"], "c1");
+    assert_eq!(sent[3..], [user("first"), user("second")]);
+    r.close().await;
+}
+
+#[tokio::test]
+async fn a_steer_during_the_last_answer_runs_one_more_step() {
+    let llm = Arc::new(
+        ScriptedLlm::new(vec![done(), reply(vec![text("and that")], "end_turn")])
+            .with_delay(Duration::from_millis(300)),
+    );
+    let mut r = asking(&llm, |_| {});
+    r.engine.prompt("go").unwrap();
+    r.until(|k| matches!(k, EventKind::TurnStarted { .. }))
+        .await;
+    let steered = tokio::time::timeout(DEADLINE, r.engine.steer("also that"))
+        .await
+        .unwrap();
+    assert_eq!(steered, Ok(Steered::Taken));
+    assert_eq!(r.finish().await.outcome, TurnOutcome::Done);
+    let expected = [
+        user("go"),
+        json!({"role": "assistant", "content": [text("done")]}),
+        user("also that"),
+    ];
+    assert_eq!(llm.requests()[1], expected);
+    assert_eq!(r.history().await.len(), 4);
+    let turns = r.names();
+    assert_eq!(
+        turns.iter().filter(|n| n.starts_with("turn_")).count(),
+        2,
+        "one turn: {turns:?}"
+    );
+    r.close().await;
+}
+
+#[tokio::test]
+async fn a_steer_with_no_turn_running_is_not_taken() {
+    let llm = Arc::new(ScriptedLlm::new(vec![done()]));
+    let mut r = asking(&llm, |_| {});
+    assert_eq!(answer(steer(&r, "early")).await, Steered::NotTaken);
+    assert_eq!(r.turn("go").await.outcome, TurnOutcome::Done);
+    assert_eq!(answer(steer(&r, "late")).await, Steered::NotTaken);
+    assert_eq!(llm.requests(), [vec![user("go")]]);
+    assert_eq!(r.history().await.len(), 2);
+    let engine = r.engine.clone();
+    r.close().await;
+    assert_eq!(engine.steer("closed").await, Err(engine::EngineStopped));
+}
+
+#[tokio::test]
+async fn a_steer_is_not_taken_by_a_compaction() {
+    let llm =
+        Arc::new(ScriptedLlm::new(vec![done(), done()]).with_delay(Duration::from_millis(300)));
+    let mut r = asking(&llm, |_| {});
+    r.turn("go").await;
+    r.engine.compact().unwrap();
+    let steered = answer(steer(&r, "x")).await;
+    assert_eq!(steered, Steered::NotTaken);
+    // This short conversation may not get smaller: either way the compaction ran and ended.
+    r.until(|k| matches!(k, EventKind::Compacted { .. } | EventKind::Error { .. }))
+        .await;
+    assert_eq!(llm.requests().len(), 2);
+    assert!(!json!(llm.requests()).to_string().contains("\"x\""));
+    r.close().await;
+}
+
+#[tokio::test]
+async fn a_steer_waiting_at_a_cancel_or_a_close_is_not_taken() {
+    let llm = Arc::new(ScriptedLlm::new(vec![ask(), ask()]));
+    let mut r = asking(&llm, |_| {});
+    r.engine.prompt("go").unwrap();
+    waiting(&mut r).await;
+    let steered = steer(&r, "too late");
+    r.engine.cancel().unwrap();
+    assert_eq!(r.finish().await.outcome, TurnOutcome::Interrupted);
+    assert_eq!(answer(steered).await, Steered::NotTaken);
+    let history = r.history().await;
+    assert_eq!(history.len(), 3, "prompt, call, its result: {history:?}");
+
+    r.engine.prompt("again").unwrap();
+    waiting(&mut r).await;
+    let steered = steer(&r, "closing");
+    r.close().await;
+    assert_eq!(answer(steered).await, Steered::NotTaken);
+    assert!(!json!(llm.requests()).to_string().contains("too late"));
+}
+
+/// At a limit no request follows, so nothing is taken, whether the last step ran tools or
+/// gave the answer; and the turn ends as it does without a steer.
+#[tokio::test]
+async fn a_steer_at_the_step_or_time_limit_is_not_taken() {
+    type Limit = fn(&mut EngineConfig);
+    let steps: Limit = |cfg| cfg.max_turns = 1;
+    let time: Limit = |cfg| cfg.budget.max_wall = Some(Duration::from_millis(200));
+    for limit in [steps, time] {
+        let llm = Arc::new(ScriptedLlm::new(vec![ask()]));
+        let mut r = asking(&llm, limit);
+        r.engine.prompt("go").unwrap();
+        waiting(&mut r).await;
+        let steered = steer(&r, "x");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        r.engine
+            .submit_tool_result("c1", json!("yes"), false)
+            .unwrap();
+        let outcome = r.finish().await.outcome;
+        assert!(
+            matches!(
+                outcome,
+                TurnOutcome::MaxTurns | TurnOutcome::BudgetExceeded(_)
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(answer(steered).await, Steered::NotTaken);
+        assert_eq!(r.history().await.len(), 3);
+        r.close().await;
+
+        let llm = Arc::new(ScriptedLlm::new(vec![done()]).with_delay(Duration::from_millis(300)));
+        let mut r = asking(&llm, limit);
+        r.engine.prompt("go").unwrap();
+        let steered = steer(&r, "x");
+        assert_eq!(r.finish().await.outcome, TurnOutcome::Done);
+        assert_eq!(answer(steered).await, Steered::NotTaken);
+        assert_eq!(r.history().await.len(), 2);
+        r.close().await;
+    }
+}
+
+/// A failed request says nothing about a steer still waiting; one taken before it shares
+/// the fate of the turn's prompt.
+#[tokio::test]
+async fn a_steer_and_a_turn_that_fails() {
+    let llm = Arc::new(
+        ScriptedLlm::with_results(vec![
+            Err(bad_request("no")),
+            Ok(ask()),
+            Err(bad_request("no")),
+        ])
+        .with_delay(Duration::from_millis(300)),
+    );
+    let mut r = asking(&llm, |_| {});
+    r.engine.prompt("go").unwrap();
+    let steered = steer(&r, "x");
+    assert!(matches!(r.finish().await.outcome, TurnOutcome::Failed(_)));
+    assert_eq!(answer(steered).await, Steered::NotTaken);
+
+    r.engine.prompt("go").unwrap();
+    waiting(&mut r).await;
+    let steered = steer(&r, "x");
+    r.engine
+        .submit_tool_result("c1", json!("yes"), false)
+        .unwrap();
+    assert_eq!(answer(steered).await, Steered::Taken);
+    assert!(matches!(r.finish().await.outcome, TurnOutcome::Failed(_)));
+    assert!(r.names().contains(&"notice:RolledBack".to_owned()));
+    assert!(r.history().await.is_empty(), "prompt and steer are gone");
+    r.close().await;
+}
+
+/// A paused answer is sent back as it is; the steer waits for the next boundary.
+#[tokio::test]
+async fn a_steer_waits_while_the_model_pauses() {
+    let llm = Arc::new(
+        ScriptedLlm::new(vec![
+            reply(vec![text("wait")], "pause_turn"),
+            done(),
+            done(),
+        ])
+        .with_delay(Duration::from_millis(200)),
+    );
+    let mut r = asking(&llm, |_| {});
+    r.engine.prompt("go").unwrap();
+    let steered = steer(&r, "x");
+    assert_eq!(r.finish().await.outcome, TurnOutcome::Done);
+    assert_eq!(answer(steered).await, Steered::Taken);
+    let requests = llm.requests();
+    assert_eq!(requests[1].last().unwrap()["role"], "assistant");
+    assert_eq!(requests[2].last(), Some(&user("x")));
+    r.close().await;
 }

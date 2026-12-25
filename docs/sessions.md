@@ -65,13 +65,19 @@ prompt -> history -> prepare -> model -> usage -> journal (assistant)
    A hard cancel drops the queue and cancels pending acknowledgements; the turn goes on and the
    turn record writes what is left.
 
-8. **Next step or end.** The loop goes on until the model ends its turn, refuses, is cut at
+8. **Steers.** A user message sent during the turn (`Op::Steer`) waits for the end of the step.
+   If the turn goes on, it follows the tool results; if the model gave its last answer, the
+   turn goes on with it. The sender is told `Taken` then. When no request can follow (a cancel,
+   a failure, the turn limit, a used-up budget), it stays out of the history and the sender is
+   told `NotTaken`. It is stored with the next record, like a prompt.
+
+9. **Next step or end.** The loop goes on until the model ends its turn, refuses, is cut at
    `max_tokens`, reaches the turn limit, repeats itself, loses the sandbox, hits a budget cap or
    has a conversation that cannot fit. The outcomes are `TurnOutcome`: `done`, `max_turns`,
    `refused`, `interrupted`, `sandbox_lost`, `failed`, `context_full`, `budget_exceeded`,
    `loop_detected`.
 
-9. **Turn record and terminal event.** The turn is closed in the journal as one `turn` record
+10. **Turn record and terminal event.** The turn is closed in the journal as one `turn` record
    (anything the steps did not write, the outcome, usage, totals, timing marks), followed by
    `fdatasync`. Only then is `TurnFinished` emitted, with the turn's usage, timings, `in_flight`
    (a cancelled turn) and the failure class.

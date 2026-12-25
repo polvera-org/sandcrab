@@ -63,7 +63,9 @@ pub struct EngineCapabilities {
     pub caller_tools: bool,
     /// It uses the session's context policy (sizing, compaction) during a turn.
     pub context: bool,
-    /// It takes input while a turn is running.
+    /// It takes messages while a turn is running ([`Op::Steer`](crate::engine::Op::Steer)):
+    /// [`TurnCx::step`] puts them in the history and asks for one more step. Without it the
+    /// session refuses them.
     pub steering: bool,
 }
 
@@ -730,6 +732,8 @@ mod tests {
         rig.handle.prompt("wait").unwrap();
         rig.until(|k| matches!(k, EventKind::TurnStarted { turn: 2 }))
             .await;
+        // This engine declares no steering: the message is refused while the turn runs.
+        assert_eq!(rig.handle.steer("x").await, Ok(engine::Steered::NotTaken));
         rig.handle.cancel().unwrap();
         let end = rig
             .until(|k| matches!(k, EventKind::TurnFinished { .. }))

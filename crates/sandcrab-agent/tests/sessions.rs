@@ -1533,13 +1533,13 @@ async fn a_live_session_can_be_titled_while_a_tool_waits() {
     rig.until(|k| matches!(k, EventKind::ToolCallWaiting { .. }))
         .await;
 
-    // The title request is queued before Steer. The latter's error proves the engine has
-    // processed the queue while the model still waits for our tool result.
+    // The title request is queued before a rejected Continue. The latter's error proves the
+    // engine has processed the queue while the model still waits for our tool result.
     let summary = tokio::select! {
         biased;
         title = engine.set_title(Some("During the turn")) => title.unwrap(),
         () = async {
-            engine.send(engine::Op::Steer { content: String::new() }).unwrap();
+            engine.continue_turn().unwrap();
             while let Some(event) = rig.events.recv().await {
                 if matches!(event.kind, EventKind::Error { .. }) {
                     break;
@@ -1851,4 +1851,63 @@ async fn reusing_a_skills_copy_counts_as_using_it() {
         copy(&ws).updated_at > before,
         "a reused copy keeps its old time"
     );
+}
+
+/// A steered message is a user message like any other: in the journal, in the conversation
+/// a resumed session sends, and in what a client is shown of it.
+#[tokio::test]
+async fn a_steered_message_is_stored_and_replayed_as_a_user_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store::journal_path(dir.path(), "steered");
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        reply(vec![tool_use("c1", "ask", json!({}))], "tool_use"),
+        reply(vec![text("done")], "end_turn"),
+    ]));
+    let mut cfg = EngineConfig::new(llm, executor(), "sys", Vec::new());
+    cfg.session_id = "steered".into();
+    cfg.store = Some(storage(&path, "steered"));
+    cfg.caller_tools.insert("ask".into());
+    let mut rig = Rig::start(cfg);
+    rig.engine.prompt("go").unwrap();
+    rig.until(|k| matches!(k, EventKind::ToolCallWaiting { .. }))
+        .await;
+    let (steered, ()) = tokio::join!(biased; rig.engine.steer("use the other file"), async {
+        rig.engine
+            .submit_tool_result("c1", json!("yes"), false)
+            .unwrap();
+    });
+    assert_eq!(steered, Ok(engine::Steered::Taken));
+    rig.until(|k| matches!(k, EventKind::TurnFinished { .. }))
+        .await;
+    let history = rig.history().await;
+    rig.close().await;
+
+    let steer = json!({"role": "user", "content": "use the other file"});
+    assert_eq!(history[3], steer);
+    let loaded = store::load(&path).unwrap();
+    assert_eq!(loaded.messages, history);
+
+    let shown: Vec<Value> = sandcrab_agent::acp::map::replay(
+        &loaded.messages,
+        "/w",
+        &sandcrab_agent::acp::map::McpNames::default(),
+        &|_| false,
+    )
+    .into_iter()
+    .filter(|u| u["sessionUpdate"] == "user_message_chunk")
+    .map(|u| u["content"]["text"].clone())
+    .collect();
+    assert_eq!(shown, ["go", "use the other file"]);
+
+    let (loaded, stored) = SessionStorage::resume_locked(file_store(&path), "steered").unwrap();
+    let llm = Arc::new(ScriptedLlm::new(vec![reply(vec![text("ok")], "end_turn")]));
+    let mut cfg = EngineConfig::new(llm.clone(), executor(), "sys", Vec::new());
+    cfg.session_id = "steered".into();
+    cfg.history = loaded.messages;
+    cfg.turns = loaded.turns;
+    cfg.store = Some(stored);
+    let mut rig = Rig::start(cfg);
+    rig.turn("next").await;
+    assert_eq!(llm.requests()[0][..5], history);
+    rig.close().await;
 }
