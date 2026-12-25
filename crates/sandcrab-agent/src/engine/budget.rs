@@ -41,8 +41,8 @@ pub struct Budget {
     /// US dollars, where the cost is known (the server reports it, or the model has a list
     /// price). Checked before each model request.
     pub max_cost_usd: Option<f64>,
-    /// Stop when the same tool calls returned the same results this many rounds in a row.
-    /// `0`: no loop detection.
+    /// Stop when the same tool calls returned the same results this many rounds in a row,
+    /// with no message of the user between them. `0`: no loop detection.
     pub loop_limit: u32,
 }
 
@@ -200,6 +200,12 @@ impl TurnGuard {
             .iter()
             .find(|(m, u)| crate::cost::cost(m, u).is_none())
             .map(|(m, _)| m.clone())
+    }
+
+    /// The user sent a message into the turn: a round repeated after it is a new start,
+    /// not one more of the same.
+    pub(crate) fn redirected(&mut self) {
+        self.last_round = None;
     }
 
     /// A round of tool calls finished. `Some` when it was the same round as the ones

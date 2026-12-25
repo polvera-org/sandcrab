@@ -21,12 +21,13 @@
 //! preceding history changed.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 use super::budget::{Budget, TurnGuard};
@@ -42,7 +43,7 @@ use super::journal::JournalService;
 use super::timing::{Clock, StepTimings, ToolTiming, TurnTimings};
 use super::{
     CompactReason, Emitter, EngineConfig, EngineStopped, EventKind, IDLE_RESTART_NOTE, InFlight,
-    Notice, RESUME_NOTE, SandboxStopReason, TurnOutcome,
+    Notice, RESUME_NOTE, SandboxStopReason, Steered, TurnOutcome,
 };
 use crate::cost::UsageTotals;
 use crate::llm::{ErrorClass, LlmClient, LlmError, LlmEvent, Request, Response, Usage};
@@ -64,6 +65,9 @@ const MAX_TOKENS_TOOL: &str = "Your response hit the max_tokens limit while writ
 
 /// `(id, name, input)` of a `tool_use` block.
 type Call = (String, String, Value);
+
+/// The messages ([`super::Op::Steer`]) that wait for the running turn to take them.
+pub(crate) type WaitingSteers = Arc<Mutex<Vec<(String, oneshot::Sender<Steered>)>>>;
 
 /// How a running turn is told to stop.
 pub(crate) struct TurnStop {
@@ -147,6 +151,7 @@ pub(crate) struct Session {
     caller_tool_timeout: Duration,
     /// Their calls that wait for an answer.
     pending: Arc<PendingCallerCalls>,
+    steers: WaitingSteers,
     /// A lazy executor's sandbox ([`ToolExecutor::is_lazy`]): asked for since the last
     /// idle stop, and the id last reported in [`EventKind::SandboxReady`].
     sandbox: LazySandbox,
@@ -312,6 +317,7 @@ impl Session {
             caller_tools: cfg.caller_tools,
             caller_tool_timeout: cfg.caller_tool_timeout,
             pending: Arc::default(),
+            steers: WaitingSteers::default(),
             sandbox: LazySandbox::default(),
             engine,
         }
@@ -359,6 +365,17 @@ impl Session {
     /// Where answers to caller tool calls go ([`super::Op::ToolResult`]).
     pub(crate) fn caller_calls(&self) -> Arc<PendingCallerCalls> {
         self.pending.clone()
+    }
+
+    /// Where messages for the running turn go ([`super::Op::Steer`]).
+    pub(crate) fn steers(&self) -> WaitingSteers {
+        self.steers.clone()
+    }
+
+    /// Does the session's engine take messages during a turn?
+    pub(crate) fn can_steer(&self) -> bool {
+        let engine = self.engine.as_deref().unwrap_or(&NativeAgentEngine);
+        engine.capabilities().steering
     }
 
     pub(crate) fn messages(&self) -> &[Value] {
@@ -759,10 +776,13 @@ impl Session {
                 start_us: clock.now(),
                 ..StepTimings::default()
             });
-            let (end, in_flight) = match self.before_request(step, stop).await {
+            let (mut end, in_flight) = match self.before_request(step, stop).await {
                 Some(end) => (Some(end.0), end.1),
                 None => self.step(step, stop, clock, timings).await,
             };
+            if self.take_steers(step, end.as_ref(), stop) {
+                end = None;
+            }
             // The step's tool results (or whatever else it left) are in the journal before
             // the next model request starts: the session task records them and
             // acknowledges, and the loop waits for that.
@@ -779,6 +799,40 @@ impl Session {
             max: self.max_turns,
         });
         Some((TurnOutcome::MaxTurns, None))
+    }
+
+    /// After step `step`, which ended the turn with `end` or not: put the waiting steers in
+    /// the history, if the turn goes on or can. `true`: at least one was taken, so another
+    /// step has to follow.
+    ///
+    /// Nothing is taken when no request may follow (a cancel, the step limit, a used-up
+    /// budget), nor after a paused answer, which has to be sent back as it is.
+    fn take_steers(&mut self, step: u32, end: Option<&TurnOutcome>, stop: &TurnStop) -> bool {
+        let boundary = match end {
+            None => self.messages().last().is_some_and(|m| m["role"] == "user"),
+            Some(outcome) => *outcome == TurnOutcome::Done,
+        };
+        if !boundary
+            || step >= self.max_turns
+            || stop.cancel.is_cancelled()
+            || self.guard.exceeded(&self.budget).is_some()
+        {
+            return false;
+        }
+        let at = self.history.len();
+        for (content, reply) in self.steers.lock().expect("lock").drain(..) {
+            // Nobody waits for the answer any more: the caller took the message back.
+            if reply.send(Steered::Taken).is_ok() {
+                self.history
+                    .push(json!({"role": "user", "content": content}));
+            }
+        }
+        let taken = self.history.len() > at;
+        if taken {
+            self.appended(at);
+            self.guard.redirected();
+        }
+        taken
     }
 
     /// How full the context window is with the conversation as it is.
@@ -1921,7 +1975,7 @@ impl AgentEngine for NativeAgentEngine {
         EngineCapabilities {
             caller_tools: true,
             context: true,
-            steering: false,
+            steering: true,
         }
     }
 
