@@ -68,8 +68,9 @@ prompt -> history -> prepare -> model -> usage -> journal (assistant)
 8. **Steers.** A user message sent during the turn (`Op::Steer`) waits for the end of the step.
    If the turn goes on, it follows the tool results; if the model gave its last answer, the
    turn goes on with it. The sender is told `Taken` then. When no request can follow (a cancel,
-   a failure, the turn limit, a used-up budget), it stays out of the history and the sender is
-   told `NotTaken`. It is stored with the next record, like a prompt.
+   a failure, the turn limit, a used-up budget), or when it is blank, it stays out of the
+   history and the sender is told `NotTaken`. A taken message is written with the record of the
+   step it followed, before the next model request.
 
 9. **Next step or end.** The loop goes on until the model ends its turn, refuses, is cut at
    `max_tokens`, reaches the turn limit, repeats itself, loses the sandbox, hits a budget cap or

@@ -2565,6 +2565,54 @@ async fn a_steer_with_no_turn_running_is_not_taken() {
     assert_eq!(engine.steer("closed").await, Err(engine::EngineStopped));
 }
 
+/// A provider may refuse an empty user message, and the rollback would cost the whole turn.
+#[tokio::test]
+async fn a_blank_steer_is_not_taken() {
+    let llm = Arc::new(ScriptedLlm::new(vec![ask(), done()]));
+    let mut r = asking(&llm, |_| {});
+    r.engine.prompt("go").unwrap();
+    waiting(&mut r).await;
+    for blank in ["", " \n\t"] {
+        assert_eq!(answer(steer(&r, blank)).await, Steered::NotTaken);
+    }
+    r.engine
+        .submit_tool_result("c1", json!("yes"), false)
+        .unwrap();
+    assert_eq!(r.finish().await.outcome, TurnOutcome::Done);
+    assert_eq!(r.history().await.len(), 4, "prompt, call, result, answer");
+    r.close().await;
+}
+
+/// The user has just redirected the model: a round repeated after that is not a loop yet.
+#[tokio::test]
+async fn a_steer_starts_the_count_of_repeated_rounds_again() {
+    let llm = Arc::new(ScriptedLlm::new(vec![ask(), ask(), ask()]));
+    let mut r = asking(&llm, |cfg| cfg.budget.loop_limit = 2);
+    r.engine.prompt("go").unwrap();
+    waiting(&mut r).await;
+    let steered = steer(&r, "try once more");
+    let answer_call = |r: &Rig| {
+        r.engine
+            .submit_tool_result("c1", json!("no"), false)
+            .unwrap();
+    };
+    answer_call(&r);
+    assert_eq!(answer(steered).await, Steered::Taken);
+    // The same round again: the second in a row, but the first since the message.
+    waiting(&mut r).await;
+    answer_call(&r);
+    // And once more with no message between: that is a loop.
+    waiting(&mut r).await;
+    answer_call(&r);
+    let outcome = r.finish().await.outcome;
+    assert!(
+        matches!(outcome, TurnOutcome::LoopDetected(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(llm.requests().len(), 3);
+    r.close().await;
+}
+
 #[tokio::test]
 async fn a_steer_is_not_taken_by_a_compaction() {
     let llm =

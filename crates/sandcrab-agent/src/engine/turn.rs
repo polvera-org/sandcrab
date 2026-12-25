@@ -830,6 +830,7 @@ impl Session {
         let taken = self.history.len() > at;
         if taken {
             self.appended(at);
+            self.guard.redirected();
         }
         taken
     }

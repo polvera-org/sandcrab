@@ -136,12 +136,14 @@ impl Op {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Steered {
     /// It is in the conversation, as a user message, and goes to the model with the next
-    /// request. From here on it is like the turn's prompt: it stays when the turn is
-    /// cancelled or fails, and is removed with the whole turn by [`Notice::RolledBack`].
+    /// request. From here on it is like the turn's prompt: it stays when the turn ends
+    /// before that request (a cancel, or a budget that a compaction used up) or fails.
+    /// [`Notice::RolledBack`] removes it with the turn; after a compaction in the same turn,
+    /// only what followed the compaction is removed, so an earlier message stays.
     Taken,
-    /// It is not in the conversation and never will be: no turn was running, or the turn
-    /// ended first (its last answer, a cancel, a limit, a failure). The caller still has it
-    /// to send.
+    /// It is not in the conversation and never will be: it is blank (a provider may refuse
+    /// that, which would cost the turn), no turn was running, or the turn ended first (its
+    /// last answer, a cancel, a limit, a failure). The caller still has it.
     NotTaken,
 }
 
@@ -727,6 +729,9 @@ impl EngineHandle {
 
     /// Send a user message into the running turn ([`Op::Steer`]) and wait until it is taken
     /// or cannot be. [`EngineStopped`]: the session is over and did not take it.
+    ///
+    /// Keep waiting for the answer: a caller that drops this future just as the message is
+    /// taken does not learn whether it was.
     pub async fn steer(&self, content: impl Into<String>) -> Result<Steered, EngineStopped> {
         let (reply, result) = oneshot::channel();
         self.send(Op::Steer {
@@ -978,7 +983,9 @@ async fn run(
                             Some(Op::ToolResult { id, output, is_error }) => {
                                 tool_result(&out, &pending, id, output, is_error);
                             }
-                            Some(Op::Steer { content, reply }) if steerable => {
+                            Some(Op::Steer { content, reply })
+                                if steerable && !content.trim().is_empty() =>
+                            {
                                 steers.lock().expect("lock").push((content, reply));
                             }
                             Some(Op::Steer { reply, .. }) => {
