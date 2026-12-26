@@ -41,7 +41,7 @@ use sandcrab_protocol::api::{
     ServerHelloResult,
 };
 use sandcrab_protocol::{
-    HEADER_LEN, ResponsePayload, RpcMessage, RpcRequest, encode_frame, parse_header,
+    FrameError, HEADER_LEN, ResponsePayload, RpcMessage, RpcRequest, encode_frame, parse_header,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use thiserror::Error;
@@ -57,6 +57,9 @@ pub enum ServerClientError {
         socket: PathBuf,
         source: std::io::Error,
     },
+    /// The call cannot be sent, say because it is larger than a frame: it has no effect.
+    #[error("cannot send the call to sandcrab server: {0}")]
+    Unsendable(#[source] FrameError),
     /// The server answered with an error.
     #[error(transparent)]
     Refused(#[from] ApiError),
@@ -139,7 +142,7 @@ impl ServerClient {
 /// Send `req` and read its answer, and not a byte more: records may follow it.
 async fn request<T: DeserializeOwned>(stream: &mut BoxedStream, req: &RpcRequest) -> Result<T> {
     let lost = |e: &dyn std::fmt::Display| ServerClientError::Lost(format!("{}: {e}", req.method));
-    let frame = encode_frame(req).map_err(|e| lost(&e))?;
+    let frame = encode_frame(req).map_err(ServerClientError::Unsendable)?;
     // A server that refuses the connection answers without reading, so a failed write is not
     // the end: the answer says why.
     let written = stream.write_all(&frame).await;

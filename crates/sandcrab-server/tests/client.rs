@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use common::{Harness, new_id};
 use sandcrab_sdk::core::ProcessEvent;
-use sandcrab_sdk::protocol::ProcessOpenParams;
 use sandcrab_sdk::protocol::api::{ApiError, ProcessSpawnParams, SandboxCreate, SandboxListParams};
+use sandcrab_sdk::protocol::{MAX_FRAME_LEN, ProcessOpenParams};
 use sandcrab_sdk::server_client::{ServerClient, ServerClientError};
 use sandcrab_sdk::{SandboxError, StdinMode};
 
@@ -59,6 +59,12 @@ async fn sandboxes_are_created_listed_and_destroyed_and_errors_say_what_happened
             Err(ServerClientError::Refused(ApiError::SandboxNotFound(_)))
         ),
         "{gone:?}"
+    );
+    let huge = program(&one.sandbox_id, &[&"x".repeat(MAX_FRAME_LEN)]);
+    let huge = c.spawn(&huge).await.map(drop);
+    assert!(
+        matches!(huge, Err(ServerClientError::Unsendable(_))),
+        "{huge:?}"
     );
     h.stop().await.unwrap();
     let down = c.list(&only_one).await;
