@@ -171,8 +171,12 @@ The API publishes no ports, and SSH needs none: for each connection of an SSH cl
 `openssh-server` and `rsync`.
 
 ```text
-/usr/sbin/sshd -i -e -f /dev/null -o HostKey=<dir>/host_key -o AuthorizedKeysFile=<dir>/authorized_keys -o StrictModes=no
+/usr/sbin/sshd -i -e -f /dev/null
+  -o HostKey=<dir>/host_key -o AuthorizedKeysFile=<dir>/authorized_keys -o StrictModes=no
+  -o 'Subsystem=sftp internal-sftp'
 ```
+
+This is one argv, written here on several lines: what is in quotes is one argument.
 
 - Make the host key in the sandbox (`ssh-keygen`) and read its public half through `process.spawn`:
   the SSH client can then check it. The image holds no host keys.
@@ -180,6 +184,7 @@ The API publishes no ports, and SSH needs none: for each connection of an SSH cl
   for uid 1000 (`sandcrab`). A client with another uid (501 on a Mac) names `user: "1000:1000"`, which
   the server allows only with `allow_sandbox_uids = [[1000, 1000]]` and the same for
   `allow_sandbox_gids` ([The sandbox user](#the-sandbox-user)).
+- `Subsystem`: `scp` and `sftp` need it.
 - `StrictModes=no`: the templates' home is writable by every uid, and `sshd` refuses a key file below
   such a directory.
 - A connection is one of the sandbox's 64 processes. A lost connection to the server stops its `sshd` and

@@ -209,6 +209,8 @@ async fn rsync_in_and_out(
             format!("AuthorizedKeysFile={dir}/authorized_keys"),
             // The home of a template is writable by everyone, which `sshd` refuses by default.
             "StrictModes=no".to_owned(),
+            // `scp` and `sftp`.
+            "Subsystem=sftp internal-sftp".to_owned(),
         ];
         let mut argv = vec![sshd.to_owned()];
         argv.extend(["-i", "-e", "-f", "/dev/null"].map(str::to_owned));
@@ -225,7 +227,7 @@ async fn rsync_in_and_out(
         }
     });
     let ssh = format!(
-        "ssh -F none -p {port} -i {key} -o BatchMode=yes -o IdentitiesOnly=yes \
+        "ssh -F none -o Port={port} -i {key} -o BatchMode=yes -o IdentitiesOnly=yes \
          -o HostKeyAlias=workbench -o UserKnownHostsFile={known} -o StrictHostKeyChecking=yes",
         key = key.display(),
         known = base.join("known_hosts").display(),
@@ -268,8 +270,18 @@ async fn rsync_in_and_out(
     assert!(std::fs::read(back.join("big")).unwrap() == data, "and back");
     assert_eq!(std::fs::read(back.join("empty")).unwrap(), b"");
 
+    // `scp` speaks SFTP.
+    let out = run(Command::new("scp")
+        .args(args.split(' '))
+        .arg(src.join("big"))
+        .arg(format!("{user}@127.0.0.1:{dir}/scp")))
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    let inside = program(&sandbox, &["cat", &format!("{dir}/scp")]);
+    assert!(output_of(client, inside, b"").await == data, "scp");
+
     // Each `sshd` ended with its connection and left nothing running.
-    for _ in 0..2 {
+    for _ in 0..3 {
         let exit = tokio::time::timeout(Duration::from_secs(10), ended.recv()).await;
         let exit = exit.expect("sshd ends with its connection").unwrap();
         assert!(exit.tree_clean && !exit.cancelled, "{exit:?}");
