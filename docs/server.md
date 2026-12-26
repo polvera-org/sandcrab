@@ -163,6 +163,31 @@ The directory survives restarts, so the client's mount stays valid. The client's
 socket's group. Directories it passes as mounts must be host directories bound into its
 container at the same absolute path, under a mount root.
 
+### SSH into a sandbox
+
+The API publishes no ports, and SSH needs none: for each connection of an SSH client, start
+`sshd -i` in the sandbox with `process.spawn` (`stdin: "pipe"`) and carry the bytes. `ssh`, `scp` and
+`rsync` then work, and the `sshd` ends with its connection. The `general` template has
+`openssh-server` and `rsync`.
+
+```text
+/usr/sbin/sshd -i -e -f /dev/null -o HostKey=<dir>/host_key -o AuthorizedKeysFile=<dir>/authorized_keys -o StrictModes=no
+```
+
+- Make the host key in the sandbox (`ssh-keygen`) and read its public half through `process.spawn`:
+  the SSH client can then check it. The image holds no host keys.
+- **The sandbox user needs a passwd entry**, or `sshd` refuses every login. The templates have one
+  for uid 1000 (`sandcrab`). A client with another uid (501 on a Mac) names `user: "1000:1000"`, which
+  the server allows only with `allow_sandbox_uids = [[1000, 1000]]` and the same for
+  `allow_sandbox_gids` ([The sandbox user](#the-sandbox-user)).
+- `StrictModes=no`: the templates' home is writable by every uid, and `sshd` refuses a key file below
+  such a directory.
+- A connection is one of the sandbox's 64 processes. A lost connection to the server stops its `sshd` and
+  what ran in it.
+
+`crates/sandcrab-cli/tests/server_ssh.rs` does all of this with the Rust client
+(`sandcrab_sdk::server_client`).
+
 ### Upgrade and restart
 
 A server restart ends every run. Sandboxes, labels and TTLs live only in the server's memory, a
