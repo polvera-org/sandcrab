@@ -107,6 +107,10 @@ impl ServerClient {
     /// `process.spawn`: returns once the program runs. Its stdin takes bytes only with
     /// [`StdinMode::Pipe`](crate::StdinMode::Pipe). Dropping both halves stops the program and
     /// everything it started.
+    ///
+    /// Write the stdin and read the output at the same time (`tokio::join!`, or a task each).
+    /// Nothing buffers without limit: a program like `cat` stops reading while its output is
+    /// not read, and a large write then waits for ever.
     pub async fn spawn(
         &self,
         params: &ProcessSpawnParams,
