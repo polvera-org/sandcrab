@@ -105,6 +105,13 @@ fn program(sandbox_id: &str, argv: &[&str]) -> ProcessSpawnParams {
 
 /// Run a program to its end: its stdout.
 async fn output_of(client: &ServerClient, params: ProcessSpawnParams, input: &[u8]) -> Vec<u8> {
+    let argv = params.open.argv.clone();
+    let output = read_output(client, params, input);
+    let output = tokio::time::timeout(Duration::from_secs(120), output).await;
+    output.unwrap_or_else(|_| panic!("{argv:?} did not end"))
+}
+
+async fn read_output(client: &ServerClient, params: ProcessSpawnParams, input: &[u8]) -> Vec<u8> {
     let (mut stdin, mut output) = client.spawn(&params).await.unwrap();
     stdin.write(input).await.unwrap();
     stdin.close().await.unwrap();
@@ -250,7 +257,12 @@ async fn rsync_in_and_out(
         .arg(format!("{user}@127.0.0.1"))
         .arg("printf %s $PLAYWRIGHT_BROWSERS_PATH; printf err >&2; exit 7"))
     .await;
-    let exit = ended.recv().await.unwrap();
+    // No exit when `carry` failed: its panic is printed above.
+    let mut sshd_exit = async || {
+        let exit = tokio::time::timeout(Duration::from_secs(10), ended.recv()).await;
+        exit.expect("sshd ends with its connection").unwrap()
+    };
+    let exit = sshd_exit().await;
     assert_eq!(out.stdout, b"/opt/ms-playwright", "{out:?} {exit:?}");
     assert!(out.stderr.ends_with(b"err"), "{out:?}");
     assert_eq!(out.status.code(), Some(7), "{out:?}");
@@ -307,8 +319,7 @@ async fn rsync_in_and_out(
 
     // Each `sshd` ended with its connection and left nothing running.
     for _ in 0..5 {
-        let exit = tokio::time::timeout(Duration::from_secs(10), ended.recv()).await;
-        let exit = exit.expect("sshd ends with its connection").unwrap();
+        let exit = sshd_exit().await;
         assert!(exit.tree_clean && !exit.cancelled, "{exit:?}");
     }
     accept.abort();
