@@ -217,7 +217,8 @@ async fn rsync_in_and_out(
         let options = [
             format!("HostKey={dir}/host_key"),
             format!("AuthorizedKeysFile={dir}/authorized_keys"),
-            // The home of a template is writable by everyone, which `sshd` refuses by default.
+            // `/tmp`, like the home and `/workspace` of a template, is writable by everyone, and
+            // `sshd` refuses a key file below such a directory by default.
             "StrictModes=no".to_owned(),
             // `sshd` gives a session nothing of the image's environment.
             "SetEnv=LC_ALL=C.UTF-8 PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright".to_owned(),

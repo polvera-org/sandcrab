@@ -197,8 +197,9 @@ This is one argv, written here on several lines: what is in quotes is one argume
   the browsers of `general`. A session starts in the home directory, not in the working directory of the sandbox.
 - The last line leaves the key as the only way in, and turns off forwards. `sshd` allows agent forwarding by
   default: a client with `ForwardAgent yes` would lend every key in its agent to the code in the sandbox.
-- `StrictModes=no`: the templates' home is writable by every uid, and `sshd` refuses a key file below
-  such a directory.
+- `StrictModes=no`: `sshd` refuses a key file below a directory that others can write to, and in the
+  templates `/tmp`, the home and `/workspace` all are (1777: a sandbox may run as any uid). The mode 0700 of
+  `<dir>` keeps other users out instead.
 - A connection is one of the sandbox's 64 processes. A lost connection to the server stops its `sshd` and
   what ran in it.
 
