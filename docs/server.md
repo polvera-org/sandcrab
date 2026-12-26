@@ -168,7 +168,8 @@ container at the same absolute path, under a mount root.
 The API publishes no ports, and SSH needs none: for each connection of an SSH client, start
 `sshd -i` in the sandbox with `process.spawn` (`stdin: "pipe"`) and carry the bytes. `ssh`, `scp` and
 `rsync` then work, and the `sshd` ends with its connection. The `general` template has
-`openssh-server` and `rsync`.
+`openssh-server` and `rsync` (about 5 MB). An image built before they were added does not: build and pin it again
+with `templates/build.sh general`, and for vercel push it again with `templates/push-vercel.sh general`.
 
 ```text
 /usr/sbin/sshd -i -e -f /dev/null
