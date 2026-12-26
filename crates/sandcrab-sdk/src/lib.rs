@@ -85,6 +85,11 @@
 //! A backend that cannot do one of these refuses the spawn with an explicit error
 //! ([`BackendCapabilities`] says what it supports); nothing is silently dropped.
 //!
+//! # A server instead of a backend
+//!
+//! [`server_client::ServerClient`] is a client of a running `sandcrab server`: the sandboxes
+//! belong to that server, and no backend is needed here.
+//!
 //! # Sandbox lifetime
 //!
 //! Call [`Sandbox::destroy`]. A [`Sandbox`] dropped without it logs a warning and starts a
@@ -99,6 +104,7 @@ pub mod forward;
 pub mod process;
 mod sandbox;
 pub mod selftest;
+pub mod server_client;
 mod workspace;
 
 use std::collections::BTreeMap;

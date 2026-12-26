@@ -37,7 +37,7 @@ Sandcrab never falls back to another one.
 
 ## Choose an interface
 
-Seven interfaces run or reach execution. The wire is the same in every sandbox: the host and
+Eight interfaces run or reach execution. The wire is the same in every sandbox: the host and
 `crabd` speak **protocol 0.4** over the backend's transport ([protocol.md](protocol.md)), and
 a client of `sandcrab server` speaks **server API 1.1** ([protocol.md](protocol.md#server-api-client--sandcrab-server)).
 
@@ -48,6 +48,7 @@ a client of `sandcrab server` speaks **server API 1.1** ([protocol.md](protocol.
 | **Sandbox CLI** (`sandcrab`) | Operator and developer commands: `run`, `tool`, `tools schema`, `doctor`, `workspace`, `template`, `rootfs`, `libkrun install`, `server`, `selftest`. | SDK to `crabd` (0.4); its `server` subcommand starts the daemon (server API 1.1 to clients). | `--backend` / `SANDCRAB_BACKEND`, `--state-dir` / `SANDCRAB_HOME`, `--templates-dir`, `--crabd`, `--vercel-config`, `SANDCRAB_DOCKER_TRANSPORT`. | **Explicit only.** No backend selected is an error naming the compiled ones. | [main.rs](../crates/sandcrab-cli/src/main.rs) · [cli.md](cli.md) · [hosting.md](hosting.md) |
 | **Sandbox server** (`sandcrab server`) | A host daemon that owns one backend and serves many clients over a Unix socket. Sandboxes outlive a client connection. | Server API 1.1 to clients; protocol 0.4 to `crabd`. No TCP listener, no token: peer uid. | `--config FILE` (TOML: `socket`, `backend`, `mount_roots`, `[limits]`, `[sync]`, `[vercel]`) and flags that override it; `SANDCRAB_HOME`, `SANDCRAB_CRABD`. | **Explicit only**: `backend` in the config or `--backend`. The server never picks one. | [lib.rs](../crates/sandcrab-server/src/lib.rs) · [server.md](server.md) |
 | **TypeScript client** (`@sandcrab/sdk`) | A client of `sandcrab server`: sandboxes, processes, mounts, forwards, events, self-test. It starts no sandbox itself. | Server API 1.1 over a Unix socket; it also works with 1.0 servers. | `connect({ socketPath, reconnect? })`; `createSandbox`, `spawn`, `exec`, `sync`, `destroy`. | None of its own: it inherits the server's backend and asks `server.capabilities`. | [README](../sdk/typescript/README.md) · [sdk-typescript.md](sdk-typescript.md) · [server.md](server.md) |
+| **Rust client** (`sandcrab_sdk::server_client`) | A client of `sandcrab server`: create, list and destroy sandboxes, and processes with their streams. No mounts sync, forwards, events or self-test. It starts no sandbox itself. | Server API 1.1 over a Unix socket. | `ServerClient::new(socket)`. | None of its own: it uses the server's backend. | [server_client.rs](../crates/sandcrab-sdk/src/server_client.rs) · [server.md](server.md) |
 | **ACP** (`crab acp`) | The agent as an Agent Client Protocol server on stdio, one sandbox per session, or no sandbox with `--host-sandbox`. | ACP version 1: newline-delimited JSON-RPC 2.0 on stdin/stdout. Tools via `crabd` 0.4, or in-process with `--host-sandbox`; MCP from the host over streamable HTTP. | Flags before `acp` plus the process environment only (no `.env` file); `SANDCRAB_BACKEND`, `SANDCRAB_CRABD`, `SANDCRAB_AGENT_*`. No saved settings. | **Explicit only** (`--backend` / `SANDCRAB_BACKEND`), or `--host-sandbox` (no backend). Docker and libkrun mount session directories; Firecracker cannot. | [host.rs](../crates/sandcrab-agent/src/acp/host.rs) · [crab.md](crab.md#acp-mode) · [host-sandbox](crab.md#host-sandbox-mode---host-sandbox) |
 | **Responses service** (`crab serve`) | The agent behind an OpenAI Responses API HTTP server; one process, many sessions, a lazy sandbox per session. | Responses API over HTTP (Unix socket, or loopback TCP with a bearer token); tools via `crabd` 0.4; the request's function tools become caller tools. | `--socket` / `--listen`, `--bearer-token(-file)`, `--allowed-roots`, backend and provider flags; `SANDCRAB_AGENT_SERVE_*`, `SANDCRAB_HOME`. | Flag / `SANDCRAB_BACKEND`, then the saved default, then the platform default (below); a request cannot choose one. | [runtime.rs](../crates/sandcrab-agent/src/serve/runtime.rs) · [crab.md](crab.md#serve-mode) |
 
@@ -61,7 +62,7 @@ Only two commands have a platform default, and neither falls back after it is ch
 | `crab acp` | Explicit `--backend` / `SANDCRAB_BACKEND` only, or `--host-sandbox`. Saved settings are not read. |
 | `sandcrab`, `sandcrab server` | Explicit only (`--backend`, `SANDCRAB_BACKEND`, or a server config's `backend`). |
 | Rust agent library, Rust sandbox SDK | Explicit in code: an execution choice and a backend (`.docker()`, `.firecracker()`, `.libkrun()`, `.vercel()`). |
-| TypeScript client | No choice: it uses the backend of the server it connects to. |
+| TypeScript client, Rust client | No choice: it uses the backend of the server it connects to. |
 
 The platform default is a convenience of the `crab` command line, not an API default. A
 library caller gets `MissingExecution` from `AgentBuilder`, or

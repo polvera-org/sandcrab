@@ -41,7 +41,8 @@ Jobs:
    `blacksmith-6vcpu-macos-15` (Apple Silicon, on Blacksmith), per the table above. macOS
    minutes are paid, so they run once per merge group, not on every PR push, and never nightly.
    Linux also installs `e2fsprogs` and `fakeroot`, so the rootfs and
-   fake-VMM tests run instead of skipping. Only non-ignored tests run here.
+   fake-VMM tests run instead of skipping, and `openssh-server` and `rsync` for the SSH test of
+   `sandcrab server` (`SANDCRAB_SSH_REQUIRED=1` turns its skip into a failure). Only non-ignored tests run here.
 4. **`crabd-musl`**: `scripts/build-crabd.sh` for x86_64 and aarch64 (not on PRs into `main`); the static `crabd` and its
    `.sha256` are uploaded as workflow artifacts (kept 3 days).
 5. **`sdk-typescript`** (`ubuntu-24.04`, Node 26, pnpm store cached): `pnpm typecheck` and `pnpm test` in

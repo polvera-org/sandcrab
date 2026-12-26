@@ -46,6 +46,7 @@ tracing-subscriber.workspace = true
 sandcrab-backend-vercel = { workspace = true, features = ["test-util"] }
 serde_json.workspace = true
 tempfile.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true
