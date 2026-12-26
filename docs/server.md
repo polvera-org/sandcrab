@@ -192,6 +192,9 @@ This is one argv, written here on several lines: what is in quotes is one argume
   the server allows only with `allow_sandbox_uids = [[1000, 1000]]` and the same for
   `allow_sandbox_gids` ([The sandbox user](#the-sandbox-user)). A sandbox that runs as root gets no login
   (`PermitRootLogin=no`).
+- On vercel a sandbox runs as `1001:1001` by default, which has no passwd entry: name `user: "1000:1000"` there
+  too. In upload mode 1000 is the command user, so that also needs `[vercel] allow_command_user = true`
+  ([below](#the-vercel-backend-synced-mounts)).
 - `Subsystem`: `scp` and `sftp` need it.
 - `SetEnv`: a session gets nothing of the image's environment, nor of the `env` that `process.spawn` gave `sshd`.
   Pass what the image sets (`docker image inspect -f '{{json .Config.Env}}' <image>`), all in one `SetEnv`:
