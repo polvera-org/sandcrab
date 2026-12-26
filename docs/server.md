@@ -179,8 +179,13 @@ The API publishes no ports, and SSH needs none: for each connection of an SSH cl
 
 This is one argv, written here on several lines: what is in quotes is one argument.
 
-- Make the host key in the sandbox (`ssh-keygen`) and read its public half through `process.spawn`:
-  the SSH client can then check it. The image holds no host keys.
+- `<dir>` is a directory of its own with mode 0700, outside every mount (`umask 077; mktemp -dt ssh.XXXXXX` makes
+  one in `/tmp`): in a mount, the private host key would lie in the host's folder.
+- Make the host key there (`ssh-keygen`, the image holds none), send `authorized_keys` through the stdin of
+  `process.spawn`, and read the public host key from its output. The SSH client puts that in a `known_hosts` of
+  its own and connects with `StrictHostKeyChecking=yes`.
+- Every program in the sandbox runs as the same user, so it can read the host key and change
+  `authorized_keys`. The keys protect the way in, not one program in the sandbox from another.
 - **The sandbox user needs a passwd entry**, or `sshd` refuses every login. The templates have one
   for uid 1000 (`sandcrab`). A client with another uid (501 on a Mac) names `user: "1000:1000"`, which
   the server allows only with `allow_sandbox_uids = [[1000, 1000]]` and the same for

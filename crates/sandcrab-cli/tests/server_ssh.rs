@@ -50,8 +50,8 @@ const PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 const BIG: usize = 32 * 1024 * 1024 + 7;
 
 /// Prints the user, a new private directory and the public host key made in it. The key that
-/// may log in comes on stdin.
-const SETUP: &str = r#"set -e; umask 077; d=$(mktemp -d "$PWD/ssh.XXXXXX")
+/// may log in comes on stdin. The directory is outside every mount.
+const SETUP: &str = r#"set -e; umask 077; d=$(mktemp -dt ssh.XXXXXX)
 cat > "$d/authorized_keys"; ssh-keygen -q -t ed25519 -N '' -f "$d/host_key"
 id -un; echo "$d"; cat "$d/host_key.pub""#;
 
@@ -173,13 +173,14 @@ async fn run(cmd: &mut Command) -> std::process::Output {
 }
 
 /// The proof, on any backend: a file goes in and comes back, byte for byte. `sshd` and
-/// `rsync` are those of the sandbox.
+/// `rsync` are those of the sandbox, and `tmp` is its temporary directory.
 async fn rsync_in_and_out(
     base: &Path,
     client: &ServerClient,
     create: &SandboxCreate,
     sshd: &str,
     rsync: &str,
+    tmp: &str,
 ) {
     // No forward, and no network: `sshd` could not be reached through a port.
     let sandbox = client.create(create).await.unwrap().sandbox_id;
@@ -191,7 +192,9 @@ async fn rsync_in_and_out(
     .await;
     assert!(made.status.success(), "{made:?}");
     let public = std::fs::read(base.join("id.pub")).unwrap();
-    let setup = output_of(client, program(&sandbox, &["sh", "-c", SETUP]), &public).await;
+    let mut setup = program(&sandbox, &["sh", "-c", SETUP]);
+    setup.open.env.insert("TMPDIR".into(), tmp.into());
+    let setup = output_of(client, setup, &public).await;
     let setup = String::from_utf8(setup).unwrap();
     let [user, dir, host_key] = setup.lines().collect::<Vec<_>>()[..] else {
         panic!("{setup}");
@@ -395,7 +398,10 @@ async fn rsync_over_ssh_on_the_fake_provider() {
         digest = "0".repeat(64),
     );
     let (_server, client) = start(&base, &config).await;
-    rsync_in_and_out(&base, &client, &SandboxCreate::new("base"), &sshd, &rsync).await;
+    let create = SandboxCreate::new("base");
+    // The programs run on this host: not its `/tmp`, where the keys would stay.
+    let tmp = base.to_str().unwrap();
+    rsync_in_and_out(&base, &client, &create, &sshd, &rsync, tmp).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -416,5 +422,5 @@ async fn rsync_over_ssh_on_the_general_template() {
     let mut create = SandboxCreate::new("general");
     // `sshd` needs a user with a passwd entry; the template has one.
     create.user = Some("1000:1000".into());
-    rsync_in_and_out(&base, &client, &create, "/usr/sbin/sshd", "rsync").await;
+    rsync_in_and_out(&base, &client, &create, "/usr/sbin/sshd", "rsync", "/tmp").await;
 }
