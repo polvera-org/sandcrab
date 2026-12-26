@@ -2,6 +2,24 @@
 
 All notable changes to Sandcrab. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.5] - 2026-12-26
+
+### crab (formerly sandcrab-agent)
+- A host that embeds the agent can send a user message into a running turn, with `EngineHandle::steer`. The model gets
+  it after the results of the running tool calls, or in one more step if it had just given its last answer. The call
+  answers `Taken` or `NotTaken`, so the host knows whether it still has the message to send.
+
+### SDK
+- `sandcrab_sdk::server_client` is a Rust client of `sandcrab server`: create, list and destroy sandboxes, and run a
+  process with its stdin and output as byte streams. `ssh` and `rsync` reach a sandbox through such a process, with
+  no port ([docs/server.md](docs/server.md#ssh-into-a-sandbox)). The `general` template gains `openssh-server` and
+  `rsync` and grows by about 5 MB: to get them, build and pin it again (`templates/build.sh general`), and for
+  vercel push it again (`templates/push-vercel.sh general`).
+
+### Docs
+- The recipe for SSH into a sandbox ([docs/server.md](docs/server.md#ssh-into-a-sandbox)) says how to quote a `SetEnv`
+  value, that a sandbox running as root gets no login, and which user to name on vercel.
+
 ## [0.5.4] - 2026-12-24
 
 ### crab (formerly sandcrab-agent)
