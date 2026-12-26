@@ -318,8 +318,17 @@ async fn rsync_in_and_out(
     // Without the key, no other way to log in is offered.
     refused(&["-o", "PubkeyAuthentication=no"], "denied (publickey).").await;
 
+    // A client that forwards its agent lends it to nobody.
+    let out = run(Command::new("ssh-agent")
+        .args(["ssh", "-A"])
+        .args(args.split(' '))
+        .arg(format!("{user}@127.0.0.1"))
+        .arg("echo ${SSH_AUTH_SOCK-none}"))
+    .await;
+    assert_eq!(out.stdout, b"none\n", "{out:?}");
+
     // Each `sshd` ended with its connection and left nothing running.
-    for _ in 0..5 {
+    for _ in 0..6 {
         let exit = sshd_exit().await;
         assert!(exit.tree_clean && !exit.cancelled, "{exit:?}");
     }
