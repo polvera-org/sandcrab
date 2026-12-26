@@ -28,10 +28,13 @@
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 use sandcrab_backend_vercel::testing::FakeProvider;
+#[cfg(target_os = "linux")]
 use sandcrab_backend_vercel::testing::guest::CrabdGuest;
 use sandcrab_sdk::core::ProcessEvent;
 use sandcrab_sdk::protocol::api::{ProcessSpawnParams, SandboxCreate, SandboxListParams};
@@ -284,6 +287,7 @@ fn temp() -> (tempfile::TempDir, PathBuf) {
 }
 
 /// `name` on `PATH` or where `sshd` is.
+#[cfg(target_os = "linux")]
 fn installed(name: &str) -> Option<String> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
