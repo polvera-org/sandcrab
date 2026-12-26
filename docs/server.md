@@ -190,7 +190,8 @@ This is one argv, written here on several lines: what is in quotes is one argume
 - **The sandbox user needs a passwd entry**, or `sshd` refuses every login. The templates have one
   for uid 1000 (`sandcrab`). A client with another uid (501 on a Mac) names `user: "1000:1000"`, which
   the server allows only with `allow_sandbox_uids = [[1000, 1000]]` and the same for
-  `allow_sandbox_gids` ([The sandbox user](#the-sandbox-user)).
+  `allow_sandbox_gids` ([The sandbox user](#the-sandbox-user)). A sandbox that runs as root gets no login
+  (`PermitRootLogin=no`).
 - `Subsystem`: `scp` and `sftp` need it.
 - `SetEnv`: a session gets nothing of the image's environment, nor of the `env` that `process.spawn` gave `sshd`.
   Pass what the image sets (`docker image inspect -f '{{json .Config.Env}}' <image>`), all in one `SetEnv`:
