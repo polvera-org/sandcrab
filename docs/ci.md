@@ -178,9 +178,10 @@ Triggers: nightly at 03:17 UTC, and `workflow_dispatch` with a `backend` input (
 `firecracker`). The schedule runs every suite. The workflow has no secrets; the agent test uses
 a scripted fake LLM.
 
-- **Docker e2e** (`ubuntu-24.04`): builds a static `crabd` and the `base`, `python-dev` and
-  `ts-dev` templates, then runs the `#[ignore]`d suites of `sandcrab-backend-docker`,
-  `sandcrab-sdk`, `sandcrab-cli`, `sandcrab-rootfs` and `sandcrab-agent`.
+- **Docker e2e** (`ubuntu-24.04`): builds a static `crabd` and the `base`, `python-dev`,
+  `ts-dev` and `general` templates, then runs the `#[ignore]`d suites of `sandcrab-backend-docker`,
+  `sandcrab-sdk`, `sandcrab-cli`, `sandcrab-rootfs` and `sandcrab-agent`. The SSH test of
+  `sandcrab-cli` (`server_ssh`) runs as root: the runner's uid is 1001 and the sandbox's is 1000.
 - **Firecracker e2e** (`ubuntu-24.04`, x86_64 only): enables `/dev/kvm`, fetches the pinned
   kernel and `firecracker`, sets up the tap pool with `scripts/fc-net-setup.sh`, then runs
   `firecracker_kvm`, the SDK suite with `SANDCRAB_E2E_BACKEND=firecracker`, and the `crabd`
