@@ -173,7 +173,7 @@ The API publishes no ports, and SSH needs none: for each connection of an SSH cl
 ```text
 /usr/sbin/sshd -i -e -f /dev/null
   -o HostKey=<dir>/host_key -o AuthorizedKeysFile=<dir>/authorized_keys -o StrictModes=no
-  -o 'Subsystem=sftp internal-sftp'
+  -o 'Subsystem=sftp internal-sftp' -o 'SetEnv=<NAME>=<value> <NAME>=<value> ...'
   -o DisableForwarding=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o PermitRootLogin=no
 ```
 
@@ -191,6 +191,10 @@ This is one argv, written here on several lines: what is in quotes is one argume
   the server allows only with `allow_sandbox_uids = [[1000, 1000]]` and the same for
   `allow_sandbox_gids` ([The sandbox user](#the-sandbox-user)).
 - `Subsystem`: `scp` and `sftp` need it.
+- `SetEnv`: a session gets nothing of the image's environment, nor of the `env` that `process.spawn` gave `sshd`.
+  Pass what the image sets (`docker image inspect -f '{{json .Config.Env}}' <image>`), all in one `SetEnv`:
+  `sshd` ignores a second one. Without `PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright`, Playwright does not find
+  the browsers of `general`. A session starts in the home directory, not in the working directory of the sandbox.
 - The last line leaves the key as the only way in, and turns off forwards. `sshd` allows agent forwarding by
   default: a client with `ForwardAgent yes` would lend every key in its agent to the code in the sandbox.
 - `StrictModes=no`: the templates' home is writable by every uid, and `sshd` refuses a key file below

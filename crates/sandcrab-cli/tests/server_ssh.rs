@@ -212,6 +212,8 @@ async fn rsync_in_and_out(
             format!("AuthorizedKeysFile={dir}/authorized_keys"),
             // The home of a template is writable by everyone, which `sshd` refuses by default.
             "StrictModes=no".to_owned(),
+            // `sshd` gives a session nothing of the image's environment.
+            "SetEnv=LC_ALL=C.UTF-8 PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright".to_owned(),
             // `scp` and `sftp`.
             "Subsystem=sftp internal-sftp".to_owned(),
             // Only the key logs in, and nothing is forwarded, the client's agent included.
@@ -241,15 +243,15 @@ async fn rsync_in_and_out(
         known = base.join("known_hosts").display(),
     );
 
-    // A command: its output, its stderr and its exit code come through.
+    // A command: its environment, output, stderr and exit code come through.
     let (program_name, args) = ssh.split_once(' ').unwrap();
     let out = run(Command::new(program_name)
         .args(args.split(' '))
         .arg(format!("{user}@127.0.0.1"))
-        .arg("printf out; printf err >&2; exit 7"))
+        .arg("printf %s $PLAYWRIGHT_BROWSERS_PATH; printf err >&2; exit 7"))
     .await;
     let exit = ended.recv().await.unwrap();
-    assert_eq!(out.stdout, b"out", "{out:?} {exit:?}");
+    assert_eq!(out.stdout, b"/opt/ms-playwright", "{out:?} {exit:?}");
     assert!(out.stderr.ends_with(b"err"), "{out:?}");
     assert_eq!(out.status.code(), Some(7), "{out:?}");
 
