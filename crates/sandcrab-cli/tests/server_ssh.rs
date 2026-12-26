@@ -211,6 +211,11 @@ async fn rsync_in_and_out(
             "StrictModes=no".to_owned(),
             // `scp` and `sftp`.
             "Subsystem=sftp internal-sftp".to_owned(),
+            // Only the key logs in, and nothing is forwarded, the client's agent included.
+            "DisableForwarding=yes".to_owned(),
+            "PasswordAuthentication=no".to_owned(),
+            "KbdInteractiveAuthentication=no".to_owned(),
+            "PermitRootLogin=no".to_owned(),
         ];
         let mut argv = vec![sshd.to_owned()];
         argv.extend(["-i", "-e", "-f", "/dev/null"].map(str::to_owned));
@@ -280,8 +285,23 @@ async fn rsync_in_and_out(
     let inside = program(&sandbox, &["cat", &format!("{dir}/scp")]);
     assert!(output_of(client, inside, b"").await == data, "scp");
 
+    let refused = async |options: &[&str], why: &str| {
+        let out = run(Command::new("ssh")
+            .args(args.split(' '))
+            .args(options)
+            .arg(format!("{user}@127.0.0.1")))
+        .await;
+        assert_eq!(out.status.code(), Some(255), "{options:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(why), "{options:?}: {stderr}");
+    };
+    let forward = format!("127.0.0.1:{port}");
+    refused(&["-W", &forward], "administratively prohibited").await;
+    // Without the key, no other way to log in is offered.
+    refused(&["-o", "PubkeyAuthentication=no"], "denied (publickey).").await;
+
     // Each `sshd` ended with its connection and left nothing running.
-    for _ in 0..3 {
+    for _ in 0..5 {
         let exit = tokio::time::timeout(Duration::from_secs(10), ended.recv()).await;
         let exit = exit.expect("sshd ends with its connection").unwrap();
         assert!(exit.tree_clean && !exit.cancelled, "{exit:?}");

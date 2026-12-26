@@ -174,6 +174,7 @@ The API publishes no ports, and SSH needs none: for each connection of an SSH cl
 /usr/sbin/sshd -i -e -f /dev/null
   -o HostKey=<dir>/host_key -o AuthorizedKeysFile=<dir>/authorized_keys -o StrictModes=no
   -o 'Subsystem=sftp internal-sftp'
+  -o DisableForwarding=yes -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o PermitRootLogin=no
 ```
 
 This is one argv, written here on several lines: what is in quotes is one argument.
@@ -185,6 +186,8 @@ This is one argv, written here on several lines: what is in quotes is one argume
   the server allows only with `allow_sandbox_uids = [[1000, 1000]]` and the same for
   `allow_sandbox_gids` ([The sandbox user](#the-sandbox-user)).
 - `Subsystem`: `scp` and `sftp` need it.
+- The last line leaves the key as the only way in, and turns off forwards. `sshd` allows agent forwarding by
+  default: a client with `ForwardAgent yes` would lend every key in its agent to the code in the sandbox.
 - `StrictModes=no`: the templates' home is writable by every uid, and `sshd` refuses a key file below
   such a directory.
 - A connection is one of the sandbox's 64 processes. A lost connection to the server stops its `sshd` and
