@@ -62,10 +62,11 @@ jobs:
           rustup toolchain install && rustc --version
           rustup target add x86_64-unknown-linux-musl
       # musl-tools: static crabd. e2fsprogs (debugfs, e2fsck, dumpe2fs) + fakeroot: rootfs_docker.
+      # openssh-client + rsync: server_ssh (its sshd is the one in the image).
       - name: Install system tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools e2fsprogs fakeroot
+          sudo apt-get install -y --no-install-recommends musl-tools e2fsprogs fakeroot openssh-client rsync
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: e2e-docker
@@ -74,12 +75,13 @@ jobs:
         id: crabd
         run: scripts/build-crabd.sh x86_64
       # base: every suite; python-dev: SDK cross-template workspace test; ts-dev: published-port
-      # tests. Pins land host-locally in ~/.sandcrab/template-pins (never committed).
+      # tests; general (FROM ts-dev): SSH test. Pins land host-locally in ~/.sandcrab/template-pins (never committed).
       - name: Build + pin template images
         id: templates
         run: |
           docker version
-          templates/build.sh base python-dev ts-dev
+          templates/build.sh base python-dev ts-dev general
+          df -h /
 
       # Each suite runs even when an earlier one failed, but only once its prerequisites built.
       - name: sandcrab-backend-docker docker_e2e
@@ -102,6 +104,16 @@ jobs:
       - name: crab docker_e2e (scripted fake LLM, no API key)
         if: ${{ !cancelled() && steps.crabd.outcome == 'success' && steps.templates.outcome == 'success' }}
         run: cargo test --locked -p sandcrab-agent --test docker_e2e -- --ignored --nocapture
+      # The sandbox runs as uid 1000, the only one with a passwd entry in the image, and only that
+      # uid or root reaches its crabd socket. The runner is 1001: cargo builds as the runner and
+      # starts the test as root.
+      - name: sandcrab-cli server_ssh (general template)
+        if: ${{ !cancelled() && steps.crabd.outcome == 'success' && steps.templates.outcome == 'success' }}
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo --preserve-env=SANDCRAB_CRABD,SANDCRAB_TEMPLATE_PINS
+        run: |
+          export SANDCRAB_TEMPLATE_PINS="$HOME/.sandcrab/template-pins"
+          cargo test --locked -p sandcrab-cli --test server_ssh -- --ignored --nocapture
 
   firecracker-e2e:
     name: Firecracker e2e (linux x86_64, KVM)

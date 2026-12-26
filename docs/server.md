@@ -190,11 +190,16 @@ This is one argv, written here on several lines: what is in quotes is one argume
 - **The sandbox user needs a passwd entry**, or `sshd` refuses every login. The templates have one
   for uid 1000 (`sandcrab`). A client with another uid (501 on a Mac) names `user: "1000:1000"`, which
   the server allows only with `allow_sandbox_uids = [[1000, 1000]]` and the same for
-  `allow_sandbox_gids` ([The sandbox user](#the-sandbox-user)).
+  `allow_sandbox_gids` ([The sandbox user](#the-sandbox-user)). A sandbox that runs as root gets no login
+  (`PermitRootLogin=no`).
+- On vercel a sandbox runs as `1001:1001` by default, which has no passwd entry: name `user: "1000:1000"` there
+  too. In upload mode 1000 is the command user, so that also needs `[vercel] allow_command_user = true`
+  ([below](#the-vercel-backend-synced-mounts)).
 - `Subsystem`: `scp` and `sftp` need it.
 - `SetEnv`: a session gets nothing of the image's environment, nor of the `env` that `process.spawn` gave `sshd`.
   Pass what the image sets (`docker image inspect -f '{{json .Config.Env}}' <image>`), all in one `SetEnv`:
-  `sshd` ignores a second one. Without `PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright`, Playwright does not find
+  `sshd` ignores a second one. Quote a value that has a space or a quote, with `\` before `"` and `\`:
+  `NAME="a b"`. Unquoted, `sshd` exits and every login fails. Without `PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright`, Playwright does not find
   the browsers of `general`. A session starts in the home directory, not in the working directory of the sandbox.
 - The last line leaves the key as the only way in, and turns off forwards. `sshd` allows agent forwarding by
   default: a client with `ForwardAgent yes` would lend every key in its agent to the code in the sandbox.
