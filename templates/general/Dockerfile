@@ -13,6 +13,9 @@
 # works: without root pip installs into $HOME/.local. That bin directory is on PATH through ENV and,
 # for login shells (/etc/profile resets PATH), through /etc/profile.d.
 #
+# openssh-server is for `sshd -i` started per connection as the sandbox user (docs/server.md). No
+# daemon runs, and the host keys the package made are removed: they would be the same everywhere.
+#
 # PLAYWRIGHT_BROWSERS_PATH is world-writable (1777), so a project on another Playwright version can
 # run `npx playwright install chromium`. See render for the choice of Chromium and its wrapper.
 #
@@ -39,16 +42,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg \
         nano \
         openssh-client \
+        openssh-server \
         pkg-config \
         python3-dev \
         python3-pip \
         python3-venv \
+        rsync \
         sqlite3 \
         tree \
         vim \
         wget \
         zip \
     && rm /usr/lib/python3.*/EXTERNALLY-MANAGED \
+    && rm -f /etc/ssh/ssh_host_* \
     && echo 'PATH="$HOME/.local/bin:$PATH"' > /etc/profile.d/home-local-bin.sh \
     && npm install -g --cache /tmp/npm-build-cache "playwright@${PLAYWRIGHT_VERSION}" \
         "agent-browser@${AGENT_BROWSER_VERSION}" \
