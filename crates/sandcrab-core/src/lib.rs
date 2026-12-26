@@ -62,7 +62,7 @@ pub use policy::{
 };
 pub use process::{
     DEFAULT_PROCESS_OPEN_TIMEOUT, ProcessEvent, ProcessOutput, ProcessStdin, ProcessStream,
-    ProcessTable, open_process,
+    ProcessTable, open_process, process_halves,
 };
 pub use reconnect::{ControlClient, ControlHealth, ReconnectPolicy};
 pub use registry::{

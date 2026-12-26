@@ -137,16 +137,32 @@ async fn finish_open(
             ack.process_id, params.process_id
         )));
     }
+    let (stdin, output) = halves(stream, params.stdin, registration);
+    Ok(ProcessStream { ack, stdin, output })
+}
+
+/// The stdin and output of a process whose open was already answered on `stream`, for a
+/// client that did that step itself (`process.spawn` of `sandcrab server` carries the same
+/// records). `mode` is the `stdin` the process was opened with.
+#[must_use]
+pub fn process_halves(stream: BoxedStream, mode: StdinMode) -> (ProcessStdin, ProcessOutput) {
+    halves(stream, mode, None)
+}
+
+fn halves(
+    stream: BoxedStream,
+    mode: StdinMode,
+    registration: Option<Arc<Registration>>,
+) -> (ProcessStdin, ProcessOutput) {
     let (r, w) = tokio::io::split(stream);
-    Ok(ProcessStream {
-        ack,
-        stdin: ProcessStdin {
+    (
+        ProcessStdin {
             writer: w,
-            mode: params.stdin,
+            mode,
             closed: false,
             _registration: registration.clone(),
         },
-        output: ProcessOutput {
+        ProcessOutput {
             reader: r,
             header: [0; RECORD_HEADER_LEN],
             header_filled: 0,
@@ -156,7 +172,7 @@ async fn finish_open(
             state: OutputState::Running,
             _registration: registration,
         },
-    })
+    )
 }
 
 /// A running process: its stdin and its output, over one connection.
