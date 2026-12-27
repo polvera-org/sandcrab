@@ -33,7 +33,7 @@ use crate::spec::{
     needs_netguard, netguard_name, network_mode, relay_name, relay_network_spec, sock_volume_name,
     sock_volume_spec,
 };
-use crate::{DockerConfig, DockerTransport, check_static_crabd};
+use crate::{DockerConfig, DockerTransport, TRANSPORT_ENV, check_static_crabd};
 
 const BACKEND: &str = "docker";
 /// Conservative `sun_path` limit (108 on Linux, 104 on macOS, minus the NUL).
@@ -198,28 +198,26 @@ impl DockerBackend {
         }
     }
 
-    /// Unix transport: `crabd` creates its socket `0660`, owned by the sandbox user. Refuse a
-    /// user whose socket this process could not open, instead of a readiness timeout: it must
-    /// be root, the same uid, or hold the sandbox's gid.
-    fn check_socket_reachable(&self, user: UserSpec) -> Result<()> {
+    /// Unix transport: the sandbox's user can write in the socket directory. Another user than
+    /// this process could leave a subdirectory there that only it or root can remove, so what
+    /// a program wrote would outlive the sandbox. Only root or the sandbox's own user serves
+    /// it; with the TCP transport nothing on the host is writable and any user does.
+    fn check_can_clean_up(&self, user: UserSpec) -> Result<()> {
         let host = self.host_user;
-        if self.transport() != DockerTransport::Unix
-            || host.uid == 0
-            || user.uid == host.uid
-            || user.gid == host.gid
-            || rustix::process::getgroups().is_ok_and(|g| g.iter().any(|g| g.as_raw() == user.gid))
-        {
+        if self.transport() != DockerTransport::Unix || host.uid == 0 || user.uid == host.uid {
             return Ok(());
         }
         Err(SandboxError::InvalidConfig(format!(
-            "sandbox user {user} cannot be served by this process (uid {}): its crabd socket              is private to uid {} and gid {}. Run the server as root, or use a gid this              process holds",
-            host.uid, user.uid, user.gid
+            "sandbox user {user} cannot be served by this process (uid {}) over the unix \
+             transport: it could leave files on this host that this process cannot remove. Use \
+             the tcp transport ({TRANSPORT_ENV}=tcp), or run the server as root",
+            host.uid
         )))
     }
 
-    /// Create `<state_dir>/<id>/` (0700; 0777 when the container runs as another uid so
-    /// it can create its socket — `state_dir` itself stays 0700) and write the auth token
-    /// into it.
+    /// Create `<state_dir>/<id>/` and write the auth token into it. The directory is 0700 when
+    /// the container runs as this process's uid. Another uid reads the token (0755), or with
+    /// the Unix transport creates its socket (0777); `state_dir` itself stays 0700.
     fn prepare_socket_dir(&self, spec: &ResolvedSpec, token: &AuthToken) -> Result<PathBuf> {
         let dir = self.socket_dir(spec.id);
         let socket = dir.join(SOCKET_NAME);
@@ -245,7 +243,11 @@ impl DockerBackend {
             .create(&dir)
             .map_err(|e| io_at(&dir, e))?;
         let same_uid = effective_user(spec, self.host_user).uid == self.host_user.uid;
-        let mode = if same_uid { 0o700 } else { 0o777 };
+        let mode = match (same_uid, self.transport()) {
+            (true, _) => 0o700,
+            (false, DockerTransport::Tcp) => 0o755,
+            (false, DockerTransport::Unix) => 0o777,
+        };
         fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).map_err(|e| io_at(&dir, e))?;
         // 0400 for the host uid (= container uid). A different container uid needs 0444;
         // the 0700 `state_dir` (checked by `secure_state_dir`) still keeps other host users out.
@@ -608,7 +610,7 @@ impl RuntimeBackend for DockerBackend {
         spec.reject_secrets()?;
         spec.reject_unsupported(self.kind(), &self.capabilities())?;
         network_mode(&spec.network)?;
-        self.check_socket_reachable(effective_user(spec, self.host_user))?;
+        self.check_can_clean_up(effective_user(spec, self.host_user))?;
         let image_id = self.verify_image(spec).await?;
         spec.timings.mark_custom("image_verified");
         if !self.enforces_disk_limit() {
@@ -685,6 +687,16 @@ impl SandboxHandle for DockerSandbox {
 
     fn timings(&self) -> LifecycleTimings {
         self.timings.clone()
+    }
+
+    /// `crabd` has read the token. It deletes the file itself where it can; with the TCP
+    /// transport it cannot (read-only mount), and no program may ever find it.
+    async fn on_ready(&self) -> Result<()> {
+        let token = self.socket_dir.join(TOKEN_NAME);
+        match fs::remove_file(&token) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_at(&token, e)),
+            _ => Ok(()),
+        }
     }
 
     async fn destroy(self: Box<Self>) -> Result<()> {
@@ -770,14 +782,53 @@ pub(crate) async fn teardown(
     }
 
     if let Some(dir) = socket_dir {
-        match fs::remove_dir_all(dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_at(dir, e)),
-        }
+        remove_tree(dir).map_err(|e| io_at(dir, e))?;
     }
     mark("socket_dir_removed");
     Ok(())
+}
+
+/// Remove `dir` and everything a program left in it; a missing `dir` is success. The program
+/// chose the tree, so unlike [`fs::remove_dir_all`] this needs neither the modes it set (each
+/// directory is made ours again) nor a bounded depth (each subdirectory is lifted to the top
+/// before its parent goes: no recursion, no open descriptor per level, no path too long).
+/// Only for a tree nothing writes to any more: the containers are gone.
+pub(crate) fn remove_tree(dir: &Path) -> io::Result<()> {
+    let open_up = |d: &Path| fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        // A link goes, never what it points to.
+        Ok(found) if !found.is_dir() => return fs::remove_file(dir),
+        found => found?,
+    };
+    open_up(dir)?;
+    loop {
+        let mut empty = true;
+        for entry in fs::read_dir(dir)? {
+            empty = false;
+            let entry = entry?;
+            let path = entry.path();
+            if !entry.file_type()?.is_dir() {
+                fs::remove_file(&path)?;
+                continue;
+            }
+            open_up(&path)?;
+            for child in fs::read_dir(&path)? {
+                let child = child?;
+                if child.file_type()?.is_dir() {
+                    open_up(&child.path())?;
+                    // A fresh id: no name the program could have taken.
+                    fs::rename(child.path(), dir.join(SandboxId::new().to_string()))?;
+                } else {
+                    fs::remove_file(child.path())?;
+                }
+            }
+            fs::remove_dir(&path)?;
+        }
+        if empty {
+            return fs::remove_dir(dir);
+        }
+    }
 }
 
 /// Force-remove (with anonymous volumes); a missing container is success.
@@ -897,36 +948,136 @@ mod tests {
         );
     }
 
-    #[test]
-    fn socket_must_be_reachable_by_this_process() {
-        let backend = |transport, host_user| DockerBackend {
+    fn backend(transport: DockerTransport, host_user: UserSpec, state_dir: &Path) -> DockerBackend {
+        DockerBackend {
             config: DockerConfig {
                 transport,
+                state_dir: state_dir.to_path_buf(),
                 ..DockerConfig::default()
             },
             docker: connect_docker(Some("tcp://127.0.0.1:2375")).unwrap(),
             crabd: PathBuf::from("/opt/sandcrab/crabd"),
             host_user,
+        }
+    }
+
+    #[test]
+    fn a_sandbox_this_process_could_not_clean_up_is_refused() {
+        let check = |transport, host: u32, user| {
+            backend(transport, UserSpec::new(host, 1000), Path::new("/state"))
+                .check_can_clean_up(user)
         };
-        // A gid no test process holds.
-        let foreign = UserSpec::new(4_000_001, 4_000_002);
-        let me = UserSpec::new(1000, 1000);
-        let unix = backend(DockerTransport::Unix, me);
-        unix.check_socket_reachable(me).unwrap();
-        unix.check_socket_reachable(UserSpec::new(4_000_001, 1000))
-            .unwrap();
-        let e = unix.check_socket_reachable(foreign).unwrap_err();
+        // Sharing the gid opens the socket, but removes nothing.
+        let other = UserSpec::new(4242, 1000);
+        check(DockerTransport::Unix, 1000, UserSpec::new(1000, 4243)).unwrap();
+        let e = check(DockerTransport::Unix, 1000, other).unwrap_err();
         assert!(
-            matches!(&e, SandboxError::InvalidConfig(m) if m.contains("4000001")),
+            matches!(&e, SandboxError::InvalidConfig(m)
+                if m.contains("4242") && m.contains("SANDCRAB_DOCKER_TRANSPORT=tcp")),
             "{e}"
         );
-        // A root server opens any socket; the relay needs no socket access at all.
-        backend(DockerTransport::Unix, UserSpec::new(0, 0))
-            .check_socket_reachable(foreign)
-            .unwrap();
-        backend(DockerTransport::Tcp, me)
-            .check_socket_reachable(foreign)
-            .unwrap();
+        check(DockerTransport::Unix, 0, other).unwrap();
+        check(DockerTransport::Tcp, 1000, other).unwrap();
+    }
+
+    #[test]
+    fn socket_dir_is_writable_for_another_user_only_with_the_unix_transport() {
+        // Short: a socket path must fit in 100 bytes, and macOS's own temp folder is long.
+        let tmp = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let me = rustix::process::getuid().as_raw();
+        let token = generate_auth_token().unwrap();
+        for (transport, user, want) in [
+            (DockerTransport::Unix, me, (0o700, 0o400)),
+            (DockerTransport::Tcp, me, (0o700, 0o400)),
+            (DockerTransport::Unix, me + 1, (0o777, 0o444)),
+            (DockerTransport::Tcp, me + 1, (0o755, 0o444)),
+        ] {
+            let mut spec = crate::spec::tests::spec();
+            spec.id = SandboxId::new();
+            spec.user = Some(UserSpec::new(user, 1000));
+            let dir = backend(transport, UserSpec::new(me, 1000), &tmp.path().join("run"))
+                .prepare_socket_dir(&spec, &token)
+                .unwrap();
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                (mode(&dir), mode(&dir.join(TOKEN_NAME))),
+                want,
+                "{transport:?} {user}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_token_is_gone_once_crabd_answered_or_the_spawn_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = SandboxId::new();
+        let token = generate_auth_token().unwrap();
+        let path = tmp.path().join(TOKEN_NAME);
+        write_token(&path, &token, 0o444).unwrap();
+        let sandbox = DockerSandbox {
+            id,
+            docker: connect_docker(Some("tcp://127.0.0.1:2375")).unwrap(),
+            objects: SandboxObjects::new(id, DockerTransport::Tcp),
+            socket_dir: tmp.path().to_path_buf(),
+            connector: Arc::new(AuthConnector::new(
+                Arc::new(Endpoint::Unix("/nowhere".into())),
+                token,
+            )),
+            ports: Vec::new(),
+            timings: LifecycleTimings::start(),
+            stop_grace: Duration::ZERO,
+        };
+        sandbox.on_ready().await.unwrap();
+        assert!(!path.exists());
+        // `crabd` deleted it itself.
+        sandbox.on_ready().await.unwrap();
+        // Not removable, whoever runs this test.
+        fs::create_dir(&path).unwrap();
+        let e = sandbox.on_ready().await.unwrap_err().to_string();
+        assert!(e.contains(TOKEN_NAME), "{e}");
+    }
+
+    #[test]
+    fn remove_tree_removes_whatever_a_program_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kept = tmp.path().join("kept");
+        fs::create_dir(&kept).unwrap();
+        fs::write(kept.join("f"), "host").unwrap();
+        let dir = tmp.path().join("box");
+        remove_tree(&dir).unwrap();
+
+        // `dir` itself a link: what it points to keeps its mode and its files.
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&kept, &dir).unwrap();
+        remove_tree(&dir).unwrap();
+        assert!(fs::symlink_metadata(&dir).is_err());
+        assert_eq!(mode(&kept), 0o755);
+        assert_eq!(fs::read_to_string(kept.join("f")).unwrap(), "host");
+
+        // Locked directories, and links out of the tree.
+        fs::create_dir_all(dir.join("a/b/c")).unwrap();
+        fs::write(dir.join("a/b/f"), "x").unwrap();
+        std::os::unix::fs::symlink(&kept, dir.join("link")).unwrap();
+        std::os::unix::fs::symlink(&kept, dir.join("a/link")).unwrap();
+        for d in ["a/b/c", "a/b", "a", ""] {
+            fs::set_permissions(dir.join(d), fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        remove_tree(&dir).unwrap();
+        assert!(!dir.exists());
+        assert_eq!(fs::read_to_string(kept.join("f")).unwrap(), "host");
+
+        // Deeper than a path may be long, and than a process may hold descriptors: a chain
+        // built from the inside out, as a program would with relative paths.
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("d")).unwrap();
+        for _ in 0..5000 {
+            fs::create_dir(dir.join("n")).unwrap();
+            fs::rename(dir.join("d"), dir.join("n/d")).unwrap();
+            fs::rename(dir.join("n"), dir.join("d")).unwrap();
+        }
+        remove_tree(&dir).unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]

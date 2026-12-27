@@ -38,7 +38,7 @@
 //! - ad-hoc host mounts are bind mounts at the same absolute path as on the host, like
 //!   directory workspaces;
 //! - `crabd` requires a per-sandbox auth token on every connection
-//!   (`--auth-token-file`, read once and deleted by `crabd`).
+//!   (`--auth-token-file`, read once, and deleted before anything runs in the sandbox).
 //!
 //! With [`DockerTransport::Tcp`] a second, **relay** container ([`build_relay_spec`]) is
 //! added: `crabd` then listens on a Unix socket in a per-sandbox tmpfs volume
@@ -78,11 +78,13 @@ use crate::{DockerLimits, DockerTransport, Owner};
 
 /// Where the host `crabd` binary is bind-mounted (read-only) inside the container.
 pub const GUEST_CRABD: &str = "/opt/sandcrab/crabd";
-/// Guest runtime directory, backed by the per-sandbox host socket directory.
+/// Guest runtime directory, backed by the per-sandbox host socket directory. Read-only with
+/// the TCP transport; with the Unix one the only host directory of Sandcrab's own that a
+/// sandbox can write to.
 pub const GUEST_RUN_DIR: &str = "/run/sandcrab";
 /// File name of the `crabd` Unix socket inside the run directory.
 pub const SOCKET_NAME: &str = "crabd.sock";
-/// File name of the per-sandbox auth token in the run directory (`crabd` deletes it).
+/// File name of the per-sandbox auth token in the run directory (deleted once read).
 pub const TOKEN_NAME: &str = "auth-token";
 /// TCP transport: guest mount point of the shared per-sandbox tmpfs volume holding the
 /// `crabd` socket (under the reserved `/opt/sandcrab`, so no workspace can shadow it).
@@ -330,13 +332,14 @@ pub fn build_container_spec(
     let port_bindings: HashMap<String, Option<Vec<PortBinding>>> =
         port_keys.iter().flat_map(|k| loopback_binding(k)).collect();
 
-    // Mounts: crabd (ro), run dir (rw: token, and the socket with the Unix transport),
+    // Mounts: crabd (ro), run dir (the token; rw only where `crabd` creates its socket in it),
     // [TCP: socket volume (rw)], then workspaces (ro honored by the kernel).
+    let tcp = ctx.transport == DockerTransport::Tcp;
     let mut mounts = vec![
         bind(ctx.crabd_path, GUEST_CRABD, true)?,
-        bind(ctx.socket_dir, GUEST_RUN_DIR, false)?,
+        bind(ctx.socket_dir, GUEST_RUN_DIR, tcp)?,
     ];
-    if ctx.transport == DockerTransport::Tcp {
+    if tcp {
         mounts.push(volume(&sock_volume_name(spec.id), GUEST_SOCK_DIR, false));
     }
     for m in spec.mounts.iter().chain(&spec.host_mounts) {
@@ -617,7 +620,7 @@ pub fn build_relay_spec(spec: &ResolvedSpec, ctx: &SpecContext<'_>) -> Result<Co
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
@@ -636,7 +639,7 @@ description = "test"
 image = "sandcrab/base:0.1.0"
 "#;
 
-    fn spec() -> ResolvedSpec {
+    pub(crate) fn spec() -> ResolvedSpec {
         let manifest = TemplateManifest::from_toml_str(MANIFEST).unwrap();
         ResolvedSpec {
             id: SandboxId::new(),
@@ -1069,9 +1072,12 @@ image = "sandcrab/base:0.1.0"
             let hc = body.host_config.unwrap();
             assert_eq!(hc.network_mode.as_deref(), Some(mode), "policy unchanged");
             assert!(hc.port_bindings.is_none());
-            let vol = hc
-                .mounts
-                .unwrap()
+            let mounts = hc.mounts.unwrap();
+            // The only host paths a sandbox without workspaces gets: nothing to write to.
+            for m in mounts.iter().filter(|m| m.typ == Some(MountType::BIND)) {
+                assert_eq!(m.read_only, Some(true), "{:?}", m.target);
+            }
+            let vol = mounts
                 .into_iter()
                 .find(|m| m.typ == Some(MountType::VOLUME))
                 .unwrap();

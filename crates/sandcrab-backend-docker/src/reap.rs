@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::DockerBackend;
-use crate::backend::{SandboxObjects, backend_err, status_code, teardown};
+use crate::backend::{SandboxObjects, backend_err, remove_tree, status_code, teardown};
 use crate::spec::{
     BACKEND_LABEL_VALUE, LABEL_BACKEND, LABEL_MANAGED, LABEL_OWNER_BOOT_ID, LABEL_OWNER_PID,
     LABEL_OWNER_START, LABEL_OWNER_UID, LABEL_SANDBOX_ID, LABEL_STATE_DIR,
@@ -388,8 +388,12 @@ impl DockerBackend {
                 }
             }
             let path = entry.path();
-            if fs::remove_dir_all(&path).is_ok() {
-                report.socket_dirs.push(path);
+            match remove_tree(&path) {
+                Ok(()) => report.socket_dirs.push(path),
+                Err(e) => tracing::warn!(
+                    dir = %path.display(), error = %e,
+                    "cannot remove what a sandbox left; remove it as root"
+                ),
             }
         }
         Ok(report)

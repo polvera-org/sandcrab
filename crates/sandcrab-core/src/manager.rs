@@ -346,12 +346,16 @@ impl SandboxManager {
         // From here on, a cancelled spawn future must not leak the sandbox.
         let mut guard = SpawnGuard(Some(handle));
         let connector = guard.handle().connector();
-        let ready = match wait_ready(
+        let answered = wait_ready(
             connector.as_ref(),
             Instant::now() + inner.config.ready_timeout,
         )
-        .await
-        {
+        .await;
+        let answered = match answered {
+            Ok(r) => guard.handle().on_ready().await.map(|()| r),
+            Err(e) => Err(e),
+        };
+        let ready = match answered {
             Ok(r) => r,
             Err(e) => {
                 if let Some(handle) = guard.0.take()
@@ -2339,6 +2343,22 @@ mod tests {
             WorkspaceState::Idle
         );
         assert!(mgr.list_active().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_ready_step_fails_the_spawn_and_destroys_the_sandbox() {
+        let env = env();
+        let backend = FakeBackend::new();
+        backend.fail_on_ready.store(true, Ordering::SeqCst);
+        let mgr = manager(&env, &backend, quick());
+        let err = mgr
+            .spawn(SandboxConfig::from_template("base"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("injected ready failure"), "{err}");
+        assert!(mgr.list_active().is_empty());
+        let id = backend.last_spec().unwrap().id;
+        assert!(backend.events().contains(&FakeEvent::Destroyed(id)));
     }
 
     #[tokio::test]

@@ -98,8 +98,9 @@ first connection, readiness retries, reconnects and every tunnel connection alik
 
 - The token is 256 bits from the host's OS CSPRNG, hex-encoded (`AuthToken`). It is per
   sandbox.
-- `crabd` reads the token file once at start and deletes it (when the mount is writable), so
-  tool processes started later cannot read it.
+- `crabd` reads the token file once at start and deletes it when the mount is writable. The
+  Docker backend also deletes it on the host, before the sandbox is handed out. So tool
+  processes started later cannot read it.
 - The comparison is constant-time. A missing, wrong or malformed token, a first frame that
   is not `auth`, EOF, or no frame within 2 s gets one `-32008 UNAUTHORIZED` error frame
   with a generic message. `crabd` then closes the connection without reading anything else.
@@ -434,7 +435,7 @@ The same frames run over every transport.
 | Transport | Used by | Details |
 | --- | --- | --- |
 | Unix socket | Docker (`unix` transport, Linux default) | `crabd serve --unix /run/sandcrab/crabd.sock --auth-token-file /run/sandcrab/auth-token`. The directory is a per-sandbox host directory bind-mounted into the container; the socket is chmod 0660 and `crabd` runs as the host user's uid. A stale socket is replaced on start. |
-| TCP via `crabd relay` | Docker (`tcp` transport, macOS / Docker Desktop default) | `crabd serve --unix /opt/sandcrab/sock/crabd.sock --auth-token-file /run/sandcrab/auth-token` in the sandbox; the socket lives in a per-sandbox tmpfs volume. A relay container runs `crabd relay --tcp 0.0.0.0:7070 --unix /opt/sandcrab/sock/crabd.sock`, published on host `127.0.0.1` with an ephemeral port. The relay copies bytes and does no auth; `crabd` authenticates every relayed connection. The relay reads only `crabd`'s first frame on each connection: until it arrives the connection waits in a 16-place pending queue (oldest evicted, 4 s deadline), and unless it is a success the relay forwards it and closes the connection, so only authenticated connections take one of its 256 slots. The relay sits on its own ICC-off `sandcrab-relay` bridge, never the default one (see [hosting](hosting.md)). |
+| TCP via `crabd relay` | Docker (`tcp` transport, macOS / Docker Desktop default) | `crabd serve --unix /opt/sandcrab/sock/crabd.sock --auth-token-file /run/sandcrab/auth-token` in the sandbox; the token's host directory is mounted read-only and the socket lives in a per-sandbox tmpfs volume. A relay container runs `crabd relay --tcp 0.0.0.0:7070 --unix /opt/sandcrab/sock/crabd.sock`, published on host `127.0.0.1` with an ephemeral port. The relay copies bytes and does no auth; `crabd` authenticates every relayed connection. The relay reads only `crabd`'s first frame on each connection: until it arrives the connection waits in a 16-place pending queue (oldest evicted, 4 s deadline), and unless it is a success the relay forwards it and closes the connection, so only authenticated connections take one of its 256 slots. The relay sits on its own ICC-off `sandcrab-relay` bridge, never the default one (see [hosting](hosting.md)). |
 | TCP | local testing | `crabd serve --tcp 127.0.0.1:5000`. Without `--auth-token-file` it is **unauthenticated** (logged as a warning): bind to loopback or a private network only. |
 | vsock | Firecracker | `crabd serve --vsock 1024` (any CID). The host side uses Firecracker's vsock-over-UDS: connect to the VM's vsock Unix socket, write `CONNECT <port>\n`, read one line `OK <host_port>\n`; after that the stream carries frames. Any other reply, or EOF (no guest listener yet), means retry. |
 | WebSocket | cloud sandboxes behind a provider's port URL (no host-side connector yet) | `crabd serve --ws 0.0.0.0:7070 --auth-token-file <path>`; it does not start without the token file. HTTP/1.1 upgrade on path `/crabd` only (anything else is `404`), request head at most 8 KiB, 5 s to complete; no subprotocol, no extension, no TLS (the provider's proxy ends it). After the upgrade, **binary messages are chunks of the same byte stream**: message boundaries mean nothing, and the first bytes are the `auth` frame, so the token is never in the URL or a header. The upgrade runs inside the connection's pending place (16, oldest evicted), and a connection that never authenticates is dropped without a closing handshake. A text message closes with 1003, a message over 1 MiB with 1009 (`crabd` sends messages of at most 64 KiB). `crabd` pings every 15 s and closes (1008) after 45 s without any message. There is no half-close: the end of the stream is the close frame (1000), sent after every byte before it, and a tunnel ends on the target's EOF as on vsock. A connection that ends without a close frame was lost. |
@@ -1035,7 +1036,7 @@ A second `server.hello` on a control connection is `-32600`.
 | `network` | `"disabled"` | Or `"unrestricted"` |
 | `forwards` | `[]` | `{guest_port, max_connections?}`, at most 16. `max_connections` defaults to 64 |
 | `user` | the peer's uid:gid | `"uid:gid"`. Another uid or gid needs the server's `allow_sandbox_uids` / `allow_sandbox_gids`; uid or gid 0 needs `allow_root_user`. Refusal: `POLICY_UNENFORCEABLE`. On a backend that only syncs (`mounts_live: false`) the default is the backend's own sandbox user, not the peer's, and only the rule for 0 applies: no host file is written as the sandbox user |
-| `resources` | the template's | `vcpu`, `memory_mb`, `disk_mb`, `pids_max`, `nofile`. Above a server limit: `LIMIT_EXCEEDED {what, limit}` |
+| `resources` | the template's | `vcpu`, `memory_mb`, `disk_mb`, `pids_max`, `nofile`. Above a server limit: `LIMIT_EXCEEDED {what, limit}`; `vcpu` and `memory_mb` are checked with the template's values filled in |
 | `tmp_exec` | `false` | Drop `noexec` from `/tmp` |
 | `tmp_size_mb` | 256 | Size of `/tmp` (counts against the sandbox's memory) |
 

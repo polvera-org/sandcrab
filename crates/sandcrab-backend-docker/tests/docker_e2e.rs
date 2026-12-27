@@ -92,11 +92,16 @@ impl Env {
 }
 
 fn env() -> Env {
+    env_with(DockerTransport::resolve())
+}
+
+fn env_with(transport: DockerTransport) -> Env {
     let tmp = tempfile::tempdir().unwrap();
     let backend = Arc::new(
         DockerBackend::new(DockerConfig {
             crabd_path: crabd().to_path_buf(),
             state_dir: tmp.path().join("run"),
+            transport,
             ..DockerConfig::default()
         })
         .unwrap(),
@@ -1298,16 +1303,79 @@ async fn process_stream_conformance() {
     assert_gone(&env, id).await;
 }
 
-/// A sandbox user that is not the server's and has no passwd entry in the image. As root
-/// (the server's deployment on Linux) neither the uid nor the gid is shared; otherwise the
-/// gid is this process's, which is what lets a non-root server open the socket.
+/// What a program does to stay on the host: it writes into Sandcrab's own directory, locks a
+/// directory there and nests more of them than a path may be long.
+const LEAVE_SOMETHING: &str = "cd /run/sandcrab && mkdir x && echo mine > x/f && mkdir x/y && \
+     n=$(printf 'd%.0s' $(seq 200)) && \
+     (cd x/y && for i in $(seq 30); do mkdir $n && cd $n || exit 1; done) && chmod 000 x/y x";
+
+/// A server whose uid is not the sandbox's (CI's runner is 1001; the sandbox is given the next
+/// uid and gid, so no second account is needed) could not remove what a program leaves in a
+/// directory of the host. With the TCP transport there is none to write to.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker, sandcrab/base:0.1.0 and a static crabd"]
+async fn tcp_leaves_nothing_of_another_users_sandbox_on_the_host() {
+    let _serial = SERIAL.lock().await;
+    let env = env_with(DockerTransport::Tcp);
+    let (uid, gid) = host_ids();
+    let user = UserSpec::new(uid + 1, gid + 1);
+    println!("server {uid}:{gid}, sandbox user {user}");
+    let sb = env
+        .manager
+        .spawn(SandboxConfig::from_template("base").user(user))
+        .await
+        .unwrap();
+    assert_eq!(bash(&sb, "id -u").await.stdout, format!("{}\n", user.uid));
+    // The token went before anything could run, on the host and inside.
+    let dir = env.state_dir().join(sb.id().to_string());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    assert_eq!(bash(&sb, "ls -A /run/sandcrab").await.stdout, "");
+    let r = bash(&sb, LEAVE_SOMETHING).await;
+    assert_ne!(r.exit_code, Some(0), "{r:?}");
+    assert!(r.stderr.contains("Read-only file system"), "{r:?}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    let id = sb.id();
+    sb.destroy().await.unwrap();
+    assert_gone(&env, id).await;
+    assert_eq!(std::fs::read_dir(env.state_dir()).unwrap().count(), 0);
+}
+
+/// With the Unix transport the directory is writable (`crabd` makes its socket there), and
+/// destroy removes it whatever its modes and depth.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker, sandcrab/base:0.1.0 and a static crabd"]
+async fn unix_removes_whatever_a_program_left_in_the_socket_directory() {
+    let _serial = SERIAL.lock().await;
+    let env = env_with(DockerTransport::Unix);
+    let sb = env
+        .manager
+        .spawn(SandboxConfig::from_template("base"))
+        .await
+        .unwrap();
+    let r = bash(&sb, LEAVE_SOMETHING).await;
+    assert_eq!(r.exit_code, Some(0), "{r:?}");
+    let id = sb.id();
+    assert!(env.state_dir().join(id.to_string()).join("x").exists());
+    sb.destroy().await.unwrap();
+    assert_gone(&env, id).await;
+    assert_eq!(std::fs::read_dir(env.state_dir()).unwrap().count(), 0);
+}
+
+/// A sandbox user that is not the server's and has no passwd entry in the image. A root server
+/// (the deployment on Linux) serves it on any transport, another one with TCP.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Docker, sandcrab/base:0.1.0 and a static crabd"]
 async fn sandbox_user_differs_from_the_servers() {
     let _serial = SERIAL.lock().await;
-    let env = env();
     let (host_uid, host_gid) = host_ids();
     let root = host_uid == 0;
+    let env = env_with(if root {
+        DockerTransport::resolve()
+    } else {
+        DockerTransport::Tcp
+    });
     let user = UserSpec::new(4242, if root { 4243 } else { host_gid });
     println!("server {host_uid}:{host_gid}, sandbox user {user}");
 
@@ -1357,11 +1425,11 @@ async fn sandbox_user_differs_from_the_servers() {
     sb.destroy().await.unwrap();
     assert_gone(&env, id).await;
 
-    // A user whose socket this process could not open is refused up front.
-    if !root && env.backend.transport() == DockerTransport::Unix {
-        let err = env
+    // Over a Unix socket this process could not remove what such a user leaves: refused.
+    if !root {
+        let err = env_with(DockerTransport::Unix)
             .manager
-            .spawn(SandboxConfig::from_template("base").user(UserSpec::new(4242, 4_000_002)))
+            .spawn(SandboxConfig::from_template("base").user(user))
             .await
             .unwrap_err();
         assert!(matches!(err, SandboxError::InvalidConfig(_)), "{err}");

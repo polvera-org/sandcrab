@@ -935,6 +935,18 @@ pub struct UnsupportedVersionData {
     pub client: String,
 }
 
+/// `LIMIT_EXCEEDED` in words a client can show. The size of a sandbox reads as one; `data`
+/// is the same for every limit.
+fn limit_sentence(d: &LimitExceededData) -> String {
+    let LimitExceededData { what, limit } = d;
+    match what.as_str() {
+        "vcpu" if *limit == 1 => "this server allows at most 1 CPU per sandbox".to_owned(),
+        "vcpu" => format!("this server allows at most {limit} CPUs per sandbox"),
+        "memory_mb" => format!("this server allows at most {limit} MB of memory per sandbox"),
+        _ => format!("limit exceeded: at most {limit} {what}"),
+    }
+}
+
 /// An error of the server API. [`ApiError::Protocol`] carries every other code, including
 /// `crabd`'s for `process.spawn` and `process.cancel`, unchanged.
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -945,7 +957,7 @@ pub enum ApiError {
     SandboxNotFound(SandboxNotFoundData),
     #[error("mount not allowed: {}: {}", .0.path, .0.reason)]
     MountNotAllowed(MountNotAllowedData),
-    #[error("limit exceeded: at most {} {}", .0.limit, .0.what)]
+    #[error("{}", limit_sentence(.0))]
     LimitExceeded(LimitExceededData),
     #[error("policy unenforceable: {}", .0.detail)]
     PolicyUnenforceable(DetailData),

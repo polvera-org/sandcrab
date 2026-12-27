@@ -483,6 +483,8 @@ pub struct FakeBackend {
     pub mock: MockCrabd,
     /// Connect attempts to fail (shared by all sandboxes) — e.g. `u32::MAX` = never ready.
     pub connect_failures: Arc<AtomicU32>,
+    /// Make `on_ready` fail.
+    pub fail_on_ready: Arc<AtomicBool>,
     /// Make `destroy` fail.
     pub fail_destroy: Arc<AtomicBool>,
     /// Milliseconds each `destroy` sleeps before completing (slow teardown).
@@ -526,6 +528,7 @@ impl FakeBackend {
             enforced: vec![NetworkPolicy::Disabled],
             mock: MockCrabd::default(),
             connect_failures: Arc::new(AtomicU32::new(0)),
+            fail_on_ready: Arc::new(AtomicBool::new(false)),
             fail_destroy: Arc::new(AtomicBool::new(false)),
             destroy_delay_ms: Arc::new(AtomicU64::new(0)),
             reconnect: None,
@@ -730,6 +733,16 @@ impl SandboxHandle for FakeHandle {
                 asked: Arc::clone(&self.backend.status_probes),
             }),
         })
+    }
+
+    async fn on_ready(&self) -> Result<()> {
+        if self.backend.fail_on_ready.load(Ordering::SeqCst) {
+            return Err(SandboxError::Backend {
+                backend: self.backend.kind.to_string(),
+                message: "injected ready failure".into(),
+            });
+        }
+        Ok(())
     }
 
     async fn destroy(self: Box<Self>) -> Result<()> {

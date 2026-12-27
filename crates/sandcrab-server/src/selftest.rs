@@ -14,12 +14,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use sandcrab_sdk::UserSpec;
 use sandcrab_sdk::protocol::ProtocolError;
 use sandcrab_sdk::protocol::api::{ApiError, SelftestParams, SelftestReport, SelftestSummary};
 use sandcrab_sdk::selftest::{self, SelftestConfig};
+use sandcrab_sdk::{ResourceOverrides, UserSpec};
 
 use crate::Shared;
+use crate::control::check_size;
 use crate::peer::Peer;
 
 /// A whole run (two sandboxes, fifteen probes of at most 5 s each, the teardown) must end
@@ -131,6 +132,17 @@ pub(crate) async fn run(
                 "isolation not proven: sandbox user {user} has uid or gid 0, which needs \
                  `allow_root_user = true` in the server config"
             ),
+        );
+    }
+
+    // Its sandboxes have the template's own size.
+    if let Err(e) = check_size(shared, template, &ResourceOverrides::default()) {
+        return not_proven(
+            shared,
+            template,
+            started_at,
+            start.elapsed(),
+            format!("isolation not proven: the self-test could not run: {e}"),
         );
     }
 

@@ -263,6 +263,13 @@ pub trait SandboxHandle: Send + Sync {
         None
     }
 
+    /// `crabd` answered. The manager calls it once, before anything runs in the sandbox and
+    /// before the sandbox is handed to the caller; an error fails the spawn. For what the
+    /// host must take back once `crabd` has read it, such as the auth token's file.
+    async fn on_ready(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Make every directory in `guest_paths` read-only for the sandbox's user. The manager
     /// calls it once, after it copied the read-only synced mounts in and before the sandbox
     /// is handed to the caller; an error fails the spawn. A backend that reports
