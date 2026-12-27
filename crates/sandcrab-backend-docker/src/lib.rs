@@ -13,16 +13,20 @@
 //!
 //! Transports ([`DockerTransport`], `$SANDCRAB_DOCKER_TRANSPORT=unix|tcp`):
 //! - `unix` (default on Linux): `crabd` listens on `/run/sandcrab/crabd.sock`, which is the
-//!   per-sandbox host directory `<state_dir>/<sandbox id>/` (0700).
+//!   per-sandbox host directory `<state_dir>/<sandbox id>/` (0700). A program can write
+//!   there; destroy removes it all, so the sandbox's user must be this process's or this
+//!   process root.
 //! - `tcp` (default on macOS / Docker Desktop, where a Unix socket cannot cross the VM
 //!   boundary): `crabd` listens on a Unix socket in a per-sandbox tmpfs volume; a second,
 //!   hardened relay container (`crabd relay`) publishes it on host `127.0.0.1` (ephemeral
 //!   port, never `0.0.0.0`). The sandbox container's network is untouched, so policy
-//!   `disabled` still means network mode `none`.
+//!   `disabled` still means network mode `none`. The host directory holds only the token and
+//!   is read-only inside.
 //!
 //! Either way every connection must first present a per-sandbox 256-bit token
 //! (`sandcrab_protocol::auth`): the host writes it to `<state_dir>/<id>/auth-token` (0400),
-//! `crabd` reads and deletes it, and the host keeps it only in memory. A loopback TCP port is
+//! `crabd` reads it, it is deleted before anything runs in the sandbox, and the host keeps it
+//! only in memory. A loopback TCP port is
 //! reachable by every local user and process, so the token, not the port, is the boundary.
 //!
 //! Requirements / limitations:
