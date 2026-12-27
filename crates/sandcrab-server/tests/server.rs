@@ -414,6 +414,52 @@ async fn create_refusals_and_the_sandbox_limit() {
     assert_eq!(e["data"], json!({"what": "sandboxes", "limit": 2}));
 }
 
+/// The template of the tests has 1 CPU and 512 MB.
+#[tokio::test]
+async fn the_size_limits_hold_for_what_the_template_asks_too() {
+    let h = Harness::new(|c, _| {
+        c.limits.max_vcpu = 2;
+        c.limits.max_memory_mb = 256;
+    })
+    .await;
+    let mut c = Client::connect(&h.socket).await;
+    let r = c.ok("server.hello", hello("1.0")).await;
+    assert_eq!(r["limits"]["max_vcpu"], 2);
+    assert_eq!(r["limits"]["max_memory_mb"], 256);
+
+    // Nothing asked, or only the other half: the template's memory is over.
+    for resources in [json!({}), json!({"vcpu": 2})] {
+        let params = json!({"template": "base", "resources": resources});
+        let e = c.err("sandbox.create", params).await;
+        assert_eq!(code(&e), -32104, "{e}");
+        assert_eq!(e["data"], json!({"what": "memory_mb", "limit": 256}));
+        assert_eq!(
+            e["message"],
+            "this server allows at most 256 MB of memory per sandbox"
+        );
+    }
+    let params = json!({"template": "base", "resources": {"vcpu": 3, "memory_mb": 256}});
+    let e = c.err("sandbox.create", params).await;
+    assert_eq!(e["data"], json!({"what": "vcpu", "limit": 2}));
+    assert_eq!(
+        e["message"],
+        "this server allows at most 2 CPUs per sandbox"
+    );
+    // The self-test's sandboxes have the template's size.
+    let r = c.ok("server.selftest", json!({"template": "base"})).await;
+    assert_eq!(r["ok"], false);
+    assert!(
+        r["reason"].as_str().unwrap().contains("at most 256 MB"),
+        "{r}"
+    );
+    assert!(h.backend.last_spec().is_none(), "nothing was spawned");
+
+    let params = json!({"template": "base", "resources": {"vcpu": 2, "memory_mb": 256}});
+    c.ok("sandbox.create", params).await;
+    let size = h.backend.last_spec().unwrap().resources;
+    assert_eq!((size.vcpu, size.memory_mb), (2, 256));
+}
+
 #[tokio::test]
 async fn the_default_template_and_a_root_user_when_allowed() {
     let h = Harness::new(|c, _| {

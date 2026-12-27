@@ -12,6 +12,10 @@ use crate::ServerError;
 
 /// Default `max_sandboxes`.
 pub const DEFAULT_MAX_SANDBOXES: u32 = 64;
+/// Default `max_vcpu`.
+pub const DEFAULT_MAX_VCPU: u32 = 8;
+/// Default `max_memory_mb`: 16 GiB.
+pub const DEFAULT_MAX_MEMORY_MB: u64 = 16 * 1024;
 /// Default TTL of a sandbox created without `ttl_secs` (today's core default, 30 min).
 pub const DEFAULT_TTL_SECS: u64 = sandcrab_sdk::core::DEFAULT_TTL_SECS;
 /// Longest TTL a client may ask for.
@@ -100,6 +104,10 @@ impl std::str::FromStr for MountRootConfig {
 pub struct LimitsConfig {
     /// Sandboxes alive at once, for all clients together.
     pub max_sandboxes: u32,
+    /// Most CPUs of one sandbox, whether the client or the template asks for them.
+    pub max_vcpu: u32,
+    /// The same for its memory, in MiB.
+    pub max_memory_mb: u64,
     /// TTL of a sandbox created without `ttl_secs`.
     pub default_ttl_secs: u64,
     /// Longest TTL a client may ask for (`null`, no TTL, stays allowed).
@@ -113,6 +121,8 @@ impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
             max_sandboxes: DEFAULT_MAX_SANDBOXES,
+            max_vcpu: DEFAULT_MAX_VCPU,
+            max_memory_mb: DEFAULT_MAX_MEMORY_MB,
             default_ttl_secs: DEFAULT_TTL_SECS,
             max_ttl_secs: DEFAULT_MAX_TTL_SECS,
             max_disk_mb: DEFAULT_MAX_DISK_MB,
@@ -308,6 +318,8 @@ impl ServerConfig {
         }
         let l = &self.limits;
         if l.max_sandboxes == 0
+            || l.max_vcpu == 0
+            || l.max_memory_mb == 0
             || l.default_ttl_secs == 0
             || l.max_ttl_secs == 0
             || l.max_disk_mb == 0
@@ -401,6 +413,8 @@ selftest_on_start = ["base"]
 
 [limits]
 max_sandboxes = 128
+max_vcpu = 2
+max_memory_mb = 4096
 default_ttl_secs = 600
 max_disk_mb = 8192
 
@@ -431,6 +445,7 @@ base = "team/base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456
         assert_eq!(c.backend, Some(BackendName::Docker));
         assert_eq!(c.allowed_uids(0), [1500]);
         assert_eq!(c.limits.max_sandboxes, 128);
+        assert_eq!((c.limits.max_vcpu, c.limits.max_memory_mb), (2, 4096));
         assert_eq!(c.limits.default_ttl_secs, 600);
         assert_eq!(c.limits.max_disk_mb, 8192);
         assert_eq!(c.limits.max_ttl_secs, DEFAULT_MAX_TTL_SECS);
@@ -462,6 +477,7 @@ base = "team/base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456
         assert_eq!(c.allowed_uids(501), [501]);
         assert_eq!(c.limits, LimitsConfig::default());
         assert_eq!(c.limits.max_sandboxes, 64);
+        assert_eq!((c.limits.max_vcpu, c.limits.max_memory_mb), (8, 16_384));
         assert!(c.mount_roots.is_empty() && !c.allow_root_user);
         assert!(c.selftest_on_start.is_empty());
         assert_eq!(c.sync.max_bytes, 2 * 1024 * 1024 * 1024);
@@ -499,6 +515,8 @@ base = "team/base@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456
         for extra in [
             "allow_uids = []",
             "[limits]\nmax_sandboxes = 0",
+            "[limits]\nmax_vcpu = 0",
+            "[limits]\nmax_memory_mb = 0",
             "[limits]\nmax_disk_mb = 0",
             "[sync]\nmax_bytes = 0",
             "[sync]\nmax_concurrent = 0",

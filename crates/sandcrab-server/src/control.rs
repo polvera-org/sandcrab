@@ -35,10 +35,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::listener::failure;
 use crate::wire::{frame, read_frame, write_frame};
-use crate::{
-    MAX_MEMORY_MB, MAX_NOFILE, MAX_PIDS, MAX_REQUESTS_IN_FLIGHT, MAX_VCPU, Peer, ServerConfig,
-    Shared,
-};
+use crate::{MAX_NOFILE, MAX_PIDS, MAX_REQUESTS_IN_FLIGHT, Peer, ServerConfig, Shared};
 
 /// Features this server serves now ([`api::features`]). Process connections are part of API
 /// 1.0 and need no feature. `sync` says the server knows the 1.1 fields and `sandbox.sync`;
@@ -516,12 +513,6 @@ pub(crate) fn sandbox_config(
     c.user = user;
     let r = p.resources;
     let over = |v: Option<u64>, max: u64| v.is_some_and(|v| v > max);
-    if over(r.vcpu.map(u64::from), u64::from(MAX_VCPU)) {
-        return Err(limit("vcpu", u64::from(MAX_VCPU)));
-    }
-    if over(r.memory_mb, MAX_MEMORY_MB) {
-        return Err(limit("memory_mb", MAX_MEMORY_MB));
-    }
     if over(r.pids_max, MAX_PIDS) {
         return Err(limit("pids_max", MAX_PIDS));
     }
@@ -539,9 +530,32 @@ pub(crate) fn sandbox_config(
         pids_max: r.pids_max.and_then(|v| u32::try_from(v).ok()),
         nofile: r.nofile,
     };
+    check_size(shared, &c.template, &c.resources)?;
     c.tmp_exec = p.tmp_exec;
     c.tmp_size_mb = p.tmp_size_mb;
     Ok(c)
+}
+
+/// The CPUs and memory a sandbox of `template` would get, what the client leaves to the
+/// template included, are within this server's limits.
+pub(crate) fn check_size(
+    shared: &Shared,
+    template: &str,
+    asked: &ResourceOverrides,
+) -> Result<(), ApiError> {
+    let templates = shared.sandcrab.manager().templates();
+    let size = templates
+        .get(template)
+        .and_then(|t| asked.apply(&t.manifest.resources))
+        .map_err(|e| map_err(e, template))?;
+    let max = &shared.config.limits;
+    if size.vcpu > max.max_vcpu {
+        return Err(limit("vcpu", u64::from(max.max_vcpu)));
+    }
+    if size.memory_mb > max.max_memory_mb {
+        return Err(limit("memory_mb", max.max_memory_mb));
+    }
+    Ok(())
 }
 
 /// A synced mount is read and written by the server process itself, with the server's

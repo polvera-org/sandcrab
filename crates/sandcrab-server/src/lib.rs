@@ -62,9 +62,7 @@ pub const WANT_NOFILE: u64 = 65_536;
 pub const MAX_REQUESTS_IN_FLIGHT: u32 = 64;
 /// Processes per sandbox (the guest's `--max-processes`).
 pub const MAX_PROCESSES_PER_SANDBOX: u32 = 64;
-/// Per-sandbox resource ceilings (design §5.6).
-pub const MAX_VCPU: u32 = 8;
-pub const MAX_MEMORY_MB: u64 = 16384;
+/// Per-sandbox resource ceilings (design §5.6), besides those in [`LimitsConfig`].
 pub const MAX_PIDS: u64 = 8192;
 pub const MAX_NOFILE: u64 = 1_048_576;
 /// A connection that sends no first frame within this is closed.
@@ -234,8 +232,8 @@ impl Shared {
             max_sandboxes: config.limits.max_sandboxes,
             max_processes_per_sandbox: MAX_PROCESSES_PER_SANDBOX,
             max_mounts: max_mounts(&sandcrab),
-            max_vcpu: MAX_VCPU,
-            max_memory_mb: MAX_MEMORY_MB,
+            max_vcpu: config.limits.max_vcpu,
+            max_memory_mb: config.limits.max_memory_mb,
             max_pids: MAX_PIDS,
             max_nofile: MAX_NOFILE,
             default_ttl_secs: config.limits.default_ttl_secs,
