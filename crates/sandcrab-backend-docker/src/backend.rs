@@ -797,6 +797,8 @@ pub(crate) fn remove_tree(dir: &Path) -> io::Result<()> {
     let open_up = |d: &Path| fs::set_permissions(d, fs::Permissions::from_mode(0o700));
     match fs::symlink_metadata(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        // A link goes, never what it points to.
+        Ok(found) if !found.is_dir() => return fs::remove_file(dir),
         found => found?,
     };
     open_up(dir)?;
@@ -980,7 +982,8 @@ mod tests {
 
     #[test]
     fn socket_dir_is_writable_for_another_user_only_with_the_unix_transport() {
-        let tmp = tempfile::tempdir().unwrap();
+        // Short: a socket path must fit in 100 bytes, and macOS's own temp folder is long.
+        let tmp = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
         let me = rustix::process::getuid().as_raw();
         let token = generate_auth_token().unwrap();
         for (transport, user, want) in [
@@ -1042,6 +1045,15 @@ mod tests {
         fs::write(kept.join("f"), "host").unwrap();
         let dir = tmp.path().join("box");
         remove_tree(&dir).unwrap();
+
+        // `dir` itself a link: what it points to keeps its mode and its files.
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(&kept, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&kept, &dir).unwrap();
+        remove_tree(&dir).unwrap();
+        assert!(fs::symlink_metadata(&dir).is_err());
+        assert_eq!(mode(&kept), 0o755);
+        assert_eq!(fs::read_to_string(kept.join("f")).unwrap(), "host");
 
         // Locked directories, and links out of the tree.
         fs::create_dir_all(dir.join("a/b/c")).unwrap();
