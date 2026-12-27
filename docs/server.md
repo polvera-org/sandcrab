@@ -95,6 +95,8 @@ program in the sandbox sees its connection closed).
 | `allow_sandbox_uids` | none | Inclusive `[first, last]` uid ranges a client may name as its sandbox's uid besides its own, e.g. `[[60000, 62999]]` |
 | `allow_sandbox_gids` | none | The same for the sandbox's gid besides the client's own gid |
 | `[limits] max_sandboxes` | `64` | Sandboxes alive at once, all clients together. Raise it for many concurrent runs |
+| `[limits] max_vcpu` | `8` | Most CPUs of one sandbox, whether the client or the template asks for them |
+| `[limits] max_memory_mb` | `16384` | The same for its memory |
 | `[limits] default_ttl_secs` | `1800` | TTL of a sandbox created without one |
 | `[limits] max_ttl_secs` | `86400` | Longest TTL a client may ask for. On vercel it is capped by the provider session limit ([below](#the-vercel-backend-synced-mounts)) |
 | `[limits] max_disk_mb` | `32768` | Largest `resources.disk_mb` a client may ask for (the scratch drive on libkrun and Firecracker; Docker does not enforce `disk_mb`) |
@@ -122,7 +124,7 @@ Limits that are not config keys:
 | Processes per sandbox | 64 |
 | Mounts per sandbox | 16; 4 on libkrun x86_64 ([Known limits](#known-limits)) |
 | Forwards per sandbox | 16; 64 connections per forward, 256 per sandbox |
-| `resources` per sandbox | `vcpu` 8, `memory_mb` 16384, `pids_max` 8192, `nofile` 1048576 |
+| `resources` per sandbox | `pids_max` 8192, `nofile` 1048576 |
 | Labels per sandbox | 16 |
 | First frame of a connection | within 2 s |
 
@@ -144,6 +146,10 @@ can leave a setuid or setgid file in a read-write mount, and the host honours it
 (Docker cannot mount a bind mount `nosuid`). Allow only ranges of throwaway users that own
 nothing and are in no privileged group, and keep the mount roots on a filesystem mounted
 `nosuid` where you can. A root client may name any user.
+
+A server that is not root and serves another uid than its own on Docker needs
+`SANDCRAB_DOCKER_TRANSPORT=tcp` ([hosting.md](hosting.md#build-and-check)); over the default
+transport such a create is refused.
 
 This rule is for live mounts. On a backend that only copies mounts (vercel) it does not apply:
 see [below](#the-vercel-backend-synced-mounts).

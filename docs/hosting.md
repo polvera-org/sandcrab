@@ -162,6 +162,11 @@ real directory (not a symlink) owned by this user, and tightens a looser one to 
 `tcp` transport ([2.3](#23-docker-on-macos-docker-desktop)) also works on Linux, and Docker
 Desktop for Linux needs it.
 
+With the Unix socket a program can write into that run dir, and destroy removes whatever it left
+there. Only root or the sandbox's own user can be sure to, so a process that is neither (a server
+that runs as another account than its sandboxes) is refused at create: set
+`SANDCRAB_DOCKER_TRANSPORT=tcp` for it.
+
 ## 2. macOS (Apple Silicon)
 
 A Mac runs two backends: **libkrun** (hardware-isolated microVMs on Hypervisor.framework) and
@@ -270,11 +275,12 @@ backend therefore uses its **`tcp` transport** by default:
   connection must first present a per-sandbox 256-bit token
   ([protocol: `auth`](protocol.md#authentication-auth)). Without the token, nothing runs.
   The token goes to `crabd` as a 0400 file in the per-sandbox run dir, never in env or
-  labels, so it is not in `docker inspect`. `crabd` deletes the file after reading it.
-  The `unix` transport uses the same token. When the sandbox runs as another uid than the
-  host process, the run dir has to be 0777 and the token 0444; what keeps other host users
+  labels, so it is not in `docker inspect`. The run dir is mounted read-only, so a sandbox
+  can leave nothing in it, and the host deletes the file once `crabd` has read it, before the
+  sandbox is handed out; if it cannot, the spawn fails. When the sandbox runs as another uid
+  than the host process, the run dir is 0755 and the token 0444; what keeps other host users
   out is the Docker `state_dir` (default `<state root>/run`), which must be private
-  ([1](#build-and-check)).
+  ([1](#build-and-check)). The `unix` transport uses the same token.
 
 **`disabled` networking is unchanged.** The sandbox container keeps network mode `none`
 (only loopback; no routes, no egress). Only the relay has a network interface, and it has no
