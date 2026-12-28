@@ -163,6 +163,7 @@ $templates_note
 Add to your shell profile:
 
   export PATH=\"$bin_dir:\$PATH\"
+  export SANDCRAB_CRABD=\"$dist/current/crabd\"
 
 Then:
 
