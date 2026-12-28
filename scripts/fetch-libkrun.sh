@@ -5,9 +5,11 @@
 #                            [--workdir <dir>] [--keep-workdir] [--dry-run]
 #                            [--no-netstack | --netstack-only]
 #
-# macOS arm64, Homebrew present (default): copy the `libkrun`/`libkrunfw` bottle dylibs, verify
-#   their pinned SHA-256s, rewrite the libkrunfw copy's install id to its leaf name and re-sign
-#   it ad hoc (libkrun dlopens libkrunfw by leaf name; the helper pre-loads the pinned copy).
+# macOS arm64 (default): download Homebrew's bottles of the pinned versions by digest from
+#   ghcr.io, verify them, do what `brew` does when it pours one (the paths of molten-vk and
+#   libepoxy, which must be installed with Homebrew), rewrite the libkrunfw copy's install id
+#   to its leaf name (libkrun dlopens libkrunfw by leaf name; the helper pre-loads the pinned
+#   copy) and re-sign both ad hoc. `brew install libkrun` is not used.
 # --from-source: build both from the pinned git tags (commit-checked). The only option without
 #   Homebrew. macOS: libkrunfw compiles the pinned prebuilt kernel bundle (no kernel build);
 #   needs Rust, clang, lld and a Linux sysroot download for libkrun's init blob.
@@ -42,11 +44,16 @@ LIBKRUNFW_REPO="https://github.com/libkrun/libkrunfw"
 LIBKRUNFW_TAG="v5.6.4"
 LIBKRUNFW_COMMIT="b31ee3033103aaabdfef63e3d12a6ada873ace92"
 MANIFEST_SCHEMA="1"
-# macOS arm64 (Homebrew bottles, arm64_tahoe)
-MAC_LIBKRUN_BOTTLE_FILE="lib/libkrun.1.19.8.dylib"
-MAC_LIBKRUN_BOTTLE_SHA256="3c2ffda8f326e6cdcbb504d8e7dc450f84dca8c57b001fce7b6bc6dbdaca5b5a"
-MAC_LIBKRUNFW_BOTTLE_FILE="lib/libkrunfw.5.dylib"
-MAC_LIBKRUNFW_BOTTLE_SHA256="1ccb5283921f36fedaa8f85ba6265e298a6b86d56be49f642c768b32102b91df"
+# macOS arm64: Homebrew bottles (arm64_sequoia), see artifacts.rs for where the digests are from
+MAC_LIBKRUN_URL="https://ghcr.io/v2/homebrew/core/libkrun/blobs/sha256:fe35cf544d2e0cf454fa3bb5edffac7e0994f853271db3b8f5241cf798a15c48"
+MAC_LIBKRUN_SHA256="fe35cf544d2e0cf454fa3bb5edffac7e0994f853271db3b8f5241cf798a15c48"
+MAC_LIBKRUN_MEMBER="libkrun/1.19.8/lib/libkrun.1.19.8.dylib"
+MAC_LIBKRUN_MEMBER_SHA256="8483407fdfaf782aadfeb87a3228ed72344a14341f36775df1715c1aeb81d09d"
+MAC_LIBKRUNFW_URL="https://ghcr.io/v2/homebrew/core/libkrunfw/blobs/sha256:d48135d2fe214387aedc924654c54dadd7278db5a495f67b5ceb0fc8b6b026f5"
+MAC_LIBKRUNFW_SHA256="d48135d2fe214387aedc924654c54dadd7278db5a495f67b5ceb0fc8b6b026f5"
+MAC_LIBKRUNFW_MEMBER="libkrunfw/5.6.4/lib/libkrunfw.5.dylib"
+MAC_LIBKRUNFW_MEMBER_SHA256="71e035ae593b3bd859ffa43e9941d4637856aef0ccf69f2046a62cc0552799ff"
+MAC_HOMEBREW_PREFIX="/opt/homebrew"
 MAC_LIBKRUN_FILE="libkrun.1.dylib"
 MAC_LIBKRUNFW_FILE="libkrunfw.5.dylib"
 MAC_FW_KERNEL_URL="https://github.com/libkrun/libkrunfw/releases/download/v5.6.4/libkrunfw-prebuilt-aarch64.tgz"
@@ -110,7 +117,10 @@ verify() { # <file> <expected-sha256>
 }
 
 download() { # <url> <dest> <sha256>
-  run curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$2" "$1"
+  local auth=()
+  # The registry wants a token even for public files: the anonymous one that Homebrew sends.
+  case "$1" in https://ghcr.io/*) auth=(-H "Authorization: Bearer QQ==") ;; esac
+  run curl -fsSL --proto '=https' --tlsv1.2 --retry 3 ${auth[@]+"${auth[@]}"} -o "$2" "$1"
   verify "$2" "$3"
 }
 
@@ -211,11 +221,11 @@ if [ "$netstack_only" = 1 ]; then
 fi
 
 if [ "$plat" = macos ] && [ "$from_source" = 0 ]; then
-  if ! command -v brew >/dev/null; then
-    die "Homebrew not found: building from source is the only option on this host.
-  Re-run with --from-source (needs Rust, clang, lld; downloads a Linux sysroot)."
-  fi
-  mode=homebrew
+  for dep in opt/molten-vk/lib/libMoltenVK.dylib opt/libepoxy/lib/libepoxy.0.dylib; do
+    [ "$dry" = 1 ] || [ -f "$MAC_HOMEBREW_PREFIX/$dep" ] ||
+      die "$MAC_HOMEBREW_PREFIX/$dep not found (libkrun loads it): run \`brew install molten-vk libepoxy\` (or use --from-source)"
+  done
+  mode=release
 elif [ "$plat" = macos ]; then
   mode=source
 else
@@ -255,21 +265,18 @@ macho_leaf_id() { # <file in staging>: libkrun dlopens libkrunfw by leaf name (s
 }
 
 # ---- acquire
-if [ "$mode" = homebrew ]; then
-  for f in libkrun libkrunfw; do
-    want="$LIBKRUN_VERSION"; [ "$f" = libkrunfw ] && want="$LIBKRUNFW_VERSION"
-    have="$(brew list --versions "$f" 2>/dev/null | awk '{print $2}')" || true
-    [ -n "$have" ] || die "Homebrew $f is not installed: run \`brew install libkrun libkrunfw\` (or use --from-source)"
-    [ "$have" = "$want" ] || die "Homebrew $f is $have, pinned $want (brew upgrade/downgrade changed it); use --from-source or update the pins"
+if [ "$mode" = release ]; then
+  need curl tar
+  for lib in LIBKRUN LIBKRUNFW; do
+    url="MAC_${lib}_URL" sum="MAC_${lib}_SHA256" member="MAC_${lib}_MEMBER" msum="MAC_${lib}_MEMBER_SHA256"
+    download "${!url}" "$workdir/$lib.tar.gz" "${!sum}"
+    run tar -xzf "$workdir/$lib.tar.gz" -C "$workdir" "${!member}"
+    verify "$workdir/${!member}" "${!msum}"
   done
-  krun_src="$(brew --prefix libkrun)/$MAC_LIBKRUN_BOTTLE_FILE"
-  fw_src="$(brew --prefix libkrunfw)/$MAC_LIBKRUNFW_BOTTLE_FILE"
-  verify "$krun_src" "$MAC_LIBKRUN_BOTTLE_SHA256"
-  verify "$fw_src" "$MAC_LIBKRUNFW_BOTTLE_SHA256"
-  stage "$krun_src" "$krun_file"
-  stage "$fw_src" "$fw_file"
-  krun_origin=homebrew krun_osha="\"$MAC_LIBKRUN_BOTTLE_SHA256\""
-  fw_origin=homebrew fw_osha="\"$MAC_LIBKRUNFW_BOTTLE_SHA256\""
+  stage "$workdir/$MAC_LIBKRUN_MEMBER" "$krun_file"
+  stage "$workdir/$MAC_LIBKRUNFW_MEMBER" "$fw_file"
+  krun_origin=release krun_osha="\"$MAC_LIBKRUN_MEMBER_SHA256\""
+  fw_origin=release fw_osha="\"$MAC_LIBKRUNFW_MEMBER_SHA256\""
 else
   need git curl make
   [ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" ] && PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
@@ -325,6 +332,16 @@ else
 fi
 
 # ---- fix-ups (mirror artifacts.rs `fixups_for`)
+if [ "$mode" = release ] && [ "$plat" = macos ]; then
+  # What `brew` does when it pours the bottle.
+  changes=()
+  for dep in opt/molten-vk/lib/libMoltenVK.dylib opt/libepoxy/lib/libepoxy.0.dylib; do
+    changes+=(-change "@@HOMEBREW_PREFIX@@/$dep" "$MAC_HOMEBREW_PREFIX/$dep")
+  done
+  run /usr/bin/install_name_tool "${changes[@]}" "$staging/$krun_file"
+  run /usr/bin/codesign --force --sign - "$staging/$krun_file"
+  krun_fix="[\"install_name_tool -change @@HOMEBREW_PREFIX@@ $MAC_HOMEBREW_PREFIX\", \"codesign -f -s -\"]"
+fi
 if [ "$plat" = macos ]; then
   macho_leaf_id "$staging/$fw_file"
   fw_fix="[\"install_name_tool -id $fw_file\", \"codesign -f -s -\"]"

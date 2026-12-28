@@ -279,7 +279,7 @@ on exit. The workspace persists. The backend can also be given per command:
 running (it builds the template images):
 
 ```sh
-brew install libkrun libkrunfw e2fsprogs
+brew install molten-vk libepoxy e2fsprogs   # libkrun itself is downloaded, pinned
 export PATH="$(brew --prefix e2fsprogs)/sbin:$PATH"
 rustup target add aarch64-unknown-linux-musl
 scripts/build-crabd.sh && templates/build.sh

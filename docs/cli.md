@@ -155,7 +155,7 @@ Every directory is created `0700`.
 
 | Flag | |
 | --- | --- |
-| `--from-source` | Build libkrun and libkrunfw from the pinned git tags (`scripts/fetch-libkrun.sh`) instead of copying the Homebrew bottles. The only option on a Mac without Homebrew. Linux always builds libkrun from source |
+| `--from-source` | Build libkrun and libkrunfw from the pinned git tags (`scripts/fetch-libkrun.sh`) instead of downloading them. The only option on a Mac without Homebrew. Linux always builds libkrun from source |
 | `--fw-from-source` | Linux: also build libkrunfw (the guest kernel) from source instead of the pinned release asset |
 | `--force` | Reinstall the libraries and the netstack even if a verified install is present |
 | `--helper <PATH>` | Helper binary to install. Default: `sandcrab-krun` next to the `sandcrab` executable |
@@ -163,8 +163,8 @@ Every directory is created `0700`.
 | `--no-netstack` | Skip the netstack. `--network unrestricted` is then refused on libkrun |
 | `--dry-run` | Print the steps without changing anything |
 
-On macOS the default copies the Homebrew bottles (`brew install libkrun libkrunfw` first) and
-refuses if they are not the pinned versions. The helper is signed with the
+On macOS the default downloads Homebrew's builds of the pinned versions and verifies their
+SHA-256s (`brew install molten-vk libepoxy` first; `brew install libkrun` is not used). The helper is signed with the
 `com.apple.security.hypervisor` entitlement: ad hoc by default, or with
 `$SANDCRAB_SIGN_IDENTITY` (a Developer ID also gets the hardened runtime and
 `disable-library-validation`; see [hosting.md §5](hosting.md#5-release-signing-macos)).

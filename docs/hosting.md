@@ -196,19 +196,20 @@ cargo build --release -p sandcrab-cli # docker + libkrun backends are in the def
 
 ### 2.2 libkrun on macOS
 
-**1. Packages.** libkrun and libkrunfw (the guest kernel) come from Homebrew; e2fsprogs makes
-the ext4 rootfs and scratch images. Homebrew's e2fsprogs is keg-only, so put its `sbin` on
+**1. Packages.** macOS 15 or newer. molten-vk and libepoxy are what libkrun loads (for its GPU
+path, which Sandcrab does not use); e2fsprogs makes the ext4 rootfs and scratch images. Homebrew's e2fsprogs is keg-only, so put its `sbin` on
 `PATH` (add the line to your shell profile):
 
 ```sh
-brew install libkrun libkrunfw e2fsprogs
+brew install molten-vk libepoxy e2fsprogs
 export PATH="$(brew --prefix e2fsprogs)/sbin:$PATH"
 mke2fs -V                             # must print a version
 ```
 
-`sandcrab libkrun install` copies the Homebrew bottles only if they are the pinned versions
-(libkrun 1.19.8, libkrunfw 5.6.4). If `brew upgrade` moved them, install refuses; pass
-`--from-source` to build the pinned tags instead (needs Rust, clang and lld).
+libkrun and libkrunfw (the guest kernel) are **not** taken from your Homebrew: `sandcrab libkrun
+install` downloads Homebrew's builds of the pinned versions (libkrun 1.19.8, libkrunfw 5.6.4) by
+digest, so a newer version there changes nothing. `--from-source` builds the pinned tags instead
+(needs Rust, clang, lld and xz: `brew install rust lld xz`).
 
 **2. Build the helper.** One `sandcrab-krun` helper process per sandbox becomes the VMM. It is
 the only binary that needs the `com.apple.security.hypervisor` entitlement; the CLI, SDK,
@@ -616,8 +617,11 @@ Everything goes under the state root (`--state-dir` / `$SANDCRAB_HOME`), in dire
 `/opt/homebrew`, `LD_LIBRARY_PATH` or the distro.
 
 1. **Libraries** into `<state root>/artifacts/libkrun/1.19.8/`, with a `manifest.json` holding
-   each file's SHA-256 and stat stamp. macOS: copies the pinned Homebrew bottles and verifies
-   their SHA-256 (or builds the pinned tags with `--from-source`). Linux: builds libkrun from
+   each file's SHA-256 and stat stamp. macOS: downloads Homebrew's `arm64_sequoia` bottles of the pinned versions from
+   ghcr.io, verifies the tarball's and the library's SHA-256, points libkrun at molten-vk and
+   libepoxy under `/opt/homebrew` as `brew` would, and re-signs ad hoc (or builds the pinned
+   tags with `--from-source`). libkrun is Apache-2.0; libkrunfw is LGPL-2.1-only, with a
+   GPL-2.0-only kernel. Linux: builds libkrun from
    source and takes the pinned libkrunfw release ([3.4](#34-libkrun-on-linux)). An install that
    already verifies is kept unless `--force` is given.
 2. **Netstack** into `<state root>/artifacts/libkrun-net/<kind>-<version>/` with its own

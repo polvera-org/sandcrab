@@ -478,12 +478,13 @@ pub enum LibkrunCmd {
     /// Install the pinned libkrun + libkrunfw into <state root>/artifacts/libkrun/<version>/
     /// and the signed `sandcrab-krun` helper into <state root>/bin/.
     ///
-    /// Default on macOS with Homebrew: copy the pinned bottles (`brew install libkrun
-    /// libkrunfw` first) and verify their SHA-256s. `--from-source` builds both from the pinned
-    /// git tags (scripts/fetch-libkrun.sh; the only option without Homebrew). Linux always
-    /// builds libkrun from source.
+    /// Default on macOS: download Homebrew's builds of the pinned versions and verify their
+    /// SHA-256s (needs `brew install molten-vk libepoxy`; `brew install libkrun` is not
+    /// used). `--from-source` builds both from the pinned git tags
+    /// (scripts/fetch-libkrun.sh; the only option without Homebrew). Linux always builds
+    /// libkrun from source.
     Install {
-        /// Build libkrun/libkrunfw from the pinned git tags instead of using Homebrew.
+        /// Build libkrun/libkrunfw from the pinned git tags instead of downloading them.
         #[arg(long)]
         from_source: bool,
 
@@ -550,15 +551,6 @@ struct InstallOpts {
     dry_run: bool,
 }
 
-fn brew_available() -> bool {
-    Command::new("brew")
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
 /// `scripts/fetch-libkrun.sh` of a source checkout (cwd first, then the one this binary was
 /// built from).
 fn fetch_script() -> anyhow::Result<PathBuf> {
@@ -600,28 +592,20 @@ fn install(g: &Global, o: &InstallOpts) -> anyhow::Result<u8> {
         eprintln!("libkrun: already installed: {}", describe(&a));
         json!({ "mode": "present", "dir": a.dir, "libkrun_sha256": a.libkrun.sha256,
                 "libkrunfw_sha256": a.libkrunfw.sha256 })
-    } else if !o.from_source && !o.fw_from_source && pins.libkrun.homebrew.is_some() {
-        if !brew_available() {
-            bail!(
-                "Homebrew not found: building from source is the only option on this host; \
-                 pass --from-source (needs Rust, clang, lld; builds the pinned git tags)"
-            );
-        }
+    } else if !o.from_source && !o.fw_from_source && pins.libkrun.release.is_some() {
         if o.dry_run {
             eprintln!(
-                "libkrun: would copy the pinned Homebrew bottles (libkrun {}, libkrunfw {}) into {}",
+                "libkrun: would download libkrun {} and libkrunfw {} into {}",
                 artifacts::LIBKRUN_VERSION,
                 artifacts::LIBKRUNFW_VERSION,
                 dir.display()
             );
-            json!({ "mode": "homebrew", "dry_run": true, "dir": dir })
+            json!({ "mode": "release", "dry_run": true, "dir": dir })
         } else {
-            let a = artifacts::install_homebrew(&home).context(
-                "installing the Homebrew bottles (`brew install libkrun libkrunfw` first, or \
-                 pass --from-source)",
-            )?;
+            let a = artifacts::install_release(&home)
+                .context("installing the pinned libkrun and libkrunfw")?;
             eprintln!("libkrun: installed {}", describe(&a));
-            json!({ "mode": "homebrew", "dir": a.dir, "libkrun_sha256": a.libkrun.sha256,
+            json!({ "mode": "release", "dir": a.dir, "libkrun_sha256": a.libkrun.sha256,
                     "libkrunfw_sha256": a.libkrunfw.sha256 })
         }
     } else {
