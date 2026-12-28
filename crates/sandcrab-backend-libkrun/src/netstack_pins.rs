@@ -203,6 +203,7 @@ impl NetstackManifest {
             }
         }
         match self.origin {
+            Origin::Homebrew => return Err(format!("{}: no Homebrew pin", pin.kind)),
             Origin::Release => {
                 let Some((_, sha)) = pin.release else {
                     return Err(format!("no pinned {} release on this platform", pin.kind));
@@ -380,6 +381,12 @@ pub fn install_file(
 ) -> Result<ResolvedNetstack, ArtifactError> {
     let dest = default_dir(home, pin);
     let origin_sha256 = match origin {
+        Origin::Homebrew => {
+            return Err(ArtifactError::Unpinned {
+                what: format!("Homebrew copy of {}", pin.kind),
+                hint: "no netstack is taken from Homebrew".into(),
+            });
+        }
         Origin::Release => {
             let (_, sha) = pin.release.ok_or_else(|| ArtifactError::Unpinned {
                 what: format!("{} release on {}/{}", pin.kind, pin.os, pin.arch),

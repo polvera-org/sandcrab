@@ -12,7 +12,7 @@
 #   copy) and re-sign both ad hoc. `brew install libkrun` is not used.
 # --from-source: build both from the pinned git tags (commit-checked). The only option without
 #   Homebrew. macOS: libkrunfw compiles the pinned prebuilt kernel bundle (no kernel build);
-#   needs Rust, clang, lld and a Linux sysroot download for libkrun's init blob.
+#   needs Rust, clang, lld, xz and a Linux sysroot download for libkrun's init blob.
 # Linux x86_64: libkrun always from source (no upstream binaries); libkrunfw from the pinned
 #   prebuilt release asset, or with --fw-from-source a full kernel build. Build prereqs: Rust
 #   (cargo), make, gcc, git, curl, patchelf; for --fw-from-source also bc, bison, flex,
@@ -117,10 +117,10 @@ verify() { # <file> <expected-sha256>
 }
 
 download() { # <url> <dest> <sha256>
-  local auth=()
+  local auth=() hint=""
   # The registry wants a token even for public files: the anonymous one that Homebrew sends.
-  case "$1" in https://ghcr.io/*) auth=(-H "Authorization: Bearer QQ==") ;; esac
-  run curl -fsSL --proto '=https' --tlsv1.2 --retry 3 ${auth[@]+"${auth[@]}"} -o "$2" "$1"
+  case "$1" in https://ghcr.io/*) auth=(-H "Authorization: Bearer QQ==") hint=" (--from-source builds them instead)" ;; esac
+  run curl -fsSL --proto '=https' --tlsv1.2 --retry 3 ${auth[@]+"${auth[@]}"} -o "$2" "$1" || die "download failed: $1$hint"
   verify "$2" "$3"
 }
 

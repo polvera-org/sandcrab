@@ -25,12 +25,17 @@
 //! - manifest os/arch/versions/file names = this build's pins;
 //! - `origin = release` → `origin_sha256` = the pinned asset member sha, and
 //!   with no fix-ups the installed sha must equal it byte for byte;
+//! - `origin = homebrew` (macOS, written by 0.5.6 and older, never by this build) → the same
+//!   against [`LibPin::poured_sha256`], so that such an install goes on working;
 //! - `origin = source` → `git_commit` = the pinned tag commit;
 //! - the file on disk hashes to the manifest's `sha256`.
 //!
 //! Anything else (no pins for this platform, missing manifest, an origin this platform has no
 //! pin for, a digest mismatch) is a hard error. Nothing is loaded unverified, and we never
 //! search `/opt/homebrew`, `LD_LIBRARY_PATH` or `DYLD_*` implicitly (design §3).
+//!
+//! A library with fix-ups is checked against the sha its own manifest records, so someone who
+//! can write both files can swap both. Only the same user can (the directory is `0700`).
 //!
 //! # libkrunfw lookup (install-name handling)
 //!
@@ -152,6 +157,9 @@ pub struct LibPin {
     pub file_name: &'static str,
     pub git: GitPin,
     pub release: Option<AssetPin>,
+    /// Digest of the file Homebrew poured on macOS Tahoe, which 0.5.6 and older copied. Only
+    /// to read such an install; nothing is installed from it.
+    pub poured_sha256: Option<&'static str>,
     /// Digest of the reference from-source build (informational: builds are not
     /// byte-reproducible across toolchains; the enforced pin for `source` is `git.commit`).
     pub reference_build_sha256: Option<&'static str>,
@@ -191,6 +199,7 @@ pub const MACOS_AARCH64: PlatformPins = PlatformPins {
             member: Some("libkrun/1.19.8/lib/libkrun.1.19.8.dylib"),
             member_sha256: Some("8483407fdfaf782aadfeb87a3228ed72344a14341f36775df1715c1aeb81d09d"),
         }),
+        poured_sha256: Some("3c2ffda8f326e6cdcbb504d8e7dc450f84dca8c57b001fce7b6bc6dbdaca5b5a"),
         // TODO(lk-e2e-macos-source): record a reference `--from-source` build digest.
         reference_build_sha256: None,
     },
@@ -205,6 +214,7 @@ pub const MACOS_AARCH64: PlatformPins = PlatformPins {
             member: Some("libkrunfw/5.6.4/lib/libkrunfw.5.dylib"),
             member_sha256: Some("71e035ae593b3bd859ffa43e9941d4637856aef0ccf69f2046a62cc0552799ff"),
         }),
+        poured_sha256: Some("1ccb5283921f36fedaa8f85ba6265e298a6b86d56be49f642c768b32102b91df"),
         reference_build_sha256: None,
     },
 };
@@ -220,6 +230,7 @@ pub const LINUX_X86_64: PlatformPins = PlatformPins {
         file_name: "libkrun.so.1",
         git: LIBKRUN_GIT,
         release: None,
+        poured_sha256: None,
         // Reference build on the KVM host (Ubuntu 26.04, stable Rust, `BLK=1 NET=1`), after
         // `patchelf`. (The earlier `BLK=1`-only build was 16a1b77f…; it lacks
         // `krun_add_net_unixstream`.)
@@ -238,6 +249,7 @@ pub const LINUX_X86_64: PlatformPins = PlatformPins {
             member: Some("lib/x86_64-linux-gnu/libkrunfw.so.5.6.4"),
             member_sha256: Some("5ec9c03e97e2f6df7817b702eb8bfbc090b36c14186b33ddef4a2e9bfccb1c24"),
         }),
+        poured_sha256: None,
         // `--fw-from-source` (kernel build) reference on the KVM host. Differs from the
         // release member: the upstream CI toolchain is not the host's.
         reference_build_sha256: Some(
@@ -282,7 +294,9 @@ pub enum ArtifactError {
          (or `sandcrab libkrun install`)"
     )]
     NotInstalled { dir: PathBuf, detail: String },
-    #[error("libkrun manifest `{path}` does not match the pins of this build: {detail}; reinstall")]
+    #[error(
+        "libkrun manifest `{path}` does not match the pins of this build: {detail}; run `sandcrab libkrun install`"
+    )]
     ManifestMismatch { path: PathBuf, detail: String },
     #[error("digest mismatch for `{path}`: expected {expected}, got {actual}")]
     DigestMismatch {
@@ -373,15 +387,18 @@ pub enum Origin {
     Release,
     /// Built from the pinned git tag (`git_commit`).
     Source,
+    /// Copied from the user's Homebrew by 0.5.6 and older. Only read, never installed.
+    Homebrew,
 }
 
 impl Origin {
-    /// The manifest spelling (`release` | `source`).
+    /// The manifest spelling (`release` | `source` | `homebrew`).
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Release => "release",
             Self::Source => "source",
+            Self::Homebrew => "homebrew",
         }
     }
 }
@@ -474,15 +491,20 @@ fn check_lib(pin: LibPin, m: &LibManifest) -> Result<(), String> {
     }
     let origin_sha = || m.origin_sha256.as_deref().unwrap_or("<none>");
     match m.origin {
-        Origin::Release => {
-            let Some(pinned) = pin.release.and_then(|r| r.member_sha256) else {
+        Origin::Release | Origin::Homebrew => {
+            let origin = m.origin.as_str();
+            let pinned = match m.origin {
+                Origin::Homebrew => pin.poured_sha256,
+                _ => pin.release.and_then(|r| r.member_sha256),
+            };
+            let Some(pinned) = pinned else {
                 return Err(format!(
-                    "{name}: no pinned release artifact on this platform"
+                    "{name}: no pinned {origin} artifact on this platform"
                 ));
             };
             if m.origin_sha256.as_deref() != Some(pinned) {
                 return Err(format!(
-                    "{name} release input sha {} is not the pinned {pinned}",
+                    "{name} {origin} input sha {} is not the pinned {pinned}",
                     origin_sha()
                 ));
             }
@@ -1026,6 +1048,7 @@ fn stage_lib(
             }
             (None, Some(pin.git.commit.to_string()))
         }
+        Origin::Homebrew => return Err(unpinned("Homebrew copy of")),
     };
     let dest = staging.join(pin.file_name);
     fs::copy(&src.path, &dest).map_err(io_err(format!(
@@ -1366,6 +1389,61 @@ mod tests {
         assert!(m.check(&pins).is_err());
         // Real pins: a release libkrun is unpinned on Linux.
         assert!(m.check(&LINUX_X86_64).unwrap_err().contains("no pinned"));
+    }
+
+    /// The manifest 0.5.6 wrote on a Mac (`scripts/fetch-libkrun.sh`; the Rust installer's
+    /// differs by the stat stamps only). The literals are 0.5.6's pins.
+    const MANIFEST_0_5_6: &str = r#"{
+      "schema": 1, "os": "macos", "arch": "aarch64",
+      "libkrun": {
+        "version": "1.19.8", "file": "libkrun.1.dylib", "origin": "homebrew",
+        "origin_sha256": "3c2ffda8f326e6cdcbb504d8e7dc450f84dca8c57b001fce7b6bc6dbdaca5b5a",
+        "git_commit": null,
+        "sha256": "3c2ffda8f326e6cdcbb504d8e7dc450f84dca8c57b001fce7b6bc6dbdaca5b5a",
+        "fixups": []
+      },
+      "libkrunfw": {
+        "version": "5.6.4", "file": "libkrunfw.5.dylib", "origin": "homebrew",
+        "origin_sha256": "1ccb5283921f36fedaa8f85ba6265e298a6b86d56be49f642c768b32102b91df",
+        "git_commit": null,
+        "sha256": "3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbf1e77a6fa16c3c9282",
+        "fixups": ["install_name_tool -id libkrunfw.5.dylib", "codesign -f -s -"]
+      }
+    }"#;
+
+    #[test]
+    fn an_install_from_0_5_6_is_still_accepted() {
+        let m: Manifest = serde_json::from_str(MANIFEST_0_5_6).unwrap();
+        m.check(&MACOS_AARCH64).unwrap();
+        let mut other = m.clone();
+        other.libkrun.origin_sha256 = Some(SHA_ABC.into());
+        assert!(other.check(&MACOS_AARCH64).is_err());
+        let mut other = m.clone();
+        other.libkrun.sha256 = SHA_ABC.into();
+        assert!(
+            other.check(&MACOS_AARCH64).is_err(),
+            "libkrun is byte-pinned"
+        );
+
+        // Resolved from disk, the record keeps its origin; nothing installs from one.
+        let t = tempfile::tempdir().unwrap();
+        let mut pins = test_pins();
+        pins.libkrunfw.poured_sha256 = Some(SHA_ABC);
+        let dest = t.path().join("d");
+        install_with(&dest, &pins, &inputs(t.path()), &fake_fixup).unwrap();
+        let mut m = Manifest::load(&dest).unwrap();
+        m.libkrunfw.origin = Origin::Homebrew;
+        m.libkrunfw.stamp = None;
+        write_json(&dest.join(MANIFEST_NAME), &m).unwrap();
+        Artifacts::resolve_with(&dest, &pins, true).unwrap();
+        let on_disk = Manifest::load(&dest).unwrap();
+        assert_eq!(on_disk.libkrunfw.origin, Origin::Homebrew);
+        assert!(on_disk.libkrunfw.stamp.is_some());
+
+        let mut i = inputs(t.path());
+        i.libkrunfw.origin = Origin::Homebrew;
+        let e = install_with(&t.path().join("e"), &pins, &i, &fake_fixup).unwrap_err();
+        assert!(matches!(e, ArtifactError::Unpinned { .. }), "{e}");
     }
 
     #[test]

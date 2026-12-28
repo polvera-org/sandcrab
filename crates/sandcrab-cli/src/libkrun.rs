@@ -602,8 +602,9 @@ fn install(g: &Global, o: &InstallOpts) -> anyhow::Result<u8> {
             );
             json!({ "mode": "release", "dry_run": true, "dir": dir })
         } else {
-            let a = artifacts::install_release(&home)
-                .context("installing the pinned libkrun and libkrunfw")?;
+            let a = artifacts::install_release(&home).context(
+                "installing the pinned libkrun and libkrunfw (--from-source builds them instead)",
+            )?;
             eprintln!("libkrun: installed {}", describe(&a));
             json!({ "mode": "release", "dir": a.dir, "libkrun_sha256": a.libkrun.sha256,
                     "libkrunfw_sha256": a.libkrunfw.sha256 })

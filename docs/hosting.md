@@ -211,6 +211,10 @@ install` downloads Homebrew's builds of the pinned versions (libkrun 1.19.8, lib
 digest, so a newer version there changes nothing. `--from-source` builds the pinned tags instead
 (needs Rust, clang, lld and xz: `brew install rust lld xz`).
 
+Releases up to 0.5.6 do not download: they copy your Homebrew's libkrun, which is now too new for
+them, so on a Mac use `sandcrab libkrun install --from-source` there. What they installed goes on
+working after an upgrade.
+
 **2. Build the helper.** One `sandcrab-krun` helper process per sandbox becomes the VMM. It is
 the only binary that needs the `com.apple.security.hypervisor` entitlement; the CLI, SDK,
 crab and tests need no signature.
