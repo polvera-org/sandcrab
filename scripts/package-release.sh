@@ -184,7 +184,7 @@ fi
 
 if [ "$os" = macos ]; then
   # shellcheck disable=SC2016 # literal shell for INSTALL.md
-  libkrun_install='brew install libkrun libkrunfw e2fsprogs   # pinned versions: see docs/hosting.md
+  libkrun_install='brew install molten-vk libepoxy e2fsprogs   # libkrun itself is downloaded, pinned
 export PATH="$(brew --prefix e2fsprogs)/sbin:$PATH"
 sandcrab libkrun install --helper ./sandcrab-krun   # copies + re-signs the helper
 sandcrab doctor --backend libkrun'

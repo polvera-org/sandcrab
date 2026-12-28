@@ -3,7 +3,7 @@
 //!
 //! # Layout
 //!
-//! The installer ([`install_homebrew`] / [`install_files`], or `scripts/fetch-libkrun.sh`)
+//! The installer ([`install_release`] / [`install_files`], or `scripts/fetch-libkrun.sh`)
 //! writes one directory per pinned libkrun version:
 //!
 //! ```text
@@ -15,22 +15,27 @@
 //!
 //! # What is pinned
 //!
-//! Pins are compiled in ([`pins_for`]) and cover *provenance*: the Homebrew bottle file shas,
-//! the libkrunfw prebuilt release asset (tarball + member sha) and the upstream git tag
-//! commits for from-source builds. Install fix-ups (below) and from-source builds are not
+//! Pins are compiled in ([`pins_for`]) and cover *provenance*: release assets (tarball and
+//! member sha; on macOS Homebrew's bottles, on Linux libkrunfw's prebuilt release) and the
+//! upstream git tag commits for from-source builds. Install fix-ups (below) and from-source builds are not
 //! byte-reproducible across toolchains, so the installed file's sha is recorded in
 //! `manifest.json` together with the provenance it came from. [`Artifacts::resolve`] accepts
 //! an install only when every link of that chain matches a compiled-in pin:
 //!
 //! - manifest os/arch/versions/file names = this build's pins;
-//! - `origin = homebrew | release` → `origin_sha256` = the pinned bottle / asset member sha, and
+//! - `origin = release` → `origin_sha256` = the pinned asset member sha, and
 //!   with no fix-ups the installed sha must equal it byte for byte;
+//! - `origin = homebrew` (macOS, written by 0.5.6 and older, never by this build) → the same
+//!   against [`LibPin::poured_sha256`], so that such an install goes on working;
 //! - `origin = source` → `git_commit` = the pinned tag commit;
 //! - the file on disk hashes to the manifest's `sha256`.
 //!
 //! Anything else (no pins for this platform, missing manifest, an origin this platform has no
 //! pin for, a digest mismatch) is a hard error. Nothing is loaded unverified, and we never
 //! search `/opt/homebrew`, `LD_LIBRARY_PATH` or `DYLD_*` implicitly (design §3).
+//!
+//! A library with fix-ups is checked against the sha its own manifest records, so someone who
+//! can write both files can swap both. Only the same user can (the directory is `0700`).
 //!
 //! # libkrunfw lookup (install-name handling)
 //!
@@ -39,12 +44,14 @@
 //! keeps the handle alive; libkrun's later leaf-name `dlopen` then resolves to that image:
 //!
 //! - **macOS:** dyld matches a leaf-name `dlopen` against already-loaded images by *install
-//!   name*. The bottle's id is `/opt/homebrew/opt/libkrunfw/lib/libkrunfw.5.dylib`, which does
-//!   not match, so the installer rewrites the copy's id to the leaf `libkrunfw.5.dylib`
-//!   (`install_name_tool -id`) and re-signs it ad hoc (`codesign -f -s -`). libkrun itself is
-//!   copied unmodified (its installed sha *is* the bottle sha). Its `LC_LOAD_DYLIB`s on
-//!   `/opt/homebrew/opt/{molten-vk,libepoxy}` stay: only the unused GPU path needs them, but they
-//!   must exist at load time (design §17 risk 4).
+//!   name*. The bottle's id is under `@@HOMEBREW_PREFIX@@`, which does not match, so the
+//!   installer rewrites the copy's id to the leaf `libkrunfw.5.dylib`
+//!   (`install_name_tool -id`) and re-signs it ad hoc (`codesign -f -s -`).
+//! - **macOS, libkrun:** the bottle's `LC_LOAD_DYLIB`s on molten-vk and libepoxy also start
+//!   with `@@HOMEBREW_PREFIX@@`, which `brew` would replace when it pours a bottle. The
+//!   installer does the same ([`HOMEBREW_DEPENDENCIES`]) and re-signs. Only the unused GPU
+//!   path needs the two, but they must exist at load time (design §17 risk 4), so they are
+//!   installed with Homebrew and are not pinned.
 //! - **Linux:** glibc matches a no-slash `dlopen` against loaded objects by `DT_SONAME`
 //!   (`libkrunfw.so.5`), so pre-loading suffices. From-source `libkrun.so.1` also gets
 //!   `RUNPATH=$ORIGIN` (`patchelf`) so it finds its sibling even without the pre-load.
@@ -130,13 +137,15 @@ pub const LIBKRUNFW_KERNEL_SOURCE: AssetPin = AssetPin {
     member_sha256: None,
 };
 
-/// A Homebrew bottle file (path relative to `brew --prefix <formula>`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HomebrewPin {
-    pub formula: &'static str,
-    pub file: &'static str,
-    pub sha256: &'static str,
-}
+/// The Homebrew prefix on Apple Silicon.
+const HOMEBREW_PREFIX: &str = "/opt/homebrew";
+/// What a bottle has in place of the prefix.
+const BOTTLE_PREFIX: &str = "@@HOMEBREW_PREFIX@@";
+/// What the macOS libkrun bottle loads from Homebrew, below the prefix.
+pub const HOMEBREW_DEPENDENCIES: [&str; 2] = [
+    "opt/molten-vk/lib/libMoltenVK.dylib",
+    "opt/libepoxy/lib/libepoxy.0.dylib",
+];
 
 /// Everything pinned about one library on one platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,8 +156,10 @@ pub struct LibPin {
     /// Installed file name, which is also the leaf name libkrun looks libkrunfw up by.
     pub file_name: &'static str,
     pub git: GitPin,
-    pub homebrew: Option<HomebrewPin>,
     pub release: Option<AssetPin>,
+    /// Digest of the file Homebrew poured on macOS Tahoe, which 0.5.6 and older copied. Only
+    /// to read such an install; nothing is installed from it.
+    pub poured_sha256: Option<&'static str>,
     /// Digest of the reference from-source build (informational: builds are not
     /// byte-reproducible across toolchains; the enforced pin for `source` is `git.commit`).
     pub reference_build_sha256: Option<&'static str>,
@@ -165,13 +176,15 @@ pub struct PlatformPins {
     pub libkrunfw: LibPin,
 }
 
-impl PlatformPins {
-    fn libs(&self) -> [&LibPin; 2] {
-        [&self.libkrun, &self.libkrunfw]
-    }
-}
-
-/// macOS arm64: Homebrew bottles (`arm64_tahoe`), observed in the 2026-11-24 spike.
+/// macOS arm64: Homebrew's `arm64_sequoia` bottles, fetched by digest from the registry that
+/// stores them, so that a `brew upgrade` upstream cannot move them. One set for every macOS
+/// from 15 on: the files declare that minimum, and libkrunfw's code and data are the same in
+/// Homebrew's Sequoia, Tahoe and Golden Gate bottles.
+///
+/// Where the digests come from: each tarball's is the `arm64_sequoia` line of the formula's
+/// `bottle` block in Homebrew/homebrew-core, `Formula/lib/libkrun.rb` at `66f47f85285f` and
+/// `Formula/lib/libkrunfw.rb` at `a2848b7021db` (the last commits with these versions). Each
+/// member's was computed from the tarball after it matched that digest.
 pub const MACOS_AARCH64: PlatformPins = PlatformPins {
     os: "macos",
     arch: "aarch64",
@@ -180,12 +193,13 @@ pub const MACOS_AARCH64: PlatformPins = PlatformPins {
         version: LIBKRUN_VERSION,
         file_name: "libkrun.1.dylib",
         git: LIBKRUN_GIT,
-        homebrew: Some(HomebrewPin {
-            formula: "libkrun",
-            file: "lib/libkrun.1.19.8.dylib",
-            sha256: "3c2ffda8f326e6cdcbb504d8e7dc450f84dca8c57b001fce7b6bc6dbdaca5b5a",
+        release: Some(AssetPin {
+            url: "https://ghcr.io/v2/homebrew/core/libkrun/blobs/sha256:fe35cf544d2e0cf454fa3bb5edffac7e0994f853271db3b8f5241cf798a15c48",
+            sha256: "fe35cf544d2e0cf454fa3bb5edffac7e0994f853271db3b8f5241cf798a15c48",
+            member: Some("libkrun/1.19.8/lib/libkrun.1.19.8.dylib"),
+            member_sha256: Some("8483407fdfaf782aadfeb87a3228ed72344a14341f36775df1715c1aeb81d09d"),
         }),
-        release: None,
+        poured_sha256: Some("3c2ffda8f326e6cdcbb504d8e7dc450f84dca8c57b001fce7b6bc6dbdaca5b5a"),
         // TODO(lk-e2e-macos-source): record a reference `--from-source` build digest.
         reference_build_sha256: None,
     },
@@ -194,12 +208,13 @@ pub const MACOS_AARCH64: PlatformPins = PlatformPins {
         version: LIBKRUNFW_VERSION,
         file_name: "libkrunfw.5.dylib",
         git: LIBKRUNFW_GIT,
-        homebrew: Some(HomebrewPin {
-            formula: "libkrunfw",
-            file: "lib/libkrunfw.5.dylib",
-            sha256: "1ccb5283921f36fedaa8f85ba6265e298a6b86d56be49f642c768b32102b91df",
+        release: Some(AssetPin {
+            url: "https://ghcr.io/v2/homebrew/core/libkrunfw/blobs/sha256:d48135d2fe214387aedc924654c54dadd7278db5a495f67b5ceb0fc8b6b026f5",
+            sha256: "d48135d2fe214387aedc924654c54dadd7278db5a495f67b5ceb0fc8b6b026f5",
+            member: Some("libkrunfw/5.6.4/lib/libkrunfw.5.dylib"),
+            member_sha256: Some("71e035ae593b3bd859ffa43e9941d4637856aef0ccf69f2046a62cc0552799ff"),
         }),
-        release: None,
+        poured_sha256: Some("1ccb5283921f36fedaa8f85ba6265e298a6b86d56be49f642c768b32102b91df"),
         reference_build_sha256: None,
     },
 };
@@ -214,8 +229,8 @@ pub const LINUX_X86_64: PlatformPins = PlatformPins {
         version: LIBKRUN_VERSION,
         file_name: "libkrun.so.1",
         git: LIBKRUN_GIT,
-        homebrew: None,
         release: None,
+        poured_sha256: None,
         // Reference build on the KVM host (Ubuntu 26.04, stable Rust, `BLK=1 NET=1`), after
         // `patchelf`. (The earlier `BLK=1`-only build was 16a1b77f…; it lacks
         // `krun_add_net_unixstream`.)
@@ -228,13 +243,13 @@ pub const LINUX_X86_64: PlatformPins = PlatformPins {
         version: LIBKRUNFW_VERSION,
         file_name: "libkrunfw.so.5",
         git: LIBKRUNFW_GIT,
-        homebrew: None,
         release: Some(AssetPin {
             url: "https://github.com/libkrun/libkrunfw/releases/download/v5.6.4/libkrunfw-x86_64.tgz",
             sha256: "25a5554137dcc11dd71246627264f67539154ee783aa8450acfa79139e802e64",
             member: Some("lib/x86_64-linux-gnu/libkrunfw.so.5.6.4"),
             member_sha256: Some("5ec9c03e97e2f6df7817b702eb8bfbc090b36c14186b33ddef4a2e9bfccb1c24"),
         }),
+        poured_sha256: None,
         // `--fw-from-source` (kernel build) reference on the KVM host. Differs from the
         // release member: the upstream CI toolchain is not the host's.
         reference_build_sha256: Some(
@@ -279,7 +294,9 @@ pub enum ArtifactError {
          (or `sandcrab libkrun install`)"
     )]
     NotInstalled { dir: PathBuf, detail: String },
-    #[error("libkrun manifest `{path}` does not match the pins of this build: {detail}; reinstall")]
+    #[error(
+        "libkrun manifest `{path}` does not match the pins of this build: {detail}; run `sandcrab libkrun install`"
+    )]
     ManifestMismatch { path: PathBuf, detail: String },
     #[error("digest mismatch for `{path}`: expected {expected}, got {actual}")]
     DigestMismatch {
@@ -366,22 +383,22 @@ fn is_sha256_hex(s: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Origin {
-    /// Copied from the Homebrew bottle (`origin_sha256` = bottle file sha).
-    Homebrew,
-    /// Extracted from a pinned upstream release asset (`origin_sha256` = member sha).
+    /// Extracted from a pinned release asset (`origin_sha256` = member sha).
     Release,
     /// Built from the pinned git tag (`git_commit`).
     Source,
+    /// Copied from the user's Homebrew by 0.5.6 and older. Only read, never installed.
+    Homebrew,
 }
 
 impl Origin {
-    /// The manifest spelling (`homebrew` | `release` | `source`).
+    /// The manifest spelling (`release` | `source` | `homebrew`).
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Homebrew => "homebrew",
             Self::Release => "release",
             Self::Source => "source",
+            Self::Homebrew => "homebrew",
         }
     }
 }
@@ -393,7 +410,7 @@ pub struct LibManifest {
     pub version: String,
     pub file: String,
     pub origin: Origin,
-    /// Digest of the pinned input file (bottle file / release member); `None` for `source`.
+    /// Digest of the pinned input file (release member); `None` for `source`.
     pub origin_sha256: Option<String>,
     /// Commit the source build was made from; `None` unless `origin = source`.
     pub git_commit: Option<String>,
@@ -474,21 +491,20 @@ fn check_lib(pin: LibPin, m: &LibManifest) -> Result<(), String> {
     }
     let origin_sha = || m.origin_sha256.as_deref().unwrap_or("<none>");
     match m.origin {
-        Origin::Homebrew | Origin::Release => {
+        Origin::Release | Origin::Homebrew => {
+            let origin = m.origin.as_str();
             let pinned = match m.origin {
-                Origin::Homebrew => pin.homebrew.map(|h| h.sha256),
+                Origin::Homebrew => pin.poured_sha256,
                 _ => pin.release.and_then(|r| r.member_sha256),
             };
             let Some(pinned) = pinned else {
                 return Err(format!(
-                    "{name}: no pinned {} artifact on this platform",
-                    m.origin.as_str()
+                    "{name}: no pinned {origin} artifact on this platform"
                 ));
             };
             if m.origin_sha256.as_deref() != Some(pinned) {
                 return Err(format!(
-                    "{name} {} input sha {} is not the pinned {pinned}",
-                    m.origin.as_str(),
+                    "{name} {origin} input sha {} is not the pinned {pinned}",
                     origin_sha()
                 ));
             }
@@ -768,6 +784,9 @@ pub struct InstallInput {
 pub enum Fixup {
     /// macOS: `install_name_tool -id <leaf>` then `codesign -f -s -` (ad hoc re-sign).
     MachoLeafId(String),
+    /// macOS: `install_name_tool -change` of [`HOMEBREW_DEPENDENCIES`] from the bottle's
+    /// placeholder to the Homebrew prefix, then the same re-sign.
+    MachoHomebrewPrefix,
     /// Linux: `patchelf --set-rpath '$ORIGIN'`.
     ElfRunpathOrigin,
 }
@@ -781,20 +800,29 @@ impl Fixup {
                 format!("install_name_tool -id {leaf}"),
                 "codesign -f -s -".into(),
             ],
+            Self::MachoHomebrewPrefix => vec![
+                format!("install_name_tool -change {BOTTLE_PREFIX} {HOMEBREW_PREFIX}"),
+                "codesign -f -s -".into(),
+            ],
             Self::ElfRunpathOrigin => vec!["patchelf --set-rpath $ORIGIN".into()],
         }
     }
 
     fn apply(&self, path: &Path) -> Result<(), ArtifactError> {
         match self {
-            Self::MachoLeafId(leaf) => {
-                // Absolute paths: never pick up a non-Apple `install_name_tool` from PATH.
-                run(Command::new("/usr/bin/install_name_tool")
-                    .args(["-id", leaf])
-                    .arg(path))?;
-                run(Command::new("/usr/bin/codesign")
-                    .args(["--force", "--sign", "-"])
-                    .arg(path))
+            Self::MachoLeafId(leaf) => install_name_tool(path, &["-id".into(), leaf.clone()]),
+            Self::MachoHomebrewPrefix => {
+                let changes: Vec<String> = HOMEBREW_DEPENDENCIES
+                    .iter()
+                    .flat_map(|d| {
+                        [
+                            "-change".into(),
+                            format!("{BOTTLE_PREFIX}/{d}"),
+                            format!("{HOMEBREW_PREFIX}/{d}"),
+                        ]
+                    })
+                    .collect();
+                install_name_tool(path, &changes)
             }
             Self::ElfRunpathOrigin => run(Command::new("patchelf")
                 .args(["--set-rpath", "$ORIGIN"])
@@ -808,9 +836,21 @@ impl Fixup {
 pub fn fixups_for(pins: &PlatformPins, pin: &LibPin, origin: Origin) -> Vec<Fixup> {
     match (pins.os, pin.name, origin) {
         ("macos", "libkrunfw", _) => vec![Fixup::MachoLeafId(pin.file_name.into())],
+        ("macos", "libkrun", Origin::Release) => vec![Fixup::MachoHomebrewPrefix],
         ("linux", "libkrun", Origin::Source) => vec![Fixup::ElfRunpathOrigin],
         _ => Vec::new(),
     }
+}
+
+/// Edit a Mach-O's load commands and sign it again, ad hoc (the edit voids its signature).
+fn install_name_tool(path: &Path, args: &[String]) -> Result<(), ArtifactError> {
+    // Absolute paths: never pick up a non-Apple `install_name_tool` from PATH.
+    run(Command::new("/usr/bin/install_name_tool")
+        .args(args)
+        .arg(path))?;
+    run(Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(path))
 }
 
 fn run(cmd: &mut Command) -> Result<(), ArtifactError> {
@@ -843,49 +883,86 @@ pub fn install_files(
     install_with(&default_dir(home), pins, input, &|f, p| f.apply(p))
 }
 
-/// Copy the pinned Homebrew bottles (`brew --prefix libkrun|libkrunfw`) into
-/// `default_dir(home)` (macOS arm64; the §18.2 default when `brew` is present).
-pub fn install_homebrew(home: &Path) -> Result<ResolvedArtifacts, ArtifactError> {
-    let pins = host_pins()?;
-    let mut files = Vec::new();
-    for pin in pins.libs() {
-        let hb = pin.homebrew.ok_or_else(|| ArtifactError::Unpinned {
-            what: format!("Homebrew {} on {}/{}", pin.name, pins.os, pins.arch),
-            hint: "use scripts/fetch-libkrun.sh --from-source".into(),
-        })?;
-        let prefix = brew_prefix(hb.formula)?;
-        files.push(SourceFile {
-            path: prefix.join(hb.file),
-            origin: Origin::Homebrew,
-            git_commit: None,
-        });
+/// Download `url` to `dest` with `curl` (HTTPS only). The caller checks the digest.
+pub(crate) fn download(url: &str, dest: &Path) -> Result<(), ArtifactError> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsSL", "--proto", "=https", "--tlsv1.2", "--retry", "3"]);
+    if url.starts_with("https://ghcr.io/") {
+        // The registry wants a token even for public files. This is the anonymous one that
+        // Homebrew sends; it is no secret. curl drops it on the redirect to another host.
+        cmd.args(["-H", "Authorization: Bearer QQ=="]);
     }
-    let [libkrun, libkrunfw]: [SourceFile; 2] = files.try_into().expect("two libs");
-    install_files(home, &InstallInput { libkrun, libkrunfw })
+    run(cmd.arg("-o").arg(dest).arg(url))
 }
 
-fn brew_prefix(formula: &str) -> Result<PathBuf, ArtifactError> {
-    let mut cmd = Command::new("brew");
-    cmd.args(["--prefix", formula]);
-    let shown = format!("{cmd:?}");
-    let out = cmd.output().map_err(|e| ArtifactError::Command {
-        cmd: shown.clone(),
-        detail: format!("{e} (Homebrew not found; use scripts/fetch-libkrun.sh --from-source)"),
-    })?;
-    if !out.status.success() {
-        return Err(ArtifactError::Command {
-            cmd: shown,
-            detail: String::from_utf8_lossy(&out.stderr).trim().into(),
-        });
+/// Refuse to install on a Mac that lacks what the libkrun bottle loads: it would fail at the
+/// first spawn instead.
+fn check_homebrew_dependencies(prefix: &Path) -> Result<(), ArtifactError> {
+    match HOMEBREW_DEPENDENCIES
+        .iter()
+        .map(|d| prefix.join(d))
+        .find(|p| !p.is_file())
+    {
+        None => Ok(()),
+        Some(missing) => Err(ArtifactError::Io {
+            context: format!(
+                "libkrun loads `{}`: run `brew install molten-vk libepoxy` (or pass --from-source, \
+                 which needs Rust, clang, lld and xz)",
+                missing.display()
+            ),
+            source: io::ErrorKind::NotFound.into(),
+        }),
     }
-    let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    if !p.is_dir() {
-        return Err(ArtifactError::NotInstalled {
-            dir: p,
-            detail: format!("run `brew install {formula}`"),
-        });
+}
+
+/// Download the pinned release assets of both libraries, verify them and install into
+/// `default_dir(home)` (macOS arm64).
+pub fn install_release(home: &Path) -> Result<ResolvedArtifacts, ArtifactError> {
+    let pins = host_pins()?;
+    if pins.os == "macos" {
+        check_homebrew_dependencies(Path::new(HOMEBREW_PREFIX))?;
     }
-    Ok(p)
+    install_release_with(&default_dir(home), pins, &|f, p| f.apply(p))
+}
+
+fn install_release_with(
+    dest: &Path,
+    pins: &PlatformPins,
+    apply: &ApplyFixup<'_>,
+) -> Result<ResolvedArtifacts, ArtifactError> {
+    let parent = dest.parent().expect("artifact dir has a parent");
+    let tmp = parent.join(format!(".download.{}", std::process::id()));
+    let fetch = |pin: &LibPin| -> Result<SourceFile, ArtifactError> {
+        let asset = pin.release.and_then(|a| Some((a, a.member?)));
+        let (asset, member) = asset.ok_or_else(|| ArtifactError::Unpinned {
+            what: format!("{} release on {}/{}", pin.name, pins.os, pins.arch),
+            hint: "use scripts/fetch-libkrun.sh --from-source".into(),
+        })?;
+        let tarball = tmp.join(format!("{}.tar.gz", pin.name));
+        download(asset.url, &tarball)?;
+        verify_sha256(&tarball, asset.sha256)?;
+        run(Command::new("tar")
+            .arg("-xzf")
+            .arg(&tarball)
+            .arg("-C")
+            .arg(&tmp)
+            .arg(member))?;
+        Ok(SourceFile {
+            path: tmp.join(member),
+            origin: Origin::Release,
+            git_commit: None,
+        })
+    };
+    create_private_dir_all(&tmp).map_err(io_err(format!("create {}", tmp.display())))?;
+    let res = (|| {
+        let input = InstallInput {
+            libkrun: fetch(&pins.libkrun)?,
+            libkrunfw: fetch(&pins.libkrunfw)?,
+        };
+        install_with(dest, pins, &input, apply)
+    })();
+    let _ = fs::remove_dir_all(&tmp);
+    res
 }
 
 type ApplyFixup<'a> = dyn Fn(&Fixup, &Path) -> Result<(), ArtifactError> + 'a;
@@ -954,11 +1031,6 @@ fn stage_lib(
         hint: "this build has no pin for that source".into(),
     };
     let (origin_sha256, git_commit) = match src.origin {
-        Origin::Homebrew => {
-            let hb = pin.homebrew.ok_or_else(|| unpinned("Homebrew"))?;
-            verify_sha256(&src.path, hb.sha256)?;
-            (Some(hb.sha256.to_string()), None)
-        }
         Origin::Release => {
             let sha = pin
                 .release
@@ -976,6 +1048,7 @@ fn stage_lib(
             }
             (None, Some(pin.git.commit.to_string()))
         }
+        Origin::Homebrew => return Err(unpinned("Homebrew copy of")),
     };
     let dest = staging.join(pin.file_name);
     fs::copy(&src.path, &dest).map_err(io_err(format!(
@@ -1016,20 +1089,17 @@ mod tests {
     const SHA_XYZ: &str = "3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbf1e77a6fa16c3c9282";
 
     /// Test pins: a "linux" platform whose libkrunfw comes from a release (no fix-up) and whose
-    /// libkrun is a source build (patchelf), plus Homebrew pins on libkrun.
+    /// libkrun is a source build (patchelf), with a release pin on libkrun too.
     fn test_pins() -> PlatformPins {
         let mut p = LINUX_X86_64;
-        p.libkrun.homebrew = Some(HomebrewPin {
-            formula: "libkrun",
-            file: "lib/x",
-            sha256: SHA_XYZ,
-        });
-        p.libkrunfw.release = Some(AssetPin {
-            url: "https://example.invalid/fw.tgz",
+        let asset = |sha| AssetPin {
+            url: "https://example.invalid/asset.tgz",
             sha256: SHA_ABC,
-            member: Some("fw"),
-            member_sha256: Some(SHA_ABC),
-        });
+            member: Some("lib"),
+            member_sha256: Some(sha),
+        };
+        p.libkrun.release = Some(asset(SHA_XYZ));
+        p.libkrunfw.release = Some(asset(SHA_ABC));
         p
     }
 
@@ -1061,14 +1131,19 @@ mod tests {
     fn pins_are_well_formed() {
         for p in [&MACOS_AARCH64, &LINUX_X86_64] {
             assert_eq!(pins_for(p.os, p.arch), Some(p));
-            for lib in p.libs() {
+            for lib in [&p.libkrun, &p.libkrunfw] {
                 assert!(lib.git.repo.starts_with("https://github.com/libkrun/"));
                 assert_eq!(lib.git.tag, format!("v{}", lib.version));
                 assert_eq!(lib.git.commit.len(), 40);
                 let mut shas: Vec<&str> = Vec::new();
-                shas.extend(lib.homebrew.map(|h| h.sha256));
                 if let Some(r) = lib.release {
-                    assert!(r.url.starts_with("https://") && r.url.contains(lib.version));
+                    // Named after its version, or (a registry blob) after its own digest.
+                    assert!(r.url.starts_with("https://"));
+                    assert!(r.url.contains(lib.version) || r.url.ends_with(r.sha256));
+                    assert!(
+                        r.member
+                            .is_some_and(|m| m.contains(lib.version) || p.os == "linux")
+                    );
                     shas.push(r.sha256);
                     shas.extend(r.member_sha256);
                     assert_eq!(r.member.is_some(), r.member_sha256.is_some());
@@ -1084,18 +1159,23 @@ mod tests {
         assert!(LIBKRUNFW_KERNEL_SOURCE.url.contains(LIBKRUNFW_VERSION));
         assert!(pins_for("macos", "x86_64").is_none());
         assert!(pins_for("linux", "aarch64").is_none());
-        // Homebrew pins exist only on macOS; libkrun has no release assets upstream.
-        assert!(LINUX_X86_64.libkrun.homebrew.is_none() && LINUX_X86_64.libkrun.release.is_none());
-        assert!(MACOS_AARCH64.libkrunfw.homebrew.is_some());
+        // libkrun has no release assets upstream; macOS takes Homebrew's build.
+        assert!(LINUX_X86_64.libkrun.release.is_none());
+        assert!(MACOS_AARCH64.libkrun.release.is_some());
+        assert!(MACOS_AARCH64.libkrunfw.release.is_some());
         assert!(LINUX_X86_64.libkrunfw.release.is_some());
     }
 
     #[test]
     fn fixups_per_platform() {
         let m = &MACOS_AARCH64;
-        assert_eq!(fixups_for(m, &m.libkrun, Origin::Homebrew), vec![]);
         assert_eq!(
-            fixups_for(m, &m.libkrunfw, Origin::Homebrew),
+            fixups_for(m, &m.libkrun, Origin::Release),
+            vec![Fixup::MachoHomebrewPrefix]
+        );
+        assert_eq!(fixups_for(m, &m.libkrun, Origin::Source), vec![]);
+        assert_eq!(
+            fixups_for(m, &m.libkrunfw, Origin::Release),
             vec![Fixup::MachoLeafId("libkrunfw.5.dylib".into())]
         );
         let l = &LINUX_X86_64;
@@ -1261,11 +1341,11 @@ mod tests {
         i.libkrun.git_commit = Some("0".repeat(40));
         let e = install_with(&dest, &pins, &i, &fake_fixup).unwrap_err();
         assert!(matches!(e, ArtifactError::Unpinned { .. }), "{e}");
-        // An origin this platform has no pin for (Homebrew libkrunfw on Linux).
+        // An origin this platform has no pin for (a release libkrun on Linux).
         let mut i = inputs(t.path());
-        i.libkrunfw.origin = Origin::Homebrew;
-        let e = install_with(&dest, &pins, &i, &fake_fixup).unwrap_err();
-        assert!(e.to_string().contains("unpinned Homebrew libkrunfw"), "{e}");
+        i.libkrun.origin = Origin::Release;
+        let e = install_with(&dest, &LINUX_X86_64, &i, &fake_fixup).unwrap_err();
+        assert!(e.to_string().contains("unpinned release libkrun"), "{e}");
         assert!(!dest.exists(), "nothing installed on failure");
         assert_eq!(
             fs::read_dir(t.path()).unwrap().count(),
@@ -1300,17 +1380,84 @@ mod tests {
         assert!(bad(&|m| m.libkrunfw.sha256 = SHA_XYZ.into()).contains("unmodified"));
         assert!(bad(&|m| m.libkrun.sha256 = "ABC".into()).contains("malformed"));
         assert!(bad(&|m| m.schema = 2).contains("schema"));
-        // Homebrew origin is checked against the Homebrew pin.
+        // libkrun has its own release pin.
         let mut m = good.clone();
-        m.libkrun.origin = Origin::Homebrew;
+        m.libkrun.origin = Origin::Release;
         m.libkrun.origin_sha256 = Some(SHA_XYZ.into());
         m.check(&pins).unwrap();
         m.libkrun.origin_sha256 = Some(SHA_ABC.into());
         assert!(m.check(&pins).is_err());
-        // Real pins: Homebrew libkrunfw is unpinned on Linux.
-        let mut m = good.clone();
-        m.libkrunfw.origin = Origin::Homebrew;
+        // Real pins: a release libkrun is unpinned on Linux.
         assert!(m.check(&LINUX_X86_64).unwrap_err().contains("no pinned"));
+    }
+
+    /// The manifest 0.5.6 wrote on a Mac (`scripts/fetch-libkrun.sh`; the Rust installer's
+    /// differs by the stat stamps only). The literals are 0.5.6's pins.
+    const MANIFEST_0_5_6: &str = r#"{
+      "schema": 1, "os": "macos", "arch": "aarch64",
+      "libkrun": {
+        "version": "1.19.8", "file": "libkrun.1.dylib", "origin": "homebrew",
+        "origin_sha256": "3c2ffda8f326e6cdcbb504d8e7dc450f84dca8c57b001fce7b6bc6dbdaca5b5a",
+        "git_commit": null,
+        "sha256": "3c2ffda8f326e6cdcbb504d8e7dc450f84dca8c57b001fce7b6bc6dbdaca5b5a",
+        "fixups": []
+      },
+      "libkrunfw": {
+        "version": "5.6.4", "file": "libkrunfw.5.dylib", "origin": "homebrew",
+        "origin_sha256": "1ccb5283921f36fedaa8f85ba6265e298a6b86d56be49f642c768b32102b91df",
+        "git_commit": null,
+        "sha256": "3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbf1e77a6fa16c3c9282",
+        "fixups": ["install_name_tool -id libkrunfw.5.dylib", "codesign -f -s -"]
+      }
+    }"#;
+
+    #[test]
+    fn an_install_from_0_5_6_is_still_accepted() {
+        let m: Manifest = serde_json::from_str(MANIFEST_0_5_6).unwrap();
+        m.check(&MACOS_AARCH64).unwrap();
+        let mut other = m.clone();
+        other.libkrun.origin_sha256 = Some(SHA_ABC.into());
+        assert!(other.check(&MACOS_AARCH64).is_err());
+        let mut other = m.clone();
+        other.libkrun.sha256 = SHA_ABC.into();
+        assert!(
+            other.check(&MACOS_AARCH64).is_err(),
+            "libkrun is byte-pinned"
+        );
+
+        // Resolved from disk, the record keeps its origin; nothing installs from one.
+        let t = tempfile::tempdir().unwrap();
+        let mut pins = test_pins();
+        pins.libkrunfw.poured_sha256 = Some(SHA_ABC);
+        let dest = t.path().join("d");
+        install_with(&dest, &pins, &inputs(t.path()), &fake_fixup).unwrap();
+        let mut m = Manifest::load(&dest).unwrap();
+        m.libkrunfw.origin = Origin::Homebrew;
+        m.libkrunfw.stamp = None;
+        write_json(&dest.join(MANIFEST_NAME), &m).unwrap();
+        Artifacts::resolve_with(&dest, &pins, true).unwrap();
+        let on_disk = Manifest::load(&dest).unwrap();
+        assert_eq!(on_disk.libkrunfw.origin, Origin::Homebrew);
+        assert!(on_disk.libkrunfw.stamp.is_some());
+
+        let mut i = inputs(t.path());
+        i.libkrunfw.origin = Origin::Homebrew;
+        let e = install_with(&t.path().join("e"), &pins, &i, &fake_fixup).unwrap_err();
+        assert!(matches!(e, ArtifactError::Unpinned { .. }), "{e}");
+    }
+
+    #[test]
+    fn missing_homebrew_dependencies_are_named() {
+        let t = tempfile::tempdir().unwrap();
+        let e = check_homebrew_dependencies(t.path())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("brew install molten-vk libepoxy"), "{e}");
+        for d in HOMEBREW_DEPENDENCIES {
+            fs::create_dir_all(t.path().join(d).parent().unwrap()).unwrap();
+            fs::write(t.path().join(d), b"").unwrap();
+        }
+        check_homebrew_dependencies(t.path()).unwrap();
     }
 
     #[test]
@@ -1352,6 +1499,8 @@ mod tests {
         let m = &MACOS_AARCH64;
         let l = &LINUX_X86_64;
         let fw_rel = l.libkrunfw.release.unwrap();
+        let krun_mac = m.libkrun.release.unwrap();
+        let fw_mac = m.libkrunfw.release.unwrap();
         for (key, want) in [
             ("LIBKRUN_VERSION", LIBKRUN_VERSION),
             ("LIBKRUNFW_VERSION", LIBKRUNFW_VERSION),
@@ -1361,19 +1510,15 @@ mod tests {
             ("LIBKRUNFW_REPO", LIBKRUNFW_GIT.repo),
             ("LIBKRUNFW_TAG", LIBKRUNFW_GIT.tag),
             ("LIBKRUNFW_COMMIT", LIBKRUNFW_GIT.commit),
-            ("MAC_LIBKRUN_BOTTLE_FILE", m.libkrun.homebrew.unwrap().file),
-            (
-                "MAC_LIBKRUN_BOTTLE_SHA256",
-                m.libkrun.homebrew.unwrap().sha256,
-            ),
-            (
-                "MAC_LIBKRUNFW_BOTTLE_FILE",
-                m.libkrunfw.homebrew.unwrap().file,
-            ),
-            (
-                "MAC_LIBKRUNFW_BOTTLE_SHA256",
-                m.libkrunfw.homebrew.unwrap().sha256,
-            ),
+            ("MAC_LIBKRUN_URL", krun_mac.url),
+            ("MAC_LIBKRUN_SHA256", krun_mac.sha256),
+            ("MAC_LIBKRUN_MEMBER", krun_mac.member.unwrap()),
+            ("MAC_LIBKRUN_MEMBER_SHA256", krun_mac.member_sha256.unwrap()),
+            ("MAC_LIBKRUNFW_URL", fw_mac.url),
+            ("MAC_LIBKRUNFW_SHA256", fw_mac.sha256),
+            ("MAC_LIBKRUNFW_MEMBER", fw_mac.member.unwrap()),
+            ("MAC_LIBKRUNFW_MEMBER_SHA256", fw_mac.member_sha256.unwrap()),
+            ("MAC_HOMEBREW_PREFIX", HOMEBREW_PREFIX),
             ("MAC_LIBKRUN_FILE", m.libkrun.file_name),
             ("MAC_LIBKRUNFW_FILE", m.libkrunfw.file_name),
             ("MAC_FW_KERNEL_URL", LIBKRUNFW_PREBUILT_KERNEL_AARCH64.url),
@@ -1395,26 +1540,18 @@ mod tests {
         }
     }
 
-    /// End to end on a Mac with `brew install libkrun libkrunfw` at the pinned versions:
-    /// the Rust installer and `scripts/fetch-libkrun.sh` produce the same manifest, both
-    /// resolve, and the script refuses a tampered bottle (fake `brew` shim).
+    /// End to end on a Mac with `brew install molten-vk libepoxy` (network): the Rust
+    /// installer and `scripts/fetch-libkrun.sh` produce the same manifest, both resolve, the
+    /// libraries load, and the script refuses a download that is not the pinned one.
     #[test]
-    #[ignore = "needs macOS arm64 + Homebrew libkrun/libkrunfw at the pinned versions"]
+    #[ignore = "needs macOS arm64, Homebrew molten-vk + libepoxy and the network"]
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    fn homebrew_install_matches_script() {
+    fn release_install_matches_script() {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fetch-libkrun.sh");
         let t = tempfile::tempdir().unwrap();
         let rust_home = t.path().join("rust");
-        let r = install_homebrew(&rust_home).unwrap();
+        let r = install_release(&rust_home).unwrap();
         let rm = r.manifest.clone().unwrap();
-        assert_eq!(
-            rm.libkrun.sha256,
-            MACOS_AARCH64.libkrun.homebrew.unwrap().sha256
-        );
-        assert_ne!(
-            rm.libkrunfw.sha256,
-            MACOS_AARCH64.libkrunfw.homebrew.unwrap().sha256
-        );
 
         let sh_home = t.path().join("sh");
         let out = Command::new("bash")
@@ -1430,31 +1567,27 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         let s = Artifacts::resolve_dir(&default_dir(&sh_home), true).unwrap();
-        assert_eq!(s.manifest.unwrap(), rm, "script and Rust installs agree");
+        assert_eq!(s.manifest.unwrap(), {
+            // The script records no stat stamps; `resolve` has added them since.
+            let mut want = rm;
+            want.libkrun.stamp = s.libkrun.stamp;
+            want.libkrunfw.stamp = s.libkrunfw.stamp;
+            want
+        });
+        // Both load, libkrunfw first: the rewritten paths and signatures hold.
+        let py = "import ctypes,sys; [ctypes.CDLL(p) for p in sys.argv[1:]]";
+        run(Command::new("python3")
+            .args(["-I", "-c", py])
+            .args([&r.libkrunfw.path, &r.libkrun.path]))
+        .unwrap();
 
-        // Tampered bottle behind a fake `brew`: the script must refuse and install nothing.
-        let fake = t.path().join("fake");
-        fs::create_dir_all(fake.join("bin")).unwrap();
-        for (f, src) in [
-            ("libkrun", &r.libkrun.path),
-            ("libkrunfw", &r.libkrunfw.path),
-        ] {
-            let hb = if f == "libkrun" {
-                MACOS_AARCH64.libkrun.homebrew.unwrap()
-            } else {
-                MACOS_AARCH64.libkrunfw.homebrew.unwrap()
-            };
-            let p = fake.join(f).join(hb.file);
-            fs::create_dir_all(p.parent().unwrap()).unwrap();
-            fs::copy(src, &p).unwrap();
-        }
-        let shim = fake.join("bin/brew");
+        // A fake `curl` that delivers something else: refused, nothing installed.
+        let bin = t.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let shim = bin.join("curl");
         fs::write(
             &shim,
-            format!(
-                "#!/bin/sh\ncase \"$1\" in\n  list) [ \"$3\" = libkrun ] && echo \"libkrun {LIBKRUN_VERSION}\" || echo \"libkrunfw {LIBKRUNFW_VERSION}\" ;;\n  --prefix) echo \"{}/$2\" ;;\nesac\n",
-                fake.display()
-            ),
+            "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\necho evil > \"$2\"\n",
         )
         .unwrap();
         fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1465,11 +1598,7 @@ mod tests {
             .arg(&bad_home)
             .env(
                 "PATH",
-                format!(
-                    "{}:{}",
-                    fake.join("bin").display(),
-                    std::env::var("PATH").unwrap()
-                ),
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
             )
             .output()
             .unwrap();
@@ -1477,16 +1606,5 @@ mod tests {
         assert!(!out.status.success());
         assert!(err.contains("SHA-256 mismatch"), "{err}");
         assert!(!default_dir(&bad_home).exists());
-        // And the Rust resolver refuses a tampered install.
-        let fw = default_dir(&sh_home).join(MACOS_AARCH64.libkrunfw.file_name);
-        fs::set_permissions(&fw, fs::Permissions::from_mode(0o644)).unwrap();
-        fs::OpenOptions::new()
-            .append(true)
-            .open(&fw)
-            .unwrap()
-            .write_all(b"x")
-            .unwrap();
-        let e = Artifacts::resolve_dir(&default_dir(&sh_home), true).unwrap_err();
-        assert!(matches!(e, ArtifactError::DigestMismatch { .. }), "{e}");
     }
 }

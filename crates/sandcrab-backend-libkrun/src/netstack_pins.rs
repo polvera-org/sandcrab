@@ -22,14 +22,14 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
 use sandcrab_rootfs::stamp::{self, FileStamp};
 
 use crate::artifacts::{
-    ArtifactError, GitPin, Origin, create_private_dir, create_private_dir_all, sha256_file,
+    ArtifactError, GitPin, Origin, create_private_dir, create_private_dir_all, download,
+    sha256_file,
 };
 use crate::helper_proto::PinnedFile;
 use crate::netstack::NetstackKind;
@@ -203,6 +203,7 @@ impl NetstackManifest {
             }
         }
         match self.origin {
+            Origin::Homebrew => return Err(format!("{}: no Homebrew pin", pin.kind)),
             Origin::Release => {
                 let Some((_, sha)) = pin.release else {
                     return Err(format!("no pinned {} release on this platform", pin.kind));
@@ -225,7 +226,6 @@ impl NetstackManifest {
                     ));
                 }
             }
-            Origin::Homebrew => return Err(format!("{}: no Homebrew pin", pin.kind)),
         }
         Ok(())
     }
@@ -381,6 +381,12 @@ pub fn install_file(
 ) -> Result<ResolvedNetstack, ArtifactError> {
     let dest = default_dir(home, pin);
     let origin_sha256 = match origin {
+        Origin::Homebrew => {
+            return Err(ArtifactError::Unpinned {
+                what: format!("Homebrew copy of {}", pin.kind),
+                hint: "no netstack is taken from Homebrew".into(),
+            });
+        }
         Origin::Release => {
             let (_, sha) = pin.release.ok_or_else(|| ArtifactError::Unpinned {
                 what: format!("{} release on {}/{}", pin.kind, pin.os, pin.arch),
@@ -513,30 +519,8 @@ pub fn install_release(home: &Path) -> Result<ResolvedNetstack, ArtifactError> {
         source: e,
     })?;
     let file = tmp.join(pin.file_name);
-    let out = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--tlsv1.2",
-            "--retry",
-            "3",
-            "-o",
-        ])
-        .arg(&file)
-        .arg(url)
-        .output();
-    let res = match out {
-        Ok(o) if o.status.success() => install_file(home, pin, &file, Origin::Release, None),
-        Ok(o) => Err(ArtifactError::Command {
-            cmd: format!("curl {url}"),
-            detail: String::from_utf8_lossy(&o.stderr).trim().into(),
-        }),
-        Err(e) => Err(ArtifactError::Command {
-            cmd: format!("curl {url}"),
-            detail: e.to_string(),
-        }),
-    };
+    let res =
+        download(url, &file).and_then(|()| install_file(home, pin, &file, Origin::Release, None));
     let _ = fs::remove_dir_all(&tmp);
     res
 }

@@ -180,7 +180,7 @@ Rationale:
 
 | Host | libkrun | libkrunfw | Source |
 |---|---|---|---|
-| macOS arm64 | 1.19.8, sha `3c2ffda8…5b5a` | 5.6.4, sha `1ccb5283…91df` | Homebrew bottle, copied by `sandcrab libkrun install` into `~/.sandcrab/artifacts/libkrun/<ver>/` so `brew upgrade` cannot change what runs |
+| macOS arm64 | 1.19.8, sha `8483407f…d09d` | 5.6.4, sha `71e035ae…99ff` | Homebrew's `arm64_sequoia` bottle, downloaded by digest by `sandcrab libkrun install` into `~/.sandcrab/artifacts/libkrun/<ver>/` so a newer Homebrew version changes nothing |
 | Linux x86_64 | 1.19.8 (built) | 5.6.4 (built) | `scripts/fetch-libkrun.sh` builds both from the pinned upstream tags in a throwaway container and records the shas. Distro packages lag |
 
 Resolution order is the `LibkrunConfig.lib_dir` override, then `~/.sandcrab/artifacts/libkrun/<ver>/`, then **error**. We never
@@ -955,7 +955,8 @@ Frontiers: {rootfs-crate, protocol-mounts} → {lk-scaffold, guest-virtiofs, tem
 3. **Linux virtio-fs semantics unverified.** Unprivileged ownership/xattr behaviour and the libkrun Linux build (and
    libkrunfw needing a kernel build, roughly 10–20 min, or prebuilt release assets) are untested until `kvm-dedicated`.
 4. **Pins vs Homebrew churn.** `brew upgrade` replaces the dylibs. The copy-to-`~/.sandcrab/artifacts` step and sha checks
-   turn that into a clear error, not drift. libkrun's dependent dylibs (`libepoxy`, `molten-vk`) are still loaded from
+   turn that into a clear error, not drift. The pinned bottles are downloaded by digest, so upstream moving on does not
+   break an install. libkrun's dependent dylibs (`libepoxy`, `molten-vk`) are still loaded from
    `/opt/homebrew` by absolute install name and are not pinned. They are only used by the GPU path.
 5. **libkrun aborts on bad input** (panic=abort in the VMM). It is contained by the helper process, and we validate strings first.
 6. **arm64 template drift.** A template that works on x86_64 may fail on arm64 (binary downloads, native npm modules).
@@ -968,7 +969,7 @@ Frontiers: {rootfs-crate, protocol-mounts} → {lk-scaffold, guest-virtiofs, tem
 ## 18. Decisions (human, 2026-11-24)
 
 1. **`unrestricted` in Phase A:** ship the explicit, documented TSI opt-in (`allow_tsi_unrestricted` / `--libkrun-tsi`).
-2. **Artifact source:** the install script offers **both**. It defaults to the Homebrew bottles (copied into
+2. **Artifact source:** the install script offers **both**. It defaults to the Homebrew bottles (downloaded by digest into
    `~/.sandcrab/artifacts` and pinned by SHA-256) when `brew` is present, with `--from-source` to build libkrun/libkrunfw
    from pinned tags. Without Homebrew, it offers only the from-source build. On Linux, from-source is the path.
 3. **Docker at build time on macOS** for `sandcrab rootfs build`: accepted for Phase 2.
