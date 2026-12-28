@@ -51,17 +51,9 @@ pub fn templates(g: &Global) -> anyhow::Result<TemplateClient> {
     Ok(TemplateClient::load(&templates_dirs(g)?)?)
 }
 
-/// `--crabd`, else `$SANDCRAB_CRABD`, else `<target dir>/<arch>-unknown-linux-musl/release/crabd`
-/// (target dir: `$CARGO_TARGET_DIR`, else `target/`).
+/// `--crabd`, else the one [`sandcrab_sdk::core::find_crabd`] finds.
 pub fn crabd_path(g: &Global) -> PathBuf {
-    g.crabd.clone().unwrap_or_else(|| {
-        std::env::var_os("SANDCRAB_CRABD")
-            .filter(|v| !v.is_empty())
-            .map_or_else(
-                || sandcrab_sdk::core::crabd_build_path(std::path::Path::new("")),
-                PathBuf::from,
-            )
-    })
+    sandcrab_sdk::core::find_crabd(g.crabd.as_deref())
 }
 
 /// Build a [`Sandcrab`] on the explicitly selected backend.

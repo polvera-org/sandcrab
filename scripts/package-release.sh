@@ -212,7 +212,6 @@ ${quarantine}
 \`\`\`sh
 sha256sum -c crabd.sha256 || shasum -a 256 -c crabd.sha256
 export PATH="\$PWD:\$PATH"
-export SANDCRAB_CRABD="\$PWD/crabd"   # static musl guest agent (or pass --crabd)
 
 # Docker backend:
 templates/build.sh
