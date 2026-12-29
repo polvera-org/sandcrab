@@ -2,6 +2,17 @@
 
 All notable changes to Sandcrab. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.7] - 2026-12-29
+
+### Backends
+- On a Mac, `sandcrab libkrun install` downloads the pinned libkrun 1.19.8 and libkrunfw 5.6.4 itself, so it works
+  although Homebrew has moved to newer versions. It needs `brew install molten-vk libepoxy` and no longer
+  `brew install libkrun libkrunfw`. Libraries that 0.5.6 and earlier installed go on working.
+
+### CLI
+- `sandcrab` uses the `crabd` next to its own binary (links resolved), as `crab` does, so an installed release no
+  longer needs `SANDCRAB_CRABD`. `--crabd` and `SANDCRAB_CRABD` still come first.
+
 ## [0.5.6] - 2026-12-27
 
 ### Security
