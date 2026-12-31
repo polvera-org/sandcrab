@@ -199,7 +199,8 @@ curl -fsSL https://raw.githubusercontent.com/polvera-org/sandcrab/main/scripts/i
 
 [`scripts/install.sh`](scripts/install.sh) downloads the latest release for your architecture, verifies it against
 the release's `SHA256SUMS`, unpacks it under `~/.sandcrab/dist` and links the binaries into `~/.local/bin`. It needs
-no root. `SANDCRAB_VERSION=<version>` pins a version.
+no root. `SANDCRAB_VERSION=<version>` pins a version; one before 0.5.7 does not find its own `crabd`, so also add
+`export SANDCRAB_CRABD="$HOME/.sandcrab/dist/current/crabd"` to your shell profile.
 
 Prebuilt archives are also published on [GitHub Releases](https://github.com/polvera-org/sandcrab/releases)
 for macOS arm64, Linux x86_64 and Linux arm64:

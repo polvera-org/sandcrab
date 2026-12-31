@@ -6,6 +6,8 @@
 #
 # Environment:
 #   SANDCRAB_VERSION       release to install, e.g. 0.2.0 (default: the latest published release)
+#                          (0.5.7 is the first that finds its own crabd; before it, also set
+#                          SANDCRAB_CRABD to $SANDCRAB_HOME/dist/current/crabd in your shell profile)
 #   SANDCRAB_HOME          state dir (default: ~/.sandcrab); the release lands in $SANDCRAB_HOME/dist
 #   SANDCRAB_BIN_DIR       where to link sandcrab, crab, sandcrab-agent and sandcrab-krun
 #                          (default: ~/.local/bin)
@@ -163,7 +165,6 @@ $templates_note
 Add to your shell profile:
 
   export PATH=\"$bin_dir:\$PATH\"
-  export SANDCRAB_CRABD=\"$dist/current/crabd\"
 
 Then:
 
